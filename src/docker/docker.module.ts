@@ -1,8 +1,10 @@
 import { Logger, Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Dockerode from 'dockerode';
+import { CONSOLE_TRANSPORT } from 'src/console/console.types';
 import { DOCKER_REQUEST_TIMEOUT_MS, DOCKERODE } from './docker.constants';
 import { DockerService } from './docker.service';
+import { DockerConsoleTransport } from './docker-console.transport';
 
 export type DockerClientOptions = { socketPath: string; timeout: number };
 export type DockerClient = Pick<Dockerode, 'ping'>;
@@ -14,6 +16,11 @@ const defaultDockerClientFactory: DockerClientFactory = (options) => new Dockero
 @Module({
   providers: [
     DockerService,
+    DockerConsoleTransport,
+    {
+      provide: CONSOLE_TRANSPORT,
+      useExisting: DockerConsoleTransport,
+    },
     {
       provide: DOCKER_CLIENT_FACTORY,
       useValue: defaultDockerClientFactory,
@@ -62,6 +69,6 @@ const defaultDockerClientFactory: DockerClientFactory = (options) => new Dockero
       },
     },
   ],
-  exports: [DockerService, DOCKERODE],
+  exports: [DockerService, DOCKERODE, CONSOLE_TRANSPORT],
 })
 export class DockerModule {}

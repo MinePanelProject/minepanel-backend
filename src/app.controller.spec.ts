@@ -54,6 +54,7 @@ describe('AppController', () => {
         },
         servers: {
           requestableDiscovery: true,
+          consoleCommands: false,
         },
       },
     });

@@ -12,5 +12,6 @@ import { ServersService } from './servers.service';
   imports: [DockerModule, DbModule, AuditModule, SystemEventsModule],
   controllers: [ServersController, ServerAccessController],
   providers: [ServersService, ServerAccessService],
+  exports: [ServersService],
 })
 export class ServersModule {}

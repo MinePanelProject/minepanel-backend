@@ -16,6 +16,20 @@ import {
 import { ConfigService } from '@nestjs/config';
 import type Dockerode from 'dockerode';
 import { deferred } from 'src/common/deferred';
+import { CONSOLE_RAW_LIMIT_BYTES, CONSOLE_RCON_EXEC_USER } from 'src/console/console.constants';
+import type {
+  ConsoleCommand,
+  ConsoleFailurePhase,
+  ConsoleTarget,
+  ConsoleTransportOptions,
+  TransportResult,
+} from 'src/console/console.types';
+import { buildConsoleExecArgv, serializeConsoleCommand } from 'src/console/console-command';
+import {
+  DockerMultiplexParser,
+  formatConsoleOutput,
+  hasReservedRconWarning,
+} from 'src/console/console-output';
 import type { Server } from 'src/db/schema';
 import {
   DOCKERODE,
@@ -105,6 +119,32 @@ export class RconUnavailableError extends Error {
     this.name = 'RconUnavailableError';
   }
 }
+
+class ConsoleDeadlineSignal extends Error {
+  constructor() {
+    super('Console transport deadline reached');
+    this.name = 'ConsoleDeadlineSignal';
+  }
+}
+
+type ConsoleStreamConsumption = { status: 'ended' } | { status: 'invalid' } | { status: 'timeout' };
+
+type ConsoleExecInspect = { Running?: boolean; ExitCode?: number | null };
+
+type ConsoleContainerInspect = {
+  Id?: unknown;
+  Config?: {
+    Labels?: {
+      'minepanel.managed'?: string;
+      'minepanel.server-id'?: string;
+    };
+  };
+  State?: {
+    Running?: unknown;
+    Paused?: unknown;
+    Restarting?: unknown;
+  };
+};
 
 @Injectable()
 export class DockerService {
@@ -246,6 +286,264 @@ export class DockerService {
     } finally {
       clearTimeout(deadline);
     }
+  }
+
+  async executeConsoleTransport(
+    target: ConsoleTarget,
+    command: ConsoleCommand,
+    options: ConsoleTransportOptions,
+  ): Promise<TransportResult> {
+    const signal = options.signal;
+    const argv = buildConsoleExecArgv(serializeConsoleCommand(command));
+    const container = this.docker.getContainer(target.localContainerId);
+
+    try {
+      // SAFETY: Dockerode Container.inspect produces the narrow target-state fields read
+      // below; only id, managed/server labels and running flags are consumed.
+      const info = (await this.awaitWithTransportSignal(
+        container.inspect({ abortSignal: signal }),
+        signal,
+      )) as ConsoleContainerInspect;
+      if (!this.isMatchingConsoleContainer(info, target)) {
+        return { ok: false, failure: { reason: 'target_changed', phase: 'not_started' } };
+      }
+    } catch (error) {
+      return this.parseConsoleTransportFailure(error, 'not_started', 'not_started');
+    }
+
+    let exec: Dockerode.Exec;
+    try {
+      exec = await this.awaitWithTransportSignal(
+        container.exec({
+          AttachStdin: false,
+          AttachStdout: true,
+          AttachStderr: true,
+          Tty: false,
+          Privileged: false,
+          User: CONSOLE_RCON_EXEC_USER,
+          Cmd: [...argv],
+          abortSignal: signal,
+        }),
+        signal,
+      );
+    } catch (error) {
+      return this.parseConsoleTransportFailure(error, 'not_started', 'not_started');
+    }
+
+    await options.beforeStart();
+
+    if (signal.aborted) {
+      return { ok: false, failure: { reason: 'timeout', phase: 'not_started' } };
+    }
+
+    let stream: Readable;
+    try {
+      const rawStart = exec.start({
+        Detach: false,
+        Tty: false,
+        abortSignal: signal,
+      });
+      // SAFETY: Dockerode Exec.start resolves the multiplexed readable stream contract
+      // consumed by consumeConsoleStream; wrappers in tests may expose it synchronously.
+      const startOperation = Promise.resolve(rawStart as Readable | Promise<Readable>);
+      void startOperation.then(
+        (lateStream) => {
+          if (signal.aborted) this.destroyConsoleStream(lateStream);
+        },
+        () => undefined,
+      );
+      stream = await this.awaitWithTransportSignal(startOperation, signal);
+    } catch (error) {
+      return this.parseConsoleTransportFailure(error, 'unknown', 'not_started');
+    }
+
+    const parser = new DockerMultiplexParser(options.stdoutLimitBytes, CONSOLE_RAW_LIMIT_BYTES);
+    try {
+      const consumption = await this.consumeConsoleStream(stream, parser, signal);
+      if (consumption.status === 'timeout') {
+        return { ok: false, failure: { reason: 'timeout', phase: 'unknown' } };
+      }
+      if (consumption.status === 'invalid') {
+        return { ok: false, failure: { reason: 'invalid_stream', phase: 'unknown' } };
+      }
+
+      let parsed: ReturnType<DockerMultiplexParser['finish']>;
+      try {
+        parsed = parser.finish();
+      } catch {
+        return { ok: false, failure: { reason: 'invalid_stream', phase: 'unknown' } };
+      }
+
+      let inspect: ConsoleExecInspect;
+      try {
+        // SAFETY: Dockerode Exec.inspect produces the terminal-state fields consumed below:
+        // Running must be false and ExitCode must be an integer before output is accepted.
+        inspect = (await this.awaitWithTransportSignal(
+          exec.inspect({ abortSignal: signal }),
+          signal,
+        )) as ConsoleExecInspect;
+      } catch (error) {
+        return this.parseConsoleTransportFailure(error, 'unknown', 'unknown');
+      }
+
+      const exitCode = inspect.ExitCode;
+      if (
+        inspect.Running !== false ||
+        exitCode === null ||
+        exitCode === undefined ||
+        !Number.isInteger(exitCode)
+      ) {
+        return { ok: false, failure: { reason: 'rcon_failed', phase: 'unknown' } };
+      }
+      if (exitCode === 124 || exitCode === 137) {
+        return { ok: false, failure: { reason: 'timeout', phase: 'finished' } };
+      }
+      if (exitCode !== 0) {
+        return { ok: false, failure: { reason: 'rcon_failed', phase: 'finished' } };
+      }
+      if (parsed.stderrBytes > 0 || parsed.stdoutBytes === 0) {
+        return { ok: false, failure: { reason: 'rcon_failed', phase: 'finished' } };
+      }
+
+      const formatted = formatConsoleOutput(parsed);
+      if (hasReservedRconWarning(formatted.output)) {
+        return { ok: false, failure: { reason: 'rcon_failed', phase: 'finished' } };
+      }
+      return { ok: true, value: formatted };
+    } finally {
+      this.destroyConsoleStream(stream);
+    }
+  }
+
+  private isMatchingConsoleContainer(
+    info: ConsoleContainerInspect,
+    target: ConsoleTarget,
+  ): boolean {
+    const labels = info.Config?.Labels;
+    return (
+      info.Id === target.localContainerId &&
+      labels?.['minepanel.managed'] === 'true' &&
+      labels?.['minepanel.server-id'] === target.serverId &&
+      info.State?.Running === true &&
+      info.State?.Paused !== true &&
+      info.State?.Restarting !== true
+    );
+  }
+
+  private awaitWithTransportSignal<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) {
+      void operation.catch(() => undefined);
+      throw new ConsoleDeadlineSignal();
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        reject(new ConsoleDeadlineSignal());
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      void operation.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (error) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  private consumeConsoleStream(
+    stream: Readable,
+    parser: DockerMultiplexParser,
+    signal: AbortSignal,
+  ): Promise<ConsoleStreamConsumption> {
+    return new Promise<ConsoleStreamConsumption>((resolve) => {
+      let settled = false;
+
+      const cleanup = () => {
+        stream.removeListener('data', onData);
+        stream.removeListener('end', onEnd);
+        stream.removeListener('close', onClose);
+        stream.removeListener('error', onError);
+        stream.removeListener('aborted', onAborted);
+        signal.removeEventListener('abort', onDeadline);
+      };
+
+      const finish = (result: ConsoleStreamConsumption) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        stream.on('error', () => undefined);
+        resolve(result);
+      };
+
+      const onData = (chunk: Buffer | string) => {
+        const bufferChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        try {
+          parser.push(bufferChunk);
+        } catch {
+          this.destroyConsoleStream(stream);
+          finish({ status: 'invalid' });
+        }
+      };
+      const onEnd = () => finish({ status: 'ended' });
+      const onClose = () => finish({ status: 'invalid' });
+      const onError = () => finish({ status: 'invalid' });
+      const onAborted = () => finish({ status: 'invalid' });
+      const onDeadline = () => {
+        this.destroyConsoleStream(stream);
+        finish({ status: 'timeout' });
+      };
+
+      if (signal.aborted) {
+        this.destroyConsoleStream(stream);
+        finish({ status: 'timeout' });
+        return;
+      }
+
+      stream.on('data', onData);
+      stream.on('end', onEnd);
+      stream.on('close', onClose);
+      stream.on('error', onError);
+      stream.on('aborted', onAborted);
+      signal.addEventListener('abort', onDeadline, { once: true });
+    });
+  }
+
+  private destroyConsoleStream(stream: Readable): void {
+    try {
+      stream.destroy();
+    } catch {
+      // best-effort cleanup; the stream may already be closed
+    }
+  }
+
+  private parseConsoleTransportFailure(
+    error: unknown,
+    phase: ConsoleFailurePhase,
+    notFoundPhase: ConsoleFailurePhase,
+  ): TransportResult {
+    if (error instanceof ConsoleDeadlineSignal) {
+      return { ok: false, failure: { reason: 'timeout', phase } };
+    }
+    if (
+      this.isDaemonUnreachable(error) ||
+      this.isStatusCode(error, 502) ||
+      this.isStatusCode(error, 503) ||
+      this.isStatusCode(error, 504)
+    ) {
+      return { ok: false, failure: { reason: 'daemon_unavailable', phase } };
+    }
+    if (
+      this.isStatusCode(error, 404) ||
+      this.isStatusCode(error, 409) ||
+      this.isStatusCode(error, 500)
+    ) {
+      return { ok: false, failure: { reason: 'target_changed', phase: notFoundPhase } };
+    }
+    return { ok: false, failure: { reason: 'rcon_failed', phase } };
   }
 
   private validateRconCommand(command: readonly string[]): void {

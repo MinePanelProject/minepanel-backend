@@ -14,7 +14,7 @@ The socket path is configurable via `DOCKER_SOCKET` (default: `/var/run/docker.s
 >
 > **Implemented (Phase 1.5 Round 1):** server visibility (`OPEN`/`REQUEST`/`PRIVATE`), `ServerAccess` request/approval/revocation, MOD granular permissions (`PermissionsGuard` + `mod_permissions`), and lifecycle enforcement (`SERVER_LIFECYCLE`).
 >
-> **Deferred:** container stats, log streaming, the pluggable RCON command broker, console command endpoints, and any backend-managed RCON credential ownership.
+> **Deferred (Phase 3 slices):** container stats, log streaming, the MOD console permission/streaming slices, pluggable non-Docker RCON transports, and backend-managed RCON credential ownership. The Slice 1 ADMIN-only console command broker exists behind `SERVER_CONSOLE_ENABLED=false` (see RCON below and `SPEC.md` §17.2.1).
 
 ```
 NestJS backend
@@ -189,7 +189,7 @@ POST /servers/:id/stop
 
 Visibility and PBAC are enforced before any Docker call.
 
-The bundled image manages its own RCON credentials for `docker exec rcon-cli`; no password is stored in the backend today. Future work is a pluggable RCON command broker with Docker-exec as the default transport. A permanent TCP connection pool is not a requirement and would undermine the backend's deliberate isolation from the Minecraft network.
+The bundled image manages its own RCON credentials for `docker exec rcon-cli`; no password is stored in the backend today. **RCON today:** graceful stop keeps using `ServersService.gracefulStopContainer` and the existing `DockerService.executeRconCommand` (fixed argv, output discarded, 10 s timeout) unchanged; the new console broker does not reuse that `Cmd` construction and adds no `User`, `--` or watchdog to the graceful-stop path. **Console broker (Slice 1):** `POST /api/servers/:id/console/commands` accepts ADMIN-only exact `list` or `say <text>` commands behind `SERVER_CONSOLE_ENABLED=false` by default; the broker revalidates the fresh principal and visibility/state, commits a `server.console.dispatch` audit before `exec.start`, runs one fixed non-root `docker exec` argv (`User: 1000:1000`, `timeout -k 1s 7s`, single argument after `--`) with a 10 s budget and bounded multiplex output, and commits terminal `server.console.execute` + `server.console.completed` only after verified exit 0. `MOD` grants, streaming log/console subscriptions and TCP RCON remain deferred to later slices; backend credential ownership is still undecided.
 
 ### Restart server flow
 
@@ -235,7 +235,7 @@ Every reconciliation write compares the full observed snapshot (`status`, `conta
 ### Deferred to later slices
 
 - Per-container stats, log streaming, and real-time container events (host `system.stats` is delivered — see [docs/realtime.md](./realtime.md)).
-- Pluggable RCON command broker and console command endpoints; Docker-exec remains the default transport and backend credential ownership is undecided.
+- MOD `SERVER_CONSOLE_EXECUTE` permission and streaming console/log subscriptions (Slice 2) and optional TCP RCON; Docker-exec remains the default transport and backend credential ownership is undecided. Slice 1's ADMIN-only broker stays off unless `SERVER_CONSOLE_ENABLED=true`.
 - Backups, world/version management, and delayed volume cleanup.
 
 ---
@@ -303,3 +303,4 @@ The total returned matches the filtered row set. Pagination (`limit`/`offset`) i
 | `MC_PORT_MIN`    | Minimum allowed MC server port       | 25565                        |
 | `MC_PORT_MAX`    | Maximum allowed MC server port       | 25665                        |
 | `STOP_WARN_SECONDS` | Graceful shutdown warning seconds (0-300) | 30                     |
+| `SERVER_CONSOLE_ENABLED` | Slice 1 console broker flag (exact `true`/`false`; default off) | `false` |

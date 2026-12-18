@@ -6,6 +6,7 @@ import type { Response } from 'express';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { Public } from './common/decorators/public.decorator';
 import { resolvePanelVersion } from './common/panel-version';
+import { parseConsoleFlag } from './console/console-config';
 import { DockerService } from './docker/docker.service';
 
 export const PANEL_PROTOCOL_VERSION = 1;
@@ -21,6 +22,7 @@ export interface PanelCapabilities {
   };
   servers: {
     requestableDiscovery: boolean;
+    consoleCommands: boolean;
   };
 }
 
@@ -65,6 +67,9 @@ export class AppController {
         },
         servers: {
           requestableDiscovery: true,
+          consoleCommands: parseConsoleFlag(
+            this.configService.get<string>('SERVER_CONSOLE_ENABLED'),
+          ).enabled,
         },
       },
     };

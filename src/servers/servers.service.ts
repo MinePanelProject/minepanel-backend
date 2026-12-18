@@ -962,12 +962,21 @@ export class ServersService implements OnModuleInit {
     return row;
   }
 
-  private async loadVisibleServer(id: string, principal: ServerPrincipal): Promise<Server> {
+  async findVisibleServerForConsole(
+    id: string,
+    principal: ServerPrincipal,
+  ): Promise<Server | null> {
     const [row] = await this.db
       .select()
       .from(servers)
       .where(and(eq(servers.id, id), this.buildVisibilityPredicate(principal)))
       .limit(1);
+
+    return row ?? null;
+  }
+
+  private async loadVisibleServer(id: string, principal: ServerPrincipal): Promise<Server> {
+    const row = await this.findVisibleServerForConsole(id, principal);
 
     if (!row) {
       throw new NotFoundException('Server not found');

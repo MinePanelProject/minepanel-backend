@@ -9,6 +9,7 @@ import { getCanonicalCorsOrigin } from './common/cors-origin';
 import { CustomLogger } from './common/custom-logger';
 import { DbExceptionFilter } from './common/filters/db-exception.filter';
 import { requestIdMiddleware } from './common/request-id.middleware';
+import { parseConsoleFlag } from './console/console-config';
 import { runProductionMigrations } from './db/migrate';
 import { applyRuntimeGrants, parseRoleFromUrl } from './db/roles';
 import { SocketIoAdapter } from './gateway/socket-io.adapter';
@@ -118,6 +119,14 @@ function runProductionPreflight(configService: ConfigService): void {
 async function bootstrap() {
   const logger = new CustomLogger();
   const configService = new ConfigService();
+
+  const consoleFlag = parseConsoleFlag(configService.get<string>('SERVER_CONSOLE_ENABLED'));
+  if (consoleFlag.invalid) {
+    Logger.warn(
+      'SERVER_CONSOLE_ENABLED must be exactly "true" or "false"; console commands disabled',
+      'Bootstrap',
+    );
+  }
 
   if (process.env.NODE_ENV === 'production') {
     runProductionPreflight(configService);

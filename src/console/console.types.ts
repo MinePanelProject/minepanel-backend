@@ -1,0 +1,53 @@
+export type AuthenticatedConsoleUser = Readonly<{ kind: 'USER'; userId: string }>;
+
+export type ConsoleCommand = Readonly<{ verb: 'list' }> | Readonly<{ verb: 'say'; text: string }>;
+
+export type ConsoleCommandRequest = Readonly<{ command: string }>;
+
+export type ConsoleTarget = Readonly<{ serverId: string; localContainerId: string }>;
+
+export type ConsoleOutput = Readonly<{ output: string; truncated: boolean }>;
+
+export type ConsoleResult = ConsoleOutput & Readonly<{ commandId: string }>;
+
+export type ConsoleFailureReason =
+  | 'target_changed'
+  | 'daemon_unavailable'
+  | 'rcon_failed'
+  | 'timeout'
+  | 'invalid_stream';
+
+export type ConsoleFailurePhase = 'not_started' | 'unknown' | 'finished';
+
+export type TransportFailure = Readonly<{
+  reason: ConsoleFailureReason;
+  phase: ConsoleFailurePhase;
+}>;
+
+export type TransportResult =
+  | { ok: true; value: ConsoleOutput }
+  | { ok: false; failure: TransportFailure };
+
+export interface ConsoleTransportOptions {
+  signal: AbortSignal;
+  stdoutLimitBytes: number;
+  beforeStart: () => Promise<void>;
+}
+
+export interface ConsoleTransport {
+  execute(
+    target: ConsoleTarget,
+    command: ConsoleCommand,
+    options: ConsoleTransportOptions,
+  ): Promise<TransportResult>;
+}
+
+export interface ConsoleBroker {
+  execute(
+    principal: AuthenticatedConsoleUser,
+    serverId: string,
+    input: ConsoleCommandRequest,
+  ): Promise<ConsoleResult>;
+}
+
+export const CONSOLE_TRANSPORT = Symbol('CONSOLE_TRANSPORT');

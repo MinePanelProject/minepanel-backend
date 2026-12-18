@@ -10,6 +10,7 @@ import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
 import { PermissionsGuard } from './auth/guards/permissions.guard';
 import { RolesGuard } from './auth/guards/roles.guard';
 import { CsrfOriginGuard } from './common/guards/csrf-origin.guard';
+import { ConsoleModule } from './console/console.module';
 import { DbModule } from './db/db.module';
 import { DockerModule } from './docker/docker.module';
 import { GatewayModule } from './gateway/gateway.module';
@@ -38,6 +39,7 @@ import { UsersModule } from './users/users.module';
     AdminModule,
     DockerModule,
     ServersModule,
+    ConsoleModule,
     GatewayModule,
   ],
   controllers: [AppController],
