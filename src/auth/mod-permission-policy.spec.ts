@@ -142,6 +142,29 @@ describe('hasModPermission', () => {
     }
   });
 
+  it('looks up SERVER_CONSOLE_READ and does not treat SERVER_CONSOLE_EXECUTE as it', async () => {
+    const readGrant = makeDb([{ permission: 'SERVER_CONSOLE_READ', serverId: null }]);
+    await expect(
+      hasModPermission(readGrant.db, {
+        userId: 'user-console',
+        permission: 'SERVER_CONSOLE_READ',
+        serverId: 'server-open',
+      }),
+    ).resolves.toBe(true);
+    expect(readGrant.sqlSeen()).toContain(`value: 'SERVER_CONSOLE_READ'`);
+
+    const executeOnly = makeDb([{ permission: 'SERVER_CONSOLE_EXECUTE', serverId: null }]);
+    await expect(
+      hasModPermission(executeOnly.db, {
+        userId: 'user-console',
+        permission: 'SERVER_CONSOLE_READ',
+        serverId: 'server-open',
+      }),
+    ).resolves.toBe(false);
+    expect(executeOnly.sqlSeen()).toContain(`value: 'SERVER_CONSOLE_READ'`);
+    expect(executeOnly.sqlSeen()).not.toContain(`value: 'SERVER_CONSOLE_EXECUTE'`);
+  });
+
   it('does not treat SERVER_LIFECYCLE or SERVER_CONFIG grants as SERVER_CONSOLE_EXECUTE', async () => {
     for (const heldPermission of ['SERVER_LIFECYCLE', 'SERVER_CONFIG']) {
       const fake = makeDb([{ permission: heldPermission, serverId: null }]);

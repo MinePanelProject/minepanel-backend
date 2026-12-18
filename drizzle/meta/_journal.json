@@ -71,6 +71,13 @@
       "when": 1797623984960,
       "tag": "0009_first_tana_nile",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797631710369,
+      "tag": "0010_nappy_valeria_richards",
+      "breakpoints": true
     }
   ]
 }

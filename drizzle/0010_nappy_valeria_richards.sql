@@ -1,0 +1,1 @@
+ALTER TYPE "public"."mod_permission" ADD VALUE 'SERVER_CONSOLE_READ';

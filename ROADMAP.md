@@ -157,7 +157,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | # | Item | Depends on / constraint |
 |---|------|-------------------------|
 | 1 | RCON / console command broker (Docker-exec default transport) | Chosen design is a broker with pluggable transport; the backend stays off the Minecraft container network. TCP RCON and credential ownership remain undecided |
-| 2 | Real-time server logs, stats and player events | Decision register **D-6** — adopted 2026-12-18: mandatory one-time server-bound ticket on a dedicated `console-stream` namespace for read-only log streaming, cookie-first unchanged for `/` (`system.stats`), separate `SERVER_CONSOLE_READ`, independent `SERVER_CONSOLE_STREAM_ENABLED=false` flag; Slice 1 design accepted (SPEC §17.2.2), implementation pending |
+| 2 | Real-time server logs, stats and player events | Decision register **D-6** — adopted 2026-12-18: mandatory one-time server-bound ticket on a dedicated `console-stream` namespace for read-only log streaming, cookie-first unchanged for `/` (`system.stats`), separate `SERVER_CONSOLE_READ`, independent `SERVER_CONSOLE_STREAM_ENABLED=false` flag; Slice 1 design accepted (SPEC §17.2.2), only the `SERVER_CONSOLE_READ` enum primitive (migration 0010) is landed, streaming implementation pending |
 | 3 | Backup and restore | Decision register **D-8**; archive/restore safety requirements in SPEC §18.3, §18.4 |
 | 4 | Scheduler foundation | Phase 2A scheduler item |
 | 5 | Scheduled tasks | Item 4 |
@@ -169,7 +169,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 11 | Plugin and mod management | Items 6, 7; archive safety SPEC §18.3 |
 | 12 | Notifications | Phase 2B consumers; no `servers.discordWebhook` column exists today |
 
-**Implementation note (2026-12-18):** Phase 3 item 1's console command broker has Slice 1 (flag-gated synchronous broker, ADMIN path; real-Docker trusted smoke green on 2026-12-18) and Slice 2 (`SERVER_CONSOLE_EXECUTE` enum migration `0009_first_tana_nile.sql`, existing ADMIN grant/revoke endpoints global or per-server, MOD access with DB-fresh PBAC after visibility and non-disclosure, refreshed principal/visibility/grant before start) implemented and covered by unit and PostgreSQL e2e tests. Item 1 stays `done: false` in `roadmap.json` (phase `3` is now `wip`): WebSocket console/log streaming (item 2) has an accepted Slice 1 design under the adopted D-6 (SPEC §17.2.2; implementation pending), while MCP exposure and TCP RCON remain deferred. `SERVER_CONSOLE_ENABLED` stays `false` by default.
+**Implementation note (2026-12-18):** Phase 3 item 1's console command broker has Slice 1 (flag-gated synchronous broker, ADMIN path; real-Docker trusted smoke green on 2026-12-18) and Slice 2 (`SERVER_CONSOLE_EXECUTE` enum migration `0009_first_tana_nile.sql`, existing ADMIN grant/revoke endpoints global or per-server, MOD access with DB-fresh PBAC after visibility and non-disclosure, refreshed principal/visibility/grant before start) implemented and covered by unit and PostgreSQL e2e tests. Item 1 stays `done: false` in `roadmap.json` (phase `3` is now `wip`): WebSocket console/log streaming (item 2) has an accepted Slice 1 design under the adopted D-6 (SPEC §17.2.2; `SERVER_CONSOLE_READ` enum primitive landed in migration `0010_nappy_valeria_richards.sql`; streaming itself not implemented), while MCP exposure and TCP RCON remain deferred. `SERVER_CONSOLE_ENABLED` stays `false` by default.
 
 Open decisions and accepted engineering items that constrain this phase are listed in §8.
 
@@ -277,7 +277,7 @@ status markers for the implemented behaviour they touch live in SPEC §4, §8.9,
 | B-P3-4 | A MOD with a global `SERVER_LIFECYCLE` grant still gets 404 on a `PRIVATE` server without an approved access row | Open |
 | B-P3-5 | The 2FA failure lockout is in-process memory and is lost on restart (accepted: single-instance) | Accepted |
 | B-P3-10 | License reconciliation (D-11 adopted: MIT) across `package.json`, SPEC, README and PWA metadata | Adopted |
-| D-6 | Primary WebSocket auth path (cookie handshake vs one-time ticket) | Adopted (2026-12-18) |
+| D-6 | Primary WebSocket auth path (cookie handshake vs one-time ticket) | Adopted (2026-12-18); `SERVER_CONSOLE_READ` enum primitive exists (migration 0010), streaming not implemented |
 | D-8 | Write architecture for data-tree mutations (sidecar vs read-write mount vs per-operation exec) | Open |
 
 ---

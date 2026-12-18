@@ -50,6 +50,7 @@ export const modPermissionEnum = pgEnum('mod_permission', [
   'USER_MANAGEMENT',
   'FILE_MANAGER',
   'SERVER_CONSOLE_EXECUTE',
+  'SERVER_CONSOLE_READ',
 ]);
 
 export const userStatusEnum = pgEnum('user_status', ['ACTIVE', 'PENDING', 'BANNED']);

@@ -94,6 +94,7 @@ Simple role checks are insufficient for MODs — an admin needs to assign specif
 SERVER_LIFECYCLE      // start, stop, restart servers
 SERVER_CONFIG         // modify server settings (future route)
 SERVER_CONSOLE_EXECUTE // execute allowlisted console commands (list/say) via the broker; never grants visibility
+SERVER_CONSOLE_READ    // reserved for read-only console/log streaming; grantable via existing endpoints, unused until streaming lands (SPEC §17.2.2)
 PLUGIN_MANAGEMENT     // install/remove plugins (future route)
 WHITELIST_MANAGEMENT  // add/remove players from whitelist (future route)
 USER_MANAGEMENT       // view/manage users assigned to a server (future route)

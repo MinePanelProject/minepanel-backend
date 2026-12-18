@@ -102,7 +102,10 @@ describe('GrantModPermissionDto', () => {
     { permission: 'SERVER_CONSOLE_EXECUTE' },
     { permission: 'SERVER_CONSOLE_EXECUTE', serverId: null },
     { permission: 'SERVER_CONSOLE_EXECUTE', serverId: 'server-1' },
-  ])('accepts SERVER_CONSOLE_EXECUTE global and scoped grants %j', (payload) => {
+    { permission: 'SERVER_CONSOLE_READ' },
+    { permission: 'SERVER_CONSOLE_READ', serverId: null },
+    { permission: 'SERVER_CONSOLE_READ', serverId: 'server-1' },
+  ])('accepts SERVER_CONSOLE_EXECUTE and SERVER_CONSOLE_READ global and scoped grants %j', (payload) => {
     expect(validateSync(plainToInstance(GrantModPermissionDto, payload))).toHaveLength(0);
   });
 
