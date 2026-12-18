@@ -39,4 +39,4 @@ export const requestIdMiddleware = (
   next();
 };
 
-export { REQUEST_ID_HEADER, type RequestWithId };
+export { REQUEST_ID_HEADER, REQUEST_ID_PATTERN, type RequestWithId };

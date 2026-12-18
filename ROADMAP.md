@@ -125,6 +125,8 @@ grants, host metrics). Contracts: `minepanel-pwa/SPEC.md`.
 Framework-neutral foundations that later operations and integrations consume, and that nothing else
 can replace.
 
+**Implementation note (2026-12-17):** the Phase 2A foundation primitives (`audit_log`, `system_events`, migrations `0007`–`0008`, append-only triggers, internal services) are implemented and tested. Wiring audit/event emission into every privileged existing mutation and meeting the acceptance conditions below remain open, so phase `2a` stays `Next` and `roadmap.json` is not marked completed.
+
 | Item | Objective | Repository | Dependencies | Acceptance condition | Status |
 |------|-----------|------------|--------------|----------------------|--------|
 | Append-only audit log | Durable record of privileged mutations (auth, admin, lifecycle, access, and later file/backup operations) | `minepanel-backend` | None | Every privileged mutation path writes an entry; application code never updates or deletes an entry | Committed (next) |

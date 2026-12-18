@@ -4,6 +4,7 @@ import { APP_GUARD } from '@nestjs/core';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AdminModule } from './admin/admin.module';
 import { AppController } from './app.controller';
+import { AuditModule } from './audit/audit.module';
 import { AuthModule } from './auth/auth.module';
 import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
 import { PermissionsGuard } from './auth/guards/permissions.guard';
@@ -14,6 +15,7 @@ import { DockerModule } from './docker/docker.module';
 import { GatewayModule } from './gateway/gateway.module';
 import { ServersModule } from './servers/servers.module';
 import { SetupModule } from './setup/setup.module';
+import { SystemEventsModule } from './system-events/system-events.module';
 import { UsersModule } from './users/users.module';
 
 @Module({
@@ -28,6 +30,8 @@ import { UsersModule } from './users/users.module';
       ],
     }),
     DbModule,
+    AuditModule,
+    SystemEventsModule,
     SetupModule,
     UsersModule,
     AuthModule,

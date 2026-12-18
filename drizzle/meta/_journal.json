@@ -50,6 +50,20 @@
       "when": 1787694010225,
       "tag": "0006_aspiring_azazel",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797549979628,
+      "tag": "0007_phase2a_audit_system_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797553355978,
+      "tag": "0008_cool_silver_samurai",
+      "breakpoints": true
     }
   ]
 }

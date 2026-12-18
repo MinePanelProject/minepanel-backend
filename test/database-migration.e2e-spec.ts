@@ -55,14 +55,17 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       return rows.length > 0;
     });
 
-  const serversTableExists = async (databaseUrl: string): Promise<boolean> =>
+  const tableExists = async (databaseUrl: string, tableName: string): Promise<boolean> =>
     withDatabaseConnection(databaseUrl, async (sql) => {
       const rows = await sql`
         SELECT 1 FROM information_schema.tables
-        WHERE table_schema = 'public' AND table_name = 'servers'
+        WHERE table_schema = 'public' AND table_name = ${tableName}
       `;
       return rows.length > 0;
     });
+
+  const serversTableExists = async (databaseUrl: string): Promise<boolean> =>
+    tableExists(databaseUrl, 'servers');
 
   const readJournal = async (): Promise<{ entries: Array<{ tag: string }> }> => {
     const raw = await fs.readFile(path.join(realMigrationsFolder, 'meta', '_journal.json'), 'utf8');
@@ -180,6 +183,21 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       return rows.length > 0;
     });
 
+  const hasCheckConstraint = async (
+    databaseUrl: string,
+    tableName: string,
+    constraintName: string,
+  ): Promise<boolean> =>
+    withDatabaseConnection(databaseUrl, async (sql) => {
+      const rows = await sql`
+        SELECT 1 FROM information_schema.table_constraints
+        WHERE table_name = ${tableName}
+          AND constraint_name = ${constraintName}
+          AND constraint_type = 'CHECK'
+      `;
+      return rows.length > 0;
+    });
+
   const hasModPermissionPartialUnique = async (databaseUrl: string): Promise<boolean> =>
     withDatabaseConnection(databaseUrl, async (sql) => {
       const rows = await sql`
@@ -253,10 +271,78 @@ describe('Database migrations (PostgreSQL e2e)', () => {
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(7);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(9);
     await expect(serversTableExists(databaseUrl)).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'audit_log')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'system_events')).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(databaseUrl, 'audit_log', 'audit_log_metadata_object_check'),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(databaseUrl, 'system_events', 'system_events_payload_object_check'),
+    ).resolves.toBe(true);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
     await expect(hasAccessTypeEnum(databaseUrl)).resolves.toBe(true);
+  });
+
+  it('enforces append-only audit_log and system_events at the database', async () => {
+    const databaseUrl = await createBlankDatabase('append_only');
+
+    await runProductionMigrations(databaseUrl, realMigrationsFolder);
+
+    await withDatabaseConnection(databaseUrl, async (sql) => {
+      await sql`
+        INSERT INTO audit_log (id, actor_type, action, target_type, outcome, metadata)
+        VALUES (${crypto.randomUUID()}, 'SYSTEM', 'server.create', 'server', 'SUCCESS', '{}'::jsonb)
+      `;
+      await sql`
+        INSERT INTO system_events (id, type, actor_type, target_type, payload)
+        VALUES (${crypto.randomUUID()}, 'server.status.changed', 'SYSTEM', 'server', '{}'::jsonb)
+      `;
+
+      await expect(sql`UPDATE audit_log SET action = 'tampered'`).rejects.toThrow(/append-only/u);
+      await expect(sql`DELETE FROM audit_log`).rejects.toThrow(/append-only/u);
+      await expect(sql`TRUNCATE audit_log`).rejects.toThrow(/append-only/u);
+      await expect(sql`UPDATE system_events SET type = 'tampered'`).rejects.toThrow(/append-only/u);
+      await expect(sql`DELETE FROM system_events`).rejects.toThrow(/append-only/u);
+      await expect(sql`TRUNCATE system_events`).rejects.toThrow(/append-only/u);
+    });
+  });
+
+  it('rejects non-object jsonb metadata and payload with check constraints', async () => {
+    const databaseUrl = await createBlankDatabase('jsonb_object');
+
+    await runProductionMigrations(databaseUrl, realMigrationsFolder);
+
+    await withDatabaseConnection(databaseUrl, async (sql) => {
+      await expect(
+        sql`
+          INSERT INTO audit_log (id, actor_type, action, target_type, outcome, metadata)
+          VALUES (${crypto.randomUUID()}, 'SYSTEM', 'server.create', 'server', 'SUCCESS', '[]'::jsonb)
+        `,
+      ).rejects.toThrow(/audit_log_metadata_object_check/u);
+      await expect(
+        sql`
+          INSERT INTO audit_log (id, actor_type, action, target_type, outcome, metadata)
+          VALUES (${crypto.randomUUID()}, 'SYSTEM', 'server.create', 'server', 'SUCCESS', '"text"'::jsonb)
+        `,
+      ).rejects.toThrow(/audit_log_metadata_object_check/u);
+      await expect(
+        sql`
+          INSERT INTO system_events (id, type, actor_type, target_type, payload)
+          VALUES (${crypto.randomUUID()}, 'server.status.changed', 'SYSTEM', 'server', '[1]'::jsonb)
+        `,
+      ).rejects.toThrow(/system_events_payload_object_check/u);
+
+      await sql`
+        INSERT INTO audit_log (id, actor_type, action, target_type, outcome, metadata)
+        VALUES (${crypto.randomUUID()}, 'SYSTEM', 'server.create', 'server', 'SUCCESS', '{}'::jsonb)
+      `;
+      await sql`
+        INSERT INTO system_events (id, type, actor_type, target_type, payload)
+        VALUES (${crypto.randomUUID()}, 'server.status.changed', 'SYSTEM', 'server', '{}'::jsonb)
+      `;
+    });
   });
 
   it('is a no-op when rerun against an already migrated database', async () => {
@@ -265,7 +351,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(7);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(9);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -277,7 +363,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       runProductionMigrations(databaseUrl, realMigrationsFolder),
     ]);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(7);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(9);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -307,7 +393,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(countRefreshTokens(databaseUrl)).resolves.toBe(1);
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(7);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(9);
     await expect(readServerAccessType(databaseUrl, serverId)).resolves.toBe('OPEN');
     await expect(hasAccessTypeEnum(databaseUrl)).resolves.toBe(true);
     await expect(hasServerAccessCheck(databaseUrl)).resolves.toBe(true);

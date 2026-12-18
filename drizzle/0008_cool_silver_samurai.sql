@@ -1,0 +1,2 @@
+ALTER TABLE "audit_log" ADD CONSTRAINT "audit_log_metadata_object_check" CHECK (jsonb_typeof("audit_log"."metadata") = 'object');--> statement-breakpoint
+ALTER TABLE "system_events" ADD CONSTRAINT "system_events_payload_object_check" CHECK (jsonb_typeof("system_events"."payload") = 'object');

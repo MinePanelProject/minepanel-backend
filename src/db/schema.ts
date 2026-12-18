@@ -1,9 +1,11 @@
 import { sql } from 'drizzle-orm';
 import {
+  bigserial,
   boolean,
   check,
   index,
   integer,
+  jsonb,
   pgEnum,
   pgTable,
   text,
@@ -50,6 +52,20 @@ export const modPermissionEnum = pgEnum('mod_permission', [
 ]);
 
 export const userStatusEnum = pgEnum('user_status', ['ACTIVE', 'PENDING', 'BANNED']);
+
+export const actorTypeEnum = pgEnum('actor_type', ['USER', 'SYSTEM', 'AGENT']);
+export const auditOutcomeEnum = pgEnum('audit_outcome', ['SUCCESS', 'FAILURE']);
+
+// --- JSON metadata ---
+
+export type JsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | JsonValue[]
+  | { [key: string]: JsonValue };
+export type EventMetadata = { [key: string]: JsonValue };
 
 // --- Tables ---
 
@@ -224,6 +240,59 @@ export const modPermissions = pgTable(
   ],
 );
 
+// Phase 2A foundations: append-only audit log and framework-neutral system events.
+// No foreign keys are declared on actor/target ids on purpose: deleting a user
+// or server must never mutate or delete historical records.
+export const auditLog = pgTable(
+  'audit_log',
+  {
+    id: text('id')
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    seq: bigserial('seq', { mode: 'number' }).notNull().unique(),
+    occurredAt: timestamp('occurred_at', { withTimezone: true }).defaultNow().notNull(),
+    actorType: actorTypeEnum('actor_type').notNull(),
+    actorId: text('actor_id'),
+    action: text('action').notNull(),
+    targetType: text('target_type').notNull(),
+    targetId: text('target_id'),
+    outcome: auditOutcomeEnum('outcome').notNull(),
+    requestId: text('request_id'),
+    metadata: jsonb('metadata').$type<EventMetadata>().notNull(),
+  },
+  (table) => [
+    index('audit_log_occurred_at_seq_idx').on(table.occurredAt, table.seq),
+    index('audit_log_actor_idx').on(table.actorType, table.actorId, table.occurredAt),
+    index('audit_log_target_idx').on(table.targetType, table.targetId, table.occurredAt),
+    index('audit_log_request_id_idx').on(table.requestId),
+    check('audit_log_metadata_object_check', sql`jsonb_typeof(${table.metadata}) = 'object'`),
+  ],
+);
+
+export const systemEvents = pgTable(
+  'system_events',
+  {
+    id: text('id')
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    seq: bigserial('seq', { mode: 'number' }).notNull().unique(),
+    occurredAt: timestamp('occurred_at', { withTimezone: true }).defaultNow().notNull(),
+    type: text('type').notNull(),
+    actorType: actorTypeEnum('actor_type').notNull(),
+    actorId: text('actor_id'),
+    targetType: text('target_type').notNull(),
+    targetId: text('target_id'),
+    requestId: text('request_id'),
+    payload: jsonb('payload').$type<EventMetadata>().notNull(),
+  },
+  (table) => [
+    index('system_events_occurred_at_seq_idx').on(table.occurredAt, table.seq),
+    index('system_events_type_occurred_at_idx').on(table.type, table.occurredAt),
+    index('system_events_target_idx').on(table.targetType, table.targetId, table.occurredAt),
+    check('system_events_payload_object_check', sql`jsonb_typeof(${table.payload}) = 'object'`),
+  ],
+);
+
 // --- Inferred types ---
 
 export type User = typeof users.$inferSelect;
@@ -247,3 +316,9 @@ export type ServerAccessStatus = (typeof serverAccessStatusEnum.enumValues)[numb
 export type Difficulty = (typeof DifficultyEnum.enumValues)[number];
 export type Gamemode = (typeof GamemodeEnum.enumValues)[number];
 export type UserStatus = (typeof userStatusEnum.enumValues)[number];
+export type ActorType = (typeof actorTypeEnum.enumValues)[number];
+export type AuditOutcome = (typeof auditOutcomeEnum.enumValues)[number];
+export type AuditLogEntry = typeof auditLog.$inferSelect;
+export type NewAuditLogEntry = typeof auditLog.$inferInsert;
+export type SystemEventRow = typeof systemEvents.$inferSelect;
+export type NewSystemEventRow = typeof systemEvents.$inferInsert;
