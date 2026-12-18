@@ -146,9 +146,9 @@ Item order is the published order in `roadmap.json`; it expresses dependency ord
 Item 1 has a normative design (SPEC §17.2.1) and its Slice 1 (ADMIN, flag-gated) and Slice 2 (MOD
 `SERVER_CONSOLE_EXECUTE`) are implemented; streaming, MCP exposure and TCP RCON remain deferred.
 Every other item still requires its own product and architecture decision before implementation and
-none of them is implemented in the current revision. The read-only log-streaming design proposed on
-2026-12-18 (`plans/minepanel-phase3-log-streaming-design-20261218.md`) is not normative until D-6 is
-decided.
+none of them is implemented in the current revision. D-6 was adopted on 2026-12-18 (per-capability auth: one-time ticket on a dedicated `console-stream`
+namespace, cookie-first unchanged for `/`); the read-only log-streaming Slice 1 design is accepted in
+SPEC §17.2.2 and implementation is pending its own review cycle.
 
 **Delivered prerequisite:** database role separation (break-glass superuser, migration/owner role,
 runtime DML role with append-only SELECT/INSERT-only privileges) is implemented and verified; it
@@ -157,7 +157,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | # | Item | Depends on / constraint |
 |---|------|-------------------------|
 | 1 | RCON / console command broker (Docker-exec default transport) | Chosen design is a broker with pluggable transport; the backend stays off the Minecraft container network. TCP RCON and credential ownership remain undecided |
-| 2 | Real-time server logs, stats and player events | Decision register **D-6** (cookie handshake vs one-time ticket) |
+| 2 | Real-time server logs, stats and player events | Decision register **D-6** — adopted 2026-12-18: mandatory one-time server-bound ticket on a dedicated `console-stream` namespace for read-only log streaming, cookie-first unchanged for `/` (`system.stats`), separate `SERVER_CONSOLE_READ`, independent `SERVER_CONSOLE_STREAM_ENABLED=false` flag; Slice 1 design accepted (SPEC §17.2.2), implementation pending |
 | 3 | Backup and restore | Decision register **D-8**; archive/restore safety requirements in SPEC §18.3, §18.4 |
 | 4 | Scheduler foundation | Phase 2A scheduler item |
 | 5 | Scheduled tasks | Item 4 |
@@ -277,7 +277,7 @@ status markers for the implemented behaviour they touch live in SPEC §4, §8.9,
 | B-P3-4 | A MOD with a global `SERVER_LIFECYCLE` grant still gets 404 on a `PRIVATE` server without an approved access row | Open |
 | B-P3-5 | The 2FA failure lockout is in-process memory and is lost on restart (accepted: single-instance) | Accepted |
 | B-P3-10 | License reconciliation (D-11 adopted: MIT) across `package.json`, SPEC, README and PWA metadata | Adopted |
-| D-6 | Primary WebSocket auth path (cookie handshake vs one-time ticket) | Open |
+| D-6 | Primary WebSocket auth path (cookie handshake vs one-time ticket) | Adopted (2026-12-18) |
 | D-8 | Write architecture for data-tree mutations (sidecar vs read-write mount vs per-operation exec) | Open |
 
 ---
