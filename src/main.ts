@@ -9,6 +9,7 @@ import { getCanonicalCorsOrigin } from './common/cors-origin';
 import { CustomLogger } from './common/custom-logger';
 import { DbExceptionFilter } from './common/filters/db-exception.filter';
 import { requestIdMiddleware } from './common/request-id.middleware';
+import { validateProductionEnv } from './config/env-schema';
 import { parseConsoleFlag } from './console/console-config';
 import { runProductionMigrations } from './db/migrate';
 import { applyRuntimeGrants, parseRoleFromUrl } from './db/roles';
@@ -16,104 +17,15 @@ import { SocketIoAdapter } from './gateway/socket-io.adapter';
 import { SocketReservationService } from './gateway/socket-reservation.service';
 import { setupSwagger } from './swagger';
 
-const isNonEmptyString = (value: string | undefined): value is string =>
-  typeof value === 'string' && value.length > 0;
-
 const isTrimmedNonEmptyString = (value: string | undefined): value is string =>
-  isNonEmptyString(value) && value === value.trim();
-
-const isValidJwtSecret = (value: string | undefined): value is string =>
-  isNonEmptyString(value) && value.length >= 32;
-
-const isEncryptionKey = (value: string | undefined): value is string =>
-  typeof value === 'string' && /^[0-9a-f]{64}$/iu.test(value);
-
-const isValidPostgresUrl = (value: string | undefined): value is string => {
-  if (!isTrimmedNonEmptyString(value)) return false;
-  try {
-    const parsedUrl = new URL(value);
-    return parsedUrl.protocol === 'postgres:' || parsedUrl.protocol === 'postgresql:';
-  } catch {
-    return false;
-  }
-};
-
-const isDockerSocket = (value: string | undefined): value is string =>
-  isNonEmptyString(value) && value.startsWith('/') && !value.startsWith('tcp://');
+  typeof value === 'string' && value.length > 0 && value === value.trim();
 
 type HttpAdapterInstance = {
   set: (setting: string, value: string | number | boolean) => void;
 };
 
 function runProductionPreflight(configService: ConfigService): void {
-  const databaseUrl = configService.get<string>('DATABASE_URL');
-
-  if (!isTrimmedNonEmptyString(databaseUrl)) {
-    throw new Error('Missing required environment configuration');
-  }
-
-  let parsedUrl: URL;
-
-  try {
-    parsedUrl = new URL(databaseUrl);
-  } catch {
-    throw new Error('Missing required environment configuration');
-  }
-
-  if (parsedUrl.protocol !== 'postgres:' && parsedUrl.protocol !== 'postgresql:') {
-    throw new Error('Missing required environment configuration');
-  }
-
-  const migrationDatabaseUrl = configService.get<string>('MIGRATION_DATABASE_URL');
-
-  if (
-    migrationDatabaseUrl !== undefined &&
-    migrationDatabaseUrl !== '' &&
-    !isValidPostgresUrl(migrationDatabaseUrl)
-  ) {
-    throw new Error('Missing required environment configuration');
-  }
-
-  const jwtSecret = configService.get<string>('JWT_SECRET');
-  const jwtExpiresIn = configService.get<string>('JWT_EXPIRES_IN');
-  const PLACEHOLDER_JWT_SECRET = 'your-jwt-secret-here-make-it-long-and-random';
-
-  if (
-    !isValidJwtSecret(jwtSecret) ||
-    jwtSecret === PLACEHOLDER_JWT_SECRET ||
-    !isNonEmptyString(jwtExpiresIn)
-  ) {
-    throw new Error('Missing required environment configuration');
-  }
-
-  const encryptionKey = configService.get<string>('ENCRYPTION_KEY');
-
-  if (!isEncryptionKey(encryptionKey)) {
-    throw new Error('Missing required environment configuration');
-  }
-
-  const dockerSocket = configService.get<string>('DOCKER_SOCKET', '/var/run/docker.sock');
-
-  if (!isDockerSocket(dockerSocket)) {
-    throw new Error('Missing required environment configuration');
-  }
-
-  const rawCorsOrigin = configService.get<string>('CORS_ORIGIN');
-  if (!isNonEmptyString(rawCorsOrigin)) {
-    // no implicit localhost fallback in production (Compose requires the var)
-    throw new Error('Missing required environment configuration');
-  }
-  const corsOrigin = getCanonicalCorsOrigin(configService);
-  const parsedCorsOrigin = new URL(corsOrigin);
-  const isLoopbackOrigin = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(
-    parsedCorsOrigin.hostname,
-  );
-
-  // production cookies are Secure: only https origins (or loopback test
-  // origins, which browsers treat as secure contexts) can receive them
-  if (parsedCorsOrigin.protocol !== 'https:' && !isLoopbackOrigin) {
-    throw new Error('Missing required environment configuration');
-  }
+  validateProductionEnv(configService);
 }
 
 async function bootstrap() {

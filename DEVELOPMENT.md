@@ -97,10 +97,13 @@ for the dist-only runtime; a build that reports rewritten files is normal.
 
 ## 4. Production behaviour you must not forget locally
 
-* `NODE_ENV=production` triggers `runProductionPreflight` in `src/main.ts` and fails startup on a
-  missing/invalid `DATABASE_URL`, `JWT_SECRET` (< 32 chars or the placeholder), empty
+* `NODE_ENV=production` triggers `runProductionPreflight` in `src/main.ts`, which validates the
+  consumed environment through the declarative Zod schema in `src/config/env-schema.ts` and fails
+  startup with the generic `Missing required environment configuration` on missing/invalid required
+  values (including `DATABASE_URL`, `JWT_SECRET` < 32 chars or the placeholder, empty
   `JWT_EXPIRES_IN`, non-64-hex `ENCRYPTION_KEY`, a `tcp://` or relative `DOCKER_SOCKET`, or a
-  `CORS_ORIGIN` that is not a single absolute `https:` (or loopback) origin.
+  `CORS_ORIGIN` that is not a single absolute `https:`/loopback origin; MC ranges and image/network
+  constraints are validated from the same schema).
 * Production also runs the whole migration chain before the HTTP server listens, under advisory lock
   `7333`. A failing migration prevents the port from opening.
 * Session cookies use `Secure; SameSite=None; Partitioned; Path=/` in production and

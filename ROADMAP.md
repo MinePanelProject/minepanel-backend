@@ -266,7 +266,7 @@ status markers for the implemented behaviour they touch live in SPEC §4, §8.9,
 | B-P2-5 | Run the backend container as a non-root user with `group_add` for the Docker group instead of `user: root` | Done |
 | B-P2-6 | Version-string consistency (`package.json` `1.0.0`, `PANEL_VERSION` default `1.0`, Swagger fallback `N/A`) and backend container hardening (`cap_drop: [ALL]`, `read_only: true`, `tmpfs: /tmp`) | Done |
 | B-P2-8 | `system.stats.usedRamMb` combines Docker `info.MemTotal` with the backend's `os.freemem()`; a runtime whose `/proc/meminfo` is cgroup-scoped rather than host-wide would skew the derived value. Display telemetry only — never an admission or authorization input | Open |
-| B-P2-10 | Replace manual production preflight with a declarative config schema (`ConfigService` has none) | Open |
+| B-P2-10 | Replace manual production preflight with a declarative config schema (`ConfigService` has none) | Done |
 | B-P3-3 | Swagger UI at `/docs` is public in current builds | Done |
 | B-P3-4 | A MOD with a global `SERVER_LIFECYCLE` grant still gets 404 on a `PRIVATE` server without an approved access row | Open |
 | B-P3-5 | The 2FA failure lockout is in-process memory and is lost on restart (accepted: single-instance) | Accepted |
