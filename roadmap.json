@@ -84,10 +84,10 @@
       "id": "3",
       "label": "Phase 3",
       "name": "Core Operations",
-      "status": "planned",
+      "status": "wip",
       "description": "The core Minecraft operations suite, built in dependency order on top of the stable backend and Phase 2A foundations.",
       "progress": 0,
-      "progressLabel": "Planned after Phase 2A",
+      "progressLabel": "In progress — console broker Slice 1+2 delivered; 0/12 items complete",
       "items": [
         { "text": "RCON / console command broker (Docker-exec default; Slice 1 ADMIN broker + Slice 2 MOD SERVER_CONSOLE_EXECUTE implemented; streaming, MCP and TCP RCON pending)", "done": false },
         { "text": "Real-time server logs, stats, and player events", "done": false },
