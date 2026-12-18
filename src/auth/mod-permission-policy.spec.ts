@@ -90,6 +90,56 @@ describe('hasModPermission', () => {
     ).resolves.toBe(true);
     expect(fake.sqlSeen()).toContain(`value: 'server-open'`);
     expect(fake.sqlSeen()).toContain('is null');
+
+    const globalFake = makeDb([{ permission: 'SERVER_CONSOLE_EXECUTE', serverId: null }]);
+    await expect(
+      hasModPermission(globalFake.db, {
+        userId: 'user-console',
+        permission: 'SERVER_CONSOLE_EXECUTE',
+        serverId: 'server-open',
+      }),
+    ).resolves.toBe(true);
+
+    const otherScopedFake = makeDb([
+      { permission: 'SERVER_CONSOLE_EXECUTE', serverId: 'server-other' },
+    ]);
+    await expect(
+      hasModPermission(otherScopedFake.db, {
+        userId: 'user-console',
+        permission: 'SERVER_CONSOLE_EXECUTE',
+        serverId: 'server-open',
+      }),
+    ).resolves.toBe(false);
+  });
+
+  it('treats an absent serverId as global-only and rejects a scoped-only grant', async () => {
+    const scopedOnly = makeDb([{ permission: 'SERVER_CONSOLE_EXECUTE', serverId: 'server-open' }]);
+    await expect(
+      hasModPermission(scopedOnly.db, {
+        userId: 'user-console',
+        permission: 'SERVER_CONSOLE_EXECUTE',
+      }),
+    ).resolves.toBe(false);
+    expect(scopedOnly.sqlSeen()).toContain('is null');
+    expect(scopedOnly.sqlSeen()).not.toContain(`value: 'server-open'`);
+  });
+
+  it('returns false without querying for an empty serverId even when a global or scoped grant exists', async () => {
+    for (const held of [
+      { permission: 'SERVER_CONSOLE_EXECUTE', serverId: null },
+      { permission: 'SERVER_CONSOLE_EXECUTE', serverId: 'server-open' },
+    ]) {
+      const fake = makeDb([held]);
+      await expect(
+        hasModPermission(fake.db, {
+          userId: 'user-console',
+          permission: 'SERVER_CONSOLE_EXECUTE',
+          serverId: '',
+        }),
+      ).resolves.toBe(false);
+      expect(fake.where).not.toHaveBeenCalled();
+      expect(fake.limit).not.toHaveBeenCalled();
+    }
   });
 
   it('does not treat SERVER_LIFECYCLE or SERVER_CONFIG grants as SERVER_CONSOLE_EXECUTE', async () => {

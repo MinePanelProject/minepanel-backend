@@ -10,7 +10,8 @@ export type ModPermissionLookup = Readonly<{
 
 /**
  * DB-fresh PBAC lookup shared by PermissionsGuard and the console broker.
- * A missing serverId means global-only; a present non-empty serverId accepts
+ * A missing serverId means global-only; an empty serverId is invalid and
+ * returns false (never a global grant); a present non-empty serverId accepts
  * either a global grant or a grant scoped to that server.
  */
 export const hasModPermission = async (
@@ -18,9 +19,14 @@ export const hasModPermission = async (
   lookup: ModPermissionLookup,
 ): Promise<boolean> => {
   const { userId, permission, serverId } = lookup;
+
+  if (serverId !== undefined && serverId.length === 0) {
+    return false;
+  }
+
   const conditions = [eq(modPermissions.userId, userId), eq(modPermissions.permission, permission)];
 
-  if (serverId !== undefined && serverId.length > 0) {
+  if (serverId !== undefined) {
     conditions.push(
       // SAFETY: drizzle's or() only returns undefined for an empty argument list;
       // both permission operands are always present here.
