@@ -46,9 +46,10 @@ src/
   app.controller.ts       GET /health, GET /api/info  (the only public root controller)
   setup/                  first-admin status and transactional bootstrap
   users/                  user lookup/update, public-user projection
-  auth/                   session issuance/rotation, TOTP, Google identity, guards, DTOs
+  auth/                   session issuance/rotation, TOTP, Google identity, guards, shared DB-fresh MOD permission lookup (mod-permission-policy.ts), DTOs
     guards/               JwtAuthGuard, RolesGuard, PermissionsGuard, PreAuthGuard
   admin/                  ADMIN user management, MOD permission grants
+  console/                flag-gated console command broker: controller, ConsoleEnabledGuard, no-store middleware, admission, output sanitizer, Docker-exec transport adapter (SPEC §17.2.1)
   servers/                lifecycle state machine, admission, visibility, access workflows
   docker/                 Dockerode boundary + managed-container guardrails
   gateway/                Socket.IO adapter, connection reservation, events gateway, host metrics
@@ -56,7 +57,7 @@ src/
   system-events/          framework-neutral event persistence, optional tx executor + best-effort in-process fanout
   db/                     sole Drizzle provider, schema, production migration runner, role provisioning/grants (roles.ts), migrate-cli entrypoint
   common/                 decorators, guards, filters, logger, request-id middleware, AsyncLocalStorage request context, utilities
-drizzle/                  generated migrations 0000–0008 + metadata
+drizzle/                  generated migrations 0000–0009 + metadata
 test/                     e2e suites (live PostgreSQL, mocked Docker)
 scripts/                  postbuild rewrite, CI contract checks, TOTP and Docker lifecycle smokes
 tools/oxlint/anti-slop/   repository lint rules and their tests
@@ -65,10 +66,17 @@ docs/                     domain documentation (deployment, auth, access control
 
 `AppModule` wires, in order: `ConfigModule.forRoot({ isGlobal: true })`, `ThrottlerModule`
 (10 requests/60 s baseline), `DbModule`, `AuditModule`, `SystemEventsModule`, `SetupModule`,
-`UsersModule`, `AuthModule`, `AdminModule`, `DockerModule`, `ServersModule`, `GatewayModule`.
+`UsersModule`, `AuthModule`, `AdminModule`, `DockerModule`, `ServersModule`, `ConsoleModule`, `GatewayModule`.
 `SetupModule`, `UsersModule`, `AuthModule`, `AdminModule` and `ServersModule` import
 `AuditModule`/`SystemEventsModule` directly for service-level audit/event injection. `AppController` owns only the two public root
 routes.
+
+On the console route (`ConsoleModule`) the global `PermissionsGuard` defers to the broker through
+`@DeferPermissionCheck()` (the deferred-handler inventory is pinned to `ServerConsoleController.execute`
+by `permissions-deferred-guardrail.spec.ts`). The route also runs `ConsoleEnabledGuard` (flag off →
+uniform 404) and the no-store middleware; the broker then enforces flag, fresh principal, visibility,
+MOD `SERVER_CONSOLE_EXECUTE` (same `hasModPermission` lookup the guard uses) and server state in that
+order, so hidden targets stay a uniform 404 and a visible target without a grant gets 403.
 
 `requestIdMiddleware` runs `next()` inside `runWithRequestId` (`src/common/request-context.ts`,
 `AsyncLocalStorage` carrying only `requestId`); service-level audit/event writers read the active context
@@ -168,8 +176,11 @@ sequenceDiagram
   `PATCH /api/auth/password`.
 * **`RolesGuard`** implements `@Roles()`; ADMIN bypasses, routes with no metadata pass.
 * **`PermissionsGuard`** implements `@RequiresPermission()` against `mod_permissions`, resolving a
-  scoped or global grant for the `:id` route parameter; ADMIN bypasses; database failure is a
-  fail-closed 503.
+  scoped or global grant for the `:id` route parameter through the shared `hasModPermission` lookup
+  (`src/auth/mod-permission-policy.ts`, also used by the console broker); ADMIN bypasses; database
+  failure is a fail-closed 503. `@DeferPermissionCheck()` lets a route enforce that permission later
+  in its service (only the console broker does, after visibility); the deferred inventory is pinned by
+  `permissions-deferred-guardrail.spec.ts`.
 * **`PreAuthGuard`** gates `POST /api/auth/2fa/verify` on the five-minute pre-auth Bearer token.
 * **`CsrfOriginGuard`** rejects mutating requests whose `Origin` header does not match the canonical
   `CORS_ORIGIN` (or the API's own origin, which is what lets the Swagger UI work). Origin-less
