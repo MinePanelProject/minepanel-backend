@@ -71,12 +71,12 @@ export class ConsoleBrokerService implements ConsoleBroker {
     serverId: string,
     input: ConsoleCommandRequest,
   ): Promise<ConsoleResult> {
-    const command = parseConsoleCommand(input.command);
-
     const flag = parseConsoleFlag(this.configService.get<string>('SERVER_CONSOLE_ENABLED'));
     if (!flag.enabled) {
       throw new ConsoleNotFoundError();
     }
+
+    const command = parseConsoleCommand(input.command);
 
     const freshAdmin = await this.checkFreshAdmin(principal.userId);
     if (freshAdmin !== 'ok') {

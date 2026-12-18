@@ -219,8 +219,8 @@ describe('DockerService console transport', () => {
   });
 
   it.each([
-    404, 409, 500,
-  ])('maps Docker %s from exec create and exec start to target_changed, never daemon_unavailable', async (statusCode) => {
+    404, 409,
+  ])('maps Docker %s from exec create and exec start to target_changed not_started', async (statusCode) => {
     execCreate.mockRejectedValueOnce(statusError(statusCode));
     await expect(run({ verb: 'list' })).resolves.toEqual({
       ok: false,
@@ -236,6 +236,24 @@ describe('DockerService console transport', () => {
       failure: { reason: 'target_changed', phase: 'not_started' },
     });
     expect(execStart).toHaveBeenCalledTimes(1);
+  });
+
+  it('maps a daemon 500 on exec start to target_changed unknown for cooldown, while exec create stays not_started', async () => {
+    setExec({
+      start: jest.fn().mockRejectedValue(statusError(500)),
+      inspect: jest.fn(),
+    });
+    await expect(run({ verb: 'list' })).resolves.toEqual({
+      ok: false,
+      failure: { reason: 'target_changed', phase: 'unknown' },
+    });
+    expect(execStart).toHaveBeenCalledTimes(1);
+
+    execCreate.mockRejectedValueOnce(statusError(500));
+    await expect(run({ verb: 'list' })).resolves.toEqual({
+      ok: false,
+      failure: { reason: 'target_changed', phase: 'not_started' },
+    });
   });
 
   it('propagates a beforeStart error untouched and never calls exec.start', async () => {

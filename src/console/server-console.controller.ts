@@ -14,6 +14,7 @@ import {
   Res,
   ServiceUnavailableException,
   UnauthorizedException,
+  UseGuards,
 } from '@nestjs/common';
 import { ApiBody, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
@@ -34,6 +35,7 @@ import {
 import type { ConsoleCommandRequest, ConsoleResult } from './console.types';
 import { ConsoleBrokerService } from './console-broker.service';
 import { consoleCommandPipe } from './console-command.pipe';
+import { ConsoleEnabledGuard } from './console-enabled.guard';
 import { ConsoleServerParamDto } from './console-server-param.dto';
 
 type UserPayload = { id: string; username: string; role: string; temporaryAuth?: boolean };
@@ -102,6 +104,7 @@ export class ServerConsoleController {
   constructor(private readonly consoleBroker: ConsoleBrokerService) {}
 
   @Roles('ADMIN')
+  @UseGuards(ConsoleEnabledGuard)
   @ApiOperation({ summary: 'Execute an allowlisted server console command through the broker' })
   @ApiResponse({ status: 200, description: 'Sanitized console output' })
   @ApiResponse({ status: 400, description: 'ValidationError' })

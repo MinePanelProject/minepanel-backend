@@ -250,13 +250,15 @@ describe('ConsoleBrokerService', () => {
     expect(transportExecute).toHaveBeenCalledTimes(2);
   });
 
-  it('returns NOT_FOUND when the feature flag is off and never touches DB, visibility or transport', async () => {
+  it('returns NOT_FOUND when the feature flag is off for valid and malformed commands alike, never touching DB, visibility or transport', async () => {
     configGet.mockImplementation((key: string) =>
       key === 'SERVER_CONSOLE_ENABLED' ? 'false' : undefined,
     );
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleNotFoundError);
+    for (const command of ['list', 'LIST', 'say ', 'bad\ncommand']) {
+      await expect(
+        broker.execute({ kind: 'USER', userId: adminId }, serverId, { command }),
+      ).rejects.toBeInstanceOf(ConsoleNotFoundError);
+    }
     expect(dbSelect).not.toHaveBeenCalled();
     expect(findVisible).not.toHaveBeenCalled();
     expect(transportExecute).not.toHaveBeenCalled();

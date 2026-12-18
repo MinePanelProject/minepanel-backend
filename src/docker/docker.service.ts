@@ -536,12 +536,11 @@ export class DockerService {
     ) {
       return { ok: false, failure: { reason: 'daemon_unavailable', phase } };
     }
-    if (
-      this.isStatusCode(error, 404) ||
-      this.isStatusCode(error, 409) ||
-      this.isStatusCode(error, 500)
-    ) {
+    if (this.isStatusCode(error, 404) || this.isStatusCode(error, 409)) {
       return { ok: false, failure: { reason: 'target_changed', phase: notFoundPhase } };
+    }
+    if (this.isStatusCode(error, 500)) {
+      return { ok: false, failure: { reason: 'target_changed', phase } };
     }
     return { ok: false, failure: { reason: 'rcon_failed', phase } };
   }

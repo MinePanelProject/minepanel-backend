@@ -366,6 +366,22 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
       });
       expect(transportExecute).not.toHaveBeenCalled();
       expect(await auditRows(requestId)).toHaveLength(0);
+
+      const invalidRequestId = nextRequestId('flag-off-invalid');
+      const invalidResponse = await sendConsole(adminAgent, runningServerId, invalidRequestId, {
+        command: 'NOT_A_VERB',
+        extra: 'ignored-while-off',
+      }).expect(404);
+      expect(invalidResponse.headers['cache-control']).toBe('no-store');
+      expect(invalidResponse.body).toEqual({
+        statusCode: 404,
+        error: 'NOT_FOUND',
+        message: 'Not Found',
+        details: {},
+        requestId: invalidRequestId,
+      });
+      expect(transportExecute).not.toHaveBeenCalled();
+      expect(await auditRows(invalidRequestId)).toHaveLength(0);
     }
 
     delete process.env.SERVER_CONSOLE_ENABLED;
