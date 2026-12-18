@@ -189,6 +189,7 @@ variables an operator must set are in **Quick deploy** above; the ones that most
 | `DOCKER_GID` | Host Docker socket GID added to the non-root backend container's group list | `999` |
 | `SWAGGER_ENABLED` | Serve Swagger UI/JSON at `/docs`/`/docs-json`; explicit `true` required in production (when enabled it is unauthenticated on the panel origin) | off in production, on in dev/test |
 | `PANEL_VERSION` | Optional display-only override; default is the `package.json` version (`1.0.0`) | package version |
+| `SERVER_CONSOLE_ENABLED` | Console command broker flag (exact `true`/`false`); when on, `POST /api/servers/:id/console/commands` serves ADMIN and MOD with a `SERVER_CONSOLE_EXECUTE` grant on a visible server (SPEC §17.2.1) | `false` |
 
 The distinction between variables the application consumes and variables that exist only for Compose
 interpolation is documented in [`SPEC.md`](./SPEC.md) §13.2.
