@@ -89,7 +89,7 @@
       "progress": 0,
       "progressLabel": "Planned after Phase 2A",
       "items": [
-        { "text": "RCON / console command broker (Docker-exec default)", "done": false },
+        { "text": "RCON / console command broker (Docker-exec default; Slice 1 ADMIN broker + Slice 2 MOD SERVER_CONSOLE_EXECUTE implemented; streaming, MCP and TCP RCON pending)", "done": false },
         { "text": "Real-time server logs, stats, and player events", "done": false },
         { "text": "Backup and restore", "done": false },
         { "text": "Scheduler foundation when scheduled operations first require it", "done": false },

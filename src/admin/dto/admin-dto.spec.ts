@@ -99,6 +99,14 @@ describe('GrantModPermissionDto', () => {
   });
 
   it.each([
+    { permission: 'SERVER_CONSOLE_EXECUTE' },
+    { permission: 'SERVER_CONSOLE_EXECUTE', serverId: null },
+    { permission: 'SERVER_CONSOLE_EXECUTE', serverId: 'server-1' },
+  ])('accepts SERVER_CONSOLE_EXECUTE global and scoped grants %j', (payload) => {
+    expect(validateSync(plainToInstance(GrantModPermissionDto, payload))).toHaveLength(0);
+  });
+
+  it.each([
     'INVALID',
     'SERVER_LIFECYCLE ',
   ])('rejects an invalid permission value %s', (permission) => {

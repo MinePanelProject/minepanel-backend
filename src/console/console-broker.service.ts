@@ -10,6 +10,7 @@ import {
   SYSTEM_EVENT_TYPES,
   userActor,
 } from 'src/audit/audit-actions';
+import { hasModPermission } from 'src/auth/mod-permission-policy';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { type Server, users } from 'src/db/schema';
 import { ServersService } from 'src/servers/servers.service';
@@ -44,7 +45,7 @@ import { ConsoleAdmissionService } from './console-admission.service';
 import { parseConsoleCommand } from './console-command';
 import { parseConsoleFlag } from './console-config';
 
-type FreshAdminState = 'ok' | 'forbidden';
+type FreshPrincipalState = 'ADMIN' | 'MOD' | 'forbidden';
 
 const measureDurationMs = (startedAt: number): number => {
   const elapsed = performance.now() - startedAt;
@@ -78,8 +79,8 @@ export class ConsoleBrokerService implements ConsoleBroker {
 
     const command = parseConsoleCommand(input.command);
 
-    const freshAdmin = await this.checkFreshAdmin(principal.userId);
-    if (freshAdmin !== 'ok') {
+    const freshState = await this.checkFreshPrincipal(principal.userId);
+    if (freshState === 'forbidden') {
       throw new ConsoleForbiddenError();
     }
 
@@ -87,13 +88,28 @@ export class ConsoleBrokerService implements ConsoleBroker {
     try {
       server = await this.serversService.findVisibleServerForConsole(serverId, {
         id: principal.userId,
-        role: 'ADMIN',
+        role: freshState,
       });
     } catch {
       throw new ConsoleStateUnavailableError();
     }
     if (server === null) {
       throw new ConsoleNotFoundError();
+    }
+    if (freshState === 'MOD') {
+      let granted: boolean;
+      try {
+        granted = await hasModPermission(this.db, {
+          userId: principal.userId,
+          permission: 'SERVER_CONSOLE_EXECUTE',
+          serverId,
+        });
+      } catch {
+        throw new ConsoleStateUnavailableError();
+      }
+      if (!granted) {
+        throw new ConsoleForbiddenError();
+      }
     }
     if (server.status !== 'RUNNING' || server.containerId === null) {
       throw new ConsoleTargetUnavailableError();
@@ -112,16 +128,16 @@ export class ConsoleBrokerService implements ConsoleBroker {
     let dispatchRecorded = false;
 
     const beforeStart = async (): Promise<void> => {
-      let freshState: FreshAdminState;
+      let freshStateAtStart: FreshPrincipalState;
       try {
-        freshState = await this.checkFreshAdmin(principal.userId);
+        freshStateAtStart = await this.checkFreshPrincipal(principal.userId);
       } catch (error) {
         if (error instanceof ConsoleStateUnavailableError) {
           throw new ConsoleAdmissionError('state_unavailable');
         }
         throw error;
       }
-      if (freshState !== 'ok') {
+      if (freshStateAtStart === 'forbidden') {
         throw new ConsoleAdmissionError('target_changed');
       }
 
@@ -129,7 +145,7 @@ export class ConsoleBrokerService implements ConsoleBroker {
       try {
         visible = await this.serversService.findVisibleServerForConsole(serverId, {
           id: principal.userId,
-          role: 'ADMIN',
+          role: freshStateAtStart,
         });
       } catch {
         throw new ConsoleAdmissionError('state_unavailable');
@@ -140,6 +156,22 @@ export class ConsoleBrokerService implements ConsoleBroker {
         visible.containerId !== target.localContainerId
       ) {
         throw new ConsoleAdmissionError('target_changed');
+      }
+
+      if (freshStateAtStart === 'MOD') {
+        let grantedAtStart: boolean;
+        try {
+          grantedAtStart = await hasModPermission(this.db, {
+            userId: principal.userId,
+            permission: 'SERVER_CONSOLE_EXECUTE',
+            serverId,
+          });
+        } catch {
+          throw new ConsoleAdmissionError('state_unavailable');
+        }
+        if (!grantedAtStart) {
+          throw new ConsoleAdmissionError('target_changed');
+        }
       }
 
       try {
@@ -217,7 +249,7 @@ export class ConsoleBrokerService implements ConsoleBroker {
     }
   }
 
-  private async checkFreshAdmin(userId: string): Promise<FreshAdminState> {
+  private async checkFreshPrincipal(userId: string): Promise<FreshPrincipalState> {
     let rows: Array<{ role: string; status: string; mustChangePassword: boolean }>;
     try {
       rows = await this.db
@@ -236,13 +268,13 @@ export class ConsoleBrokerService implements ConsoleBroker {
     const row = rows[0];
     if (
       row === undefined ||
-      row.role !== 'ADMIN' ||
+      (row.role !== 'ADMIN' && row.role !== 'MOD') ||
       row.status !== 'ACTIVE' ||
       row.mustChangePassword
     ) {
       return 'forbidden';
     }
-    return 'ok';
+    return row.role;
   }
 
   private async recordCompleted(

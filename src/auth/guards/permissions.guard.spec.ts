@@ -2,6 +2,10 @@ import { inspect } from 'node:util';
 import { type ExecutionContext, ForbiddenException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import type { SQL } from 'drizzle-orm';
+import {
+  PERMISSION_DEFERRED_KEY,
+  REQUIRES_PERMISSION_KEY,
+} from 'src/common/decorators/permissions.decorator';
 import { PermissionsGuard } from './permissions.guard';
 
 type PermissionsContextFixture = {
@@ -86,12 +90,22 @@ const makeDb = (cfg: PermissionConfig): MockDatabase => {
 
 describe('PermissionsGuard', () => {
   let reflector: Pick<Reflector, 'getAllAndOverride'>;
+  let getMetadata: jest.Mock;
   let guard: PermissionsGuard;
 
   beforeEach(() => {
+    getMetadata = jest.fn();
     // SAFETY: PermissionsGuard only calls reflector.getAllAndOverride, which this double provides.
-    reflector = { getAllAndOverride: jest.fn() };
+    reflector = { getAllAndOverride: getMetadata };
   });
+
+  const setPermission = (permission: string | undefined, deferred = false): void => {
+    getMetadata.mockImplementation((key: string) => {
+      if (key === REQUIRES_PERMISSION_KEY) return permission;
+      if (key === PERMISSION_DEFERRED_KEY) return deferred;
+      return undefined;
+    });
+  };
 
   const makeGuard = (db: MockDatabase): PermissionsGuard => {
     // SAFETY: this test double provides getAllAndOverride and adopts Reflector's prototype.
@@ -102,7 +116,7 @@ describe('PermissionsGuard', () => {
   };
 
   it('passes through routes with no @RequiresPermission metadata', async () => {
-    reflector.getAllAndOverride = jest.fn().mockReturnValue(undefined);
+    setPermission(undefined);
     const db = makeDb(null);
     guard = makeGuard(db);
 
@@ -110,8 +124,19 @@ describe('PermissionsGuard', () => {
     expect(db.select).not.toHaveBeenCalled();
   });
 
+  it('defers routes marked DeferPermissionCheck without querying the database', async () => {
+    setPermission('SERVER_CONSOLE_EXECUTE', true);
+    const db = makeDb(null);
+    guard = makeGuard(db);
+
+    await expect(
+      guard.canActivate(makeContext({ role: 'MOD', params: { id: 'server-1' } })),
+    ).resolves.toBe(true);
+    expect(db.select).not.toHaveBeenCalled();
+  });
+
   it('rejects a request with no authenticated principal', async () => {
-    reflector.getAllAndOverride = jest.fn().mockReturnValue('SERVER_LIFECYCLE');
+    setPermission('SERVER_LIFECYCLE');
     const db = makeDb(null);
     guard = makeGuard(db);
 
@@ -120,7 +145,7 @@ describe('PermissionsGuard', () => {
   });
 
   it('allows ADMIN without querying the database', async () => {
-    reflector.getAllAndOverride = jest.fn().mockReturnValue('SERVER_LIFECYCLE');
+    setPermission('SERVER_LIFECYCLE');
     const db = makeDb(null);
     guard = makeGuard(db);
 
@@ -131,7 +156,7 @@ describe('PermissionsGuard', () => {
   });
 
   it('rejects a USER role before any database query', async () => {
-    reflector.getAllAndOverride = jest.fn().mockReturnValue('SERVER_LIFECYCLE');
+    setPermission('SERVER_LIFECYCLE');
     const db = makeDb(null);
     guard = makeGuard(db);
 
@@ -142,7 +167,7 @@ describe('PermissionsGuard', () => {
   });
 
   it('allows a MOD with a global permission and no scoped route id', async () => {
-    reflector.getAllAndOverride = jest.fn().mockReturnValue('SERVER_LIFECYCLE');
+    setPermission('SERVER_LIFECYCLE');
     const db = makeDb({ global: true });
     guard = makeGuard(db);
 
@@ -151,7 +176,7 @@ describe('PermissionsGuard', () => {
   });
 
   it('allows a MOD with a scoped permission on the matching route id', async () => {
-    reflector.getAllAndOverride = jest.fn().mockReturnValue('SERVER_LIFECYCLE');
+    setPermission('SERVER_LIFECYCLE');
     const db = makeDb({ scopedServerId: 'server-1' });
     guard = makeGuard(db);
 
@@ -161,7 +186,7 @@ describe('PermissionsGuard', () => {
   });
 
   it('rejects a MOD whose global permission does not cover a scoped route', async () => {
-    reflector.getAllAndOverride = jest.fn().mockReturnValue('SERVER_LIFECYCLE');
+    setPermission('SERVER_LIFECYCLE');
     const db = makeDb(null);
     guard = makeGuard(db);
 
@@ -171,7 +196,7 @@ describe('PermissionsGuard', () => {
   });
 
   it('rejects a MOD with only a differently-scoped permission', async () => {
-    reflector.getAllAndOverride = jest.fn().mockReturnValue('SERVER_LIFECYCLE');
+    setPermission('SERVER_LIFECYCLE');
     const db = makeDb({ scopedServerId: 'server-1' });
     guard = makeGuard(db);
 
@@ -181,7 +206,7 @@ describe('PermissionsGuard', () => {
   });
 
   it('treats an empty route id as global-only and rejects a scoped-only grant', async () => {
-    reflector.getAllAndOverride = jest.fn().mockReturnValue('SERVER_LIFECYCLE');
+    setPermission('SERVER_LIFECYCLE');
     const db = makeDb({ scopedServerId: 'server-1' });
     guard = makeGuard(db);
 
@@ -191,7 +216,7 @@ describe('PermissionsGuard', () => {
   });
 
   it('fails closed with ServiceUnavailableException on database errors', async () => {
-    reflector.getAllAndOverride = jest.fn().mockReturnValue('SERVER_LIFECYCLE');
+    setPermission('SERVER_LIFECYCLE');
     const db = makeDb(new Error('connection lost'));
     guard = makeGuard(db);
 
@@ -204,7 +229,7 @@ describe('PermissionsGuard', () => {
   });
 
   it('rethrows ForbiddenException from the database branch unchanged', async () => {
-    reflector.getAllAndOverride = jest.fn().mockReturnValue('SERVER_LIFECYCLE');
+    setPermission('SERVER_LIFECYCLE');
     const db = makeDb(null);
     guard = makeGuard(db);
 

@@ -7,11 +7,14 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { and, eq, isNull, or, type SQL } from 'drizzle-orm';
 import type { Request } from 'express';
-import { REQUIRES_PERMISSION_KEY } from 'src/common/decorators/permissions.decorator';
+import { hasModPermission } from 'src/auth/mod-permission-policy';
+import {
+  PERMISSION_DEFERRED_KEY,
+  REQUIRES_PERMISSION_KEY,
+} from 'src/common/decorators/permissions.decorator';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
-import { type ModPermission, modPermissions } from 'src/db/schema';
+import { type ModPermission } from 'src/db/schema';
 
 const isNonEmptyString = (value: string | string[] | undefined): value is string =>
   typeof value === 'string' && value.length > 0;
@@ -31,6 +34,12 @@ export class PermissionsGuard implements CanActivate {
 
     if (!permission) return true;
 
+    const deferred = this.reflector.getAllAndOverride<boolean>(PERMISSION_DEFERRED_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (deferred) return true;
+
     const request = context.switchToHttp().getRequest<Request>();
     if (!request.user) {
       throw new ForbiddenException();
@@ -47,28 +56,13 @@ export class PermissionsGuard implements CanActivate {
     }
 
     try {
-      const conditions = [
-        eq(modPermissions.userId, request.user.id),
-        eq(modPermissions.permission, permission),
-      ];
+      const granted = await hasModPermission(this.db, {
+        userId: request.user.id,
+        permission,
+        serverId,
+      });
 
-      if (serverId) {
-        conditions.push(
-          // SAFETY: drizzle's or() only returns undefined for an empty argument list;
-          // both permission operands are always present here.
-          or(isNull(modPermissions.serverId), eq(modPermissions.serverId, serverId)) as SQL,
-        );
-      } else {
-        conditions.push(isNull(modPermissions.serverId));
-      }
-
-      const [row] = await this.db
-        .select()
-        .from(modPermissions)
-        .where(and(...conditions))
-        .limit(1);
-
-      if (!row) {
+      if (!granted) {
         throw new ForbiddenException();
       }
 

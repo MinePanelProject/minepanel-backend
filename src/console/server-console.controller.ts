@@ -18,6 +18,10 @@ import {
 } from '@nestjs/common';
 import { ApiBody, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
+import {
+  DeferPermissionCheck,
+  RequiresPermission,
+} from 'src/common/decorators/permissions.decorator';
 import { Roles } from 'src/common/decorators/roles.decorator';
 import {
   ConsoleAuditUnavailableError,
@@ -103,7 +107,9 @@ const parseConsoleHttpError = (error: unknown): Error => {
 export class ServerConsoleController {
   constructor(private readonly consoleBroker: ConsoleBrokerService) {}
 
-  @Roles('ADMIN')
+  @Roles('ADMIN', 'MOD')
+  @RequiresPermission('SERVER_CONSOLE_EXECUTE')
+  @DeferPermissionCheck()
   @UseGuards(ConsoleEnabledGuard)
   @ApiOperation({ summary: 'Execute an allowlisted server console command through the broker' })
   @ApiResponse({ status: 200, description: 'Sanitized console output' })

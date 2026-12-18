@@ -93,6 +93,7 @@ Simple role checks are insufficient for MODs — an admin needs to assign specif
 ```
 SERVER_LIFECYCLE      // start, stop, restart servers
 SERVER_CONFIG         // modify server settings (future route)
+SERVER_CONSOLE_EXECUTE // execute allowlisted console commands (list/say) via the broker; never grants visibility
 PLUGIN_MANAGEMENT     // install/remove plugins (future route)
 WHITELIST_MANAGEMENT  // add/remove players from whitelist (future route)
 USER_MANAGEMENT       // view/manage users assigned to a server (future route)
@@ -144,6 +145,8 @@ Guard logic for a MOD hitting this route:
    - If `serverId` is null → permission applies to all servers → allow
    - If `serverId` matches `request.params.id` → allow
    - Otherwise → 403
+
+The console command route (`POST /api/servers/:id/console/commands`) carries `@Roles('ADMIN', 'MOD')` and `@RequiresPermission('SERVER_CONSOLE_EXECUTE')`, but also `@DeferPermissionCheck()`: the global guard skips it so the broker can evaluate visibility first. The broker reuses the same DB-fresh `hasModPermission` lookup after visibility: hidden `REQUEST`/`PRIVATE` targets return 404 (no disclosure), visible targets without the grant return 403, and global/scoped `SERVER_CONSOLE_EXECUTE` grants allow the command only on accessible targets. A grant never grants visibility, and `SERVER_LIFECYCLE`/`SERVER_CONFIG`/`ownerId` never substitute for it.
 
 ---
 

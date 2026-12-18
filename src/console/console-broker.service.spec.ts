@@ -3,6 +3,7 @@ import { Test, type TestingModule } from '@nestjs/testing';
 import { AuditService } from 'src/audit/audit.service';
 import { AUDIT_ACTIONS, SYSTEM_EVENT_TYPES } from 'src/audit/audit-actions';
 import { DRIZZLE } from 'src/db/db.module';
+import { modPermissions, users } from 'src/db/schema';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import {
@@ -28,9 +29,12 @@ import { ConsoleAdmissionService } from './console-admission.service';
 import { ConsoleBrokerService } from './console-broker.service';
 
 type FreshRow = { role: string; status: string; mustChangePassword: boolean };
+type PermissionRow = { id: string; permission: string; serverId: string | null };
+type SelectableTable = typeof users | typeof modPermissions;
 
 const serverId = '11111111-1111-4111-8111-111111111111';
 const adminId = '22222222-2222-4222-8222-222222222222';
+const modId = '33333333-3333-4333-8333-333333333333';
 const serverRow = {
   id: serverId,
   status: 'RUNNING',
@@ -58,8 +62,11 @@ describe('ConsoleBrokerService', () => {
   let eventsEmit: jest.Mock;
   let freshRows: FreshRow[];
   let freshError: Error | undefined;
+  let permissionRows: PermissionRow[];
+  let permissionError: Error | undefined;
   let dbSelect: jest.Mock;
   let dbLimit: jest.Mock;
+  let permissionLimit: jest.Mock;
   let dbTransaction: jest.Mock;
 
   const setupTransport = (
@@ -87,18 +94,35 @@ describe('ConsoleBrokerService', () => {
     eventsEmit = jest.fn().mockResolvedValue({});
     freshRows = [{ role: 'ADMIN', status: 'ACTIVE', mustChangePassword: false }];
     freshError = undefined;
+    permissionRows = [];
+    permissionError = undefined;
     dbLimit = jest.fn(async () => {
       if (freshError) throw freshError;
       return freshRows;
     });
-    const chain = {
+    permissionLimit = jest.fn(async () => {
+      if (permissionError) throw permissionError;
+      return permissionRows;
+    });
+    const freshChain = {
       from: jest.fn(),
       where: jest.fn(),
       limit: dbLimit,
     };
-    chain.from.mockReturnValue(chain);
-    chain.where.mockReturnValue(chain);
-    dbSelect = jest.fn(() => chain);
+    freshChain.from.mockReturnValue(freshChain);
+    freshChain.where.mockReturnValue(freshChain);
+    const permissionChain = {
+      from: jest.fn(),
+      where: jest.fn(),
+      limit: permissionLimit,
+    };
+    permissionChain.from.mockReturnValue(permissionChain);
+    permissionChain.where.mockReturnValue(permissionChain);
+    dbSelect = jest.fn(() => ({
+      from: jest.fn((table: SelectableTable) =>
+        table === modPermissions ? permissionChain : freshChain,
+      ),
+    }));
     dbTransaction = jest.fn(async (callback: (tx: { tag: string }) => Promise<void>) => {
       const tx = { tag: 'terminal-tx' };
       await callback(tx);
@@ -151,6 +175,7 @@ describe('ConsoleBrokerService', () => {
     expect(findVisible).toHaveBeenCalledTimes(2);
     expect(findVisible).toHaveBeenNthCalledWith(1, serverId, { id: adminId, role: 'ADMIN' });
     expect(findVisible).toHaveBeenNthCalledWith(2, serverId, { id: adminId, role: 'ADMIN' });
+    expect(permissionLimit).not.toHaveBeenCalled();
     expect(transportExecute).toHaveBeenCalledTimes(1);
     const transportCall = transportExecute.mock.calls[0];
     expect(transportCall?.[0]).toEqual({
@@ -264,10 +289,26 @@ describe('ConsoleBrokerService', () => {
     expect(transportExecute).not.toHaveBeenCalled();
   });
 
-  it('rejects a fresh principal that is not ACTIVE ADMIN without forced recovery', async () => {
+  it('returns NOT_FOUND for a MOD while the feature flag is off, before DB, visibility, permission or transport', async () => {
+    configGet.mockImplementation((key: string) =>
+      key === 'SERVER_CONSOLE_ENABLED' ? 'false' : undefined,
+    );
+    freshRows = [{ role: 'MOD', status: 'ACTIVE', mustChangePassword: false }];
+    permissionRows = [{ id: 'perm-1', permission: 'SERVER_CONSOLE_EXECUTE', serverId: null }];
+    await expect(
+      broker.execute({ kind: 'USER', userId: modId }, serverId, { command: 'list' }),
+    ).rejects.toBeInstanceOf(ConsoleNotFoundError);
+    expect(dbSelect).not.toHaveBeenCalled();
+    expect(findVisible).not.toHaveBeenCalled();
+    expect(permissionLimit).not.toHaveBeenCalled();
+    expect(transportExecute).not.toHaveBeenCalled();
+  });
+
+  it('rejects a fresh principal that is not ACTIVE ADMIN or MOD without forced recovery', async () => {
     for (const row of [
       { role: 'ADMIN', status: 'BANNED', mustChangePassword: false },
-      { role: 'MOD', status: 'ACTIVE', mustChangePassword: false },
+      { role: 'MOD', status: 'BANNED', mustChangePassword: false },
+      { role: 'USER', status: 'ACTIVE', mustChangePassword: false },
       { role: 'ADMIN', status: 'ACTIVE', mustChangePassword: true },
     ]) {
       freshRows = [row];
@@ -281,6 +322,72 @@ describe('ConsoleBrokerService', () => {
     ).rejects.toBeInstanceOf(ConsoleForbiddenError);
     expect(findVisible).not.toHaveBeenCalled();
     expect(transportExecute).not.toHaveBeenCalled();
+  });
+
+  it('allows a MOD with SERVER_CONSOLE_EXECUTE on a visible target and rechecks role, visibility and grant before start', async () => {
+    freshRows = [{ role: 'MOD', status: 'ACTIVE', mustChangePassword: false }];
+    permissionRows = [{ id: 'perm-1', permission: 'SERVER_CONSOLE_EXECUTE', serverId: null }];
+    const result = await broker.execute({ kind: 'USER', userId: modId }, serverId, {
+      command: 'list',
+    });
+    expect(result).toMatchObject({ output: 'ok\n', truncated: false });
+    expect(findVisible).toHaveBeenCalledTimes(2);
+    expect(findVisible).toHaveBeenNthCalledWith(1, serverId, { id: modId, role: 'MOD' });
+    expect(findVisible).toHaveBeenNthCalledWith(2, serverId, { id: modId, role: 'MOD' });
+    expect(permissionLimit).toHaveBeenCalledTimes(2);
+    expect(transportExecute).toHaveBeenCalledTimes(1);
+    expect(auditRecord).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns the same NOT_FOUND for a MOD with a grant but no visibility, before any permission lookup', async () => {
+    freshRows = [{ role: 'MOD', status: 'ACTIVE', mustChangePassword: false }];
+    permissionRows = [{ id: 'perm-1', permission: 'SERVER_CONSOLE_EXECUTE', serverId }];
+    findVisible.mockResolvedValueOnce(null);
+    await expect(
+      broker.execute({ kind: 'USER', userId: modId }, serverId, { command: 'list' }),
+    ).rejects.toBeInstanceOf(ConsoleNotFoundError);
+    expect(permissionLimit).not.toHaveBeenCalled();
+    expect(transportExecute).not.toHaveBeenCalled();
+    expect(auditRecord).not.toHaveBeenCalled();
+  });
+
+  it('returns ConsoleForbidden for a MOD on a visible target without SERVER_CONSOLE_EXECUTE', async () => {
+    freshRows = [{ role: 'MOD', status: 'ACTIVE', mustChangePassword: false }];
+    permissionRows = [];
+    findVisible.mockResolvedValueOnce(serverRow);
+    await expect(
+      broker.execute({ kind: 'USER', userId: modId }, serverId, { command: 'list' }),
+    ).rejects.toBeInstanceOf(ConsoleForbiddenError);
+    expect(permissionLimit).toHaveBeenCalledTimes(1);
+    expect(transportExecute).not.toHaveBeenCalled();
+    expect(auditRecord).not.toHaveBeenCalled();
+  });
+
+  it('fails closed with ConsoleStateUnavailable when the MOD permission lookup fails', async () => {
+    freshRows = [{ role: 'MOD', status: 'ACTIVE', mustChangePassword: false }];
+    permissionError = new Error('permission db down');
+    findVisible.mockResolvedValueOnce(serverRow);
+    await expect(
+      broker.execute({ kind: 'USER', userId: modId }, serverId, { command: 'list' }),
+    ).rejects.toBeInstanceOf(ConsoleStateUnavailableError);
+    expect(transportExecute).not.toHaveBeenCalled();
+  });
+
+  it('aborts before start when a MOD grant is revoked between preflight and beforeStart', async () => {
+    freshRows = [{ role: 'MOD', status: 'ACTIVE', mustChangePassword: false }];
+    permissionRows = [{ id: 'perm-1', permission: 'SERVER_CONSOLE_EXECUTE', serverId: null }];
+    setupTransport(async (_target, _command, options) => {
+      permissionRows = [];
+      await options.beforeStart();
+      return successResponse();
+    });
+    await expect(
+      broker.execute({ kind: 'USER', userId: modId }, serverId, { command: 'list' }),
+    ).rejects.toBeInstanceOf(ConsoleTargetUnavailableError);
+    expect(permissionLimit).toHaveBeenCalledTimes(2);
+    expect(transportExecute).toHaveBeenCalledTimes(1);
+    expect(auditRecord).not.toHaveBeenCalled();
+    expect(eventsEmit).not.toHaveBeenCalled();
   });
 
   it('fails closed with ConsoleStateUnavailable when fresh user or visibility DB reads fail', async () => {

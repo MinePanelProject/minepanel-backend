@@ -64,6 +64,20 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       return rows.length > 0;
     });
 
+  const hasModPermissionEnumValue = async (
+    databaseUrl: string,
+    enumLabel: string,
+  ): Promise<boolean> =>
+    withDatabaseConnection(databaseUrl, async (sql) => {
+      const rows = await sql`
+        SELECT 1 FROM pg_enum e
+        JOIN pg_type t ON t.oid = e.enumtypid
+        WHERE t.typname = 'mod_permission' AND t.typnamespace = 'public'::regnamespace
+          AND e.enumlabel = ${enumLabel}
+      `;
+      return rows.length > 0;
+    });
+
   const serversTableExists = async (databaseUrl: string): Promise<boolean> =>
     tableExists(databaseUrl, 'servers');
 
@@ -271,7 +285,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(9);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(10);
     await expect(serversTableExists(databaseUrl)).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'audit_log')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'system_events')).resolves.toBe(true);
@@ -283,6 +297,10 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     ).resolves.toBe(true);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
     await expect(hasAccessTypeEnum(databaseUrl)).resolves.toBe(true);
+    await expect(hasModPermissionEnumValue(databaseUrl, 'SERVER_LIFECYCLE')).resolves.toBe(true);
+    await expect(hasModPermissionEnumValue(databaseUrl, 'SERVER_CONSOLE_EXECUTE')).resolves.toBe(
+      true,
+    );
   });
 
   it('enforces append-only audit_log and system_events at the database', async () => {
@@ -351,7 +369,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(9);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(10);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -363,7 +381,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       runProductionMigrations(databaseUrl, realMigrationsFolder),
     ]);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(9);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(10);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -393,11 +411,14 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(countRefreshTokens(databaseUrl)).resolves.toBe(1);
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(9);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(10);
     await expect(readServerAccessType(databaseUrl, serverId)).resolves.toBe('OPEN');
     await expect(hasAccessTypeEnum(databaseUrl)).resolves.toBe(true);
     await expect(hasServerAccessCheck(databaseUrl)).resolves.toBe(true);
     await expect(hasModPermissionPartialUnique(databaseUrl)).resolves.toBe(true);
+    await expect(hasModPermissionEnumValue(databaseUrl, 'SERVER_CONSOLE_EXECUTE')).resolves.toBe(
+      true,
+    );
     // 0004 deletes every legacy row: the migrated database holds no sessions
     await expect(countRefreshTokens(databaseUrl)).resolves.toBe(0);
   });
