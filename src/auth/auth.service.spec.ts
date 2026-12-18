@@ -77,6 +77,9 @@ const makeUser = (overrides: Partial<User> = {}): User => ({
   ...overrides,
 });
 
+type AuditMock = { record: jest.Mock };
+type SystemEventsMock = { emit: jest.Mock };
+
 describe('AuthService', () => {
   let db: MockDb;
   let jwtService: Pick<JwtService, 'signAsync' | 'verifyAsync'>;
@@ -98,6 +101,8 @@ describe('AuthService', () => {
   let decryptSpy: jest.SpyInstance;
   let encryptSpy: jest.SpyInstance;
   let txInsert: jest.Mock;
+  let audit: AuditMock;
+  let systemEvents: SystemEventsMock;
 
   const createService = (user: User) => {
     storedBackupCodes = user.totpBackupCodes;
@@ -184,7 +189,13 @@ describe('AuthService', () => {
           where: jest.fn(() => makeQueryChain(refreshTokenRows, userRows.slice(0, 1))),
         })),
       })),
-      delete: jest.fn(() => ({ where: jest.fn().mockResolvedValue(undefined) })),
+      delete: jest.fn(() => ({
+        where: jest.fn(() =>
+          Object.assign(Promise.resolve(undefined), {
+            returning: jest.fn(async () => [{ id: 'removed-session-1' }]),
+          }),
+        ),
+      })),
       transaction: jest.fn(async (callback: (client: MockDbQuery) => Promise<void>) =>
         callback(tx),
       ),
@@ -200,7 +211,21 @@ describe('AuthService', () => {
       verifyAsync: jest.fn().mockImplementation(async () => verifyPayload),
     } as Pick<JwtService, 'signAsync' | 'verifyAsync'>;
     usersService = {
-      createUser: jest.fn(),
+      createUser: jest
+        .fn()
+        .mockImplementation(
+          async (
+            email: string,
+            username: string,
+            passwordHash: string,
+            status: User['status'],
+            role?: User['role'],
+          ) => ({
+            ...makeUser({ email, username, status, role: role ?? 'USER' }),
+            id: 'created-user-1',
+            passwordHash,
+          }),
+        ),
       findByIdentifier: jest.fn().mockResolvedValue(user),
       findById: jest.fn().mockImplementation(async () => ({
         ...user,
@@ -219,12 +244,20 @@ describe('AuthService', () => {
     // supplies the concrete producer contract for the test double.
     const jwtServiceDouble = Object.setPrototypeOf(jwtService, JwtService.prototype) as JwtService;
     configGet = jest.fn((key: string) => (key === 'ENCRYPTION_KEY' ? 'a'.repeat(64) : undefined));
+    audit = { record: jest.fn().mockResolvedValue({}) };
+    systemEvents = { emit: jest.fn().mockResolvedValue({}) };
+    // SAFETY: AuthService only consumes audit.record; this mock supplies that exact collaborator contract.
+    const auditDouble = audit as never;
+    // SAFETY: AuthService only consumes systemEvents.emit; this mock supplies that exact collaborator contract.
+    const systemEventsDouble = systemEvents as never;
     service = new AuthService(
       usersServiceDouble,
       jwtServiceDouble,
       db,
       Object.assign(new ConfigService(), { get: configGet }),
       REFRESH_TTL,
+      auditDouble,
+      systemEventsDouble,
     );
   };
 
@@ -898,6 +931,10 @@ describe('AuthService', () => {
   });
 
   it('rejects invalid encryption key configuration at startup', () => {
+    // SAFETY: AuthService only consumes audit.record; this mock supplies that exact collaborator contract.
+    const auditDouble = { record: jest.fn() } as never;
+    // SAFETY: AuthService only consumes systemEvents.emit; this mock supplies that exact collaborator contract.
+    const systemEventsDouble = { emit: jest.fn() } as never;
     expect(
       () =>
         // SAFETY: the constructor only reads configService.get before throwing, so empty
@@ -920,6 +957,8 @@ describe('AuthService', () => {
           },
           Object.assign(new ConfigService(), { get: jest.fn().mockReturnValue('not-a-key') }),
           REFRESH_TTL,
+          auditDouble,
+          systemEventsDouble,
         ),
     ).toThrow('Invalid ENCRYPTION_KEY');
   });
@@ -953,5 +992,247 @@ describe('AuthService', () => {
     });
     expect(hashSpy).not.toHaveBeenCalled();
     expect(createUser).not.toHaveBeenCalled();
+  });
+
+  describe('audit and system-event wiring', () => {
+    const makeRefreshToken = (jti: string): string =>
+      `h.${Buffer.from(
+        JSON.stringify({
+          sub: 'user-1',
+          type: 'refresh',
+          jti,
+          exp: Math.floor(Date.now() / 1000) + 900,
+        }),
+      ).toString('base64url')}.s`;
+
+    it('audits registration and emits user.registered for the created account', async () => {
+      createService(makeUser());
+      usersService.findByIdentifier = jest.fn().mockResolvedValue(null);
+
+      await service.registerUser({
+        email: 'new@example.com',
+        username: 'newuser',
+        password: 'Password123!',
+      });
+
+      expect(audit.record).toHaveBeenCalledWith({
+        actor: { type: 'USER', id: 'created-user-1' },
+        action: 'auth.register',
+        targetType: 'user',
+        targetId: 'created-user-1',
+        outcome: 'SUCCESS',
+        metadata: { status: 'ACTIVE', role: 'USER' },
+      });
+      expect(systemEvents.emit).toHaveBeenCalledWith({
+        type: 'user.registered',
+        actor: { type: 'USER', id: 'created-user-1' },
+        targetType: 'user',
+        targetId: 'created-user-1',
+        payload: { status: 'ACTIVE', role: 'USER' },
+      });
+    });
+
+    it('audits successful password login without leaking credentials', async () => {
+      createService(makeUser({ totpEnabled: false }));
+
+      await service.loginUser({ identifier: 'player', password: 'password' });
+
+      expect(audit.record).toHaveBeenCalledWith({
+        actor: { type: 'USER', id: 'user-1' },
+        action: 'auth.login',
+        targetType: 'user',
+        targetId: 'user-1',
+        outcome: 'SUCCESS',
+        metadata: { twoFactorRequired: false, temporaryAuth: false },
+      });
+      expect(JSON.stringify(audit.record.mock.calls)).not.toContain('password');
+    });
+
+    it('audits wrong-password failures for known and unknown identifiers without identifier data', async () => {
+      createService(makeUser({ totpEnabled: false }));
+      await expect(
+        service.loginUser({ identifier: 'player', password: 'definitely-wrong' }),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+
+      expect(audit.record).toHaveBeenLastCalledWith({
+        actor: { type: 'USER', id: 'user-1' },
+        action: 'auth.login',
+        targetType: 'user',
+        targetId: 'user-1',
+        outcome: 'FAILURE',
+        metadata: { reason: 'wrong_credentials' },
+      });
+
+      createService(makeUser({ totpEnabled: false }));
+      usersService.findByIdentifier = jest.fn().mockResolvedValue(null);
+      await expect(
+        service.loginUser({ identifier: 'nobody@example.com', password: 'definitely-wrong' }),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+
+      expect(audit.record).toHaveBeenLastCalledWith({
+        actor: { type: 'SYSTEM', id: null },
+        action: 'auth.login',
+        targetType: 'user',
+        targetId: null,
+        outcome: 'FAILURE',
+        metadata: { reason: 'wrong_credentials' },
+      });
+    });
+
+    it('audits invalid and successful two-factor login completions', async () => {
+      createService(makeUser());
+
+      await expect(service.completeTwoFactorLogin('user-1', '000000')).rejects.toBeInstanceOf(
+        UnauthorizedException,
+      );
+      expect(audit.record).toHaveBeenCalledWith({
+        actor: { type: 'USER', id: 'user-1' },
+        action: 'auth.login.two_factor',
+        targetType: 'user',
+        targetId: 'user-1',
+        outcome: 'FAILURE',
+        metadata: { reason: 'invalid_code' },
+      });
+
+      verifySpy.mockReturnValue({ valid: true });
+      await service.completeTwoFactorLogin('user-1', '123456');
+      expect(audit.record).toHaveBeenLastCalledWith({
+        actor: { type: 'USER', id: 'user-1' },
+        action: 'auth.login.two_factor',
+        targetType: 'user',
+        targetId: 'user-1',
+        outcome: 'SUCCESS',
+        metadata: { method: 'totp', temporaryAuth: false },
+      });
+    });
+
+    it('audits logout, logout-all and single-session revocation and emits session events', async () => {
+      createService(makeUser({ totpEnabled: false }));
+
+      await service.logoutUser('user-1', makeRefreshToken('session-jti'));
+      await service.logoutAll('user-1');
+      await service.deleteSingleSession('user-1', 'session-db-id');
+
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'user-1' },
+          action: 'auth.logout',
+          targetType: 'session',
+          targetId: 'session-jti',
+          outcome: 'SUCCESS',
+        }),
+      );
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'user-1' },
+          action: 'auth.logout.all',
+          targetType: 'user',
+          targetId: 'user-1',
+          outcome: 'SUCCESS',
+        }),
+      );
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'user-1' },
+          action: 'auth.session.revoke',
+          targetType: 'session',
+          targetId: 'session-db-id',
+          outcome: 'SUCCESS',
+        }),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'auth.session.revoked', payload: { scope: 'all' } }),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'auth.session.revoked', payload: { scope: 'single' } }),
+      );
+    });
+
+    it('writes no logout or session-revoke audit and no event when zero rows are removed', async () => {
+      createService(makeUser({ totpEnabled: false }));
+      db.delete.mockImplementation(() => ({
+        where: jest.fn(() =>
+          Object.assign(Promise.resolve(undefined), {
+            returning: jest.fn(async () => []),
+          }),
+        ),
+      }));
+
+      await service.logoutUser('user-1', makeRefreshToken('missing-session-jti'));
+      await service.deleteSingleSession('user-1', 'missing-session-id');
+
+      expect(audit.record).not.toHaveBeenCalled();
+      expect(systemEvents.emit).not.toHaveBeenCalled();
+    });
+
+    it('audits profile updates with changed field names only', async () => {
+      createService(makeUser());
+      usersService.updateProfile = jest.fn().mockResolvedValue(makeUser());
+
+      await service.editUserProfile('user-1', { username: 'newplayer' });
+
+      expect(audit.record).toHaveBeenCalledWith({
+        actor: { type: 'USER', id: 'user-1' },
+        action: 'auth.profile.update',
+        targetType: 'user',
+        targetId: 'user-1',
+        outcome: 'SUCCESS',
+        metadata: { fields: ['username'] },
+      });
+      expect(JSON.stringify(audit.record.mock.calls)).not.toContain('newplayer');
+    });
+
+    it('audits 2FA setup, confirmation and disable without secrets or backup codes', async () => {
+      createService(makeUser({ totpEnabled: false, totpSecret: null }));
+      const secretSpy = jest.spyOn(totp, 'generateSecret').mockReturnValue('setup-secret');
+      const uriSpy = jest
+        .spyOn(totp, 'generateURI')
+        .mockReturnValue('otpauth://totp/MinePanel:user@example.com');
+      await service.setup2FA('user-1');
+      secretSpy.mockRestore();
+      uriSpy.mockRestore();
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'auth.2fa.setup',
+          outcome: 'SUCCESS',
+          metadata: { enabled: false, stage: 'pending_confirmation' },
+        }),
+      );
+
+      createService(makeUser({ totpEnabled: false }));
+      verifySpy.mockReturnValue({ valid: true });
+      await service.confirm2FA('user-1', '123456');
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'auth.2fa.confirm',
+          outcome: 'SUCCESS',
+          metadata: { enabled: true },
+        }),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'user.two_factor.changed',
+          payload: { enabled: true },
+        }),
+      );
+
+      createService(makeUser());
+      verifySpy.mockReturnValue({ valid: true });
+      await service.disable2FA('user-1', '123456');
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'auth.2fa.disable',
+          outcome: 'SUCCESS',
+          metadata: { enabled: false, method: 'totp' },
+        }),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'user.two_factor.changed',
+          payload: { enabled: false },
+        }),
+      );
+      expect(JSON.stringify(audit.record.mock.calls)).not.toContain('123456');
+    });
   });
 });

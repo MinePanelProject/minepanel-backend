@@ -28,6 +28,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { PgDialect } from 'drizzle-orm/pg-core';
+import { AuditService } from 'src/audit/audit.service';
 import { DRIZZLE } from 'src/db/db.module';
 import type { Server } from 'src/db/schema';
 import {
@@ -37,6 +38,7 @@ import {
   type HostInfo,
   RconUnavailableError,
 } from 'src/docker/docker.service';
+import { SystemEventsService } from 'src/system-events/system-events.service';
 import { CreateServerDto } from './dto/create-server.dto';
 import { ListServersQueryDto } from './dto/list-servers-query.dto';
 import { type ServerPrincipal } from './server-access';
@@ -59,6 +61,8 @@ type TestDb = {
 };
 
 type TestConfigValues = Record<string, string | number>;
+type AuditMock = { record: jest.Mock };
+type SystemEventsMock = { emit: jest.Mock };
 
 const makeQuery = <T>(getResult: () => T): QueryChain<T> => {
   const promise = Promise.resolve().then(getResult);
@@ -152,6 +156,8 @@ describe('ServersService', () => {
   let queryChains: QueryChain<(ServerQueryRow | RequestableRow)[]>[];
   let calls: string[];
   let configValues: TestConfigValues;
+  let audit: AuditMock;
+  let systemEvents: SystemEventsMock;
 
   const setResources = (
     hostInfo: HostInfo = { totalRamMb: 8192, cpuCount: 8 },
@@ -209,7 +215,9 @@ describe('ServersService', () => {
       delete: jest.fn(() => ({
         where: jest.fn(() => {
           deletedRows.push(true);
-          return Promise.resolve(undefined);
+          return Object.assign(Promise.resolve(undefined), {
+            returning: jest.fn(async () => [{ id: 'server-1' }]),
+          });
         }),
       })),
       transaction: jest.fn(async (callback: (tx: typeof db) => Promise<Server>) => callback(db)),
@@ -240,6 +248,8 @@ describe('ServersService', () => {
     config = {
       get: jest.fn((key: string, fallback?: string | number) => configValues[key] ?? fallback),
     };
+    audit = { record: jest.fn().mockResolvedValue({}) };
+    systemEvents = { emit: jest.fn().mockResolvedValue({}) };
     setResources();
 
     const module: TestingModule = await Test.createTestingModule({
@@ -248,6 +258,8 @@ describe('ServersService', () => {
         { provide: DRIZZLE, useValue: db },
         { provide: DockerService, useValue: docker },
         { provide: ConfigService, useValue: config },
+        { provide: AuditService, useValue: audit },
+        { provide: SystemEventsService, useValue: systemEvents },
       ],
     }).compile();
 
@@ -634,6 +646,35 @@ describe('ServersService', () => {
       expect(docker.createContainer).toHaveBeenCalledWith(creating);
       expect(docker.startContainer).toHaveBeenCalledWith('container-1');
       expect(updatedValues.map((value) => value.status)).toEqual([undefined, 'RUNNING']);
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'authenticated-owner' },
+          action: 'server.lifecycle.transition',
+          targetType: 'server',
+          targetId: 'server-1',
+          metadata: expect.objectContaining({ from: 'CREATING', to: 'RUNNING' }),
+        }),
+        expect.anything(),
+      );
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'authenticated-owner' },
+          action: 'server.create',
+          targetType: 'server',
+          targetId: 'server-1',
+          outcome: 'SUCCESS',
+          metadata: { status: 'RUNNING', accessType: 'OPEN' },
+        }),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'server.status.changed',
+          actor: { type: 'USER', id: 'authenticated-owner' },
+          targetId: 'server-1',
+          payload: { from: 'CREATING', to: 'RUNNING' },
+        }),
+        expect.anything(),
+      );
     });
 
     it('uses the authenticated owner and never accepts an owner id from the DTO', async () => {
@@ -714,6 +755,35 @@ describe('ServersService', () => {
 
       expect(docker.findManagedContainer).toHaveBeenCalledWith('server-1');
     });
+    it('audits create-failure compensation removals with the requester actor', async () => {
+      const error = new NotFoundException('Docker image or network not found');
+      docker.createContainer = jest.fn().mockRejectedValue(error);
+      selectResults.push([]);
+      insertResults.push(makeServer({ status: 'CREATING', containerId: null }));
+
+      await expect(service.createServer(makeDto(), adminPrincipal)).rejects.toBe(error);
+
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'authenticated-owner' },
+          action: 'server.create.compensate',
+          targetType: 'server',
+          targetId: 'server-1',
+          outcome: 'SUCCESS',
+          metadata: { resolution: 'removed', reason: 'create_failed' },
+        }),
+        expect.anything(),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'server.deleted',
+          actor: { type: 'USER', id: 'authenticated-owner' },
+          targetId: 'server-1',
+          payload: { reason: 'create_failed' },
+        }),
+        expect.anything(),
+      );
+    });
   });
 
   describe('startServer', () => {
@@ -729,6 +799,40 @@ describe('ServersService', () => {
       expect(result.status).toBe('RUNNING');
       expect(docker.startContainer).toHaveBeenCalledTimes(1);
       expect(updatedValues.map((value) => value.status)).toEqual(['STARTING', 'RUNNING']);
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'authenticated-owner' },
+          action: 'server.lifecycle.transition',
+          metadata: expect.objectContaining({ from: 'STOPPED', to: 'STARTING' }),
+        }),
+        expect.anything(),
+      );
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'authenticated-owner' },
+          action: 'server.lifecycle.transition',
+          metadata: expect.objectContaining({ from: 'STARTING', to: 'RUNNING' }),
+        }),
+        expect.anything(),
+      );
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'authenticated-owner' },
+          action: 'server.start',
+          targetType: 'server',
+          targetId: 'server-1',
+          outcome: 'SUCCESS',
+          metadata: { status: 'RUNNING' },
+        }),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'server.status.changed',
+          actor: { type: 'USER', id: 'authenticated-owner' },
+          payload: { from: 'STOPPED', to: 'STARTING' },
+        }),
+        expect.anything(),
+      );
     });
 
     it('rejects an unprovisioned server before resource checks or Docker calls', async () => {
@@ -1254,6 +1358,25 @@ describe('ServersService', () => {
 
       expect(docker.removeContainer).toHaveBeenCalledWith('container-1');
       expect(db.delete).toHaveBeenCalledTimes(1);
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'authenticated-owner' },
+          action: 'server.delete',
+          targetType: 'server',
+          targetId: 'server-1',
+          outcome: 'SUCCESS',
+        }),
+        expect.anything(),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'server.deleted',
+          actor: { type: 'USER', id: 'authenticated-owner' },
+          targetType: 'server',
+          targetId: 'server-1',
+        }),
+        expect.anything(),
+      );
     });
 
     it('skips Docker removal when containerId is null', async () => {
@@ -1327,6 +1450,64 @@ describe('ServersService', () => {
 
       await expect(service.deleteServer('server-1', adminPrincipal)).resolves.toBeUndefined();
       expect(db.delete).toHaveBeenCalled();
+    });
+    it('skips server.delete audit and server.deleted event when the final delete removes zero rows', async () => {
+      selectResults.push([makeServer({ status: 'STOPPED', containerId: null })]);
+      updateResults.push([makeServer({ status: 'STOPPING', containerId: null })]);
+      db.delete.mockImplementation(() => ({
+        where: jest.fn(() =>
+          Object.assign(Promise.resolve(undefined), {
+            returning: jest.fn(async () => []),
+          }),
+        ),
+      }));
+
+      await expect(service.deleteServer('server-1', adminPrincipal)).resolves.toBeUndefined();
+
+      expect(audit.record).not.toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'server.delete' }),
+        expect.anything(),
+      );
+      expect(systemEvents.emit).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'server.deleted' }),
+        expect.anything(),
+      );
+      expect(db.delete).toHaveBeenCalledTimes(1);
+    });
+
+    it('writes server.delete audit and server.deleted event when resolution already removed the row', async () => {
+      const error = new ConflictException('container conflicts with existing state');
+      docker.removeContainer = jest.fn().mockRejectedValue(error);
+      docker.inspectContainer = jest
+        .fn()
+        .mockRejectedValue(new NotFoundException('container not found'));
+      selectResults.push([makeServer({ status: 'STOPPED' })]);
+      updateResults.push([makeServer({ status: 'STOPPING' })]);
+      db.delete.mockImplementation(() => ({
+        where: jest.fn(() =>
+          Object.assign(Promise.resolve(undefined), {
+            returning: jest.fn(async () => []),
+          }),
+        ),
+      }));
+
+      await expect(service.deleteServer('server-1', adminPrincipal)).resolves.toBeUndefined();
+
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'server.delete',
+          actor: { type: 'USER', id: adminPrincipal.id },
+          outcome: 'SUCCESS',
+        }),
+        expect.anything(),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'server.deleted',
+          actor: { type: 'USER', id: adminPrincipal.id },
+        }),
+        expect.anything(),
+      );
     });
   });
 
@@ -1409,6 +1590,39 @@ describe('ServersService', () => {
       expect(updatedValues).toEqual([
         expect.objectContaining({ status: 'RUNNING', containerId: 'container-1' }),
       ]);
+    });
+    it('audits reconciliation transitions and emits server.status.changed with the SYSTEM actor', async () => {
+      const row = makeServer({ id: 'reconcile-1', status: 'STARTING', containerId: 'running-c' });
+      selectResults.push([row]);
+      docker.inspectContainer = jest
+        .fn()
+        .mockResolvedValue(makeInspect({ id: 'running-c', running: true }));
+      updateResults.push([
+        makeServer({ id: 'reconcile-1', status: 'RUNNING', containerId: 'running-c' }),
+      ]);
+
+      await service.onModuleInit();
+
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'SYSTEM', id: null },
+          action: 'server.reconcile',
+          targetType: 'server',
+          targetId: 'reconcile-1',
+          outcome: 'SUCCESS',
+          metadata: { from: 'STARTING', to: 'RUNNING', containerChanged: false },
+        }),
+        expect.anything(),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'server.status.changed',
+          actor: { type: 'SYSTEM', id: null },
+          targetId: 'reconcile-1',
+          payload: { from: 'STARTING', to: 'RUNNING', reconciled: true },
+        }),
+        expect.anything(),
+      );
     });
   });
 

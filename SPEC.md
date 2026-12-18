@@ -45,7 +45,7 @@ Normative language, defined once and used consistently:
 - **Status: stable-v1 hardening implemented.** Foundation / Next items B-NEXT-1 through B-NEXT-7 are implemented and tested; their required seven-item scope is complete. Hosted-browser compatibility expansion remains conditional future work and does not block this milestone.
 - **Stable-v1 implementation evidence:** master merge commit `7a184f63da49d2a8be7c4319d91a2dbe770441f8` and master CI run `33647554764`.
 - **Documentation revision:** this document, `ARCHITECTURE.md`, `ROADMAP.md` and `DEVELOPMENT.md` were consolidated and re-verified at backend revision `6b703c935ac9ee843d2c98bd902ae7946d9f13f9` (branch `perf/sql-allocation-host-info`, 2026-09-11). Re-verification evidence: §B.2.
-- **Phase 2A foundation evidence (2026-12-17):** `audit_log` and `system_events` schema, migrations `0007_phase2a_audit_system_events` and `0008_cool_silver_samurai`, `AuditService` and `SystemEventsService`; verified with `bun run lint:ci`, `bun run build`, 47 unit suites (778 tests), and 13 PostgreSQL e2e suites (93 tests, including 9 migration e2e tests). Call-site audit/event instrumentation in existing mutations has not landed yet, so the Phase 2A acceptance condition in `ROADMAP.md` §4 remains open; the real-Docker lifecycle was not re-run.
+- **Phase 2A completion evidence (2026-12-18, working tree on `b3608cb`):** `audit_log` and `system_events` schema, migrations `0007_phase2a_audit_system_events` and `0008_cool_silver_samurai`, `AuditService` and `SystemEventsService`, centralized vocabulary (`src/audit/audit-actions.ts`), `AsyncLocalStorage` request context (`src/common/request-context.ts`) and service-level call-site wiring for 28 of 30 mutating HTTP endpoints (2 documented exceptions in §15) plus non-HTTP mutations (bootstrap, startup reconciliation, create compensation/lifecycle transitions and session revocations) are implemented. The contract is §6.1.1; verification passed `bun run lint:ci`, `bun run build`, 49 unit suites (816 tests), and 14 PostgreSQL e2e suites (98 tests, including 9 migration e2e tests and the new audit-wiring suite); the real-Docker lifecycle was not re-run in this pass. Phase `2a` is `completed` (progress 100, both items done) in `roadmap.json` and `ROADMAP.md` §4.
 - **Documentation ownership:** `SPEC.md` owns contracts and invariants, `ARCHITECTURE.md` owns the current implementation structure, `ROADMAP.md` owns planning state and gates, `DEVELOPMENT.md` owns the developer workflow. Planning disagreements are resolved in `ROADMAP.md`.
 - **Version truth:** `package.json` says `1.0.0`; `PANEL_VERSION` defaults to `"1.0"`; the Swagger fallback is `"N/A"`; CI sets `PANEL_VERSION` to `1.0.0` in e2e. This inconsistency is tracked as backlog item B-P2-6.
 - **License:** the repository is MIT-licensed. `package.json` declares `"license": "MIT"` and `LICENSE` is present. `private: true` controls package publication and does not change the license.
@@ -210,6 +210,8 @@ Nine tables, all defined in `src/db/schema.ts`; migrations `0000`–`0008` in `d
 
 **`setup_state`** — singleton row (`id = 'singleton'`): `initialAdminCreated` boolean, `createdAt`, `updatedAt`.
 
+The pre-authentication `POST /api/setup/init` path writes a best-effort `FAILURE` `setup.admin.bootstrap` audit row when `X-Setup-Token` is missing or wrong (only the stable `reason` is stored, never the token). The route is bounded by the setup throttle (5 attempts per 10 s per client); this bounded denial-audit volume is part of the retention discussion (§6.1.1, Phase 3 follow-up).
+
 **`servers`**
 
 | Column | Type | Constraints |
@@ -248,6 +250,22 @@ Nine tables, all defined in `src/db/schema.ts`; migrations `0000`–`0008` in `d
 **`audit_log`** — append-only record: `id` UUID PK, `seq` bigserial unique (insertion order, non-transactional), `occurredAt` timestamptz default `now()` (transaction start), `actorType` enum `USER|SYSTEM|AGENT`, `actorId` nullable, `action` and `targetType` machine codes, `targetId` nullable, `outcome` enum `SUCCESS|FAILURE`, `requestId` nullable, `metadata` jsonb object (application 16 KiB cap; CHECK `jsonb_typeof(metadata) = 'object'`). Indexes: `(occurredAt, seq)`, `(actorType, actorId, occurredAt)`, `(targetType, targetId, occurredAt)`, `requestId`. Triggers `audit_log_append_only_guard` and `audit_log_no_truncate_guard` (function `minepanel_append_only_guard`) reject UPDATE/DELETE/TRUNCATE with SQLSTATE `42501`.
 
 **`system_events`** — framework-neutral event log: same ordering/actor/target/request fields plus `type` machine code and `payload` jsonb object (CHECK `jsonb_typeof(payload) = 'object'`, application 16 KiB cap), with the same append-only triggers. Services persist the row before best-effort in-process fanout; the row is the source of truth. `seq` is non-transactional: consumers must page by `(occurredAt, seq)`, not treat `seq` as a commit cursor. No retention/purge policy exists yet.
+
+#### 6.1.1 Audit and system-event call-site contract `[IMPLEMENTED]`
+
+**Central vocabulary.** `src/audit/audit-actions.ts` is the single source of audit action codes, target types, system-event types, and the `userActor` / server-access target helpers. Every value is a machine code matching `EVENT_CODE_PATTERN`; services must use these constants rather than inline strings.
+
+**Request context and requestId.** `src/common/request-context.ts` wraps Node `AsyncLocalStorage` with one field, `requestId`. `requestIdMiddleware` resolves and validates the request ID, sets the `X-Request-Id` response header, and runs `next()` inside `runWithRequestId`. `AuditService.record` and `SystemEventsService.emit` read `currentRequestId()` when the caller omits `requestId`; outside a request the value is `null`, and an explicit `requestId: null` overrides an active context. Audit and event signatures carry no NestJS or HTTP types; controllers pass only the authenticated principal id where a service needs attribution (admin and server-access actions).
+
+**Attribution.** `USER` carries the authenticated principal id known to the service, or the known account id for account-scoped authentication events (register, login success/failure for a known identifier, 2FA completion/failure, OAuth login/link, session operations, password/profile/2FA changes). `SYSTEM` is used for first-admin bootstrap (`setup.admin.bootstrap`), startup reconciliation (`server.reconcile`), internal transitions with no authenticated actor, and unauthenticated failures with no known account id. `AGENT` remains in the schema but no producer exists.
+
+**Atomicity rule.** For a successful privileged mutation, the audit entry is inserted in the same Drizzle transaction as the mutation whenever the service already uses a transaction; mutation committed implies audit present, and rollback implies no audit entry. This covers setup bootstrap, admin status/role/permission grant/revoke/password reset/2FA removal, forced-recovery password completion and session revocation, server lifecycle transitions, reconciliation, create compensation and final deletion, and Google identity linking. Services without an existing transaction (AuthService session and credential operations, ordinary password change, ServerAccessService race-retry writes, ServersService high-level create completion after Docker side effects, GoogleOAuthService provider login after identity resolution) write the audit entry immediately after the successful write; the deliberate reason is recorded in the Phase 2A review report. `FAILURE` entries for login failure, 2FA failure, invalid/duplicate setup bootstrap and denied last-active-admin attempts are best-effort outside the transaction: audit errors are caught and never mask the original authentication or conflict error.
+
+**Fail-closed side effects.** If the audit/event insert inside a transaction fails after an external Docker side effect (for example final delete or a lifecycle transition), the DB mutation rolls back while the Docker action has already occurred; the server row stays in its non-terminal `STOPPING`/`ERROR` state until startup reconciliation (§11.7) repairs it. The API never returns an un-audited success.
+
+**System events.** `SystemEventsService.emit(input, executor?)` inserts through the same optional transaction executor and then fans out to in-process subscribers; the persisted row is the source of truth. State-changing mutations emit `server.status.changed` (with `from`/`to`), `server.deleted`, `server.access.requested|approved|revoked`, `user.registered`, `user.status.changed`, `user.role.changed`, `user.two_factor.changed`, `mod.permission.granted|revoked`, `setup.completed`, and `auth.session.revoked` where applicable. Session rotation (`POST /auth/refresh`) and ephemeral OAuth challenge creation (`POST /auth/oauth/challenge`) are deliberately not audited; see §15.
+
+**Metadata.** `metadata` and `payload` are object-only JSON snapshots capped at 16 KiB by `parseEventMetadata`; producers pass only minimal discriminants (role, status/from/to, accessType, permission, scope flags). Secrets, credentials, TOTP secrets/backup codes, reset passwords, password hashes and tokens are never written. Request-supplied free-text values (usernames, profile values) are not copied into metadata; profile updates record only changed field names. Denial metadata records only a stable reason code, never the supplied identifier.
 
 ### 6.2 Tables that do NOT exist yet `[ACCEPTED]/[PROPOSED]`
 
@@ -687,9 +705,15 @@ Verified against commit `f638031e737117264455132de0668c0cbb9528c4` on 2026-08-27
 | Deploy | compose image prefetch, resource config, preflight, boot migrations | ✓ | deployment contract and trusted lifecycle jobs |
 | API | protocol-1 capability discovery with no-store | ✓ | `app.controller.ts`, unit |
 | Audit | append-only `audit_log` service + DB append-only triggers | ✓ | `src/audit`, migrations `0007`–`0008`, migration e2e |
+| Audit | call-site wiring for 28 of 30 mutating HTTP endpoints (2 documented exceptions in §15) + bootstrap/reconcile/compensation/transitions/session revocations | ✓ | `src/audit/audit-actions.ts`, service specs, `test/audit-wiring.e2e-spec.ts` |
+| Audit | `X-Request-Id` → AsyncLocalStorage requestId propagation and explicit-null override | ✓ | `src/common/request-context.ts`, `request-id.middleware.ts`, unit + e2e |
+| Audit | best-effort `FAILURE` entries for login/2FA/setup/denied privileged attempts | ✓ | service specs, `test/audit-wiring.e2e-spec.ts` |
 | Events | framework-neutral `system_events` model + best-effort in-process fanout | ✓ | `src/system-events`, unit |
+| Events | state-change event emission (`server.status.changed`, access/user/permission/session/setup events) and JSON-only payloads | ✓ | service specs, `test/audit-wiring.e2e-spec.ts` |
 
-**Deferred or not implemented:** `@nestjs/schedule` cron, `nestjs-pino` logging, `/users` controller, `/versions`, `PATCH /servers/:id` (config), `PATCH /servers/:id/version`, server/panel icons, `/panel/logo`, `/system/stats` REST, GitHub OAuth, magic links, Minecraft linking endpoints, invitations, API keys, webhooks, audit/system-event call-site instrumentation in existing mutations, backups, scheduled tasks, notifications, plugins, file manager, player management, proxies, Bedrock, `Ban` table, an MCP server or MCP transport of any kind (§17.6), and pagination beyond `GET /servers`.
+**Deferred or not implemented:** `@nestjs/schedule` cron, `nestjs-pino` logging, `/users` controller, `/versions`, `PATCH /servers/:id` (config), `PATCH /servers/:id/version`, server/panel icons, `/panel/logo`, `/system/stats` REST, GitHub OAuth, magic links, Minecraft linking endpoints, invitations, API keys, webhooks, backups, scheduled tasks, notifications, plugins, file manager, player management, proxies, Bedrock, `Ban` table, an MCP server or MCP transport of any kind (§17.6), and pagination beyond `GET /servers`.
+
+Deliberately not audited or event-emitting in Phase 2A: `POST /auth/refresh` (routine session rotation on every refresh; no privilege change) and `POST /auth/oauth/challenge` (ephemeral five-minute anti-replay challenge whose insertion/consumption is part of the audited OAuth login/link outcomes). The `GET /setup/status` singleton upsert is state initialization only, not a privileged mutation. `AGENT` attribution is reserved with no producer.
 
 ---
 
@@ -747,7 +771,7 @@ These constraints bind any future implementation of the Phase 3 items listed in 
 3. **Path safety.** Any data-tree file operation MUST implement the normative algorithm in §18.2 on resolved paths, never on string prefixes.
 4. **Archive safety.** Any restore or archive extraction MUST satisfy §18.3.
 5. **Backup consistency.** Any snapshot of a running server MUST satisfy §18.4.
-6. **Audit.** Any Phase 3 mutation that changes server data or access MUST emit the audit entry required by §18.3.
+6. **Audit and events.** Any Phase 3 mutation that changes server data or access MUST emit its audit entry in the same DB transaction as the mutation, using the centralized vocabulary in `src/audit/audit-actions.ts` and the attribution/metadata rules in §6.1.1; any state change consumed by Phase 2B/3 MUST emit the matching system event with a `from`/`to` payload. `FAILURE` entries remain best-effort outside the transaction.
 
 ### 17.3 Platform foundations — constraints
 
@@ -885,3 +909,18 @@ The unit-test count advanced from 756 to 760 between the audit revision and this
 ### B.3 Discrepancies found and not fixed
 
 Documentation-only pass: no product code was modified. The discrepancies recorded while reconciling the documents with the code are listed in the task report; the durable ones are captured as `ROADMAP.md` §8 items (notably the version-string inconsistency B-P2-6) and as open decisions D-6/D-8 in §19.
+
+### B.4 Phase 2A call-site wiring verification (2026-12-18)
+
+Verified on the working tree on master `b3608cb` (uncommitted Phase 2A wiring; commit/push handled separately) against a throwaway `postgres:16-alpine` on the `rpi-torino` testground over a loopback tunnel (`127.0.0.1:15432`), with migrations applied first and Docker mocked:
+
+| Check | Command | Result |
+|-------|---------|--------|
+| Install lockfile | `bun install --frozen-lockfile` | passed |
+| Typecheck + oxlint + Biome | `bun run lint:ci` | passed |
+| Production build | `bun run build` | passed |
+| Unit suites | `bun run test:ci` | **49 suites, 813 tests passed** |
+| PostgreSQL e2e | `bunx jest --config ./test/jest-e2e.json --runInBand --testTimeout=30000` | **14 suites, 98 tests passed** (including 5 new audit-wiring tests and 9 migration tests) |
+| Contract scripts | `bun run check:scripts`, `bun run check:deployment`, `bun run smoke:totp` | passed |
+
+Limits for this pass: the trusted real-Docker lifecycle job was not re-run; application/owner DB role separation (finding 1 of the Argus review) and audit/event retention remain proposals for Phase 3; `AGENT` has no producer; deliberately non-audited paths are session rotation (`POST /auth/refresh`) and OAuth challenge creation (`POST /auth/oauth/challenge`), and deliberately non-transactional audit writes are listed in §6.1.1 and the review report `/home/debian/hermes-workspace/workspaces/hephaestus/minepanel-phase2a-wiring-20261218.md`.

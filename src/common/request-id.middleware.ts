@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Logger } from '@nestjs/common';
 import type { NextFunction, Request, Response } from 'express';
+import { runWithRequestId } from 'src/common/request-context';
 
 const REQUEST_ID_HEADER = 'X-Request-Id';
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
@@ -36,7 +37,9 @@ export const requestIdMiddleware = (
     );
   });
 
-  next();
+  runWithRequestId(requestId, () => {
+    next();
+  });
 };
 
 export { REQUEST_ID_HEADER, REQUEST_ID_PATTERN, type RequestWithId };

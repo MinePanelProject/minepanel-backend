@@ -7,21 +7,32 @@ import {
   HttpStatus,
   Inject,
   Injectable,
+  Logger,
   Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { and, eq, getTableColumns, gt, lte } from 'drizzle-orm';
+import { AuditService } from 'src/audit/audit.service';
+import {
+  AUDIT_ACTIONS,
+  AUDIT_TARGET_TYPES,
+  SYSTEM_EVENT_TYPES,
+  userActor,
+} from 'src/audit/audit-actions';
 import { decrypt, encrypt } from 'src/common/crypto.util';
+import { type EventActor, SYSTEM_ACTOR } from 'src/common/event-record';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import {
+  type EventMetadata,
   type NewRefreshToken,
   type RefreshToken,
   refreshTokens,
   type User,
   users,
 } from 'src/db/schema';
+import { SystemEventsService } from 'src/system-events/system-events.service';
 import { type PublicUser, toPublicUser } from 'src/users/public-user';
 import { UsersService } from 'src/users/users.service';
 import { EditUserDto } from './dto/editUser.dto';
@@ -191,6 +202,7 @@ const isValidRefreshTokenClaims = (candidate: unknown): candidate is RefreshToke
 
 @Injectable()
 export class AuthService {
+  private readonly logger = new Logger(AuthService.name);
   private readonly encryptionKey: string;
   private readonly twoFactorFailures = new Map<string, TwoFactorFailure>();
 
@@ -200,6 +212,8 @@ export class AuthService {
     @Inject(DRIZZLE) private readonly db: AuthDatabase,
     private readonly configService: ConfigService,
     @Inject(REFRESH_TOKEN_TTL) private readonly refreshTokenTtl: RefreshTokenTtl,
+    private readonly audit: AuditService,
+    private readonly systemEvents: SystemEventsService,
     @Optional() private readonly loginAbuseService?: LoginAbuseService,
   ) {
     const encryptionKey = this.configService.get<string>('ENCRYPTION_KEY');
@@ -223,12 +237,28 @@ export class AuthService {
     const passwordHash = await bcrypt.hash(createUser.password, 10);
     const requireApproval = this.configService.get<string>('REQUIRE_ADMIN_APPROVAL') === 'true';
 
-    await this.usersService.createUser(
+    const createdUser = await this.usersService.createUser(
       createUser.email,
       createUser.username,
       passwordHash,
       requireApproval ? 'PENDING' : 'ACTIVE',
     );
+    const actor = userActor(createdUser.id);
+    await this.audit.record({
+      actor,
+      action: AUDIT_ACTIONS.authRegister,
+      targetType: AUDIT_TARGET_TYPES.user,
+      targetId: createdUser.id,
+      outcome: 'SUCCESS',
+      metadata: { status: createdUser.status, role: createdUser.role },
+    });
+    await this.systemEvents.emit({
+      type: SYSTEM_EVENT_TYPES.userRegistered,
+      actor,
+      targetType: AUDIT_TARGET_TYPES.user,
+      targetId: createdUser.id,
+      payload: { status: createdUser.status, role: createdUser.role },
+    });
 
     return true;
   }
@@ -253,17 +283,24 @@ export class AuthService {
     const tempMatches = await bcrypt.compare(loginUser.password, tempHash);
 
     if (!bcrypt.isPasswordWithinByteLimit(loginUser.password) || !user) {
+      await this.recordLoginAuditFailure(user, 'wrong_credentials');
       this.recordLoginFailure(context);
       throw new UnauthorizedException('Wrong credentials');
     }
 
-    this.assertLoginAllowed(user);
+    try {
+      this.assertLoginAllowed(user);
+    } catch (error) {
+      await this.recordLoginAuditFailure(user, `account_${user.status.toLowerCase()}`);
+      throw error;
+    }
 
     // While forced recovery is active the temporary credential is the only
     // credential that may start a session; a matching primary password gets
     // the same generic failure as any other wrong password.
     if (user.mustChangePassword) {
       if (!tempMatches) {
+        await this.recordLoginAuditFailure(user, 'wrong_credentials');
         this.recordLoginFailure(context);
         throw new UnauthorizedException('Wrong credentials');
       }
@@ -282,12 +319,14 @@ export class AuthService {
           { expiresIn: '5m' },
         );
 
+        await this.recordLoginSuccessAudit(user, true, true);
         this.recordLoginSuccess(context);
         return { requiresTwoFactor: true, preAuthToken };
       }
 
       await this.consumeTempPassword(user);
       const session = await this.issueSession(user, true);
+      await this.recordLoginSuccessAudit(user, false, true);
       this.recordLoginSuccess(context);
       return session;
     }
@@ -299,15 +338,18 @@ export class AuthService {
           { expiresIn: '5m' },
         );
 
+        await this.recordLoginSuccessAudit(user, true, false);
         this.recordLoginSuccess(context);
         return { requiresTwoFactor: true, preAuthToken };
       }
 
       const session = await this.issueSession(user);
+      await this.recordLoginSuccessAudit(user, false, false);
       this.recordLoginSuccess(context);
       return session;
     }
 
+    await this.recordLoginAuditFailure(user, 'wrong_credentials');
     this.recordLoginFailure(context);
     throw new UnauthorizedException('Wrong credentials');
   }
@@ -334,15 +376,27 @@ export class AuthService {
   ): Promise<AuthTokens> {
     const user = await this.usersService.findById(userId);
     if (!user || !user.totpEnabled || !user.totpSecret) {
+      await this.recordTwoFactorAuditFailure(null, userId, 'invalid_challenge');
       throw new UnauthorizedException();
     }
 
-    this.assertLoginAllowed(user);
-    this.assertTwoFactorNotLocked(user.id);
+    try {
+      this.assertLoginAllowed(user);
+    } catch (error) {
+      await this.recordTwoFactorAuditFailure(user, user.id, `account_${user.status.toLowerCase()}`);
+      throw error;
+    }
+    try {
+      this.assertTwoFactorNotLocked(user.id);
+    } catch (error) {
+      await this.recordTwoFactorAuditFailure(user, user.id, 'two_factor_locked');
+      throw error;
+    }
 
     // a completed 2FA flow must match the account's current recovery state:
     // a stale normal pre-auth challenge cannot finish after an admin reset
     if (user.mustChangePassword !== temporaryAuth) {
+      await this.recordTwoFactorAuditFailure(user, user.id, 'invalid_challenge');
       throw new UnauthorizedException();
     }
 
@@ -359,6 +413,7 @@ export class AuthService {
         crypto.createHash('sha256').update(user.tempPasswordHash).digest('hex') !==
           temporaryCredentialFingerprint)
     ) {
+      await this.recordTwoFactorAuditFailure(user, user.id, 'invalid_challenge');
       throw new UnauthorizedException();
     }
 
@@ -367,6 +422,7 @@ export class AuthService {
 
     if (!isValidTotp && !usedBackupCode) {
       this.recordTwoFactorFailure(user.id);
+      await this.recordTwoFactorAuditFailure(user, user.id, 'invalid_code');
       throw new UnauthorizedException('Invalid two-factor code');
     }
 
@@ -375,23 +431,69 @@ export class AuthService {
       await this.consumeTempPassword(user);
     }
 
-    return this.issueSession(user, temporaryAuth);
+    const session = await this.issueSession(user, temporaryAuth);
+    await this.audit.record({
+      actor: userActor(user.id),
+      action: AUDIT_ACTIONS.authLoginTwoFactor,
+      targetType: AUDIT_TARGET_TYPES.user,
+      targetId: user.id,
+      outcome: 'SUCCESS',
+      metadata: {
+        method: usedBackupCode ? 'backup_code' : 'totp',
+        temporaryAuth,
+      },
+    });
+    return session;
   }
 
   async logoutUser(userId: string, refreshToken: AuthTokens['refreshToken']) {
     const tokenId = readRefreshTokenId(refreshToken);
-    await this.db
+    const removed = await this.db
       .delete(refreshTokens)
       .where(
         and(
           eq(refreshTokens.userId, userId),
           eq(refreshTokens.tokenIdHash, hashRefreshTokenId(tokenId)),
         ),
-      );
+      )
+      .returning({ id: refreshTokens.id });
+    if (removed.length === 0) return;
+    const actor = userActor(userId);
+    await this.audit.record({
+      actor,
+      action: AUDIT_ACTIONS.authLogout,
+      targetType: AUDIT_TARGET_TYPES.session,
+      targetId: tokenId,
+      outcome: 'SUCCESS',
+      metadata: { scope: 'single' },
+    });
+    await this.systemEvents.emit({
+      type: SYSTEM_EVENT_TYPES.authSessionRevoked,
+      actor,
+      targetType: AUDIT_TARGET_TYPES.session,
+      targetId: tokenId,
+      payload: { scope: 'single' },
+    });
   }
 
   async logoutAll(userId: string) {
     await this.db.delete(refreshTokens).where(eq(refreshTokens.userId, userId));
+    const actor = userActor(userId);
+    await this.audit.record({
+      actor,
+      action: AUDIT_ACTIONS.authLogoutAll,
+      targetType: AUDIT_TARGET_TYPES.user,
+      targetId: userId,
+      outcome: 'SUCCESS',
+      metadata: { scope: 'all' },
+    });
+    await this.systemEvents.emit({
+      type: SYSTEM_EVENT_TYPES.authSessionRevoked,
+      actor,
+      targetType: AUDIT_TARGET_TYPES.user,
+      targetId: userId,
+      payload: { scope: 'all' },
+    });
   }
 
   async refreshTokens(rawRefreshToken: string) {
@@ -491,13 +593,43 @@ export class AuthService {
   }
 
   async deleteSingleSession(userId: string, tokenId: string) {
-    await this.db
+    const removed = await this.db
       .delete(refreshTokens)
-      .where(and(eq(refreshTokens.userId, userId), eq(refreshTokens.id, tokenId)));
+      .where(and(eq(refreshTokens.userId, userId), eq(refreshTokens.id, tokenId)))
+      .returning({ id: refreshTokens.id });
+    if (removed.length === 0) return;
+    const actor = userActor(userId);
+    await this.audit.record({
+      actor,
+      action: AUDIT_ACTIONS.authSessionRevoke,
+      targetType: AUDIT_TARGET_TYPES.session,
+      targetId: tokenId,
+      outcome: 'SUCCESS',
+      metadata: { scope: 'single' },
+    });
+    await this.systemEvents.emit({
+      type: SYSTEM_EVENT_TYPES.authSessionRevoked,
+      actor,
+      targetType: AUDIT_TARGET_TYPES.session,
+      targetId: tokenId,
+      payload: { scope: 'single' },
+    });
   }
 
   async editUserProfile(userId: string, dto: EditUserDto): Promise<PublicUser> {
-    return this.usersService.updateProfile(userId, dto);
+    const user = await this.usersService.updateProfile(userId, dto);
+    const fields = Object.entries(dto)
+      .filter(([, value]) => value !== undefined)
+      .map(([key]) => key);
+    await this.audit.record({
+      actor: userActor(userId),
+      action: AUDIT_ACTIONS.authProfileUpdate,
+      targetType: AUDIT_TARGET_TYPES.user,
+      targetId: userId,
+      outcome: 'SUCCESS',
+      metadata: { fields },
+    });
+    return user;
   }
 
   async updateUserPassword(
@@ -543,6 +675,14 @@ export class AuthService {
     const encryptedSecret = encrypt(secret, this.encryptionKey);
 
     await this.db.update(users).set({ totpSecret: encryptedSecret }).where(eq(users.id, userId));
+    await this.audit.record({
+      actor: userActor(userId),
+      action: AUDIT_ACTIONS.authTwoFactorSetup,
+      targetType: AUDIT_TARGET_TYPES.user,
+      targetId: userId,
+      outcome: 'SUCCESS',
+      metadata: { enabled: false, stage: 'pending_confirmation' },
+    });
 
     return { secret, uri: qrUri };
   }
@@ -563,6 +703,12 @@ export class AuthService {
     }
 
     if (!this.isValidTotp(user, token)) {
+      await this.recordTwoFactorAuditFailure(
+        user,
+        userId,
+        'invalid_code',
+        AUDIT_ACTIONS.authTwoFactorConfirm,
+      );
       throw new BadRequestException();
     }
 
@@ -577,6 +723,22 @@ export class AuthService {
       .update(users)
       .set({ totpBackupCodes: JSON.stringify(hashedCodes), totpEnabled: true })
       .where(eq(users.id, userId));
+    const actor = userActor(userId);
+    await this.audit.record({
+      actor,
+      action: AUDIT_ACTIONS.authTwoFactorConfirm,
+      targetType: AUDIT_TARGET_TYPES.user,
+      targetId: userId,
+      outcome: 'SUCCESS',
+      metadata: { enabled: true },
+    });
+    await this.systemEvents.emit({
+      type: SYSTEM_EVENT_TYPES.userTwoFactorChanged,
+      actor,
+      targetType: AUDIT_TARGET_TYPES.user,
+      targetId: userId,
+      payload: { enabled: true },
+    });
 
     return { backupCodes };
   }
@@ -592,6 +754,12 @@ export class AuthService {
     const usedBackupCode = isValidTotp ? false : await this.verifyAndConsumeBackupCode(user, token);
 
     if (!isValidTotp && !usedBackupCode) {
+      await this.recordTwoFactorAuditFailure(
+        user,
+        userId,
+        'invalid_code',
+        AUDIT_ACTIONS.authTwoFactorDisable,
+      );
       throw new BadRequestException();
     }
 
@@ -599,8 +767,86 @@ export class AuthService {
       .update(users)
       .set({ totpEnabled: false, totpSecret: null, totpBackupCodes: null })
       .where(eq(users.id, userId));
+    const actor = userActor(userId);
+    await this.audit.record({
+      actor,
+      action: AUDIT_ACTIONS.authTwoFactorDisable,
+      targetType: AUDIT_TARGET_TYPES.user,
+      targetId: userId,
+      outcome: 'SUCCESS',
+      metadata: { enabled: false, method: usedBackupCode ? 'backup_code' : 'totp' },
+    });
+    await this.systemEvents.emit({
+      type: SYSTEM_EVENT_TYPES.userTwoFactorChanged,
+      actor,
+      targetType: AUDIT_TARGET_TYPES.user,
+      targetId: userId,
+      payload: { enabled: false },
+    });
 
     return true;
+  }
+
+  private async recordLoginSuccessAudit(
+    user: User,
+    twoFactorRequired: boolean,
+    temporaryAuth: boolean,
+  ): Promise<void> {
+    await this.audit.record({
+      actor: userActor(user.id),
+      action: AUDIT_ACTIONS.authLogin,
+      targetType: AUDIT_TARGET_TYPES.user,
+      targetId: user.id,
+      outcome: 'SUCCESS',
+      metadata: { twoFactorRequired, temporaryAuth },
+    });
+  }
+
+  private async recordLoginAuditFailure(user: User | null, reason: string): Promise<void> {
+    await this.recordFailureAudit(
+      user ? userActor(user.id) : SYSTEM_ACTOR,
+      AUDIT_ACTIONS.authLogin,
+      user?.id ?? null,
+      { reason },
+    );
+  }
+
+  private async recordTwoFactorAuditFailure(
+    user: User | null,
+    userId: string,
+    reason: string,
+    action: string = AUDIT_ACTIONS.authLoginTwoFactor,
+  ): Promise<void> {
+    await this.recordFailureAudit(
+      user ? userActor(user.id) : SYSTEM_ACTOR,
+      action,
+      user ? user.id : userId,
+      { reason },
+    );
+  }
+
+  private async recordFailureAudit(
+    actor: EventActor,
+    action: string,
+    targetId: string | null,
+    metadata: EventMetadata,
+  ): Promise<void> {
+    try {
+      await this.audit.record({
+        actor,
+        action,
+        targetType: AUDIT_TARGET_TYPES.user,
+        targetId,
+        outcome: 'FAILURE',
+        metadata,
+      });
+    } catch (error) {
+      this.logger.warn(
+        `Authentication failure audit could not be recorded: ${
+          error instanceof Error ? error.name : 'unknown_error'
+        }`,
+      );
+    }
   }
 
   private async issueSession(user: User, temporaryAuth = false): Promise<AuthTokens> {

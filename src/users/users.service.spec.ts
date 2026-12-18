@@ -2,6 +2,8 @@ type UserMutation = Partial<User>;
 
 type UserTable = typeof users | typeof refreshTokens;
 
+type AuditMock = { record: jest.Mock };
+type SystemEventsMock = { emit: jest.Mock };
 type UserDbFixture = {
   select: jest.Mock;
   update: jest.Mock;
@@ -13,9 +15,11 @@ import { BadRequestException } from '@nestjs/common';
 import { Test, type TestingModule } from '@nestjs/testing';
 import * as bcrypt from 'bcrypt';
 import type { SQL } from 'drizzle-orm';
+import { AuditService } from 'src/audit/audit.service';
 import { hashRefreshTokenId } from 'src/auth/refresh-token-id';
 import { DRIZZLE } from 'src/db/db.module';
 import { type RefreshToken, refreshTokens, type User, users } from 'src/db/schema';
+import { SystemEventsService } from 'src/system-events/system-events.service';
 import { UsersService } from './users.service';
 
 const makeUser = (overrides: Partial<User> = {}): User => ({
@@ -52,6 +56,8 @@ describe('UsersService', () => {
   let deleteCalls: { table: UserTable; where: SQL[] }[];
   let refreshTokenRows: Pick<RefreshToken, 'id' | 'tokenIdHash'>[];
   let whereSelect: jest.Mock;
+  let audit: AuditMock;
+  let systemEvents: SystemEventsMock;
 
   beforeEach(async () => {
     rows = [];
@@ -60,6 +66,8 @@ describe('UsersService', () => {
     refreshTokenRows = [];
     deleteCalls = [];
     whereSelect = jest.fn();
+    audit = { record: jest.fn().mockResolvedValue({}) };
+    systemEvents = { emit: jest.fn().mockResolvedValue({}) };
 
     select = jest.fn(() => ({
       from: jest.fn(() => ({
@@ -96,7 +104,12 @@ describe('UsersService', () => {
     );
     const db: UserDbFixture = { select, update, delete: deleteMock, transaction };
     const module: TestingModule = await Test.createTestingModule({
-      providers: [UsersService, { provide: DRIZZLE, useValue: db }],
+      providers: [
+        UsersService,
+        { provide: DRIZZLE, useValue: db },
+        { provide: AuditService, useValue: audit },
+        { provide: SystemEventsService, useValue: systemEvents },
+      ],
     }).compile();
 
     service = module.get<UsersService>(UsersService);
@@ -295,6 +308,88 @@ describe('UsersService', () => {
         ),
       ).rejects.toBeInstanceOf(BadRequestException);
       expect(update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('audit and system-event wiring', () => {
+    const oldHash = '$2b$04$.hAwu01MXvO.Y2rlKQI93.BGBLL6tcSTyKvOADxkbxFY8QBnt5x86';
+
+    beforeEach(async () => {
+      const newHash = await bcrypt.hash('NewPass123!', 4);
+      updatedRows = [
+        makeUser({
+          passwordHash: newHash,
+          tempPasswordHash: null,
+          tempPasswordExpiresAt: null,
+          mustChangePassword: false,
+        }),
+      ];
+      refreshTokenRows = [{ id: 'tok-1', tokenIdHash: hashRefreshTokenId('current-refresh') }];
+    });
+
+    it('audits an ordinary password change after updating and revoking other sessions', async () => {
+      rows = [makeUser({ passwordHash: oldHash })];
+
+      await service.updatePassword(
+        'user-1',
+        { oldPassword: 'password', newPassword: 'NewPass123!' },
+        'current-refresh',
+      );
+
+      expect(audit.record).toHaveBeenCalledWith({
+        actor: { type: 'USER', id: 'user-1' },
+        action: 'auth.password.update',
+        targetType: 'user',
+        targetId: 'user-1',
+        outcome: 'SUCCESS',
+        metadata: { temporaryAuth: false, sessionsRevoked: true },
+      });
+      expect(audit.record.mock.calls[0][1]).toBeUndefined();
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'auth.session.revoked',
+          targetId: 'user-1',
+          payload: { scope: 'password_change' },
+        }),
+      );
+    });
+
+    it('audits a forced-recovery completion inside the same transaction', async () => {
+      const tempHash = await bcrypt.hash('TempPass123!', 4);
+      rows = [
+        makeUser({
+          passwordHash: oldHash,
+          tempPasswordHash: tempHash,
+          tempPasswordExpiresAt: null,
+          mustChangePassword: true,
+        }),
+      ];
+
+      await service.updatePassword(
+        'user-1',
+        { oldPassword: 'TempPass123!', newPassword: 'NewPass123!' },
+        undefined,
+        true,
+      );
+
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'user-1' },
+          action: 'auth.password.update',
+          targetType: 'user',
+          targetId: 'user-1',
+          outcome: 'SUCCESS',
+          metadata: { temporaryAuth: true, sessionsRevoked: true },
+        }),
+        expect.anything(),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'auth.session.revoked',
+          payload: { scope: 'password_change' },
+        }),
+        expect.anything(),
+      );
     });
   });
 });

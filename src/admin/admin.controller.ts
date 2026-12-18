@@ -9,8 +9,11 @@ import {
   Patch,
   Post,
   Query,
+  Req,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import type { Request } from 'express';
 import { Roles } from 'src/common/decorators/roles.decorator';
 import { type ModPermissionRow } from 'src/db/schema';
 import { type PublicUser } from 'src/users/public-user';
@@ -41,8 +44,9 @@ export class AdminController {
   async updateStatus(
     @Param() params: UserParamDto,
     @Body() body: UpdateUserStatusDto,
+    @Req() req: Request,
   ): Promise<PublicUser> {
-    return this.adminService.updateStatus(params.id, body.status);
+    return this.adminService.updateStatus(params.id, body.status, this.extractUserId(req));
   }
 
   @Patch('users/:id/role')
@@ -51,22 +55,26 @@ export class AdminController {
   async updateRole(
     @Param() params: UserParamDto,
     @Body() body: UpdateUserRoleDto,
+    @Req() req: Request,
   ): Promise<PublicUser> {
-    return this.adminService.updateRole(params.id, body.role);
+    return this.adminService.updateRole(params.id, body.role, this.extractUserId(req));
   }
 
   @Post('users/:id/reset-password')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Reset a user password to a single-use temporary password' })
-  async resetPassword(@Param() params: UserParamDto): Promise<{ tempPassword: string }> {
-    return this.adminService.resetPassword(params.id);
+  async resetPassword(
+    @Param() params: UserParamDto,
+    @Req() req: Request,
+  ): Promise<{ tempPassword: string }> {
+    return this.adminService.resetPassword(params.id, this.extractUserId(req));
   }
 
   @Delete('users/:id/2fa')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Remove two-factor authentication (emergency recovery)' })
-  async removeTwoFactor(@Param() params: UserParamDto): Promise<PublicUser> {
-    return this.adminService.removeTwoFactor(params.id);
+  async removeTwoFactor(@Param() params: UserParamDto, @Req() req: Request): Promise<PublicUser> {
+    return this.adminService.removeTwoFactor(params.id, this.extractUserId(req));
   }
 
   @Get('users/:id/permissions')
@@ -82,14 +90,27 @@ export class AdminController {
   async grantPermission(
     @Param() params: UserParamDto,
     @Body() body: GrantModPermissionDto,
+    @Req() req: Request,
   ): Promise<ModPermissionRow> {
-    return this.adminService.grantModPermission(params.id, body);
+    return this.adminService.grantModPermission(params.id, body, this.extractUserId(req));
   }
 
   @Delete('users/:id/permissions/:permId')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Revoke a MOD permission grant' })
-  async revokePermission(@Param() params: AdminPermissionParamDto): Promise<void> {
-    return this.adminService.revokeModPermission(params.id, params.permId);
+  async revokePermission(
+    @Param() params: AdminPermissionParamDto,
+    @Req() req: Request,
+  ): Promise<void> {
+    return this.adminService.revokeModPermission(params.id, params.permId, this.extractUserId(req));
+  }
+
+  private extractUserId(req: Request): string {
+    // SAFETY: JwtAuthGuard sets Express Request.user before role-guarded handlers.
+    const user = req.user as { id?: string } | undefined;
+    if (!user?.id) {
+      throw new UnauthorizedException();
+    }
+    return user.id;
   }
 }

@@ -2,7 +2,9 @@ import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtModule } from '@nestjs/jwt';
 import { OAuth2Client } from 'google-auth-library';
+import { AuditModule } from 'src/audit/audit.module';
 import { DbModule } from 'src/db/db.module';
+import { SystemEventsModule } from 'src/system-events/system-events.module';
 import { UsersModule } from 'src/users/users.module';
 import { AccessTokenService } from './access-token.service';
 import { AuthController } from './auth.controller';
@@ -23,6 +25,8 @@ import { parseRefreshTokenTtl, REFRESH_TOKEN_TTL } from './refresh-token-ttl';
   imports: [
     UsersModule,
     DbModule,
+    AuditModule,
+    SystemEventsModule,
     JwtModule.registerAsync({
       global: true,
       inject: [ConfigService],

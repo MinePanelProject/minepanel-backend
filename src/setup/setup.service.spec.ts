@@ -10,6 +10,8 @@ type SetupInsertCall = {
 };
 
 type SetupFlagUpdate = Pick<typeof setupState.$inferInsert, 'initialAdminCreated'>;
+type AuditMock = { record: jest.Mock };
+type SystemEventsMock = { emit: jest.Mock };
 
 type SetupTransactionFixture = {
   execute: jest.Mock;
@@ -27,8 +29,10 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
 import * as bcrypt from 'bcrypt';
+import { AuditService } from 'src/audit/audit.service';
 import { DRIZZLE } from 'src/db/db.module';
 import { setupState, users } from 'src/db/schema';
+import { SystemEventsService } from 'src/system-events/system-events.service';
 import { SetupService, type SetupStatus } from './setup.service';
 
 const CONFIGURED_TOKEN = 'configured-setup-token';
@@ -47,6 +51,8 @@ describe('SetupService', () => {
   let txUpdateFails: boolean;
   let configGet: jest.Mock;
   let warnSpy: jest.SpyInstance;
+  let audit: AuditMock;
+  let systemEvents: SystemEventsMock;
 
   const rowsResult = (rows: SetupStateRow[]) => {
     // SAFETY: Drizzle's select-where query chain is awaited directly by getSetupState and also
@@ -79,13 +85,10 @@ describe('SetupService', () => {
       insert: jest.fn((table: typeof users | typeof setupState) => ({
         values: jest.fn((value: SetupInsertValue) => {
           txInsertCalls.push({ table, value });
-          // SAFETY: Drizzle's insert-values chain resolves after onConflictDoNothing(); this
-          // Promise double supplies that exact terminal member to the transaction fixture.
-          const pending = Promise.resolve() as Promise<void> & {
-            onConflictDoNothing: jest.Mock;
+          return {
+            onConflictDoNothing: jest.fn().mockResolvedValue(undefined),
+            returning: jest.fn(async () => [{ id: 'admin-1', role: 'ADMIN', status: 'ACTIVE' }]),
           };
-          pending.onConflictDoNothing = jest.fn().mockResolvedValue(undefined);
-          return pending;
         }),
       })),
       select: jest.fn(() => ({
@@ -110,12 +113,16 @@ describe('SetupService', () => {
 
     configGet = jest.fn().mockReturnValue(CONFIGURED_TOKEN);
     warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    audit = { record: jest.fn().mockResolvedValue({}) };
+    systemEvents = { emit: jest.fn().mockResolvedValue({}) };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         SetupService,
         { provide: DRIZZLE, useValue: { insert: rootInsert, select: rootSelect, transaction } },
         { provide: ConfigService, useValue: { get: configGet } },
+        { provide: AuditService, useValue: audit },
+        { provide: SystemEventsService, useValue: systemEvents },
       ],
     }).compile();
 
@@ -275,5 +282,80 @@ describe('SetupService', () => {
     await service.initAdminRegister(dto(), CONFIGURED_TOKEN);
 
     expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  describe('audit and system-event wiring', () => {
+    it('writes the bootstrap success audit and setup.completed event inside the transaction', async () => {
+      await expect(service.initAdminRegister(dto(), CONFIGURED_TOKEN)).resolves.toBe(true);
+
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'SYSTEM', id: null },
+          action: 'setup.admin.bootstrap',
+          targetType: 'user',
+          targetId: 'admin-1',
+          outcome: 'SUCCESS',
+          metadata: { role: 'ADMIN', status: 'ACTIVE' },
+        }),
+        expect.anything(),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'setup.completed',
+          actor: { type: 'SYSTEM', id: null },
+          targetType: 'setup',
+          targetId: 'singleton',
+          payload: { adminUserId: 'admin-1' },
+        }),
+        expect.anything(),
+      );
+    });
+
+    it('records an invalid-token denial best effort outside any transaction', async () => {
+      await expect(service.initAdminRegister(dto(), 'not-the-token')).rejects.toBeInstanceOf(
+        UnauthorizedException,
+      );
+
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'SYSTEM', id: null },
+          action: 'setup.admin.bootstrap',
+          targetType: 'setup',
+          targetId: 'singleton',
+          outcome: 'FAILURE',
+          metadata: { reason: 'invalid_setup_token' },
+        }),
+      );
+      expect(audit.record.mock.calls[0][1]).toBeUndefined();
+      expect(transaction).not.toHaveBeenCalled();
+    });
+
+    it('does not mask the auth error when the denial audit write fails', async () => {
+      audit.record.mockRejectedValueOnce(new Error('audit unavailable'));
+
+      await expect(service.initAdminRegister(dto(), 'not-the-token')).rejects.toBeInstanceOf(
+        UnauthorizedException,
+      );
+      expect(warnSpy).toHaveBeenCalled();
+    });
+
+    it('records a setup_already_complete denial after the transaction rolls back', async () => {
+      txStateRow = { initialAdminCreated: true };
+
+      await expect(service.initAdminRegister(dto(), CONFIGURED_TOKEN)).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'setup.admin.bootstrap',
+          targetType: 'setup',
+          targetId: 'singleton',
+          outcome: 'FAILURE',
+          metadata: { reason: 'setup_already_complete' },
+        }),
+      );
+      expect(systemEvents.emit).not.toHaveBeenCalled();
+    });
   });
 });

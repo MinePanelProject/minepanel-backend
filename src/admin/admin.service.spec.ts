@@ -63,6 +63,8 @@ type AdminClient = {
 };
 
 type PermissionClient = AdminClient & { insert: jest.Mock };
+type AuditMock = { record: jest.Mock };
+type SystemEventsMock = { emit: jest.Mock };
 
 describe('AdminService', () => {
   let rows: User[];
@@ -78,6 +80,8 @@ describe('AdminService', () => {
   let updatedValues: UserMutation[];
   let deleteTables: AdminTable[];
   let service: AdminService;
+  let audit: AuditMock;
+  let systemEvents: SystemEventsMock;
 
   beforeEach(() => {
     rows = [];
@@ -127,9 +131,15 @@ describe('AdminService', () => {
     );
 
     client = { select, update, delete: deleteMock, execute, transaction };
+    audit = { record: jest.fn().mockResolvedValue({}) };
+    systemEvents = { emit: jest.fn().mockResolvedValue({}) };
     // SAFETY: AdminService consumes select, update, delete, execute, and transaction; this
     // Drizzle client double supplies exactly those collaborator members.
-    service = new AdminService(client);
+    // SAFETY: AdminService consumes only audit.record; this mock supplies that exact collaborator contract.
+    const auditDouble = audit as never;
+    // SAFETY: AdminService consumes only systemEvents.emit; this mock supplies that exact collaborator contract.
+    const systemEventsDouble = systemEvents as never;
+    service = new AdminService(client, auditDouble, systemEventsDouble);
   });
 
   describe('listUsers', () => {
@@ -246,6 +256,130 @@ describe('AdminService', () => {
 
       expect(result.status).toBe('BANNED');
       expect(select).toHaveBeenCalledTimes(1); // no count query for non-admin targets
+    });
+  });
+
+  describe('audit wiring for status and role changes', () => {
+    it('audits status changes with USER actor and emits user.status.changed inside the transaction', async () => {
+      rows = [makeUser()];
+      updatedRows = [makeUser({ status: 'BANNED' })];
+
+      await service.updateStatus('user-1', 'BANNED', 'admin-1');
+
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'admin-1' },
+          action: 'admin.user.status.update',
+          targetType: 'user',
+          targetId: 'user-1',
+          outcome: 'SUCCESS',
+          metadata: { from: 'ACTIVE', to: 'BANNED', sessionsRevoked: true },
+        }),
+        expect.anything(),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'user.status.changed',
+          actor: { type: 'USER', id: 'admin-1' },
+          targetType: 'user',
+          targetId: 'user-1',
+          payload: { from: 'ACTIVE', to: 'BANNED' },
+        }),
+        expect.anything(),
+      );
+    });
+
+    it('records a denied last-active-admin status attempt as best-effort FAILURE', async () => {
+      rows = [makeUser()];
+      countRows = [{ activeAdmins: 1 }];
+
+      await expect(service.updateStatus('user-1', 'BANNED', 'admin-1')).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'admin-1' },
+          action: 'admin.user.status.update',
+          targetType: 'user',
+          targetId: 'user-1',
+          outcome: 'FAILURE',
+          metadata: { reason: 'last_active_admin', attempted: 'BANNED' },
+        }),
+      );
+      expect(audit.record.mock.calls.at(-1)?.[1]).toBeUndefined();
+    });
+
+    it('audits role changes with USER actor and emits user.role.changed inside the transaction', async () => {
+      rows = [makeUser({ role: 'MOD' })];
+      updatedRows = [makeUser({ role: 'USER' })];
+
+      await service.updateRole('user-1', 'USER', 'admin-1');
+
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'admin-1' },
+          action: 'admin.user.role.update',
+          targetType: 'user',
+          targetId: 'user-1',
+          outcome: 'SUCCESS',
+          metadata: { from: 'MOD', to: 'USER', modPermissionsRevoked: true },
+        }),
+        expect.anything(),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'user.role.changed',
+          actor: { type: 'USER', id: 'admin-1' },
+          payload: { from: 'MOD', to: 'USER' },
+        }),
+        expect.anything(),
+      );
+    });
+
+    it('audits password reset and 2FA removal with USER actor without secrets', async () => {
+      rows = [makeUser()];
+      await service.resetPassword('user-1', 'admin-1');
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'admin-1' },
+          action: 'admin.user.password.reset',
+          targetType: 'user',
+          targetId: 'user-1',
+          outcome: 'SUCCESS',
+          metadata: { sessionsRevoked: true, mustChangePassword: true },
+        }),
+        expect.anything(),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'auth.session.revoked',
+          payload: { scope: 'admin_password_reset' },
+        }),
+        expect.anything(),
+      );
+
+      rows = [makeUser({ totpEnabled: true })];
+      updatedRows = [makeUser({ totpEnabled: false })];
+      await service.removeTwoFactor('user-1', 'admin-1');
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'admin-1' },
+          action: 'admin.user.2fa.remove',
+          targetType: 'user',
+          targetId: 'user-1',
+          outcome: 'SUCCESS',
+          metadata: { enabled: false, removedByAdmin: true },
+        }),
+        expect.anything(),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'user.two_factor.changed',
+          payload: { enabled: false, removedByAdmin: true },
+        }),
+        expect.anything(),
+      );
     });
   });
 
@@ -434,7 +568,11 @@ describe('AdminService', () => {
 
       // SAFETY: AdminService permission tests consume the captured execute and transaction
       // members; this Drizzle client double supplies that collaborator surface.
-      permService = new AdminService(permClient);
+      // SAFETY: AdminService consumes only audit.record; this mock supplies that exact collaborator contract.
+      const permAuditDouble = audit as never;
+      // SAFETY: AdminService consumes only systemEvents.emit; this mock supplies that exact collaborator contract.
+      const permSystemEventsDouble = systemEvents as never;
+      permService = new AdminService(permClient, permAuditDouble, permSystemEventsDouble);
     });
 
     it('lists mod permissions ordered by createdAt and id', async () => {
@@ -551,6 +689,65 @@ describe('AdminService', () => {
 
       await expect(permService.revokeModPermission('missing', 'perm-1')).rejects.toBeInstanceOf(
         NotFoundException,
+      );
+    });
+
+    it('audits permission grants with USER actor, target id and mod.permission.granted event', async () => {
+      permSelectResults = [[makeUser({ role: 'MOD' })], []];
+      permInsertReturning = [
+        [{ id: 'perm-1', userId: 'user-1', permission: 'SERVER_LIFECYCLE', serverId: null }],
+      ];
+
+      await permService.grantModPermission('user-1', { permission: 'SERVER_LIFECYCLE' }, 'admin-1');
+
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'admin-1' },
+          action: 'admin.mod_permission.grant',
+          targetType: 'mod_permission',
+          targetId: 'perm-1',
+          outcome: 'SUCCESS',
+          metadata: { userId: 'user-1', permission: 'SERVER_LIFECYCLE', serverId: null },
+        }),
+        expect.anything(),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'mod.permission.granted',
+          actor: { type: 'USER', id: 'admin-1' },
+          targetId: 'perm-1',
+        }),
+        expect.anything(),
+      );
+    });
+
+    it('audits permission revocation inside the transaction and emits mod.permission.revoked', async () => {
+      permSelectResults = [
+        [makeUser({ role: 'MOD' })],
+        [{ id: 'perm-1', permission: 'SERVER_LIFECYCLE', serverId: 'server-1' }],
+      ];
+
+      await permService.revokeModPermission('user-1', 'perm-1', 'admin-1');
+
+      expect(audit.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor: { type: 'USER', id: 'admin-1' },
+          action: 'admin.mod_permission.revoke',
+          targetType: 'mod_permission',
+          targetId: 'perm-1',
+          outcome: 'SUCCESS',
+          metadata: { userId: 'user-1', permission: 'SERVER_LIFECYCLE', serverId: 'server-1' },
+        }),
+        expect.anything(),
+      );
+      expect(systemEvents.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'mod.permission.revoked',
+          actor: { type: 'USER', id: 'admin-1' },
+          targetId: 'perm-1',
+          payload: { userId: 'user-1', permission: 'SERVER_LIFECYCLE', serverId: 'server-1' },
+        }),
+        expect.anything(),
       );
     });
 

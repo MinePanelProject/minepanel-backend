@@ -12,7 +12,15 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, asc, count, eq, exists, isNull, ne, or, type SQL, sql } from 'drizzle-orm';
+import { AuditService } from 'src/audit/audit.service';
+import {
+  AUDIT_ACTIONS,
+  AUDIT_TARGET_TYPES,
+  SYSTEM_EVENT_TYPES,
+  userActor,
+} from 'src/audit/audit-actions';
 import { deferred } from 'src/common/deferred';
+import { SYSTEM_ACTOR } from 'src/common/event-record';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import {
   type NewServer,
@@ -22,6 +30,7 @@ import {
   servers,
 } from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
+import { SystemEventsService } from 'src/system-events/system-events.service';
 import { CreateServerDto } from './dto/create-server.dto';
 import { ListServersQueryDto } from './dto/list-servers-query.dto';
 import { type PublicServer, toPublicServer } from './public-server';
@@ -53,6 +62,8 @@ export class ServersService implements OnModuleInit {
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly dockerService: DockerService,
     private readonly configService: ConfigService,
+    private readonly audit: AuditService,
+    private readonly systemEvents: SystemEventsService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -81,21 +92,52 @@ export class ServersService implements OnModuleInit {
           updatedAt: sql`now()`,
         };
 
-        await this.db
-          .update(servers)
-          .set(set)
-          .where(
-            and(
-              eq(servers.id, row.id),
-              eq(servers.status, row.status),
-              row.containerId
-                ? eq(servers.containerId, row.containerId)
-                : isNull(servers.containerId),
-              // now() stores microseconds; postgres-js reads millisecond Dates —
-              // compare epoch milliseconds so the snapshot check is exact.
-              sql`floor(extract(epoch from ${servers.updatedAt}) * 1000)::bigint = ${row.updatedAt.getTime()}`,
-            ),
+        await this.db.transaction(async (tx) => {
+          const [updated] = await tx
+            .update(servers)
+            .set(set)
+            .where(
+              and(
+                eq(servers.id, row.id),
+                eq(servers.status, row.status),
+                row.containerId
+                  ? eq(servers.containerId, row.containerId)
+                  : isNull(servers.containerId),
+                // now() stores microseconds; postgres-js reads millisecond Dates —
+                // compare epoch milliseconds so the snapshot check is exact.
+                sql`floor(extract(epoch from ${servers.updatedAt}) * 1000)::bigint = ${row.updatedAt.getTime()}`,
+              ),
+            )
+            .returning({ id: servers.id });
+
+          if (!updated) return;
+
+          await this.audit.record(
+            {
+              actor: SYSTEM_ACTOR,
+              action: AUDIT_ACTIONS.serverReconcile,
+              targetType: AUDIT_TARGET_TYPES.server,
+              targetId: row.id,
+              outcome: 'SUCCESS',
+              metadata: {
+                from: row.status,
+                to: outcome.status,
+                containerChanged: row.containerId !== outcome.containerId,
+              },
+            },
+            tx,
           );
+          await this.systemEvents.emit(
+            {
+              type: SYSTEM_EVENT_TYPES.serverStatusChanged,
+              actor: SYSTEM_ACTOR,
+              targetType: AUDIT_TARGET_TYPES.server,
+              targetId: row.id,
+              payload: { from: row.status, to: outcome.status, reconciled: true },
+            },
+            tx,
+          );
+        });
       }),
     );
   }
@@ -195,7 +237,7 @@ export class ServersService implements OnModuleInit {
     try {
       containerId = await this.dockerService.createContainer(created);
     } catch (error) {
-      await this.compensateCreateFailure(created.id);
+      await this.compensateCreateFailure(created.id, principal.id);
       throw error;
     }
 
@@ -204,14 +246,14 @@ export class ServersService implements OnModuleInit {
     if (!persisted) {
       // The container exists but the claim lost its CAS: recover it via the
       // managed lookup instead of leaving a container untracked.
-      await this.compensateCreateFailure(created.id);
+      await this.compensateCreateFailure(created.id, principal.id);
       throw new InternalServerErrorException('Failed to persist container id');
     }
 
     try {
       await this.dockerService.startContainer(containerId);
     } catch (error) {
-      await this.transition(created.id, 'CREATING', 'ERROR', containerId, undefined);
+      await this.transition(created.id, 'CREATING', 'ERROR', containerId, undefined, principal.id);
       throw error;
     }
 
@@ -221,12 +263,21 @@ export class ServersService implements OnModuleInit {
       'RUNNING',
       containerId,
       undefined,
+      principal.id,
     );
 
     if (!running) {
       throw new InternalServerErrorException('Failed to finalize running server state');
     }
 
+    await this.audit.record({
+      actor: userActor(principal.id),
+      action: AUDIT_ACTIONS.serverCreate,
+      targetType: AUDIT_TARGET_TYPES.server,
+      targetId: running.id,
+      outcome: 'SUCCESS',
+      metadata: { status: running.status, accessType: running.accessType },
+    });
     return toPublicServer(running);
   }
 
@@ -345,7 +396,15 @@ export class ServersService implements OnModuleInit {
         'Insufficient memory to start server',
       );
 
-      return this.transitionInTx(tx, id, 'STOPPED', 'STARTING', containerId, undefined);
+      return this.transitionInTx(
+        tx,
+        id,
+        'STOPPED',
+        'STARTING',
+        containerId,
+        undefined,
+        principal.id,
+      );
     });
 
     if (!started) {
@@ -356,20 +415,35 @@ export class ServersService implements OnModuleInit {
       await this.dockerService.startContainer(containerId);
     } catch (error) {
       if (error instanceof ServiceUnavailableException) {
-        await this.transition(id, 'STARTING', 'ERROR', containerId, undefined);
+        await this.transition(id, 'STARTING', 'ERROR', containerId, undefined, principal.id);
       } else {
-        await this.transition(id, 'STARTING', 'STOPPED', containerId, undefined);
+        await this.transition(id, 'STARTING', 'STOPPED', containerId, undefined, principal.id);
       }
       throw error;
     }
 
-    const running = await this.transition(id, 'STARTING', 'RUNNING', containerId, undefined);
+    const running = await this.transition(
+      id,
+      'STARTING',
+      'RUNNING',
+      containerId,
+      undefined,
+      principal.id,
+    );
 
     if (!running) {
-      await this.transition(id, 'STARTING', 'ERROR', containerId, undefined);
+      await this.transition(id, 'STARTING', 'ERROR', containerId, undefined, principal.id);
       throw new InternalServerErrorException('Failed to finalize running server state');
     }
 
+    await this.audit.record({
+      actor: userActor(principal.id),
+      action: AUDIT_ACTIONS.serverStart,
+      targetType: AUDIT_TARGET_TYPES.server,
+      targetId: running.id,
+      outcome: 'SUCCESS',
+      metadata: { status: running.status },
+    });
     return toPublicServer(running);
   }
 
@@ -388,7 +462,14 @@ export class ServersService implements OnModuleInit {
 
     const warnSeconds = this.parseStopWarnSeconds();
 
-    const stopping = await this.transition(id, 'RUNNING', 'STOPPING', containerId, undefined);
+    const stopping = await this.transition(
+      id,
+      'RUNNING',
+      'STOPPING',
+      containerId,
+      undefined,
+      principal.id,
+    );
 
     if (!stopping) {
       throw new ConflictException('Server is not in RUNNING state');
@@ -398,25 +479,40 @@ export class ServersService implements OnModuleInit {
       await this.gracefulStopContainer(containerId, warnSeconds);
     } catch (error) {
       if (error instanceof ServiceUnavailableException) {
-        await this.transition(id, 'STOPPING', 'ERROR', containerId, undefined);
+        await this.transition(id, 'STOPPING', 'ERROR', containerId, undefined, principal.id);
       } else if (error instanceof NotFoundException) {
         // The container no longer exists (removed externally): the truthful
         // state is stopped, not running.
-        await this.transition(id, 'STOPPING', 'STOPPED', containerId, undefined);
+        await this.transition(id, 'STOPPING', 'STOPPED', containerId, undefined, principal.id);
       } else {
         // Known failure: the daemon answered and rejected the stop, so the
         // container is still running — restore the truthful prior state.
-        await this.transition(id, 'STOPPING', 'RUNNING', containerId, undefined);
+        await this.transition(id, 'STOPPING', 'RUNNING', containerId, undefined, principal.id);
       }
       throw error;
     }
 
-    const stopped = await this.transition(id, 'STOPPING', 'STOPPED', containerId, undefined);
+    const stopped = await this.transition(
+      id,
+      'STOPPING',
+      'STOPPED',
+      containerId,
+      undefined,
+      principal.id,
+    );
 
     if (!stopped) {
       throw new InternalServerErrorException('Failed to finalize stopped server state');
     }
 
+    await this.audit.record({
+      actor: userActor(principal.id),
+      action: AUDIT_ACTIONS.serverStop,
+      targetType: AUDIT_TARGET_TYPES.server,
+      targetId: stopped.id,
+      outcome: 'SUCCESS',
+      metadata: { status: stopped.status },
+    });
     return toPublicServer(stopped);
   }
 
@@ -435,7 +531,14 @@ export class ServersService implements OnModuleInit {
 
     const warnSeconds = this.parseStopWarnSeconds();
 
-    const stopping = await this.transition(id, 'RUNNING', 'STOPPING', containerId, undefined);
+    const stopping = await this.transition(
+      id,
+      'RUNNING',
+      'STOPPING',
+      containerId,
+      undefined,
+      principal.id,
+    );
 
     if (!stopping) {
       throw new ConflictException('Server is not in RUNNING state');
@@ -445,13 +548,13 @@ export class ServersService implements OnModuleInit {
       await this.gracefulStopContainer(containerId, warnSeconds);
     } catch (error) {
       if (error instanceof ServiceUnavailableException) {
-        await this.transition(id, 'STOPPING', 'ERROR', containerId, undefined);
+        await this.transition(id, 'STOPPING', 'ERROR', containerId, undefined, principal.id);
       } else if (error instanceof NotFoundException) {
         // Container removed externally: nothing to stop — truthful STOPPED.
-        await this.transition(id, 'STOPPING', 'STOPPED', containerId, undefined);
+        await this.transition(id, 'STOPPING', 'STOPPED', containerId, undefined, principal.id);
       } else {
         // Known failure: the daemon rejected the stop, container still running.
-        await this.transition(id, 'STOPPING', 'RUNNING', containerId, undefined);
+        await this.transition(id, 'STOPPING', 'RUNNING', containerId, undefined, principal.id);
       }
       throw error;
     }
@@ -479,7 +582,15 @@ export class ServersService implements OnModuleInit {
           'Insufficient memory to restart server',
         );
 
-        return this.transitionInTx(tx, id, 'STOPPING', 'STARTING', containerId, undefined);
+        return this.transitionInTx(
+          tx,
+          id,
+          'STOPPING',
+          'STARTING',
+          containerId,
+          undefined,
+          principal.id,
+        );
       });
 
       if (!starting) {
@@ -492,27 +603,42 @@ export class ServersService implements OnModuleInit {
         if (error instanceof ServiceUnavailableException) {
           // Ambiguous outcome: the start may have been accepted — never claim a
           // false terminal STOPPED; ERROR is reconciled on the next boot.
-          await this.transition(id, 'STARTING', 'ERROR', containerId, undefined);
+          await this.transition(id, 'STARTING', 'ERROR', containerId, undefined, principal.id);
         } else {
           // Known failure: the daemon answered and rejected the start, so the
           // container is confirmed stopped.
-          await this.transition(id, 'STARTING', 'STOPPED', containerId, undefined);
+          await this.transition(id, 'STARTING', 'STOPPED', containerId, undefined, principal.id);
         }
         throw error;
       }
 
-      const running = await this.transition(id, 'STARTING', 'RUNNING', containerId, undefined);
+      const running = await this.transition(
+        id,
+        'STARTING',
+        'RUNNING',
+        containerId,
+        undefined,
+        principal.id,
+      );
 
       if (!running) {
-        await this.transition(id, 'STARTING', 'ERROR', containerId, undefined);
+        await this.transition(id, 'STARTING', 'ERROR', containerId, undefined, principal.id);
         throw new InternalServerErrorException('Failed to finalize running server state');
       }
 
+      await this.audit.record({
+        actor: userActor(principal.id),
+        action: AUDIT_ACTIONS.serverRestart,
+        targetType: AUDIT_TARGET_TYPES.server,
+        targetId: running.id,
+        outcome: 'SUCCESS',
+        metadata: { status: running.status },
+      });
       return toPublicServer(running);
     } catch (error) {
       // Admission/pre-claim failures leave the row in STOPPING with the
       // container confirmed stopped by the stop phase — settle truthfully.
-      await this.transition(id, 'STOPPING', 'STOPPED', containerId, undefined);
+      await this.transition(id, 'STOPPING', 'STOPPED', containerId, undefined, principal.id);
       throw error;
     }
   }
@@ -524,22 +650,63 @@ export class ServersService implements OnModuleInit {
       throw new ConflictException('Server is not in STOPPED state');
     }
 
-    const deleting = await this.transition(id, 'STOPPED', 'STOPPING', row.containerId, undefined);
+    const deleting = await this.transition(
+      id,
+      'STOPPED',
+      'STOPPING',
+      row.containerId,
+      undefined,
+      principal.id,
+    );
 
     if (!deleting) {
       throw new ConflictException('Server is not in STOPPED state');
     }
 
+    let removedByResolution = false;
     if (deleting.containerId) {
       try {
         await this.dockerService.removeContainer(deleting.containerId);
       } catch (error) {
-        const removed = await this.resolveDeleteRemoveFailure(id, deleting.containerId);
+        const removed = await this.resolveDeleteRemoveFailure(
+          id,
+          deleting.containerId,
+          principal.id,
+        );
         if (!removed) throw error;
+        removedByResolution = true;
       }
     }
 
-    await this.db.delete(servers).where(and(eq(servers.id, id), eq(servers.status, 'STOPPING')));
+    await this.db.transaction(async (tx) => {
+      const [deleted] = await tx
+        .delete(servers)
+        .where(and(eq(servers.id, id), eq(servers.status, 'STOPPING')))
+        .returning({ id: servers.id });
+      if (!deleted && !removedByResolution) return;
+      const actor = userActor(principal.id);
+      await this.audit.record(
+        {
+          actor,
+          action: AUDIT_ACTIONS.serverDelete,
+          targetType: AUDIT_TARGET_TYPES.server,
+          targetId: id,
+          outcome: 'SUCCESS',
+          metadata: { scope: 'server_and_container' },
+        },
+        tx,
+      );
+      await this.systemEvents.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.serverDeleted,
+          actor,
+          targetType: AUDIT_TARGET_TYPES.server,
+          targetId: id,
+          payload: { scope: 'server_and_container' },
+        },
+        tx,
+      );
+    });
   }
 
   private parseStopWarnSeconds(): number {
@@ -589,12 +756,16 @@ export class ServersService implements OnModuleInit {
     return promise;
   }
 
-  private async resolveDeleteRemoveFailure(id: string, containerId: string): Promise<boolean> {
+  private async resolveDeleteRemoveFailure(
+    id: string,
+    containerId: string,
+    actorId?: string,
+  ): Promise<boolean> {
     try {
       const state = await this.dockerService.inspectContainer(containerId);
 
       if (state.running) {
-        await this.transition(id, 'STOPPING', 'ERROR', containerId, undefined);
+        await this.transition(id, 'STOPPING', 'ERROR', containerId, undefined, actorId);
         return false;
       }
 
@@ -608,33 +779,88 @@ export class ServersService implements OnModuleInit {
         return true;
       }
 
-      await this.transition(id, 'STOPPING', 'ERROR', containerId, undefined);
+      await this.transition(id, 'STOPPING', 'ERROR', containerId, undefined, actorId);
       return false;
     }
   }
 
-  private async compensateCreateFailure(serverId: string): Promise<void> {
+  private async compensateCreateFailure(serverId: string, actorId?: string): Promise<void> {
     const lookup = await this.dockerService.findManagedContainer(serverId);
 
     if (lookup && 'unavailable' in lookup) {
       return;
     }
 
+    const actor = actorId ? userActor(actorId) : SYSTEM_ACTOR;
     if (lookup) {
-      await this.db
-        .update(servers)
-        .set({
-          containerId: lookup.id,
-          status: 'ERROR',
-          updatedAt: sql`now()`,
-        })
-        .where(and(eq(servers.id, serverId), eq(servers.status, 'CREATING')));
+      await this.db.transaction(async (tx) => {
+        const [updated] = await tx
+          .update(servers)
+          .set({
+            containerId: lookup.id,
+            status: 'ERROR',
+            updatedAt: sql`now()`,
+          })
+          .where(and(eq(servers.id, serverId), eq(servers.status, 'CREATING')))
+          .returning({ id: servers.id });
+
+        if (!updated) return;
+
+        await this.audit.record(
+          {
+            actor,
+            action: AUDIT_ACTIONS.serverCreateCompensate,
+            targetType: AUDIT_TARGET_TYPES.server,
+            targetId: serverId,
+            outcome: 'SUCCESS',
+            metadata: { resolution: 'error_marked', from: 'CREATING', to: 'ERROR' },
+          },
+          tx,
+        );
+        await this.systemEvents.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.serverStatusChanged,
+            actor,
+            targetType: AUDIT_TARGET_TYPES.server,
+            targetId: serverId,
+            payload: { from: 'CREATING', to: 'ERROR', reconciled: false },
+          },
+          tx,
+        );
+      });
       return;
     }
 
-    await this.db
-      .delete(servers)
-      .where(and(eq(servers.id, serverId), eq(servers.status, 'CREATING')));
+    await this.db.transaction(async (tx) => {
+      const [deleted] = await tx
+        .delete(servers)
+        .where(and(eq(servers.id, serverId), eq(servers.status, 'CREATING')))
+        .returning({ id: servers.id });
+
+      if (!deleted) return;
+
+      await this.audit.record(
+        {
+          actor,
+          action: AUDIT_ACTIONS.serverCreateCompensate,
+          targetType: AUDIT_TARGET_TYPES.server,
+          targetId: serverId,
+          outcome: 'SUCCESS',
+          metadata: { resolution: 'removed', reason: 'create_failed' },
+        },
+        tx,
+      );
+      await this.systemEvents.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.serverDeleted,
+          actor,
+          targetType: AUDIT_TARGET_TYPES.server,
+          targetId: serverId,
+          payload: { reason: 'create_failed' },
+        },
+        tx,
+      );
+    });
   }
 
   private async claimContainerId(serverId: string, containerId: string): Promise<Server | null> {
@@ -658,6 +884,7 @@ export class ServersService implements OnModuleInit {
     nextStatus: ServerStatus,
     expectedContainerId: string | null,
     newContainerId: string | null | undefined,
+    actorId?: string,
   ): Promise<Server | null> {
     return this.db.transaction(async (tx) => {
       return this.transitionInTx(
@@ -667,6 +894,7 @@ export class ServersService implements OnModuleInit {
         nextStatus,
         expectedContainerId,
         newContainerId,
+        actorId,
       );
     });
   }
@@ -678,6 +906,7 @@ export class ServersService implements OnModuleInit {
     nextStatus: ServerStatus,
     expectedContainerId: string | null,
     newContainerId: string | null | undefined,
+    actorId?: string,
   ): Promise<Server | null> {
     const set: LifecycleUpdateSet = {
       status: nextStatus,
@@ -702,7 +931,35 @@ export class ServersService implements OnModuleInit {
       )
       .returning();
 
-    return row ?? null;
+    if (!row) return null;
+
+    const actor = actorId ? userActor(actorId) : SYSTEM_ACTOR;
+    await this.audit.record(
+      {
+        actor,
+        action: AUDIT_ACTIONS.serverLifecycleTransition,
+        targetType: AUDIT_TARGET_TYPES.server,
+        targetId: id,
+        outcome: 'SUCCESS',
+        metadata: {
+          from: expectedStatus,
+          to: nextStatus,
+          containerChanged: newContainerId !== undefined && newContainerId !== expectedContainerId,
+        },
+      },
+      tx,
+    );
+    await this.systemEvents.emit(
+      {
+        type: SYSTEM_EVENT_TYPES.serverStatusChanged,
+        actor,
+        targetType: AUDIT_TARGET_TYPES.server,
+        targetId: id,
+        payload: { from: expectedStatus, to: nextStatus },
+      },
+      tx,
+    );
+    return row;
   }
 
   private async loadVisibleServer(id: string, principal: ServerPrincipal): Promise<Server> {

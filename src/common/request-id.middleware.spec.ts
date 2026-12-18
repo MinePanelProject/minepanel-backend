@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common';
 import type { NextFunction, Request, Response } from 'express';
+import { currentRequestId } from './request-context';
 import { requestIdMiddleware } from './request-id.middleware';
 
 type ResponseDouble = Response & { setHeader: jest.Mock; once: jest.Mock };
@@ -45,6 +46,21 @@ describe('requestIdMiddleware', () => {
     expect(requestId).toMatch(/^[0-9a-f-]{36}$/u);
     expect(next).toHaveBeenCalledTimes(1);
     expect(response.once).toHaveBeenCalledWith('finish', expect.any(Function));
+  });
+
+  it('runs next() inside the AsyncLocalStorage request context with the resolved request id', () => {
+    const request = makeRequest('edge-ctx');
+    const response = makeResponse();
+    let observed: string | null = null;
+    // SAFETY: this double implements the Express middleware callback boundary used by the unit test.
+    const next = jest.fn(() => {
+      observed = currentRequestId();
+    }) as NextFunction;
+
+    requestIdMiddleware(request, response, next);
+
+    expect(observed).toBe('edge-ctx');
+    expect(currentRequestId()).toBeNull();
   });
 
   it('accepts a bounded safe client correlation ID and logs it on completion', () => {

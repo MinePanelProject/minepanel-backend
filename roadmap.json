@@ -1,5 +1,5 @@
 {
-  "updatedAt": "2026-09-09",
+  "updatedAt": "2026-12-18",
   "phases": [
     {
       "id": "1",
@@ -71,13 +71,13 @@
       "id": "2a",
       "label": "Phase 2A",
       "name": "Platform Foundations",
-      "status": "planned",
-      "description": "The next backend milestone: framework-neutral foundations required by core operations and later integrations.",
-      "progress": 0,
-      "progressLabel": "Next planned milestone",
+      "status": "completed",
+      "description": "Framework-neutral foundations required by core operations and later integrations, implemented and gated by unit, build, migration and PostgreSQL e2e checks.",
+      "progress": 100,
+      "progressLabel": "100% complete",
       "items": [
-        { "text": "Append-only audit log", "done": false },
-        { "text": "Framework-neutral system-event model", "done": false }
+        { "text": "Append-only audit log", "done": true },
+        { "text": "Framework-neutral system-event model", "done": true }
       ]
     },
     {

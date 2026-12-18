@@ -1,12 +1,20 @@
 import { BadRequestException, Inject, Injectable } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
 import { and, eq, isNull, ne, or } from 'drizzle-orm';
+import { AuditService } from 'src/audit/audit.service';
+import {
+  AUDIT_ACTIONS,
+  AUDIT_TARGET_TYPES,
+  SYSTEM_EVENT_TYPES,
+  userActor,
+} from 'src/audit/audit-actions';
 import { EditUserDto } from 'src/auth/dto/editUser.dto';
 import { UpdatePasswordDTO } from 'src/auth/dto/updatePw.dto';
 import { assertPasswordWithinByteLimit } from 'src/auth/password';
 import { hashRefreshTokenId } from 'src/auth/refresh-token-id';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { type Role, refreshTokens, type User, type UserStatus, users } from 'src/db/schema';
+import { SystemEventsService } from 'src/system-events/system-events.service';
 import { type PublicUser, toPublicUser } from './public-user';
 
 type UserInsertValues = {
@@ -18,7 +26,11 @@ type UserInsertValues = {
 };
 @Injectable()
 export class UsersService {
-  constructor(@Inject(DRIZZLE) private db: DrizzleDB) {}
+  constructor(
+    @Inject(DRIZZLE) private db: DrizzleDB,
+    private readonly audit: AuditService,
+    private readonly systemEvents: SystemEventsService,
+  ) {}
 
   async createUser(
     email: string,
@@ -26,13 +38,13 @@ export class UsersService {
     passwordHash: string | null,
     status: UserStatus,
     role?: Role,
-  ): Promise<boolean> {
+  ): Promise<User> {
     const values: UserInsertValues = { email, username, passwordHash, status };
     if (role !== undefined) {
       values.role = role;
     }
-    await this.db.insert(users).values(values);
-    return true;
+    const [created] = await this.db.insert(users).values(values).returning();
+    return created;
   }
 
   async findById(id: string): Promise<User | null> {
@@ -126,6 +138,28 @@ export class UsersService {
         }
 
         await tx.delete(refreshTokens).where(eq(refreshTokens.userId, userId));
+
+        await this.audit.record(
+          {
+            actor: userActor(userId),
+            action: AUDIT_ACTIONS.authPasswordUpdate,
+            targetType: AUDIT_TARGET_TYPES.user,
+            targetId: userId,
+            outcome: 'SUCCESS',
+            metadata: { temporaryAuth: true, sessionsRevoked: true },
+          },
+          tx,
+        );
+        await this.systemEvents.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.authSessionRevoked,
+            actor: userActor(userId),
+            targetType: AUDIT_TARGET_TYPES.user,
+            targetId: userId,
+            payload: { scope: 'password_change' },
+          },
+          tx,
+        );
         return updateResult;
       });
 
@@ -174,6 +208,23 @@ export class UsersService {
       // new password leaves no stale live session behind
       await this.db.delete(refreshTokens).where(eq(refreshTokens.userId, userId));
     }
+
+    const actor = userActor(userId);
+    await this.audit.record({
+      actor,
+      action: AUDIT_ACTIONS.authPasswordUpdate,
+      targetType: AUDIT_TARGET_TYPES.user,
+      targetId: userId,
+      outcome: 'SUCCESS',
+      metadata: { temporaryAuth: false, sessionsRevoked: true },
+    });
+    await this.systemEvents.emit({
+      type: SYSTEM_EVENT_TYPES.authSessionRevoked,
+      actor,
+      targetType: AUDIT_TARGET_TYPES.user,
+      targetId: userId,
+      payload: { scope: 'password_change' },
+    });
 
     return userNoPw;
   }

@@ -98,9 +98,12 @@ describe('ServerAccessController', () => {
     // SAFETY: NestJS route parsing produces id and userId, the exact fields consumed by
     // ServerAccessController.approveAccess before calling approveAccess.
     await expect(
-      controller.approveAccess({ id: 'server-1', userId: 'user-2' } as never),
+      controller.approveAccess(
+        { id: 'server-1', userId: 'user-2' } as never,
+        makeRequest('ADMIN', 'admin-1'),
+      ),
     ).resolves.toEqual(projection);
-    expect(service.approveAccess).toHaveBeenCalledWith('server-1', 'user-2');
+    expect(service.approveAccess).toHaveBeenCalledWith('server-1', 'user-2', 'admin-1');
   });
 
   it('delegates revoke-access with both ids and returns no content', async () => {
@@ -109,9 +112,12 @@ describe('ServerAccessController', () => {
     // SAFETY: NestJS route parsing produces id and userId, the exact fields consumed by
     // ServerAccessController.revokeAccess before calling revokeAccess.
     await expect(
-      controller.revokeAccess({ id: 'server-1', userId: 'user-2' } as never),
+      controller.revokeAccess(
+        { id: 'server-1', userId: 'user-2' } as never,
+        makeRequest('ADMIN', 'admin-1'),
+      ),
     ).resolves.toBeUndefined();
-    expect(service.revokeAccess).toHaveBeenCalledWith('server-1', 'user-2');
+    expect(service.revokeAccess).toHaveBeenCalledWith('server-1', 'user-2', 'admin-1');
   });
 
   it.each([

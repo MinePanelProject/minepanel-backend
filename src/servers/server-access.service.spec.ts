@@ -82,6 +82,9 @@ const makeAccess = (overrides: Partial<ServerAccessRow> = {}): ServerAccessRow =
   ...overrides,
 });
 
+type AuditMock = { record: jest.Mock };
+type SystemEventsMock = { emit: jest.Mock };
+
 describe('ServerAccessService', () => {
   let service: ServerAccessService;
   let selectRows: SelectRow[][];
@@ -91,6 +94,8 @@ describe('ServerAccessService', () => {
   let insertedValues: ServerAccessMutation[];
   let updatedValues: ServerAccessMutation[];
   let db: DrizzleDB;
+  let audit: AuditMock;
+  let systemEvents: SystemEventsMock;
 
   const mockSelect = () => {
     const chain = {
@@ -145,8 +150,14 @@ describe('ServerAccessService', () => {
     };
     // SAFETY: The fixture implements every DrizzleDB method ServerAccessService calls in this spec.
     db = dbFixture as never;
+    audit = { record: jest.fn().mockResolvedValue({}) };
+    systemEvents = { emit: jest.fn().mockResolvedValue({}) };
 
-    service = new ServerAccessService(db);
+    // SAFETY: ServerAccessService only consumes audit.record; this mock supplies that exact collaborator contract.
+    const auditDouble = audit as never;
+    // SAFETY: ServerAccessService only consumes systemEvents.emit; this mock supplies that exact collaborator contract.
+    const systemEventsDouble = systemEvents as never;
+    service = new ServerAccessService(db, auditDouble, systemEventsDouble);
   });
 
   describe('requestAccess', () => {
@@ -543,6 +554,88 @@ describe('ServerAccessService', () => {
       await expect(service.revokeAccess('server-1', 'user-1')).rejects.toBeInstanceOf(
         NotFoundException,
       );
+    });
+  });
+
+  describe('audit and system-event wiring', () => {
+    it('audits access requests with USER actor and emits server.access.requested', async () => {
+      selectRows.push([makeServer({ accessType: 'REQUEST' })]);
+      insertReturning.push(makeAccess({ status: 'PENDING', approvedAt: null }));
+
+      await service.requestAccess('server-1', { id: 'user-1', role: 'USER' });
+
+      expect(audit.record).toHaveBeenCalledWith({
+        actor: { type: 'USER', id: 'user-1' },
+        action: 'server.access.request',
+        targetType: 'server_access',
+        targetId: 'server-1:user-1',
+        outcome: 'SUCCESS',
+        metadata: { serverId: 'server-1', userId: 'user-1', status: 'PENDING' },
+      });
+      expect(systemEvents.emit).toHaveBeenCalledWith({
+        type: 'server.access.requested',
+        actor: { type: 'USER', id: 'user-1' },
+        targetType: 'server_access',
+        targetId: 'server-1:user-1',
+        payload: { serverId: 'server-1', userId: 'user-1', status: 'PENDING' },
+      });
+    });
+
+    it('audits approvals with the admin actor and emits server.access.approved', async () => {
+      selectRows.push([makeServer({ accessType: 'REQUEST' })]);
+      selectRows.push([makeUser({ role: 'USER' })]);
+      updateReturning.push(makeAccess({ status: 'APPROVED', approvedAt: new Date() }));
+
+      await service.approveAccess('server-1', 'user-1', 'admin-1');
+
+      expect(audit.record).toHaveBeenCalledWith({
+        actor: { type: 'USER', id: 'admin-1' },
+        action: 'server.access.approve',
+        targetType: 'server_access',
+        targetId: 'server-1:user-1',
+        outcome: 'SUCCESS',
+        metadata: {
+          serverId: 'server-1',
+          userId: 'user-1',
+          status: 'APPROVED',
+          accessType: 'REQUEST',
+        },
+      });
+      expect(systemEvents.emit).toHaveBeenCalledWith({
+        type: 'server.access.approved',
+        actor: { type: 'USER', id: 'admin-1' },
+        targetType: 'server_access',
+        targetId: 'server-1:user-1',
+        payload: {
+          serverId: 'server-1',
+          userId: 'user-1',
+          status: 'APPROVED',
+          accessType: 'REQUEST',
+        },
+      });
+    });
+
+    it('audits revocations with the admin actor and emits server.access.revoked', async () => {
+      selectRows.push([makeServer({ accessType: 'REQUEST' })]);
+      deleteReturning.push([{ id: 'access-1' }]);
+
+      await service.revokeAccess('server-1', 'user-1', 'admin-1');
+
+      expect(audit.record).toHaveBeenCalledWith({
+        actor: { type: 'USER', id: 'admin-1' },
+        action: 'server.access.revoke',
+        targetType: 'server_access',
+        targetId: 'server-1:user-1',
+        outcome: 'SUCCESS',
+        metadata: { serverId: 'server-1', userId: 'user-1' },
+      });
+      expect(systemEvents.emit).toHaveBeenCalledWith({
+        type: 'server.access.revoked',
+        actor: { type: 'USER', id: 'admin-1' },
+        targetType: 'server_access',
+        targetId: 'server-1:user-1',
+        payload: { serverId: 'server-1', userId: 'user-1' },
+      });
     });
   });
 });

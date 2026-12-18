@@ -6,8 +6,18 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { and, asc, eq, ne, sql } from 'drizzle-orm';
+import { AuditService } from 'src/audit/audit.service';
+import {
+  AUDIT_ACTIONS,
+  AUDIT_TARGET_TYPES,
+  SYSTEM_EVENT_TYPES,
+  serverAccessTargetId,
+  userActor,
+} from 'src/audit/audit-actions';
+import { type EventActor, SYSTEM_ACTOR } from 'src/common/event-record';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { type AccessType, serverAccess, servers, type User, users } from 'src/db/schema';
+import { SystemEventsService } from 'src/system-events/system-events.service';
 import {
   type AccessRequestProjection,
   type MyAccessRequestProjection,
@@ -20,7 +30,11 @@ type ServerAccessDatabase = Pick<DrizzleDB, 'select' | 'insert' | 'update' | 'de
 
 @Injectable()
 export class ServerAccessService {
-  constructor(@Inject(DRIZZLE) private readonly db: ServerAccessDatabase) {}
+  constructor(
+    @Inject(DRIZZLE) private readonly db: ServerAccessDatabase,
+    private readonly audit: AuditService,
+    private readonly systemEvents: SystemEventsService,
+  ) {}
 
   async requestAccess(
     serverId: string,
@@ -41,6 +55,24 @@ export class ServerAccessService {
     }
 
     const row = await this.upsertPendingWithRetry(serverId, principal.id);
+    const actor = userActor(principal.id);
+    const targetId = serverAccessTargetId(serverId, principal.id);
+    const metadata = { serverId, userId: principal.id, status: row.status };
+    await this.audit.record({
+      actor,
+      action: AUDIT_ACTIONS.serverAccessRequest,
+      targetType: AUDIT_TARGET_TYPES.serverAccess,
+      targetId,
+      outcome: 'SUCCESS',
+      metadata,
+    });
+    await this.systemEvents.emit({
+      type: SYSTEM_EVENT_TYPES.serverAccessRequested,
+      actor,
+      targetType: AUDIT_TARGET_TYPES.serverAccess,
+      targetId,
+      payload: metadata,
+    });
     return toMyAccessRequest(row);
   }
 
@@ -97,7 +129,11 @@ export class ServerAccessService {
     }));
   }
 
-  async approveAccess(serverId: string, targetUserId: string): Promise<AccessRequestProjection> {
+  async approveAccess(
+    serverId: string,
+    targetUserId: string,
+    actorId?: string,
+  ): Promise<AccessRequestProjection> {
     const server = await this.loadServerForAdmin(serverId);
     const targetUser = await this.loadTargetUser(targetUserId);
 
@@ -110,6 +146,29 @@ export class ServerAccessService {
     }
 
     const row = await this.approveWithRetry(server.accessType, serverId, targetUserId);
+    const actor = this.resolveActor(actorId);
+    const targetId = serverAccessTargetId(serverId, targetUserId);
+    const metadata = {
+      serverId,
+      userId: targetUserId,
+      status: row.status,
+      accessType: server.accessType,
+    };
+    await this.audit.record({
+      actor,
+      action: AUDIT_ACTIONS.serverAccessApprove,
+      targetType: AUDIT_TARGET_TYPES.serverAccess,
+      targetId,
+      outcome: 'SUCCESS',
+      metadata,
+    });
+    await this.systemEvents.emit({
+      type: SYSTEM_EVENT_TYPES.serverAccessApproved,
+      actor,
+      targetType: AUDIT_TARGET_TYPES.serverAccess,
+      targetId,
+      payload: metadata,
+    });
 
     return {
       userId: targetUser.id,
@@ -121,7 +180,7 @@ export class ServerAccessService {
     };
   }
 
-  async revokeAccess(serverId: string, targetUserId: string): Promise<void> {
+  async revokeAccess(serverId: string, targetUserId: string, actorId?: string): Promise<void> {
     await this.loadServerForAdmin(serverId);
 
     const result = await this.db
@@ -132,6 +191,29 @@ export class ServerAccessService {
     if (result.length === 0) {
       throw new NotFoundException('Access request not found');
     }
+
+    const actor = this.resolveActor(actorId);
+    const targetId = serverAccessTargetId(serverId, targetUserId);
+    const metadata = { serverId, userId: targetUserId };
+    await this.audit.record({
+      actor,
+      action: AUDIT_ACTIONS.serverAccessRevoke,
+      targetType: AUDIT_TARGET_TYPES.serverAccess,
+      targetId,
+      outcome: 'SUCCESS',
+      metadata,
+    });
+    await this.systemEvents.emit({
+      type: SYSTEM_EVENT_TYPES.serverAccessRevoked,
+      actor,
+      targetType: AUDIT_TARGET_TYPES.serverAccess,
+      targetId,
+      payload: metadata,
+    });
+  }
+
+  private resolveActor(actorId?: string): EventActor {
+    return actorId ? userActor(actorId) : SYSTEM_ACTOR;
   }
 
   private async upsertPendingWithRetry(

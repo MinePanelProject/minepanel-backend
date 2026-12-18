@@ -8,6 +8,7 @@ import {
   parseOptionalRequestId,
   SYSTEM_ACTOR,
 } from 'src/common/event-record';
+import { currentRequestId } from 'src/common/request-context';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { type EventMetadata, type SystemEventRow, systemEvents } from 'src/db/schema';
 
@@ -19,6 +20,8 @@ export interface SystemEventInput {
   requestId?: string | null;
   payload?: EventMetadata;
 }
+
+export type SystemEventsExecutor = Pick<DrizzleDB, 'insert'>;
 
 export type SystemEventListener = (event: SystemEventRow) => void | PromiseLike<void>;
 
@@ -42,19 +45,21 @@ export class SystemEventsService {
     };
   }
 
-  async emit(input: SystemEventInput): Promise<SystemEventRow> {
+  async emit(input: SystemEventInput, executor?: SystemEventsExecutor): Promise<SystemEventRow> {
     const actor = parseEventActor(input.actor ?? SYSTEM_ACTOR);
+    const requestId = input.requestId === undefined ? currentRequestId() : input.requestId;
     const values = {
       type: parseEventCode('type', input.type),
       actorType: actor.type,
       actorId: actor.id,
       targetType: parseEventCode('targetType', input.targetType),
       targetId: parseOptionalIdentifier('targetId', input.targetId),
-      requestId: parseOptionalRequestId(input.requestId),
+      requestId: parseOptionalRequestId(requestId),
       payload: parseEventMetadata(input.payload),
     };
 
-    const [event] = await this.db.insert(systemEvents).values(values).returning();
+    const db = executor ?? this.db;
+    const [event] = await db.insert(systemEvents).values(values).returning();
     this.dispatch(event);
     return event;
   }

@@ -45,10 +45,12 @@ describe('IdentityService', () => {
       get: jest.fn((key: string) => (key === 'REQUIRE_ADMIN_APPROVAL' ? 'true' : undefined)),
     });
 
+    // SAFETY: IdentityService only consumes audit.record; this mock supplies that exact collaborator contract.
+    const auditDouble = { record: jest.fn().mockResolvedValue({}) } as never;
     // SAFETY: the test-producer db mock structurally satisfies the select/insert
     // surface IdentityService consumes; 'never' bypasses only the compile-time
     // DrizzleDB requirement for this hand-rolled fixture.
-    service = new IdentityService(db as never, configService);
+    service = new IdentityService(db as never, configService, auditDouble);
   });
 
   it('authenticates an identity already linked to the provider', async () => {
@@ -119,14 +121,28 @@ describe('IdentityService', () => {
     );
     const db = { transaction };
     const configService = new ConfigService();
+    const audit = { record: jest.fn().mockResolvedValue({}) };
+    // SAFETY: IdentityService only consumes audit.record; this mock supplies that exact collaborator contract.
+    const auditDouble = audit as never;
     // SAFETY: the transaction mock exposes precisely the atomic update chain exercised here.
-    const linkService = new IdentityService(db as never, configService);
+    const linkService = new IdentityService(db as never, configService, auditDouble);
 
     await expect(linkService.linkGoogleIdentity('user-1', 'google-new')).resolves.toEqual(
       linkedUser,
     );
     expect(transaction).toHaveBeenCalledTimes(1);
     expect(update).toHaveBeenCalledWith(users);
+    expect(audit.record).toHaveBeenCalledWith(
+      {
+        actor: { type: 'USER', id: 'user-1' },
+        action: 'auth.oauth.link',
+        targetType: 'user',
+        targetId: 'user-1',
+        outcome: 'SUCCESS',
+        metadata: { provider: 'google', alreadyLinked: false },
+      },
+      expect.objectContaining({ update }),
+    );
   });
 
   it('rejects a provider subject already claimed by another account', async () => {
@@ -139,8 +155,10 @@ describe('IdentityService', () => {
     }));
     const transaction = jest.fn(async (callback) => callback({ update, select: jest.fn() }));
     const configService = new ConfigService();
+    // SAFETY: IdentityService only consumes audit.record; this mock supplies that exact collaborator contract.
+    const auditDouble = { record: jest.fn().mockResolvedValue({}) } as never;
     // SAFETY: the transaction mock supplies the unique-violation producer from PostgreSQL's update.
-    const linkService = new IdentityService({ transaction } as never, configService);
+    const linkService = new IdentityService({ transaction } as never, configService, auditDouble);
 
     await expect(linkService.linkGoogleIdentity('user-2', 'google-new')).rejects.toMatchObject({
       response: { message: 'Google account is already linked', statusCode: 409 },

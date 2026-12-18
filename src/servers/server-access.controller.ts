@@ -58,16 +58,27 @@ export class ServerAccessController {
   @Roles('ADMIN')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Approve or assign access for a user on a server' })
-  async approveAccess(@Param() params: ServerUserParamDto): Promise<AccessRequestProjection> {
-    return this.serverAccessService.approveAccess(params.id, params.userId);
+  async approveAccess(
+    @Param() params: ServerUserParamDto,
+    @Req() req: Request,
+  ): Promise<AccessRequestProjection> {
+    return this.serverAccessService.approveAccess(
+      params.id,
+      params.userId,
+      this.extractPrincipal(req).id,
+    );
   }
 
   @Delete(':id/access-requests/:userId')
   @Roles('ADMIN')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Reject a pending request or revoke approved access' })
-  async revokeAccess(@Param() params: ServerUserParamDto): Promise<void> {
-    return this.serverAccessService.revokeAccess(params.id, params.userId);
+  async revokeAccess(@Param() params: ServerUserParamDto, @Req() req: Request): Promise<void> {
+    return this.serverAccessService.revokeAccess(
+      params.id,
+      params.userId,
+      this.extractPrincipal(req).id,
+    );
   }
 
   private extractPrincipal(req: Request): ServerPrincipal {

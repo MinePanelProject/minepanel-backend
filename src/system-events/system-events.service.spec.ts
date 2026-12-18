@@ -1,5 +1,6 @@
 import { BadRequestException, Logger } from '@nestjs/common';
 import { Test, type TestingModule } from '@nestjs/testing';
+import { currentRequestId, runWithRequestId } from 'src/common/request-context';
 import { DRIZZLE } from 'src/db/db.module';
 import { type EventMetadata, type SystemEventRow, systemEvents } from 'src/db/schema';
 import { type SystemEventInput, SystemEventsService } from './system-events.service';
@@ -174,6 +175,63 @@ describe('SystemEventsService', () => {
       'System event listener failed for server.status.changed: async consumer crashed',
     );
     errorSpy.mockRestore();
+  });
+
+  it('uses the request context id when the caller does not pass requestId', async () => {
+    await runWithRequestId('ctx-event-1', async () => {
+      expect(currentRequestId()).toBe('ctx-event-1');
+      await service.emit({
+        type: 'server.status.changed',
+        targetType: 'server',
+        targetId: 'server-1',
+        payload: { from: 'STOPPED', to: 'STARTING' },
+      });
+    });
+
+    expect(lastValues?.requestId).toBe('ctx-event-1');
+
+    await service.emit({ type: 'server.status.changed', targetType: 'server' });
+    expect(lastValues?.requestId).toBeNull();
+  });
+
+  it('lets an explicit null requestId override the active context', async () => {
+    await runWithRequestId('ctx-event-2', async () => {
+      await service.emit({
+        type: 'server.status.changed',
+        targetType: 'server',
+        requestId: null,
+      });
+    });
+
+    expect(lastValues?.requestId).toBeNull();
+  });
+
+  it('inserts through the supplied transaction executor and still dispatches the persisted row', async () => {
+    const event = makeEvent({ id: 'event-tx', requestId: 'req-tx' });
+    const txReturning = jest.fn().mockResolvedValue([event]);
+    const txValues = jest.fn(() => ({ returning: txReturning }));
+    const txInsert = jest.fn(() => ({ values: txValues }));
+    const subscriber = jest.fn();
+    service.subscribe(subscriber);
+
+    await expect(
+      service.emit(
+        {
+          type: 'server.status.changed',
+          targetType: 'server',
+          targetId: 'server-1',
+          requestId: 'req-tx',
+          payload: { from: 'STOPPED', to: 'STARTING' },
+        },
+        // SAFETY: Drizzle's transaction executor exposes insert/values/returning; this test double
+        // supplies the exact chain consumed by SystemEventsService.emit.
+        { insert: txInsert } as never,
+      ),
+    ).resolves.toEqual(event);
+
+    expect(txInsert).toHaveBeenCalledWith(systemEvents);
+    expect(insert).not.toHaveBeenCalled();
+    expect(subscriber).toHaveBeenCalledWith(event);
   });
 
   it('rejects invalid event input before touching the database', async () => {

@@ -26,8 +26,12 @@ describe('AdminService last-admin protection (PostgreSQL integration)', () => {
     const connectionString = assertSafeTestDatabase();
     sql = postgres(connectionString, { max: 10 });
     db = drizzle(sql, { schema });
+    // SAFETY: AdminService only consumes audit.record; this mock supplies that exact collaborator contract.
+    const auditDouble = { record: jest.fn().mockResolvedValue({}) } as never;
+    // SAFETY: AdminService only consumes systemEvents.emit; this mock supplies that exact collaborator contract.
+    const systemEventsDouble = { emit: jest.fn().mockResolvedValue({}) } as never;
     // SAFETY: The fixture is constructed from the concrete framework contract exercised by this test.
-    service = new AdminService(db as DrizzleDB);
+    service = new AdminService(db as DrizzleDB, auditDouble, systemEventsDouble);
     baselineActiveAdmins = await countActiveAdmins();
   });
 

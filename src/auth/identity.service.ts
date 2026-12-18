@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import { ConflictException, Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, eq, isNull } from 'drizzle-orm';
+import { AuditService } from 'src/audit/audit.service';
+import { AUDIT_ACTIONS, AUDIT_TARGET_TYPES, userActor } from 'src/audit/audit-actions';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { type User, users } from 'src/db/schema';
 
@@ -37,6 +39,7 @@ export class IdentityService {
   constructor(
     @Inject(DRIZZLE) private readonly db: IdentityDatabase,
     private readonly configService: ConfigService,
+    private readonly audit: AuditService,
   ) {}
 
   async linkGoogleIdentity(userId: string, providerId: string): Promise<User> {
@@ -53,6 +56,17 @@ export class IdentityService {
           .where(and(eq(users.id, userId), isNull(users.googleId)))
           .returning();
         if (linkedUser) {
+          await this.audit.record(
+            {
+              actor: userActor(userId),
+              action: AUDIT_ACTIONS.authOAuthLink,
+              targetType: AUDIT_TARGET_TYPES.user,
+              targetId: userId,
+              outcome: 'SUCCESS',
+              metadata: { provider: 'google', alreadyLinked: false },
+            },
+            tx,
+          );
           return linkedUser;
         }
       } catch (error) {
@@ -69,6 +83,17 @@ export class IdentityService {
       }
 
       if (user.googleId === normalizedProviderId) {
+        await this.audit.record(
+          {
+            actor: userActor(userId),
+            action: AUDIT_ACTIONS.authOAuthLink,
+            targetType: AUDIT_TARGET_TYPES.user,
+            targetId: userId,
+            outcome: 'SUCCESS',
+            metadata: { provider: 'google', alreadyLinked: true },
+          },
+          tx,
+        );
         return user;
       }
 

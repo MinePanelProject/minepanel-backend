@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import { Test, type TestingModule } from '@nestjs/testing';
+import { currentRequestId, runWithRequestId } from 'src/common/request-context';
 import { DRIZZLE } from 'src/db/db.module';
 import { type AuditLogEntry, auditLog, type EventMetadata } from 'src/db/schema';
 import { type AuditEntryInput, AuditService } from './audit.service';
@@ -110,6 +111,68 @@ describe('AuditService', () => {
       requestId: null,
       metadata: {},
     });
+  });
+
+  it('uses the request context id when the caller does not pass requestId', async () => {
+    await runWithRequestId('ctx-request-1', async () => {
+      expect(currentRequestId()).toBe('ctx-request-1');
+      await service.record({
+        actor: { type: 'USER', id: 'user-1' },
+        action: 'server.create',
+        targetType: 'server',
+        targetId: 'server-1',
+      });
+    });
+
+    expect(lastValues?.requestId).toBe('ctx-request-1');
+
+    await service.record({
+      actor: { type: 'USER', id: 'user-1' },
+      action: 'server.create',
+      targetType: 'server',
+      targetId: 'server-1',
+    });
+    expect(lastValues?.requestId).toBeNull();
+  });
+
+  it('lets an explicit null requestId override the active context', async () => {
+    await runWithRequestId('ctx-request-2', async () => {
+      await service.record({
+        actor: { type: 'SYSTEM', id: null },
+        action: 'server.reconcile',
+        targetType: 'server',
+        requestId: null,
+      });
+    });
+
+    expect(lastValues?.requestId).toBeNull();
+  });
+
+  it('inserts through the supplied transaction executor instead of the root connection', async () => {
+    const txValues = jest.fn(() => ({ returning }));
+    const txInsert = jest.fn(() => ({ values: txValues }));
+    const tx = { insert: txInsert };
+
+    await expect(
+      service.record(
+        {
+          actor: { type: 'USER', id: 'user-1' },
+          action: 'server.delete',
+          targetType: 'server',
+          targetId: 'server-1',
+          requestId: 'req-tx',
+        },
+        // SAFETY: Drizzle's transaction executor exposes insert/values/returning; this test double
+        // supplies the exact chain consumed by AuditService.record.
+        tx as never,
+      ),
+    ).resolves.toEqual(makeAuditEntry());
+
+    expect(txInsert).toHaveBeenCalledWith(auditLog);
+    expect(insert).not.toHaveBeenCalled();
+    expect(txValues).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'server.delete', requestId: 'req-tx' }),
+    );
   });
 
   it('rejects invalid input before touching the database', async () => {
