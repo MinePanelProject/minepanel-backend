@@ -160,7 +160,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 |---|------|-------------------------|
 | 1 | RCON / console command broker (Docker-exec default transport) | Chosen design is a broker with pluggable transport; the backend stays off the Minecraft container network. TCP RCON and credential ownership remain undecided |
 | 2 | Real-time server logs, stats and player events | Decision register **D-6** — adopted 2026-12-18: mandatory one-time server-bound ticket on a dedicated `console-stream` namespace for read-only log streaming, cookie-first unchanged for `/` (`system.stats`), separate `SERVER_CONSOLE_READ`, independent `SERVER_CONSOLE_STREAM_ENABLED=false` flag; Slice 1 design accepted (SPEC §17.2.2), only the `SERVER_CONSOLE_READ` enum primitive (migration 0010) is landed, streaming implementation pending |
-| 3 | Backup and restore | Decision register **D-8** — adopted 2026-12-18: backend `:ro` + filesystem-helper sidecar (openat2 confinement) + isolated extract workers; Slice 1 = stopped-server backups behind `SERVER_FILESYSTEM_ENABLED=false` (24–40 h, implementation pending); archive/restore safety in SPEC §18.3–§18.4 |
+| 3 | Backup and restore | Decision register **D-8** — adopted 2026-12-18: backend `:ro` + filesystem-helper sidecar (openat2 confinement) + isolated extract workers; Slice 1 = stopped-server backups behind `SERVER_FILESYSTEM_ENABLED=false` (24–40 h, implementation pending), local backups with configurable quota, refuse at full, no auto-prune, ADMIN-only pilot; archive/restore safety in SPEC §18.3–§18.4 |
 | 4 | Scheduler foundation | Phase 2A scheduler item |
 | 5 | Scheduled tasks | Item 4 |
 | 6 | Controlled filesystem-write architecture | Decision register **D-8** — adopted 2026-12-18 (hybrid helper + extract workers, §10.4, §18.2); this item completes only when the boundary is implemented and verified |
@@ -280,7 +280,7 @@ status markers for the implemented behaviour they touch live in SPEC §4, §8.9,
 | B-P3-5 | The 2FA failure lockout is in-process memory and is lost on restart (accepted: single-instance) | Accepted |
 | B-P3-10 | License reconciliation (D-11 adopted: MIT) across `package.json`, SPEC, README and PWA metadata | Adopted |
 | D-6 | Primary WebSocket auth path (cookie handshake vs one-time ticket) | Adopted (2026-12-18); `SERVER_CONSOLE_READ` enum primitive exists (migration 0010), streaming not implemented |
-| D-8 | Write architecture for data-tree mutations (sidecar vs read-write mount vs per-operation exec) | Adopted (2026-12-18); implementation pending (Slice 1 backups, 24–40 h) |
+| D-8 | Write architecture for data-tree mutations (sidecar vs read-write mount vs per-operation exec) | Adopted (2026-12-18); implementation pending (Slice 1 backups, 24–40 h); owner decisions 2026-12-18: local backups with configurable quota, refuse at full, no auto-prune unless enabled in a future release, off-host/encryption deferred (storage boundary stays extensible to S3-compatible targets), standard extensible protected-file set, ADMIN-only pilot, MOD `FILE_MANAGER` deferred |
 
 ---
 
