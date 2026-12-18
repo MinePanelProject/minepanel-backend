@@ -362,7 +362,7 @@ rationale lives in `ROADMAP.md` and the machine-readable progress lives in `road
 ```mermaid
 flowchart TB
   I[Internet] -->|80/443 only published ports| C[caddy: Caddyfile DOMAIN]
-  C -->|reverse_proxy nestjs:3000| N[nestjs: Bun runtime, user root<br/>no-new-privileges]
+  C -->|reverse_proxy nestjs:3000| N[nestjs: Bun runtime, non-root 10001<br/>cap_drop ALL, read_only, tmpfs /tmp]
   N -->|app network| PG[(postgres:16-alpine<br/>named volume<br/>minepanel superuser<br/>minepanel_owner migrator<br/>minepanel_app runtime)]
   N -->|mounted local Unix socket| DK[Docker daemon]
   N -->|read-only /mc-data| DATA[(host MC data root)]
@@ -375,8 +375,8 @@ flowchart TB
 
 | Service | Notes |
 |---------|-------|
-| `nestjs` | `pull_policy: missing`; `expose: 3000` only; `user: root`; `security_opt: no-new-privileges`; healthcheck `/health`; depends on healthy PostgreSQL, the completed `migrate` service and the completed prefetch; receives only the runtime `DATABASE_URL` |
-| `migrate` | one-shot `command: ["bun", "dist/src/db/migrate-cli.js"]`; same image, no volumes/ports/Docker socket/application secrets; receives `DATABASE_URL`, `MIGRATION_DATABASE_URL` and optional one-time `ADMIN_DATABASE_URL`; depends on healthy PostgreSQL |
+| `nestjs` | `pull_policy: missing`; `expose: 3000` only; non-root `10001:10001`; `group_add: DOCKER_GID` (default 999) for the socket; `security_opt: no-new-privileges`; `cap_drop: [ALL]`; `read_only: true`; `tmpfs: /tmp`; healthcheck `/health`; depends on healthy PostgreSQL, the completed `migrate` service and the completed prefetch; receives only the runtime `DATABASE_URL` |
+| `migrate` | one-shot `command: ["bun", "dist/src/db/migrate-cli.js"]`; same non-root image, no volumes/ports/Docker socket/application secrets; `cap_drop: [ALL]`; `read_only: true`; `tmpfs: /tmp`; receives `DATABASE_URL`, `MIGRATION_DATABASE_URL` and optional one-time `ADMIN_DATABASE_URL`; depends on healthy PostgreSQL |
 | `postgres` | named volume, no published ports, `pg_isready` healthcheck; init user `minepanel` stays superuser; roles `minepanel_owner`/`minepanel_app` are provisioned by `migrate` |
 | `caddy` | publishes 80/443 (+443/udp), automatic HTTPS from `DOMAIN`, proxies to `nestjs:3000` |
 | `minecraft-image` | one-shot prefetch of the exact `MINECRAFT_IMAGE` identity used by managed containers |
@@ -401,10 +401,13 @@ The normative, per-boundary statement with hard prohibitions is `SPEC.md` §4.2.
    `trust proxy = 1` is valid and why publishing the backend port would silently break both per-IP
    throttling and the CSRF origin check.
 3. Mounting the Docker socket gives the backend root-equivalent host authority; the managed
-   container guardrails are defense-in-depth, not a real boundary.
+   container guardrails are defense-in-depth, not a real boundary. The backend process is
+   non-root uid/gid `10001:10001` with `cap_drop: [ALL]`, `read_only: true` and only a `/tmp`
+   tmpfs, but its supplementary socket group still carries that authority.
 4. Minecraft containers run untrusted modded game code unprivileged, memory/CPU/PID capped, with no
-   added capabilities. Inter-container traffic on the `mc` bridge is currently unrestricted
-   (backlog B-P2-4).
+   added capabilities, all attached to one shared user-defined bridge (`DOCKER_NETWORK`). Docker ICC
+   is enabled by default, so containers can reach each other on listening container ports and can
+   reach outbound networks through NAT; per-server networks remain proposed (backlog B-P2-4).
 5. The backend data mount is read-only; filesystem mutation is blocked until decision **D-8**
    selects a write architecture (`SPEC.md` §10.4).
 6. Database role separation limits the application's PostgreSQL capabilities: the runtime role is

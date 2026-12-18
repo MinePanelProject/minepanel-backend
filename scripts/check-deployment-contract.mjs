@@ -30,6 +30,22 @@ required(compose, 'image: ${MINEPANEL_IMAGE:-ghcr.io/minepanelproject/minepanel-
 required(compose, 'pull_policy: missing', 'compose pull policy');
 required(compose, 'MINECRAFT_IMAGE:?Set MINECRAFT_IMAGE', 'minecraft image override');
 required(compose, 'MINEPANEL_IMAGE', 'compose override');
+required(compose, 'cap_drop:', 'compose cap_drop');
+required(compose, 'read_only: true', 'compose read_only');
+required(compose, 'tmpfs:', 'compose tmpfs');
+required(compose, 'group_add:', 'compose docker group_add');
+forbidden(compose, 'user: root', 'compose root user');
+
+const dockerfile = read('Dockerfile');
+required(dockerfile, 'addgroup -g 10001', 'dockerfile non-root group');
+required(dockerfile, 'adduser -u 10001', 'dockerfile non-root user');
+required(dockerfile, 'USER 10001:10001', 'dockerfile non-root runtime');
+required(dockerfile, 'HOME=/tmp', 'dockerfile tmpfs home');
+
+required(workflow, '--cap-drop ALL', 'workflow cap-drop');
+required(workflow, '--read-only', 'workflow read-only');
+required(workflow, '--tmpfs /tmp:', 'workflow tmpfs');
+required(workflow, '--group-add', 'workflow docker group-add');
 
 for (const relativePath of ['README.md', 'docs/deployment.md']) {
   const docs = read(relativePath);

@@ -217,6 +217,7 @@ jobs:
       - name: Run one-shot migrate smoke (role provisioning + migrations)
         run: |
           migrate_output=$(docker run --rm --network host \
+            --cap-drop ALL --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
             -e NODE_ENV=production \
             -e ADMIN_DATABASE_URL=postgresql://minepanel:minepanel@localhost:5432/minepanel \
             -e MIGRATION_DATABASE_URL=postgresql://minepanel_owner:owner_smoke_pass@localhost:5432/minepanel \
@@ -233,6 +234,7 @@ jobs:
           # HTTP layer responds. The daemon-backed health-200 smoke runs in the
           # trusted publish job only.
           docker run -d --name minepanel-smoke --network host \
+            --cap-drop ALL --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
             -e NODE_ENV=production \
             -e DATABASE_URL=postgresql://minepanel_app:app_smoke_pass@localhost:5432/minepanel \
             -e JWT_SECRET=smoke-jwt-secret-must-be-at-least-some-characters-long \
@@ -266,7 +268,7 @@ jobs:
 
       - name: Verify image contents
         run: |
-          docker run --rm minepanel-backend:smoke sh -c '
+          docker run --rm --cap-drop ALL --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 minepanel-backend:smoke sh -c '
             test ! -d /app/src &&
             test ! -d /app/test &&
             test ! -d /app/prisma &&
@@ -280,7 +282,7 @@ jobs:
 
       - name: Verify bcrypt loads in runtime image
         run: |
-          docker run --rm --entrypoint bun minepanel-backend:smoke \
+          docker run --rm --cap-drop ALL --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 --entrypoint bun minepanel-backend:smoke \
             -e 'import("bcrypt").then(() => console.log("bcrypt ok"))'
 
       - name: Stop smoke container
@@ -427,6 +429,7 @@ jobs:
       - name: Run one-shot migrate smoke for published image
         run: |
           migrate_output=$(docker run --rm --network host \
+            --cap-drop ALL --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
             -e NODE_ENV=production \
             -e ADMIN_DATABASE_URL=postgresql://minepanel:minepanel@localhost:5432/minepanel \
             -e MIGRATION_DATABASE_URL=postgresql://minepanel_owner:owner_smoke_pass@localhost:5432/minepanel \
@@ -441,6 +444,8 @@ jobs:
           # boundary as the runner executing the publish steps (PRs never see a
           # daemon — the image job runs degraded-mode only)
           docker run -d --name minepanel-release-smoke --network host \
+            --cap-drop ALL --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+            --group-add "$(stat -c '%g' /var/run/docker.sock)" \
             -e NODE_ENV=production \
             -e DATABASE_URL=postgresql://minepanel_app:app_smoke_pass@localhost:5432/minepanel \
             -e JWT_SECRET=smoke-jwt-secret-must-be-at-least-some-characters-long \

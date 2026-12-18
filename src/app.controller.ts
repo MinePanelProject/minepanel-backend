@@ -5,6 +5,7 @@ import { sql } from 'drizzle-orm';
 import type { Response } from 'express';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { Public } from './common/decorators/public.decorator';
+import { resolvePanelVersion } from './common/panel-version';
 import { DockerService } from './docker/docker.service';
 
 export const PANEL_PROTOCOL_VERSION = 1;
@@ -51,7 +52,7 @@ export class AppController {
 
     return {
       name: this.configService.get<string>('PANEL_NAME', 'MinePanel'),
-      version: this.configService.get<string>('PANEL_VERSION', '1.0'),
+      version: resolvePanelVersion(this.configService.get<string>('PANEL_VERSION')),
       api: { protocolVersion: PANEL_PROTOCOL_VERSION },
       capabilities: {
         auth: {
@@ -88,7 +89,7 @@ export class AppController {
       status: healthy ? 'ok' : 'degraded',
       db: dbStatus,
       docker: dockerStatus,
-      version: this.configService.get<string>('PANEL_VERSION', '1.0'),
+      version: resolvePanelVersion(this.configService.get<string>('PANEL_VERSION')),
     };
   }
 }

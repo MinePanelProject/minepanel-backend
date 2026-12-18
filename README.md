@@ -65,7 +65,7 @@ docker compose pull && docker compose up -d
 
 - **Caddy** handles automatic HTTPS - set `DOMAIN` and `CORS_ORIGIN` in `.env`
 - **NestJS** mounts the local Docker socket to create and control MC containers
-- Each Minecraft server runs in its own container on a dedicated bridge network
+- Each Minecraft server runs in its own container on the shared managed bridge (`DOCKER_NETWORK`, Docker ICC enabled by default; per-server networks remain proposed)
 - MC data lives in `{MC_DATA_PATH_HOST}/{serverId}/`; the backend sees it **read-only**
 
 Only Caddy publishes ports (80/443). The backend is never published: publishing port 3000 would break
@@ -87,7 +87,7 @@ the `trust proxy = 1` assumption and defeat both per-IP throttling and the CSRF 
 | Realtime | Socket.IO 4 |
 | Proxy | [Caddy](https://caddyserver.com/) - automatic HTTPS, included in Compose |
 | Validation | `class-validator` + `class-transformer` |
-| API docs | Swagger / OpenAPI at `/docs` |
+| API docs | Swagger / OpenAPI at `/docs` and `/docs-json` when `SWAGGER_ENABLED=true` (default off in production, on in dev/test) |
 | Lint/format | Biome 2.4 + oxlint |
 
 ---
@@ -114,6 +114,7 @@ Edit `.env` - the required values are:
 DOMAIN=your-domain.com
 CORS_ORIGIN=https://your-domain.com
 POSTGRES_PASSWORD=strong-random-password
+DOCKER_GID=999
 # Runtime role used by nestjs (DML only; audit_log/system_events SELECT/INSERT only)
 DATABASE_URL=postgresql://minepanel_app:<url-encoded-app-password>@postgres:5432/minepanel
 # Migration role used only by the one-shot migrate service (schema owner)
@@ -133,7 +134,7 @@ MC_DATA_PATH_HOST=/absolute/path/to/mc-data
 docker compose pull && docker compose up -d
 ```
 
-Remove `ADMIN_DATABASE_URL` after the first successful `docker compose up -d`. The `migrate` service provisions the roles from the URL usernames (`minepanel_owner` / `minepanel_app` defaults) and runs migrations as the owner; `nestjs` starts only after it succeeds and connects as the runtime app role. Passwords must be URL-safe or percent-encoded. Role separation is a PostgreSQL-layer control: the `nestjs` container still runs as root with the Docker socket.
+Remove `ADMIN_DATABASE_URL` after the first successful `docker compose up -d`. The `migrate` service provisions the roles from the URL usernames (`minepanel_owner` / `minepanel_app` defaults) and runs migrations as the owner; `nestjs` starts only after it succeeds and connects as the runtime app role. Passwords must be URL-safe or percent-encoded. The backend and migrate containers run as non-root uid/gid `10001:10001` with dropped capabilities, read-only root filesystem and a `/tmp` tmpfs; set `DOCKER_GID` to the host Docker socket group (`stat -c '%g' /var/run/docker.sock`, commonly 999) so `group_add` grants socket access. That Docker socket authority is still root-equivalent on the host; role separation and container hardening are defense-in-depth, not container isolation.
 
 The Compose service uses `pull_policy: missing`, so an ordinary `up` reuses a locally cached image;
 the explicit `docker compose pull` refreshes it. Caddy provisions the HTTPS certificate
@@ -185,6 +186,9 @@ variables an operator must set are in **Quick deploy** above; the ones that most
 | `DATABASE_URL` | Runtime app-role URL consumed by `nestjs` (DML only; append-only tables SELECT/INSERT only) | `minepanel_app` example in `.env.example` |
 | `MIGRATION_DATABASE_URL` | Migration-role URL consumed only by the one-shot `migrate` service and `bun run db:migrate` | `minepanel_owner` example in `.env.example` |
 | `ADMIN_DATABASE_URL` | One-time superuser URL for role/ownership provisioning; remove after first successful run | empty |
+| `DOCKER_GID` | Host Docker socket GID added to the non-root backend container's group list | `999` |
+| `SWAGGER_ENABLED` | Serve Swagger UI/JSON at `/docs`/`/docs-json`; explicit `true` required in production (when enabled it is unauthenticated on the panel origin) | off in production, on in dev/test |
+| `PANEL_VERSION` | Optional display-only override; default is the `package.json` version (`1.0.0`) | package version |
 
 The distinction between variables the application consumes and variables that exist only for Compose
 interpolation is documented in [`SPEC.md`](./SPEC.md) §13.2.
@@ -209,7 +213,7 @@ Plain local development can keep using a single `DATABASE_URL` role; `drizzle.co
 
 ## API
 
-Exhaustive, always-current reference: **Swagger UI at `/docs`** while the server runs. Architecturally
+Exhaustive, always-current reference: **Swagger UI at `/docs`** while the server runs with Swagger enabled (`SWAGGER_ENABLED=true` in production — unauthenticated on the panel origin; on by default in dev/test). Architecturally
 important semantics (global prefix, status codes, error envelope, capability discovery, auth flows)
 are in [`SPEC.md`](./SPEC.md) §7, §8 and §12; the endpoint groups are setup, auth (including 2FA and
 Google), admin, servers, server access, plus `GET /health` and `GET /api/info`.

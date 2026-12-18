@@ -48,7 +48,7 @@ Normative language, defined once and used consistently:
 - **Phase 2A completion evidence (2026-12-18, working tree on `b3608cb`):** `audit_log` and `system_events` schema, migrations `0007_phase2a_audit_system_events` and `0008_cool_silver_samurai`, `AuditService` and `SystemEventsService`, centralized vocabulary (`src/audit/audit-actions.ts`), `AsyncLocalStorage` request context (`src/common/request-context.ts`) and service-level call-site wiring for 28 of 30 mutating HTTP endpoints (2 documented exceptions in §15) plus non-HTTP mutations (bootstrap, startup reconciliation, create compensation/lifecycle transitions and session revocations) are implemented. The contract is §6.1.1; verification passed `bun run lint:ci`, `bun run build`, 49 unit suites (816 tests), and 14 PostgreSQL e2e suites (98 tests, including 9 migration e2e tests and the new audit-wiring suite); the real-Docker lifecycle was not re-run in this pass. Phase `2a` is `completed` (progress 100, both items done) in `roadmap.json` and `ROADMAP.md` §4.
 - **DB role separation implementation evidence (2026-12-18, working tree on `214a4f7`):** Phase 3 prerequisite implemented in `src/db/roles.ts`, `src/db/migrate-cli.ts`, `src/main.ts`, `drizzle.config.ts`, `docker-compose.yml` and `.env.example`: three PostgreSQL roles (`minepanel` break-glass superuser, `minepanel_owner` migrator/schema owner, `minepanel_app` runtime DML role), idempotent provisioning/ownership sweep/grants via `ADMIN_DATABASE_URL`, runtime privilege enforcement on append-only tables independent of triggers, and one-shot `migrate` Compose service. Contract is §6.1.1 ("Database role separation"); verification evidence is §B.5.
 - **Documentation ownership:** `SPEC.md` owns contracts and invariants, `ARCHITECTURE.md` owns the current implementation structure, `ROADMAP.md` owns planning state and gates, `DEVELOPMENT.md` owns the developer workflow. Planning disagreements are resolved in `ROADMAP.md`.
-- **Version truth:** `package.json` says `1.0.0`; `PANEL_VERSION` defaults to `"1.0"`; the Swagger fallback is `"N/A"`; CI sets `PANEL_VERSION` to `1.0.0` in e2e. This inconsistency is tracked as backlog item B-P2-6.
+- **Version truth (B-P2-6, `[IMPLEMENTED]`):** `package.json` `version` (`1.0.0` now) is the single source; `PANEL_VERSION` is an optional display override and defaults to the package version for `GET /api/info`, `/health` and Swagger; the Swagger fallback is the same resolved version (no `N/A`). CI e2e sets `PANEL_VERSION=1.0.0`.
 - **License:** the repository is MIT-licensed. `package.json` declares `"license": "MIT"` and `LICENSE` is present. `private: true` controls package publication and does not change the license.
 
 ## 3. Product scope and supported clients
@@ -94,8 +94,8 @@ Operator runs: docker compose up -d
 │  └───────┬───────┘                                           │
 │          │ reverse_proxy nestjs:3000                         │
 │  ┌───────▼───────┐                                           │
-│  │ minepanel-    │ expose 3000 (no host port); user: root;   │
-│  │ nestjs        │ no-new-privileges; :ro data mount;        │
+│  │ minepanel-    │ expose 3000; non-root uid 10001;           │
+│  │ nestjs        │ cap_drop ALL; read_only; tmpfs /tmp;      │
 │  │ (Bun runtime) │ docker socket mounted; NOT on mc network  │
 │  └──┬──────┬─────┘                                           │
 │     │      │                                                 │
@@ -123,7 +123,8 @@ Compose services (`docker-compose.yml`):
 
 | Service | Image | Notes |
 |---------|-------|-------|
-| `nestjs` | `$MINEPANEL_IMAGE` (default `ghcr.io/minepanelproject/minepanel-backend:latest`) | `pull_policy: missing`; `expose: 3000` only; `user: root`; `security_opt: no-new-privileges`; healthcheck `curl /health`; depends on healthy postgres and completed `minecraft-image` prefetch |
+| `nestjs` | `$MINEPANEL_IMAGE` (default `ghcr.io/minepanelproject/minepanel-backend:latest`) | `pull_policy: missing`; `expose: 3000` only; non-root `10001:10001` from the image; `group_add: DOCKER_GID` (default 999) for the Docker socket; `security_opt: no-new-privileges`; `cap_drop: [ALL]`; `read_only: true`; `tmpfs: /tmp`; healthcheck `curl /health`; depends on healthy postgres, completed `migrate` and completed `minecraft-image` prefetch |
+| `migrate` | `$MINEPANEL_IMAGE` | one-shot `bun dist/src/db/migrate-cli.js`; non-root `10001:10001`; `security_opt: no-new-privileges`; `cap_drop: [ALL]`; `read_only: true`; `tmpfs: /tmp`; no volumes/ports/Docker socket; database URLs only |
 | `postgres` | `postgres:16-alpine` | volume `postgres-data`; healthcheck `pg_isready`; no published ports |
 | `caddy` | `caddy:2-alpine` | publishes 80/443 (+443/udp); auto-HTTPS from `$DOMAIN`; proxies to `nestjs:3000`; serves `./Caddyfile` |
 | `minecraft-image` | `${MINECRAFT_IMAGE}` (required; `.env.example` pins a verified multi-arch digest) | one-shot prefetch (`entrypoint: ["/bin/true"]`) using the exact identity passed to managed containers |
@@ -142,14 +143,14 @@ current revision, so `edge` is the supported pre-stable channel.
 2. **Caddy ↔ backend.** Plaintext HTTP on the `app` bridge; single-host assumption; backend sets `trust proxy = 1` (`main.ts`).
 3. **Backend ↔ postgres.** Password auth, no TLS, app-network only — acceptable single-host.
 4. **Backend ↔ Docker daemon (crown jewels).** The mounted socket gives the backend root-equivalent capability on the host. The container-creation guardrails (§10.3) are normative defense-in-depth. `DOCKER_SOCKET` is a local Unix socket path only — `tcp://` endpoints are rejected at production preflight (`main.ts`).
-5. **MC containers.** Untrusted, modded game code. They run unprivileged, memory-capped, with no added Linux capabilities, on a bridge network. Known gap (backlog B-P2-4): the `mc` bridge allows unrestricted container-to-container traffic; per-server networks are `[PROPOSED]`.
+5. **MC containers and the managed bridge.** Untrusted, modded game code. Each runs unprivileged, memory-capped, with no added Linux capabilities, on one shared user-defined bridge network (`DOCKER_NETWORK`, default `minepanel_network`). Docker inter-container communication (ICC) is enabled by default on that bridge: managed Minecraft containers can reach each other on any listening container port, and can reach outbound networks through the bridge NAT; their game ports are published on the host within `MC_PORT_MIN`–`MC_PORT_MAX`. Per-server network isolation and ICC disablement remain `[PROPOSED]` (B-P2-4): they are not implemented because changing the shared bridge driver option affects existing attached containers/network recreation and outbound connectivity must be preserved; the current gap is documented truthfully rather than overclaimed.
 6. **Data volume.** Host directory owned via daemon binds; itzg entrypoint chowns to its runtime user at container start; the backend reads it `:ro`.
 
 ### 4.3 Hardening backlog relevant to these boundaries
 
 - **B-NEXT-1 through B-NEXT-7 (all `[IMPLEMENTED]`):** stable-v1 API errors/request IDs, password semantics, throttle configuration, progressive login abuse protection, CPU/PID isolation, reproducible Minecraft image identity, and trusted lifecycle coverage. No item gates the completed milestone. Identifier registry: §16.1.
-- **B-P2-4 (`[ACCEPTED]`, security-relevant):** document or restrict inter-container traffic on the `mc` network; per-server networks remain `[PROPOSED]`. This is the only open backlog item that weakens a trust boundary in §4.2.
-- **B-P2-5, B-P2-6 (`[ACCEPTED]`, container-hardening suggestions):** backend container privilege reduction and `cap_drop`/`read_only`/`tmpfs` hardening. Both are tracked in `ROADMAP.md` §8; neither changes the current contract.
+- **B-P2-4 (`[IMPLEMENTED]` documentation; restriction `[PROPOSED]`):** the shared managed Minecraft bridge documents its current Docker ICC behaviour and implications in §4.2/§10.3; per-server networks and ICC restriction remain proposed and are not claimed. This remains a documented trust-boundary limitation.
+- **B-P2-5, B-P2-6 (`[IMPLEMENTED]`):** `nestjs` and `migrate` run as fixed non-root uid/gid `10001:10001` with `group_add: DOCKER_GID` for the socket, `cap_drop: [ALL]`, `read_only: true` and a `/tmp` tmpfs; `package.json` is the single version source (`PANEL_VERSION` override allowed) and Swagger gating/version are aligned. Tracked in `ROADMAP.md` §8.
 
 ## 5. Accepted architectural invariants
 
@@ -282,7 +283,7 @@ The old SPEC listed these as current models. They are future work, defined in §
 
 ## 7. Current HTTP and WebSocket API
 
-Global prefix `api` (except `/health`); Swagger UI at `/docs` (public — backlog B-P3-3 to gate it). All routes below are `[IMPLEMENTED]`; `[PROPOSED]` endpoints live in §17 and are never mixed into these tables.
+Global prefix `api` (except `/health`); Swagger UI and JSON spec at `/docs` and `/docs-json` only when `SWAGGER_ENABLED` resolves enabled (default off only for the literal `NODE_ENV=production`, on otherwise; explicit `true`/`false` overrides, `false` is the kill switch on host-run deployments; disabled returns 404; enabled production `/docs` is unauthenticated on the panel origin). All routes below are `[IMPLEMENTED]`; `[PROPOSED]` endpoints live in §17 and are never mixed into these tables.
 
 ### 7.1 Public
 
@@ -290,7 +291,7 @@ Global prefix `api` (except `/health`); Swagger UI at `/docs` (public — backlo
 |--------|------|-------------|
 | GET | `/health` | Liveness: `{ status: 'ok'\|'degraded', db, docker, version }`; 503 when degraded. Uses `SELECT 1` + `docker.ping()`. |
 | GET | `/api/info` | Protocol-1 capability discovery: `{ name, version, api: { protocolVersion: 1 }, capabilities: { auth: { partitionedCookies: true, pkceAuthorizationCode: false, googleOAuth }, realtime: { websocketTicket: false }, servers: { requestableDiscovery: true } } }`; `googleOAuth` is true only when `GOOGLE_CLIENT_ID` is configured; sends `Cache-Control: no-store`. |
-| GET | `/docs` | Swagger UI (public in current builds) |
+| GET | `/docs`, `/docs-json` | Swagger UI and JSON spec; 404 when Swagger is disabled (production default; B-P3-3) |
 
 **Capability discovery `[IMPLEMENTED]`** — `GET /api/info` is the version-independent protocol contract for hosted clients. `partitionedCookies: true` means the production auth cookie paths emit CHIPS `Partitioned`; `googleOAuth` truthfully reports whether the trusted `GOOGLE_CLIENT_ID` configuration enables Google ID-token login; `servers.requestableDiscovery` advertises `GET /api/servers/requestable`. PKCE authorization-code fallback and WebSocket tickets remain `false` until their future implementations ship. Clients MUST use these flags rather than infer compatibility from `version`.
 
@@ -480,7 +481,7 @@ Because a bind mount exposes the same filesystem, `statfs(/mc-data)` measures th
 
 - Image `itzg/minecraft-server`; name `mc-{serverId}`; labels `minepanel.server-id`, `minepanel.managed=true`.
 - Env **whitelist** (nothing else): `EULA=TRUE`, `ENABLE_RCON=TRUE`, `TYPE=<provider>`, `VERSION`, `MEMORY={n}M`, `MAX_PLAYERS`, `DIFFICULTY`, `MODE` (itzg uses MODE, not GAMEMODE), `ONLINE_MODE`, `VIEW_DISTANCE`, `ALLOW_FLIGHT`, `PVP`, `MOTD` (CR/LF stripped), `SEED`.
-- Binds `{MC_DATA_BIND_SOURCE}/{serverId}:/data`; port mapping `25565/tcp` → `server.port` within `MC_PORT_MIN`–`MC_PORT_MAX`; `Memory` = `memoryLimitMb` bytes (min 512); `NanoCpus` = `MC_CPU_NANO_CPUS` (default `2000000000`, accepted range `100000000`–`64000000000`); `PidsLimit` = `MC_PIDS_LIMIT` (default `512`, accepted range `128`–`32768`); `Privileged: false`; `CapAdd: []`; `NetworkMode` = `DOCKER_NETWORK` (must be a named network — `host`/`none`/`container:` rejected); `RestartPolicy: unless-stopped`.
+- Binds `{MC_DATA_BIND_SOURCE}/{serverId}:/data`; port mapping `25565/tcp` → `server.port` within `MC_PORT_MIN`–`MC_PORT_MAX`; `Memory` = `memoryLimitMb` bytes (min 512); `NanoCpus` = `MC_CPU_NANO_CPUS` (default `2000000000`, accepted range `100000000`–`64000000000`); `PidsLimit` = `MC_PIDS_LIMIT` (default `512`, accepted range `128`–`32768`); `Privileged: false`; `CapAdd: []`; `NetworkMode` = `DOCKER_NETWORK` (must be a named network — `host`/`none`/`container:` rejected). All managed containers share this one bridge; Docker ICC is enabled by default, so they can reach each other on container ports and still reach outbound networks via NAT. Per-server networks are `[PROPOSED]` and not enforced (B-P2-4). `RestartPolicy: unless-stopped`.
 - Image identity: `MINECRAFT_IMAGE` is read once and validated at container creation. A reference ending in `:latest` is rejected, as is anything not matching a versioned `name:tag` or `name:tag@sha256:<64 hex>` form. A digest suffix is therefore accepted but **not required** at runtime; the digest is required only by the trusted lifecycle smoke and is the shipped `.env.example` default and the Compose prefetch identity (§4.1, D-4).
 
 **RCON today = `docker exec rcon-cli`** (validated argv, bounded bytes/arguments, and hard timeout), used by graceful stop. The backend is intentionally not attached to the Minecraft network. There is no TCP RCON service, and `rconPassword` is not written today. Future work is a **RCON command broker/service with pluggable transport; Docker-exec transport is the default**. TCP RCON is optional only if isolation and operational needs justify it; credential ownership remains a decision, not a required encrypted-storage feature.
@@ -600,13 +601,13 @@ Successful response bodies remain unchanged.
 
 ### 13.2 Environment variables — consumed vs declared
 
-Consumed `[IMPLEMENTED]`: `DATABASE_URL` (runtime app role), `MIGRATION_DATABASE_URL` (migration role; boot migrations only when explicitly set, otherwise Compose migrate service), `JWT_SECRET`, `JWT_EXPIRES_IN`, `JWT_REFRESH_EXPIRES_IN` (single TTL source for refresh JWT exp, DB `expiresAt`, cookie maxAge — B-P1-5), `GOOGLE_CLIENT_ID` (enables `googleOAuth` capability + issuance), `ENCRYPTION_KEY`, `DOCKER_SOCKET`, `DOCKER_NETWORK`, `MINECRAFT_IMAGE`, `MC_CPU_NANO_CPUS`, `MC_PIDS_LIMIT`, `MC_DATA_PATH`, `MC_DATA_BIND_SOURCE`, `MC_PORT_MIN`, `MC_PORT_MAX`, `MIN_FREE_DISK_MB`, `MAX_MEMORY_RATIO`, `STOP_WARN_SECONDS`, `REQUIRE_ADMIN_APPROVAL`, `CORS_ORIGIN`, `PORT`, `PANEL_NAME`, `PANEL_DESCRIPTION`, `PANEL_VERSION`, `NODE_ENV` (cookie/preflight behavior). `ADMIN_DATABASE_URL` is consumed only by `migrate-cli`/Compose `migrate` for one-time role/ownership provisioning and is intentionally absent from `nestjs`; `POSTGRES_USER` stays `minepanel` superuser. `MIGRATION_DATABASE_URL` takes precedence over `DATABASE_URL` in `drizzle.config.ts`; plain local dev can fall back to `DATABASE_URL`.
+Consumed `[IMPLEMENTED]`: `DATABASE_URL` (runtime app role), `MIGRATION_DATABASE_URL` (migration role; boot migrations only when explicitly set, otherwise Compose migrate service), `JWT_SECRET`, `JWT_EXPIRES_IN`, `JWT_REFRESH_EXPIRES_IN` (single TTL source for refresh JWT exp, DB `expiresAt`, cookie maxAge — B-P1-5), `GOOGLE_CLIENT_ID` (enables `googleOAuth` capability + issuance), `ENCRYPTION_KEY`, `DOCKER_SOCKET`, `DOCKER_NETWORK`, `MINECRAFT_IMAGE`, `MC_CPU_NANO_CPUS`, `MC_PIDS_LIMIT`, `MC_DATA_PATH`, `MC_DATA_BIND_SOURCE`, `MC_PORT_MIN`, `MC_PORT_MAX`, `MIN_FREE_DISK_MB`, `MAX_MEMORY_RATIO`, `STOP_WARN_SECONDS`, `REQUIRE_ADMIN_APPROVAL`, `CORS_ORIGIN`, `PORT`, `PANEL_NAME`, `PANEL_DESCRIPTION`, `PANEL_VERSION` (optional display override; default package.json version), `SWAGGER_ENABLED` (explicit `true`/`false`; default off only for the literal `NODE_ENV=production`, on otherwise; disabled `/docs` and `/docs-json` return 404; enabled production `/docs` is unauthenticated on the panel origin), `PANEL_VERSION` override validated as a display version string (`[0-9A-Za-z][0-9A-Za-z._+-]{0,63}`, otherwise the package.json version), `NODE_ENV` (cookie/preflight behavior). `ADMIN_DATABASE_URL` is consumed only by `migrate-cli`/Compose `migrate` for one-time role/ownership provisioning and is intentionally absent from `nestjs`; `POSTGRES_USER` stays `minepanel` superuser. `MIGRATION_DATABASE_URL` takes precedence over `DATABASE_URL` in `drizzle.config.ts`; plain local dev can fall back to `DATABASE_URL`.
 
 `LOGIN_THROTTLE_LIMIT` and `LOGIN_THROTTLE_TTL_MS` were removed. Login route
 throttling remains explicit in code: Nest provides coarse source throttling,
 while `LoginAbuseService` adds bounded account/source progressive protection.
 `SMTP_*` and `MICROSOFT_*` remain reserved for future features. `DOMAIN` is
-consumed by Caddy only. `PANEL_ASSETS_PATH` is not mounted or consumed;
+consumed by Caddy only. `DOCKER_GID` is Compose-only (`group_add` for the socket; default 999). `PANEL_ASSETS_PATH` is not mounted or consumed;
 panel/logo endpoints are future work. `MC_DATA_PATH_HOST` is Compose-only and
 required by `${MC_DATA_PATH_HOST:?}`.
 
@@ -706,6 +707,10 @@ Verified against commit `f638031e737117264455132de0668c0cbb9528c4` on 2026-08-27
 | Common | CSRF origin guard, exact-origin CORS, helmet, ValidationPipe | ✓ | unit |
 | Errors | stable envelope, request IDs, validation/PG/domain normalization | ✓ | common filter and middleware unit tests |
 | Deploy | compose image prefetch, resource config, preflight, boot migrations | ✓ | deployment contract and trusted lifecycle jobs |
+| Deploy | non-root runtime (`10001:10001`) for `nestjs` and `migrate`, `cap_drop: [ALL]`, `read_only: true`, `/tmp` tmpfs, `group_add: DOCKER_GID` for the Docker socket | ✓ | `Dockerfile`, `docker-compose.yml`, CI smoke flags, `check:deployment` |
+| Deploy | `package.json` version as single source for `GET /api/info`, `/health`, Swagger (`PANEL_VERSION` optional override) | ✓ | `src/common/panel-version.ts`, `app.controller.ts`, `swagger.ts`, unit tests |
+| API | Swagger UI `/docs` and `/docs-json` gated by `SWAGGER_ENABLED` (production default off; explicit `true`/`false`; disabled = 404) | ✓ | `src/swagger.ts`, `src/swagger.spec.ts` |
+| Docker | managed `mc` bridge ICC/egress behaviour documented truthfully; per-server networks remain `[PROPOSED]` | (✓) | `SPEC.md` §4.2/§10.3, `docs/servers.md` (documentation only) |
 | API | protocol-1 capability discovery with no-store | ✓ | `app.controller.ts`, unit |
 | Audit | append-only `audit_log` service + DB append-only triggers | ✓ | `src/audit`, migrations `0007`–`0008`, migration e2e |
 | Audit | call-site wiring for 28 of 30 mutating HTTP endpoints (2 documented exceptions in §15) + bootstrap/reconcile/compensation/transitions/session revocations | ✓ | `src/audit/audit-actions.ts`, service specs, `test/audit-wiring.e2e-spec.ts` |

@@ -36,7 +36,7 @@ NestJS backend
 | Setting          | Value                                                          |
 |------------------|----------------------------------------------------------------|
 | Image            | `itzg/minecraft-server`                                        |
-| Network          | `minepanel_network` (env: `DOCKER_NETWORK`)                    |
+| Network          | Shared managed bridge `minepanel_network` (env: `DOCKER_NETWORK`); Docker ICC enabled by default, per-server networks proposed |
 | Volume           | `{MC_DATA_BIND_SOURCE}/{serverId}:/data`                         |
 | Port mapping     | `{server.port}:25565`                                          |
 | Memory limit     | `Server.memoryLimitMb` MB (min 512 MB)                         |

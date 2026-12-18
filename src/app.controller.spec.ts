@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { DRIZZLE } from 'src/db/db.module';
 import { AppController } from './app.controller';
+import { PANEL_VERSION_FALLBACK } from './common/panel-version';
 import { DockerService } from './docker/docker.service';
 
 describe('AppController', () => {
@@ -67,7 +68,7 @@ describe('AppController', () => {
     const info = controller.getInfo(res);
 
     expect(info.name).toBe('MinePanel');
-    expect(info.version).toBe('1.0');
+    expect(info.version).toBe(PANEL_VERSION_FALLBACK);
     expect(info.capabilities.auth.googleOAuth).toBe(false);
     expect(info.api.protocolVersion).toBe(1);
   });

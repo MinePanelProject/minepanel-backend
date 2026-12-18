@@ -29,6 +29,7 @@ Edit `.env` and set the required values:
 | `DOMAIN` | Your domain (e.g. `panel.yourdomain.com`) — required for HTTPS |
 | `CORS_ORIGIN` | Exact origin of the frontend (e.g. `https://minepanel.xyz`) — never `*` |
 | `POSTGRES_PASSWORD` | Strong random password for the Postgres superuser/break-glass `minepanel` role; also used in `ADMIN_DATABASE_URL` |
+| `DOCKER_GID` | Host GID owning `/var/run/docker.sock` (`stat -c '%g' /var/run/docker.sock`; default `999`); required to match on rootless/custom Docker hosts |
 | `DATABASE_URL` | `postgresql://minepanel_app:<url-encoded app password>@postgres:5432/minepanel` — runtime app role (DML only; no DDL; append-only audit/event tables are SELECT/INSERT only) |
 | `MIGRATION_DATABASE_URL` | `postgresql://minepanel_owner:<url-encoded owner password>@postgres:5432/minepanel` — migration role, passed only to the one-shot `migrate` service |
 | `ADMIN_DATABASE_URL` | `postgresql://minepanel:<url-encoded Postgres password>@postgres:5432/minepanel` — **one-time** superuser URL for role/ownership convergence; remove/empty it after the first successful `up` |
@@ -52,13 +53,13 @@ docker compose pull && docker compose up -d
 
 - `docker compose pull` fetches the configured `MINEPANEL_IMAGE` and `MINECRAFT_IMAGE` before any container is recreated. Both services use `pull_policy: missing` semantics through Compose's explicit pull workflow.
 - `MINECRAFT_IMAGE` is required and is the single image identity for the prefetch helper and every managed Minecraft container. The template pins a verified amd64/arm64 manifest digest; changing it is an explicit operator decision.
-- The `nestjs` container runs as `root` (documented runtime) so it can read the local Docker socket.
+- The `nestjs` container runs as non-root uid/gid `10001:10001` (fixed in the image): `cap_drop: [ALL]`, `read_only: true`, `security_opt: no-new-privileges`, and a writable tmpfs at `/tmp` only. It reads `/app` and `/mc-data` read-only and writes no persistent application files; logs go to stdout. `group_add: ["${DOCKER_GID:-999}"]` grants the Docker socket group so the non-root process can reach `/var/run/docker.sock`.
 - Database role provisioning, ownership sweep and migrations run in the one-shot `migrate` service **before** `nestjs` starts (`depends_on: condition: service_completed_successfully`). The `nestjs` service listens only after that service exits successfully.
-- `migrate` is the only service that receives `MIGRATION_DATABASE_URL` (schema owner) and the optional one-time `ADMIN_DATABASE_URL` (superuser). It has no volumes, ports, Docker socket or application secrets; it only runs `bun dist/src/db/migrate-cli.js` against the database.
+- `migrate` is the only service that receives `MIGRATION_DATABASE_URL` (schema owner) and the optional one-time `ADMIN_DATABASE_URL` (superuser). It runs as the same non-root uid/gid `10001:10001` with `cap_drop: [ALL]`, `read_only: true`, tmpfs `/tmp`, no-new-privileges and no volumes, ports, Docker socket or application secrets; it only runs `bun dist/src/db/migrate-cli.js` against the database.
 - `nestjs` receives only `DATABASE_URL` (`minepanel_app` by default): DML on runtime tables, SELECT/INSERT only on `audit_log`/`system_events`, no DDL, no `ALTER TABLE ... DISABLE TRIGGER`, no `session_replication_role`, and no access to the `drizzle` schema. The app has no admin or migration URL. `main.ts` runs boot migrations only when `MIGRATION_DATABASE_URL` is explicitly present; otherwise it logs `Database migrations delegated to the migrate service`.
-- Role separation is a **database-layer control**, not container isolation: `nestjs` still runs as root with the Docker socket (documented runtime), which grants host-level Docker authority.
+- Role separation and container hardening are **defense-in-depth**, not a complete container boundary: the `nestjs` process is non-root with dropped capabilities and a read-only root filesystem, but its supplementary Docker group still grants Docker-socket authority (root-equivalent on the host by design).
 - The backend only exposes port 3000 internally; Caddy is the only service reachable from the internet on 80/443.
-- Minecraft server containers are attached to a dedicated bridge network (`minepanel_network` by default).
+- Minecraft server containers are attached to a shared managed bridge (`minepanel_network` by default); Docker inter-container communication is enabled by default, so containers can reach each other on listening ports (per-server networks remain proposed; B-P2-4).
 - The host MC data directory is mounted **read-only** into the backend; the actual Minecraft containers mount the same host path read/write.
 
 ## Release channels and deployment assets
@@ -100,6 +101,8 @@ Key variables:
 | `DATABASE_URL` | — | **Required.** Runtime app-role PostgreSQL URL (`minepanel_app` default). In Compose this is injected verbatim into `nestjs`; never constructed inside `docker-compose.yml`. |
 | `MIGRATION_DATABASE_URL` | — | **Required for the `migrate` service.** Migration-role URL (`minepanel_owner` default); also used by `bun run db:migrate` when set (`drizzle.config.ts` precedence `MIGRATION_DATABASE_URL ?? DATABASE_URL`). Not passed to `nestjs`. |
 | `ADMIN_DATABASE_URL` | empty | One-time superuser URL for `migrate` to create/converge the two roles, transfer ownership and set passwords. Leave empty after the first successful run; without it, migrations fail closed if objects are not owned by the migration role. |
+| `PANEL_VERSION` | package.json version shipped in the image | Optional display-only override (validated: `[0-9A-Za-z][0-9A-Za-z._+-]{0,63}`) for `GET /api/info`, `/health`, and Swagger; empty, unset or invalid uses the version baked into the image from `package.json`. |
+| `SWAGGER_ENABLED` | production: disabled; non-production: enabled | Explicit `true`/`false` overrides the environment default; only the literal `NODE_ENV=production` disables the default (`SWAGGER_ENABLED=false` is the explicit kill switch on host-run deployments). When disabled `/docs` and `/docs-json` return 404. Production must opt in with `SWAGGER_ENABLED=true`; while enabled, the UI and JSON spec are reachable without authentication by anyone who can reach the panel origin through Caddy — enable deliberately or temporarily and restrict at the proxy if needed. |
 | `JWT_SECRET` | — | **Required.** Min 32 chars recommended. |
 | `ENCRYPTION_KEY` | — | **Required.** Exactly 64 hex characters. |
 | `SETUP_TOKEN` | — | One-time first-admin bootstrap secret; configure it explicitly and send it as `X-Setup-Token`. |
@@ -107,6 +110,8 @@ Key variables:
 | `MC_PORT_MIN` / `MC_PORT_MAX` | `25565` / `25665` | Port range for Minecraft server containers. |
 | `MC_DATA_PATH_HOST` | **Required** (wizards default `$HOME/.minepanel/mc-data`) | Host data root mounted read-only into the backend at `/mc-data`; also the bind source for Minecraft containers. |
 | `MC_DATA_PATH` | `/mc-data` | Base path inside the backend container; Compose fixes it to `/mc-data` (direct backend execution only). |
+| `DOCKER_SOCKET` | host socket path | Host Docker socket bind source. Mounting it grants Docker authority; the backend rejects `tcp://`. |
+| `DOCKER_GID` | `999` | Host GID owning `DOCKER_SOCKET` (`stat -c '%g' /var/run/docker.sock`); passed to the `nestjs` `group_add` so non-root uid/gid `10001:10001` can use the socket. Set this to the actual socket group on rootless/custom Docker hosts. |
 | `DOCKER_NETWORK` | `minepanel_network` | Bridge network used for managed Minecraft containers. |
 | `MIN_FREE_DISK_MB` | `2048` | Minimum free disk required to create a new server. |
 | `MAX_MEMORY_RATIO` | `0.90` | Max fraction of host RAM allocatable to MC servers. |
@@ -181,6 +186,12 @@ Fresh installs use the same `.env` including `ADMIN_DATABASE_URL` for the first 
 
 Direct non-Compose image execution: production boot runs migrations only when `MIGRATION_DATABASE_URL` is explicitly set (or run `bun dist/src/db/migrate-cli.js` with the migration/admin URLs first). When boot runs with `MIGRATION_DATABASE_URL` and the runtime `DATABASE_URL` role differs from the migration role, boot also calls `applyRuntimeGrants` (dynamic append-only revoke and self-check), so future append-only tables stay covered without a separate migrate run; initial role provisioning/ownership sweep still requires `migrate-cli` with `ADMIN_DATABASE_URL` once. Without `MIGRATION_DATABASE_URL` the app logs `Database migrations delegated to the migrate service` and expects an already-migrated database; an unreachable or unmigrated database still fails loudly at startup. `migrate-cli` logs constant configuration diagnostics (missing env, invalid URL/role/password, host/database mismatch, ownership guard) but prints only the generic `Database migration failed` for driver/database errors, so URLs and passwords never reach the logs.
 
+## Container hardening and non-root runtime
+
+The runtime image runs both `nestjs` and `migrate` as fixed non-root uid/gid `10001:10001` (created in the Dockerfile; no `user: root` in Compose), with `cap_drop: [ALL]`, `read_only: true`, `security_opt: no-new-privileges`, and a writable tmpfs at `/tmp` only (`HOME`/`TMPDIR` also point at `/tmp`). Application code and the migrator write no persistent files; `/app`, `/mc-data` and the database are read/network-only, logs go to stdout. The `nestjs` service adds the host Docker socket GID via `group_add: ["${DOCKER_GID:-999}"]` so the non-root process can open `/var/run/docker.sock`; `migrate` has no socket, volumes or ports.
+
+**Requirements and upgrade:** set `DOCKER_GID` in `.env` to the GID that owns the mounted socket: `stat -c '%g' /var/run/docker.sock` (rootful Docker commonly `999`). Rootless Docker sockets are owned by the host user/GID, so set `DOCKER_GID` (and `DOCKER_SOCKET`) accordingly; on hardened hosts where the socket is `root:root`, `DOCKER_GID=0` works as a numeric supplementary gid. Changing `DOCKER_GID` requires recreating `nestjs` (`docker compose up -d`). Existing deployments upgrading to this image must add `DOCKER_GID` before the first `up`; if it is wrong, the backend reports Docker unavailable/health degraded and the container log shows a socket permission error. No database or data migration is involved, and `postgres`/volumes are unchanged. Swagger/OpenAPI at `/docs` and `/docs-json` is enabled by default outside production and disabled in production unless `SWAGGER_ENABLED=true`; disabled routes return 404. Only the literal `NODE_ENV=production` disables the default (`SWAGGER_ENABLED=false` is the explicit kill switch); enabling it in production serves `/docs` and `/docs-json` without authentication on the panel origin, so restrict it at the proxy if it stays on.
+
 ## Updating
 
 For a stable release, download the root deployment assets from its matching
@@ -190,7 +201,7 @@ For a stable release, download the root deployment assets from its matching
 docker compose pull && docker compose up -d
 ```
 
-This refreshes the image and recreates changed services; the one-shot `migrate` service runs before the API starts. An edge deployment follows `:edge` and is
+This refreshes the image and recreates changed services; the one-shot `migrate` service runs before the API starts. Existing deployments upgrading to the non-root hardened image must set `DOCKER_GID` for the host socket group in `.env` before the first `up` (rootful Docker commonly 999; check `stat -c '%g' /var/run/docker.sock`). An edge deployment follows `:edge` and is
 development/cutting edge, not a stability promise. A semver or SHA-pinned
 deployment stays pinned until `MINEPANEL_IMAGE` is changed deliberately.
 Migrations are forward-only; to roll back an image, restore a database backup
@@ -245,7 +256,7 @@ If migrations fail, the one-shot `migrate` service exits non-zero and `nestjs` d
 
 ### Socket permission errors
 
-If you see Docker daemon unreachable errors, verify the socket path and permissions. Rootless Docker sockets live under `$XDG_RUNTIME_DIR`; set `DOCKER_SOCKET` accordingly.
+If you see Docker daemon unreachable errors, verify the socket path and permissions, and set `DOCKER_GID` to the socket's owning GID (`stat -c '%g' /var/run/docker.sock`) before recreating `nestjs`. The backend runs as non-root uid/gid `10001:10001`; it can only open the socket through that supplementary group. Rootless Docker sockets live under `$XDG_RUNTIME_DIR`; set `DOCKER_SOCKET` and `DOCKER_GID` accordingly.
 ### Prefetch service
 
 The `minecraft-image` service pulls the required `MINECRAFT_IMAGE` identity

@@ -2,7 +2,6 @@ import path from 'node:path';
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
-import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
@@ -14,6 +13,7 @@ import { runProductionMigrations } from './db/migrate';
 import { applyRuntimeGrants, parseRoleFromUrl } from './db/roles';
 import { SocketIoAdapter } from './gateway/socket-io.adapter';
 import { SocketReservationService } from './gateway/socket-reservation.service';
+import { setupSwagger } from './swagger';
 
 const isNonEmptyString = (value: string | undefined): value is string =>
   typeof value === 'string' && value.length > 0;
@@ -175,17 +175,7 @@ async function bootstrap() {
 
   const port = configService.get<number>('PORT', 3000);
 
-  const config = new DocumentBuilder()
-    .setTitle(`${configService.get<string>('PANEL_NAME', 'MinePanel')} API`)
-    .setDescription(
-      configService.get<string>('PANEL_DESCRIPTION', 'Minecraft server management panel API'),
-    )
-    .setVersion(configService.get<string>('PANEL_VERSION', 'N/A'))
-    .addBearerAuth()
-    .build();
-
-  const document = SwaggerModule.createDocument(app, config);
-  SwaggerModule.setup('docs', app, document);
+  setupSwagger(app, configService);
 
   await app.listen(port);
 }

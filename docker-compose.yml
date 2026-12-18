@@ -4,10 +4,16 @@ services:
     pull_policy: missing
     expose:
       - "3000"
-    user: root
+    group_add:
+      - "${DOCKER_GID:-999}"
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - "/tmp:rw,nosuid,nodev,size=64m,mode=1777"
     environment:
       NODE_ENV: production
       DATABASE_URL: ${DATABASE_URL:?}
@@ -34,7 +40,8 @@ services:
       REQUIRE_ADMIN_APPROVAL: ${REQUIRE_ADMIN_APPROVAL:-true}
       PANEL_NAME: ${PANEL_NAME:-MinePanel}
       PANEL_DESCRIPTION: ${PANEL_DESCRIPTION:-Minecraft server management panel API}
-      PANEL_VERSION: ${PANEL_VERSION:-1.0}
+      PANEL_VERSION: ${PANEL_VERSION:-}
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-}
     volumes:
       - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
       - ${MC_DATA_PATH_HOST:?}:/mc-data:ro
@@ -60,6 +67,11 @@ services:
     restart: "no"
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - "/tmp:rw,nosuid,nodev,size=64m,mode=1777"
     command: ["bun", "dist/src/db/migrate-cli.js"]
     environment:
       NODE_ENV: production

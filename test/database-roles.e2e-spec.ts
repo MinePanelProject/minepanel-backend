@@ -43,7 +43,7 @@ interface DatabaseOwnerRow {
   owner: string;
 }
 
-const sentinelDatabaseUrl = 'postgresql://unused:sentinel@127.0.0.1:1/ambient_sentinel';
+const sentinelDatabaseUrl = 'postgresql://unused:unused@127.0.0.1:1/ambient_sentinel';
 const realMigrationsFolder = path.resolve(process.cwd(), 'drizzle');
 
 describe('Database role separation (PostgreSQL e2e)', () => {
