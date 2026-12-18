@@ -74,7 +74,7 @@ Direct browser access from `https://app.minepanel.xyz` to LAN/private-network in
 - **Self-hosted first**: backend + database + MC servers run on the operator's machine. External calls are optional (Discord webhooks, Mojang UUID API, Hangar/Modrinth metadata in future phases).
 - **No external queue or cache**: PostgreSQL is the only stateful dependency. No Redis, no BullMQ, no CDN.
 - **Not admin-only**: regular players have a dedicated portal surface in the roadmap (access requests, player profile, notifications — exploratory, `ROADMAP.md` §7.3).
-- **`[ACCEPTED]`** the backend data mount is **read-only**; every future write feature (backups, file manager, plugins) must route through the write architecture decided in §10.4 (owner decision D-8).
+- **`[ACCEPTED]`** the backend data mount is **read-only**; every future write feature (backups, file manager, plugins) must route through the write architecture adopted in §10.4 (D-8 adopted 2026-12-18; remains read-only until implemented).
 
 **Development phases.** The canonical phase list, current status, dependencies and gates live in [`ROADMAP.md`](./ROADMAP.md). Phase names used in this specification (`Foundation / Next`, `Phase 1.5`, `Phase 2A`, `Phase 2B`, `Phase 3`, `Backend 2.0`, `MCP Server / Agent Interface`) correspond to the published `roadmap.json` phase ids `1`, `next`, `1.5`, `2a`, `2b`, `3`, `identity-future`, `later`, `backend-2` and `mcp-server`; `ROADMAP.md` §1.1 maps them. Do not restate phase progress here — use `ROADMAP.md`.
 
@@ -163,7 +163,7 @@ These invariants are non-negotiable; future work MUST preserve them.
 5. **Resource admission has operation-specific ordering.** Create and start admission occurs before their state mutation. Restart performs its graceful stop first, then admission; a 422 admission failure leaves the target STOPPED (§11.4).
 6. **Docker unavailability degrades without silent state claims.** Read paths keep working; initial daemon failures return 503. A lifecycle operation whose daemon outcome is uncertain MAY settle its own row as `ERROR` (§10.5, §11.1).
 7. **Setup creates exactly one administrator** — the secure bootstrap invariant (§8.1) — under any concurrency and failure pattern.
-8. **The backend data mount stays read-only** until the write architecture decision (D-8) lands (§10.4).
+8. **The backend data mount stays read-only** until the adopted D-8 write boundary (§10.4) is implemented and verified.
 9. **At least one active ADMIN always exists** (advisory-lock serialized last-admin guard, §8.7).
 10. **Fail closed** on authorization/DB uncertainty: guards reject when the database cannot confirm status/role/permission (§8.4).
 
@@ -489,9 +489,9 @@ Because a bind mount exposes the same filesystem, `statfs(/mc-data)` measures th
 
 **RCON today = `docker exec rcon-cli`** (validated argv, bounded bytes/arguments, and hard timeout), used by graceful stop. The backend is intentionally not attached to the Minecraft network. There is no TCP RCON service, and `rconPassword` is not written today. Future work is a **RCON command broker/service with pluggable transport; Docker-exec transport is the default**. TCP RCON is optional only if isolation and operational needs justify it; credential ownership remains a decision, not a required encrypted-storage feature.
 
-### 10.4 Read-only mount vs future write features `[DECISION REQUIRED: D-8]`
+### 10.4 Read-only mount vs future write features `[ACCEPTED — D-8 ADOPTED 2026-12-18; not implemented]`
 
-The backend mount is `:ro` today; future features (backups, restore, plugins, file manager, icons, config generation) need writes. Options: (a) read-write mount (simplest; any traversal/logic bug rewrites world data); (b) docker exec/cp per op (needs running containers; daemon-side root writes; fragile as primary); (c) **recommended** — narrow filesystem-helper sidecar: data root mounted rw, fixed UID 1000:1000, no docker socket, no published ports, own bearer credential, and the §18.2 path-safety module implemented once inside it; (d) per-operation temporary containers — recommended for restore/extract only. Until D-8 lands, the backend MUST stay read-only for data paths.
+The backend mount is `:ro` today and MUST stay read-only until the adopted boundary is implemented and verified (Phase 3 item 6). **D-8 ADOPTED (2026-12-18): hybrid (c)+(d)** — a narrow filesystem-helper sidecar for routine writes plus isolated temporary workers for archive extraction; the backend keeps its read-only mount and the Docker socket. Rejected: (a) read-write mount (any request-level bug rewrites world data); (b) docker `exec`/`cp` per operation (needs a live container or daemon-side root writes; fragile as primary); (c) alone (the helper must not parse inbound archives); (d) alone (start/cleanup cost too high for interactive edits). Boundary: the helper is a **Rust binary in-repo** (`fs-helper/`, static build, pinned image; `openat2`/`renameat2` via libc, allowlisted internal HTTP protocol over the internal bridge, bearer from a read-only secret file with constant-time digest comparison, no mTLS, no published ports, `UID:GID 1000:1000`, `cap_drop: ALL`, `no-new-privileges`, ro rootfs, seccomp, CPU/RAM/PID limits; rw only the verified data root and backup storage; no DB/socket/Minecraft network/egress); the same crate runs in the extractor worker mode (`network=none`, input `:ro`, private `stage:rw`, deadline, caps zero). Path safety is dirfd + `openat2` confinement with no fallback (§18.2). Publication is atomic from the helper via `renameat2(RENAME_EXCHANGE)` on the same filesystem; the old tree is retained until the server is `RUNNING` and readiness is verified (a crash between exchange and start reconciles first, then starts, then verifies tree identity). Fencing is a durable op row + per-server lease serialized in the same short transaction that takes `pg_advisory_xact_lock(7332)` with the lifecycle claims (`delete` is blocked while any op is in flight); startup reconciliation marks in-flight ops `AMBIGUOUS` while keeping the lease (no auto-release, no auto-replay). Backup manifest SHA-256 is corruption evidence, not authenticity (no signing key in Slice 1). HTTP contract: `SERVER_FILESYSTEM_ENABLED=false` by default and off returns uniform `404`; helper absent/protocol mismatch `503`; `capabilities.servers.backups` in `/api/info`; `backupId` is the durable op ID and `GET .../backups/:backupId` follows the same non-disclosure ordering (hidden/absent `404`, visible without grant `403`). **Slice 1:** stopped-server backups only, ADMIN, one job per host, caps 10 GB archive / 30 GB source / 100 000 entries / 2 GiB per file / 30 min, audit `server.fs.dispatch` + `server.backup.create`; estimated 24–40 engineering hours (first native component of the repository). Acceptance includes probes that `openat2` passes the daemon seccomp profile and `renameat2(RENAME_EXCHANGE)` works on the real data filesystem (not overlayfs). Host preconditions: stage hard quotas (`prjquota` or a dedicated quota volume) block Slice 2 only; owner confirms budget/quota/retention (refuse at quota, no auto-prune), off-host destination/encryption and the protected-file set. Design record: `plans/minepanel-phase3-d8-write-architecture-brief-20261218.md` (workspace plan, reviewed by Argus 2026-12-18).
 
 ### 10.5 Degraded mode `[IMPLEMENTED]`
 
@@ -757,7 +757,7 @@ This section is only an index of the stable identifiers this specification refer
 - **B-P1-4 / D-6:** WebSocket authentication gains a single-use ticket; the cookie handshake remains the fast path (§8.6). D-6 is adopted (2026-12-18): ticket primary for the new `console-stream` capability only, cookie-first unchanged for `/` (§8.6, §17.2.2).
 - **B-COMPAT-1:** hosted-browser compatibility is reassessed only if product requirements expand beyond the supported matrix; PKCE remains unimplemented and is not a Stable-v1 gap (§8.5, §17.4).
 - **Phase 3 RCON:** a pluggable command broker with Docker-exec as the default transport; a permanent TCP connection pool is not a prerequisite (§17.2).
-- **Phase 3 filesystem writes:** all data-tree mutation stays blocked by D-8 (§10.4, §17.2).
+- **Phase 3 filesystem writes:** all data-tree mutation stays blocked until the adopted D-8 boundary (§10.4) is implemented (§17.2).
 
 Backlog and decision identifiers not indexed by the sections above are recorded in `ROADMAP.md` §8 and in the decision register (§19) respectively.
 
@@ -782,7 +782,7 @@ The presence of `users.minecraftUUID`, `users.minecraftName`, `users.githubId` a
 These constraints bind any future implementation of the Phase 3 items listed in `ROADMAP.md` §5:
 
 1. **RCON.** The command surface MUST be a broker/service with pluggable transport. Docker-exec is the default transport because the backend is intentionally off the Minecraft container network; a permanent TCP connection pool is not required, and TCP RCON is optional. Slice 1/2 implement the flag-gated ADMIN and MOD (`SERVER_CONSOLE_EXECUTE`, checked after visibility) console broker described in §17.2.1; streaming, MCP and TCP RCON remain future work. The existing graceful-stop `executeRconCommand` path is unchanged and the console path MUST NOT reuse its `Cmd` construction (different `User`, `--` single-argument invariant and watchdog).
-2. **Filesystem writes.** Every data-tree mutation (backup, restore, file manager, plugin/mod install) MUST stay blocked until decision **D-8** selects a write boundary; the backend data mount stays read-only until then (§10.4).
+2. **Filesystem writes.** Every data-tree mutation (backup, restore, file manager, plugin/mod install) MUST stay blocked until the adopted D-8 write boundary (§10.4) is implemented and verified; the backend data mount stays read-only until then.
 3. **Path safety.** Any data-tree file operation MUST implement the normative algorithm in §18.2 on resolved paths, never on string prefixes.
 4. **Archive safety.** Any restore or archive extraction MUST satisfy §18.3.
 5. **Backup consistency.** Any snapshot of a running server MUST satisfy §18.4.
@@ -852,16 +852,20 @@ within the policy and rejects ambiguous over-limit passwords rather than
 creating two interpretations of the same hash prefix. The minimum remains
 eight JavaScript characters at the DTO boundary.
 
-### 18.2 File-manager path safety — normative algorithm (accepted, applies to any data-tree file op incl. deletion)
+### 18.2 File-manager path safety — normative algorithm `[ACCEPTED — D-8 ADOPTED 2026-12-18; supersedes the realpath+relative algorithm]` (applies to any data-tree file op incl. deletion)
 
-1. `root = await fs.realpath(serverDir)` once per request.
-2. Reject NUL; `candidate = path.resolve(root, userPath)` (never string-concat).
-3. Containment: `rel = path.relative(root, candidate)`; reject iff `rel === '..'`, starts with `..` + sep, or `path.isAbsolute(rel)`. (String `startsWith(root)` is wrong: `/data/srv1-evil` passes `startsWith('/data/srv1')`.)
-4. Symlinks: for existing targets re-realpath and re-check containment; for creation, realpath the parent + `O_NOFOLLOW` on the final component; default no-follow; internal symlinks read-only allowed.
-5. TOCTOU: operate on opened fds; residual race bounded by privilege separation (§10.4).
-6. Archives: enumerate before writing; reject absolute paths, `..`, device/fifo entries; resolve-or-reject link entries; per-file + total decompressed + count caps (zip-bomb); stream, never buffer.
-7. Uploads: staged under `.minepanel-tmp/<uuid>` on the same fs with a counting stream (never trust `Content-Length`), atomic `rename`; disk preflight before extraction.
-8. Authorization re-checked per op (ADMIN or MOD `FILE_MANAGER` scoped/global; DELETE admin-only); protected-files enforced on resolved paths.
+The write boundary runs outside the backend (§10.4). The backend MAY keep a `realpath` + `path.resolve` + `path.relative` containment check as a **non-normative precheck only**; it is not the security boundary and never a fallback (`realpath` + reopen is forbidden).
+
+1. `root` is resolved and opened per server UUID from trusted configuration; the caller never supplies an absolute path, mount or drive.
+2. The effective boundary is an opened directory fd plus `openat2` confinement (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`); relative operations only (`openat2`/`renameat`/`unlinkat`), on the returned fd (`fstat`), never string containment.
+3. Reject traversal, symlinks (internal symlinks rejected in Slice 1; a read-only internal-symlink allowance stays deferred), magic links, cross-mount moves, non-unique hard links, special files and collisions. Rename/copy touch both ends and are authorized for both.
+4. Prechecks, when present, are NUL rejection and `path.resolve`/`path.relative` containment (never `startsWith`); uploads are staged under `.minepanel-tmp/<uuid>` on the same filesystem with a counting stream (never trust `Content-Length`), fsynced and installed atomically.
+5. TOCTOU: operate on the opened fds; a replaced parent fails the dirfd walk; residual race is bounded by privilege separation (§10.4); no `realpath` + reopen fallback.
+6. Archives: enumerated and extracted only by the isolated temporary worker (§10.4) into a private stage, never by the helper or into the live tree; reject absolute paths, `..`, device/fifo entries, duplicate/conflicting paths, link entries and nested archives to expand; per-file + total decompressed + count caps (zip-bomb); stream, never buffer; verify the immutable input digest (SHA-256) before parsing.
+7. Hard stage byte/inode quotas are a host precondition (ext4 `prjquota` or a dedicated quota-enabled volume); if absent, restore stays off — no fallback to free-space checks (Slice 2).
+8. Authorization is re-checked DB-fresh per op (ADMIN, or MOD `FILE_MANAGER` scoped/global; delete ADMIN-only); protected files are enforced on the resolved boundary, never on display paths only.
+
+The previously accepted algorithm (realpath root, `path.resolve`, `path.relative` containment, internal symlinks allowed read-only) is superseded by the dirfd/`openat2` semantics above.
 
 ### 18.3 Archive/restore safety (MUST, for backups + plugin/mod installs)
 
@@ -884,7 +888,7 @@ Running server: `save-off` → `save-all flush` → snapshot copy → `save-on` 
 | D-5 | OAuth token binding (§17.1) | **ADOPTED** | Single-use hashed 5-minute backend challenge carried through Google's `nonce`, atomically consumed; MinePanel does not use a hosted-browser OAuth Authorization Code flow today, and PKCE is not implemented or required for the current Stable-v1 CHIPS + Web Locks architecture. If MinePanel later adopts a browser-based OAuth Authorization Code flow, that flow MUST use PKCE and receive a fresh security/design review against then-current browser OAuth guidance | Complete for implemented Google flow |
 | D-6 | WS auth primary path / read-only log streaming (§8.6, §17.2.2) | **ADOPTED** (2026-12-18) | Per-capability: mandatory one-time, short-TTL, server-bound ticket on a dedicated `console-stream` Socket.IO namespace for the new read-only log streaming (minted with both session cookies, payload amends §8.6, revocable via the refresh row, no JWT in JS); cookie-first unchanged for `/` (`system.stats`); `websocketTicket` stays `false`, only `consoleStream` advertised; separate `SERVER_CONSOLE_READ` permission and independent `SERVER_CONSOLE_STREAM_ENABLED=false` flag | Phase 3 item 2 Slice 1 (design accepted, implementation pending) |
 | D-7 | Identity linking policy (§17.1) | **ADOPTED** | Silent email-match linking is forbidden; provider login returns `LinkConfirmationRequired`; linking requires an authenticated session or explicit re-authentication | Complete for implemented Google flow |
-| D-8 | Write architecture (§10.4) | **OPEN** | sidecar vs rw mount with path module vs per-op exec | Phase 3 write features |
+| D-8 | Write architecture (§10.4) | **ADOPTED** (2026-12-18) | Hybrid (c)+(d): `:ro` backend + Rust in-repo filesystem helper (openat2 dirfd confinement, bearer, no socket) for routine writes + isolated temporary extract workers (§18.2–§18.4); atomic publish via `renameat2(RENAME_EXCHANGE)`, durable op+lease fencing under `pg_advisory_xact_lock(7332)`; `SERVER_FILESYSTEM_ENABLED=false`; Slice 1 stopped-server backups (24–40 h); host quota precondition blocks Slice 2 only | Phase 3 items 3/6 Slice 1 (design accepted, implementation pending) |
 | D-9 | Password hashing (§18.1) | **ADOPTED** | Keep bcrypt cost 10; reject passwords over 72 UTF-8 bytes at every entry point; never truncate; existing in-policy bcrypt hashes remain compatible | Stable v1 |
 | D-10 | Identity normalization (§8.8) | **ADOPTED** | canonical lowercase at write: trim + lowercase username at registration and provider-generated usernames; login keeps lowercasing; migration adds case-collision preflight (fail loudly on `Bob`+`bob` pairs, manual resolution, no silent data loss) | Stable v1 |
 | D-11 | License (B-P3-10) | **ADOPTED** | MIT — LICENSE file committed (b5df536); reconcile package.json/SPEC/README/PWA metadata; no license-type change | Any public release |
