@@ -23,6 +23,7 @@ const isNonEmptyConnectionId = (value: unknown): value is string =>
 @Injectable()
 export class SocketReservationService implements OnModuleDestroy {
   private readonly reservations = new Map<string, Reservation>();
+  private readonly owners = new Map<string, string>();
 
   reserve(rawConn: ReservedEngineSocket): void {
     const id = rawConn.id;
@@ -36,7 +37,7 @@ export class SocketReservationService implements OnModuleDestroy {
       return;
     }
 
-    if (this.reservations.size >= PENDING_CAP || this.reservations.has(id)) {
+    if (this.reservations.size >= PENDING_CAP || this.reservations.has(id) || this.owners.has(id)) {
       try {
         rawConn.close();
       } catch {
@@ -50,21 +51,28 @@ export class SocketReservationService implements OnModuleDestroy {
     }, AUTH_DEADLINE_MS);
     deadline.unref();
 
-    rawConn.on('close', () => this.release(id, false));
+    rawConn.on('close', () => {
+      this.release(id, false);
+      this.owners.delete(id);
+    });
     this.reservations.set(id, { rawConn, deadline, claimed: false });
   }
 
-  claim(id: string): boolean {
+  claim(id: string, capability = 'legacy'): boolean {
+    if (this.owners.has(id)) {
+      return false;
+    }
     const reservation = this.reservations.get(id);
 
     if (!reservation || reservation.claimed) {
       return false;
     }
 
-    // The deadline stays armed: the architect requires ONE 5s admission window
-    // from Engine.IO connection through verification completion. It is cleared
-    // by release() on auth success/disconnect, or fires to close the socket.
+    // The deadline stays armed: ONE admission window from Engine.IO connection
+    // through verification completion. It is cleared by release() on auth
+    // success/disconnect, or fires to close the raw connection.
     reservation.claimed = true;
+    this.owners.set(id, capability);
     return true;
   }
 
@@ -93,5 +101,6 @@ export class SocketReservationService implements OnModuleDestroy {
     for (const [id] of this.reservations) {
       this.release(id, true);
     }
+    this.owners.clear();
   }
 }

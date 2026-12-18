@@ -19,6 +19,7 @@ export interface PanelCapabilities {
   };
   realtime: {
     websocketTicket: boolean;
+    consoleStream: boolean;
   };
   servers: {
     requestableDiscovery: boolean;
@@ -64,6 +65,9 @@ export class AppController {
         },
         realtime: {
           websocketTicket: false,
+          consoleStream: parseConsoleFlag(
+            this.configService.get<string>('SERVER_CONSOLE_STREAM_ENABLED'),
+          ).enabled,
         },
         servers: {
           requestableDiscovery: true,

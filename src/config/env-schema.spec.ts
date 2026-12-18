@@ -84,6 +84,7 @@ describe('envSchema', () => {
       STOP_WARN_SECONDS: 30,
       REQUIRE_ADMIN_APPROVAL: 'true',
       SERVER_CONSOLE_ENABLED: 'false',
+      SERVER_CONSOLE_STREAM_ENABLED: 'false',
       CORS_ORIGIN: BASE.CORS_ORIGIN,
       PORT: 3000,
       PANEL_NAME: 'MinePanel',
@@ -230,11 +231,13 @@ describe('envSchema', () => {
       ...BASE,
       REQUIRE_ADMIN_APPROVAL: 'maybe',
       SERVER_CONSOLE_ENABLED: 'TRUE',
+      SERVER_CONSOLE_STREAM_ENABLED: 'TRUE',
       SWAGGER_ENABLED: '1',
       PANEL_VERSION: 'not a version!',
     });
     expect(fallback.REQUIRE_ADMIN_APPROVAL).toBe('false');
     expect(fallback.SERVER_CONSOLE_ENABLED).toBe('false');
+    expect(fallback.SERVER_CONSOLE_STREAM_ENABLED).toBe('false');
     expect(fallback.SWAGGER_ENABLED).toBe('false');
     expect(fallback.PANEL_VERSION).toBeUndefined();
 
@@ -242,11 +245,13 @@ describe('envSchema', () => {
       ...BASE,
       REQUIRE_ADMIN_APPROVAL: 'false',
       SERVER_CONSOLE_ENABLED: 'true',
+      SERVER_CONSOLE_STREAM_ENABLED: 'true',
       SWAGGER_ENABLED: 'true',
       PANEL_VERSION: ' 1.2.3-rc1 ',
     });
     expect(explicit.REQUIRE_ADMIN_APPROVAL).toBe('false');
     expect(explicit.SERVER_CONSOLE_ENABLED).toBe('true');
+    expect(explicit.SERVER_CONSOLE_STREAM_ENABLED).toBe('true');
     expect(explicit.SWAGGER_ENABLED).toBe('true');
     expect(explicit.PANEL_VERSION).toBe('1.2.3-rc1');
   });

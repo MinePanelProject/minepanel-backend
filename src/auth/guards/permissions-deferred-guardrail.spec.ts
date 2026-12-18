@@ -5,6 +5,7 @@ import {
   PERMISSION_DEFERRED_KEY,
 } from 'src/common/decorators/permissions.decorator';
 import { ServerConsoleController } from 'src/console/server-console.controller';
+import { RealtimeController } from 'src/realtime/realtime.controller';
 
 type ClassCandidate = {
   name: string;
@@ -111,19 +112,27 @@ describe('DeferPermissionCheck guardrail', () => {
         'ServersController',
         'ServerAccessController',
         'ServerConsoleController',
+        'RealtimeController',
       ]),
     );
   });
 
-  it('allows the deferred permission bypass on exactly ServerConsoleController.execute', () => {
+  it('allows the deferred permission bypass only on the console command and console-stream ticket handlers', () => {
     const controllers = collectControllers(AppModule);
     const deferred = collectDeferredHandlers(controllers);
-    expect(deferred).toEqual([
-      {
-        controller: ServerConsoleController.name,
-        handler: 'execute',
-      },
-    ]);
+    expect(deferred).toHaveLength(2);
+    expect(deferred).toEqual(
+      expect.arrayContaining([
+        {
+          controller: ServerConsoleController.name,
+          handler: 'execute',
+        },
+        {
+          controller: RealtimeController.name,
+          handler: 'mintTicket',
+        },
+      ]),
+    );
   });
 
   it('detects a synthetic controller that applies DeferPermissionCheck elsewhere', () => {

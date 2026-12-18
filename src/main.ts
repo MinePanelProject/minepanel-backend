@@ -40,6 +40,14 @@ async function bootstrap() {
     );
   }
 
+  const streamFlag = parseConsoleFlag(configService.get<string>('SERVER_CONSOLE_STREAM_ENABLED'));
+  if (streamFlag.invalid) {
+    Logger.warn(
+      'SERVER_CONSOLE_STREAM_ENABLED must be exactly "true" or "false"; console streaming disabled',
+      'Bootstrap',
+    );
+  }
+
   if (process.env.NODE_ENV === 'production') {
     runProductionPreflight(configService);
     const migrationDatabaseUrl = configService.get<string>('MIGRATION_DATABASE_URL');

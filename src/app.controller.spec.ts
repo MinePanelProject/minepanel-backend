@@ -51,6 +51,7 @@ describe('AppController', () => {
         },
         realtime: {
           websocketTicket: false,
+          consoleStream: false,
         },
         servers: {
           requestableDiscovery: true,

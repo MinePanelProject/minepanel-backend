@@ -65,8 +65,64 @@ If Docker or the host filesystem returns malformed/unavailable data, that tick i
 
 `totalRamMb`, `usedRamMb`, and `freeDiskMb` are valid only because the backend and Docker daemon run on the same host while the backend's `/mc-data` mount and the daemon's `MC_DATA_BIND_SOURCE` expose two views of the same physical data root. Compose enforces that relationship through a read-only backend mount and a host-side bind source; the runtime does not independently prove path identity.
 
+
+## Read-only console/log streaming (`/console-stream`, D-6, Slice 1)
+
+Normative contract: `SPEC.md` §17.2.2. The feature is behind `SERVER_CONSOLE_STREAM_ENABLED=false`
+(default, exact `true`/`false`; invalid disables with a static boot warning). With the flag off the
+namespace is unavailable, `POST /api/realtime/ticket` returns 404, and `/api/info` advertises
+`capabilities.realtime.consoleStream=false`. `/api/info` advertises `true` only when the flag is on;
+`websocketTicket` stays `false` and `/` (`system.stats`) keeps its cookie-first handshake unchanged.
+
+- **Ticket:** authenticated `ADMIN`/`MOD` `POST /api/realtime/ticket` with `Content-Type:
+  application/json` and body exactly `{ "serverId": "<uuid>" }` (extra fields rejected without
+  reflection). Requires both ordinary session cookies: access via the JWT guard and refresh verified
+  without rotation (signature, expiry, purpose, `jti`, `sub`, unexpired refresh row). MOD needs
+  `SERVER_CONSOLE_READ` (global or scoped); the grant never grants visibility (hidden/absent/`CREATING`
+  -> 404, visible without grant -> 403; `SERVER_CONSOLE_EXECUTE` does not substitute). Response
+  `200 { ticket, expiresAt }`; `Cache-Control: no-store` on success and errors; source throttle
+  5/min plus per-principal 3/min and global 30/min. Tickets are opaque 43-char base64url (32 CSPRNG
+  bytes), stored only as SHA-256 digest, single-use, server-bound, one pending per principal, at most
+  128 pending globally. Failures: `400 ValidationError`, `401 ConsoleSessionInvalid`, `403`, `404`,
+  `409 ConsoleTargetUnavailable`, `429 RATE_LIMITED`, `503 ConsoleStateUnavailable`.
+- **Namespace:** static Socket.IO namespace `/console-stream`, WebSocket transport only (polling/SSE
+  or muxing rejected fail-closed), `CONNECT` auth exactly `{ ticket }` (ticket in query or extra auth
+  keys rejected). Raw `Origin` identity must equal the minted origin (native clients may use no
+  Origin); the ticket is consumed atomically before any DB check, and one socket binds automatically
+  to its ticket server (`subscribe`/re-target not supported). One reader per server, one per user,
+  eight globally; a second observer receives `STREAM_BUSY` without queueing. Connection admission
+  shares `SocketReservationService` (one claim per raw Engine.IO connection, 5 s auth budget, no
+  namespace hopping).
+- **Events (server -> client):** `server.console.stream.started { streamId, serverId, expiresAt }`
+  (only after the reader opened, start audit committed and final policy revalidated),
+  `server.console.stream.chunk { streamId, seq, lines: [{ channel: 'stdout'|'stderr', text }],
+  omittedLines }` with mandatory client ACK (at most one batch in flight, <= 1 batch/s, <= 8 KiB
+  JSON after escaping, ring <= 32 KiB / 64 lines, 3 s ACK/writable timeout -> `SLOW_CONSUMER`; no
+  silent drop/replay), and at most one best-effort `server.console.stream.stopped { streamId, code }`.
+  No client command/input/subscribe events. Stop codes: `STREAM_ENDED`, `STREAM_EXPIRED`,
+  `STREAM_IDLE`, `STREAM_REVOKED`, `TARGET_UNAVAILABLE`, `STREAM_BUSY`, `RATE_LIMITED`,
+  `SOURCE_UNAVAILABLE`, `SOURCE_LIMIT`, `STREAM_OPEN_TIMEOUT`, `SLOW_CONSUMER`, `STATE_UNAVAILABLE`,
+  `AUDIT_UNAVAILABLE`.
+- **Source/revocation/audit:** Docker Engine managed-container logs (`follow=true, tail=0`,
+  stdout+stderr, no `since`/stdin/attach), inspect exact container/labels/`Running`/`Tty=false`,
+  framed multiplex parser, per-line raw limit 1 KiB, UTF-8 replacement, ANSI/CSI/C0/C1 and
+  bidi/line-separator sanitization (not redaction), 64 KiB/s + 128 KiB burst raw budget. Policy is
+  rechecked DB-fresh before every batch and every 2 s on quiet streams (1 s timeout); role change,
+  refresh rotation/revocation, ban, forced recovery, grant/access loss, target change or DB
+  uncertainty aborts the reader and drops pending lines, closing a quiet stream within 3 s plus
+  scheduling. `server.console.stream.started` (SUCCESS `{ streamId, source: 'docker_logs' }`) is
+  committed before `started`/any chunk; `server.console.stream.stopped` is best-effort metadata only
+  (`streamId`, `durationMs`, `reason`, `sentBytes`, `omittedLines`). Log content, tickets, digests,
+  Docker IDs and raw errors are never in audit, events or logs; no `system_events` row is emitted.
+- **Enable gate:** flag stays `false` by default; unit + PostgreSQL e2e (mocked Docker log seam) are
+  green, while the extended real-Docker trusted smoke is still pending before enabling outside tests.
+  Before enabling outside tests: (1) extended real-Docker trusted smoke (quiet-stream `started`,
+  post-start sentinel, no pre-open backlog, revocation, no exec/port/network change, lifecycle
+  regression); (2) PG e2e for rotation/ban/demotion/forced-recovery/target-change revocations, source
+  throttle bucket, 8-global slot cap, and idle/expiry/open-timeout/`SLOW_CONSUMER`/ACK-stall timing.
+
 ## Deferred to later phases
 
-- Server status/stats, log streaming, console commands, player join/leave events.
+- Server status/stats, console commands, player join/leave events (read-only log streaming Slice 1 is described above behind its default-off flag).
 - `subscribe.server`, notifications, Redis/multi-instance fan-out, history.
 - `GET /system/stats` REST endpoint.

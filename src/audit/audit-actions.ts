@@ -32,6 +32,8 @@ export const AUDIT_ACTIONS = {
   serverDelete: 'server.delete',
   serverConsoleDispatch: 'server.console.dispatch',
   serverConsoleExecute: 'server.console.execute',
+  serverConsoleStreamStarted: 'server.console.stream.started',
+  serverConsoleStreamStopped: 'server.console.stream.stopped',
   serverReconcile: 'server.reconcile',
   serverCreateCompensate: 'server.create.compensate',
   serverLifecycleTransition: 'server.lifecycle.transition',

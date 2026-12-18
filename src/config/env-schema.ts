@@ -217,6 +217,12 @@ const envFields = {
     })
     .default('false')
     .catch('false'),
+  SERVER_CONSOLE_STREAM_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'SERVER_CONSOLE_STREAM_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
   CORS_ORIGIN: z.string().refine(isProductionCorsOrigin, {
     message: 'CORS_ORIGIN must be a single https origin or a loopback http(s) origin',
   }),
@@ -267,6 +273,7 @@ export const CONSUMED_ENV_KEYS = [
   'STOP_WARN_SECONDS',
   'REQUIRE_ADMIN_APPROVAL',
   'SERVER_CONSOLE_ENABLED',
+  'SERVER_CONSOLE_STREAM_ENABLED',
   'CORS_ORIGIN',
   'PORT',
   'PANEL_NAME',

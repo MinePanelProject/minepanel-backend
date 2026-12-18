@@ -53,6 +53,7 @@ src/
   servers/                lifecycle state machine, admission, visibility, access workflows
   docker/                 Dockerode boundary + managed-container guardrails
   gateway/                Socket.IO adapter, connection reservation, events gateway, host metrics
+  realtime/               D-6 read-only console-stream module: ticket store/service/controller, /console-stream gateway, log pipeline + revocation (flag-gated, SPEC §17.2.2)
   audit/                  vocabulary (audit-actions.ts) + append-only audit log writer, optional tx executor (no read/update/delete API)
   system-events/          framework-neutral event persistence, optional tx executor + best-effort in-process fanout
   db/                     sole Drizzle provider, schema, production migration runner, role provisioning/grants (roles.ts), migrate-cli entrypoint
@@ -66,7 +67,7 @@ docs/                     domain documentation (deployment, auth, access control
 
 `AppModule` wires, in order: `ConfigModule.forRoot({ isGlobal: true })`, `ThrottlerModule`
 (10 requests/60 s baseline), `DbModule`, `AuditModule`, `SystemEventsModule`, `SetupModule`,
-`UsersModule`, `AuthModule`, `AdminModule`, `DockerModule`, `ServersModule`, `ConsoleModule`, `GatewayModule`.
+`UsersModule`, `AuthModule`, `AdminModule`, `DockerModule`, `ServersModule`, `ConsoleModule`, `GatewayModule`, `RealtimeModule`.
 `SetupModule`, `UsersModule`, `AuthModule`, `AdminModule` and `ServersModule` import
 `AuditModule`/`SystemEventsModule` directly for service-level audit/event injection. `AppController` owns only the two public root
 routes.
@@ -268,8 +269,7 @@ race-safe through a unique constraint plus `ON CONFLICT` and bounded retry. See 
 
 One shared interval serves all connected ADMIN sockets, so adding sockets adds no Docker calls. The
 payload is host telemetry only and is never used for authorization. The event set is intentionally
-minimal; server status/log/console events are Phase 3 work (`ROADMAP.md` §5). See
-`docs/realtime.md` and `SPEC.md` §7.7.
+minimal; the D-6 read-only console-stream namespace lives in `RealtimeModule` (`ConsoleStreamGateway`, `ConsoleStreamService`, `ConsoleStreamTicketService`, `ConsoleStreamTicketStore`, `ConsoleStreamSlotsService`, `RefreshSessionVerifier`) behind `SERVER_CONSOLE_STREAM_ENABLED=false`, with Docker log reading isolated in `DockerService.openManagedLogStream`; server status/console events remain Phase 3 work (`ROADMAP.md` §5). See `docs/realtime.md` and `SPEC.md` §17.2.2.
 
 Known limitation recorded in `SPEC.md` §7.7 and decision **D-6**: browsers cannot read the HttpOnly
 access token, so the `auth`-event fallback is unusable for them, and the adapter's exact-Origin

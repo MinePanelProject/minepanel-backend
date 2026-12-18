@@ -43,6 +43,7 @@ services:
       PANEL_VERSION: ${PANEL_VERSION:-}
       SWAGGER_ENABLED: ${SWAGGER_ENABLED:-}
       SERVER_CONSOLE_ENABLED: ${SERVER_CONSOLE_ENABLED:-false}
+      SERVER_CONSOLE_STREAM_ENABLED: ${SERVER_CONSOLE_STREAM_ENABLED:-false}
     volumes:
       - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
       - ${MC_DATA_PATH_HOST:?}:/mc-data:ro

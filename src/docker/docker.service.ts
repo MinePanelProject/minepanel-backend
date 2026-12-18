@@ -39,6 +39,7 @@ import {
   RCON_MAX_TOTAL_BYTES,
   STOP_TIMEOUT_SECONDS,
 } from './docker.constants';
+import type { ManagedLogStreamHandle, ManagedLogStreamOpenResult } from './docker-log-stream.types';
 
 const DEFAULT_MINECRAFT_IMAGE =
   'itzg/minecraft-server:2026.8.2@sha256:efa878ddb49cf5251b2e5f2ad71b08fd2f7236c1f7907433f6697258b31d2ce4';
@@ -138,13 +139,23 @@ type ConsoleContainerInspect = {
       'minepanel.managed'?: string;
       'minepanel.server-id'?: string;
     };
+    Tty?: unknown;
   };
   State?: {
     Running?: unknown;
     Paused?: unknown;
     Restarting?: unknown;
   };
+  HostConfig?: {
+    LogConfig?: {
+      Type?: unknown;
+    };
+  };
 };
+
+const SUPPORTED_LOG_DRIVERS = new Set(['json-file', 'journald', 'local']);
+const isSupportedLogDriver = (value: unknown): value is string =>
+  typeof value === 'string' && SUPPORTED_LOG_DRIVERS.has(value);
 
 @Injectable()
 export class DockerService {
@@ -413,6 +424,97 @@ export class DockerService {
     } finally {
       this.destroyConsoleStream(stream);
     }
+  }
+
+  async openManagedLogStream(
+    target: ConsoleTarget,
+    signal: AbortSignal,
+  ): Promise<ManagedLogStreamOpenResult> {
+    const container = this.docker.getContainer(target.localContainerId);
+
+    try {
+      // SAFETY: Dockerode Container.inspect produces the narrow fields read below
+      // (identity, managed/server labels, Running/Paused/Restarting, Tty, log driver).
+      const info = (await this.awaitWithTransportSignal(
+        container.inspect({ abortSignal: signal }),
+        signal,
+      )) as ConsoleContainerInspect;
+      const labels = info.Config?.Labels;
+      const matches =
+        info.Id === target.localContainerId &&
+        labels?.['minepanel.managed'] === 'true' &&
+        labels?.['minepanel.server-id'] === target.serverId &&
+        info.State?.Running === true &&
+        info.State?.Paused !== true &&
+        info.State?.Restarting !== true &&
+        info.Config?.Tty === false;
+      if (!matches) {
+        return { ok: false, reason: 'target_changed' };
+      }
+      const driver = info.HostConfig?.LogConfig?.Type;
+      if (!isSupportedLogDriver(driver)) {
+        return { ok: false, reason: 'source_unavailable' };
+      }
+    } catch (error) {
+      return { ok: false, reason: this.parseLogStreamOpenFailure(error) };
+    }
+
+    let stream: Readable;
+    try {
+      // SAFETY: Dockerode Container.logs with follow=true resolves a Node readable;
+      // wrappers in tests may expose the stream synchronously.
+      const rawLogs = container.logs({
+        follow: true,
+        tail: 0,
+        stdout: true,
+        stderr: true,
+        timestamps: false,
+        abortSignal: signal,
+      });
+      // SAFETY: Dockerode logs returns either a readable or a promise of one; the
+      // wrapper narrows the two representations produced by the daemon/modem layer.
+      const openOperation = Promise.resolve(rawLogs as Readable | Promise<Readable>);
+      void openOperation.then(
+        (lateStream) => {
+          if (signal.aborted) this.destroyConsoleStream(lateStream);
+        },
+        () => undefined,
+      );
+      stream = await this.awaitWithTransportSignal(openOperation, signal);
+    } catch (error) {
+      return { ok: false, reason: this.parseLogStreamOpenFailure(error) };
+    }
+
+    try {
+      stream.pause();
+    } catch {
+      this.destroyConsoleStream(stream);
+      return { ok: false, reason: 'source_unavailable' };
+    }
+
+    const handle: ManagedLogStreamHandle = Object.freeze({
+      stream,
+      destroy: () => {
+        this.destroyConsoleStream(stream);
+      },
+    });
+    return { ok: true, handle };
+  }
+
+  private parseLogStreamOpenFailure(error: unknown): 'target_changed' | 'source_unavailable' {
+    if (
+      error instanceof ConsoleDeadlineSignal ||
+      this.isDaemonUnreachable(error) ||
+      this.isStatusCode(error, 502) ||
+      this.isStatusCode(error, 503) ||
+      this.isStatusCode(error, 504)
+    ) {
+      return 'source_unavailable';
+    }
+    if (this.isStatusCode(error, 404) || this.isStatusCode(error, 409)) {
+      return 'target_changed';
+    }
+    return 'source_unavailable';
   }
 
   private isMatchingConsoleContainer(

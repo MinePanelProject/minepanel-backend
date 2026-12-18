@@ -14,6 +14,7 @@ import { ConsoleModule } from './console/console.module';
 import { DbModule } from './db/db.module';
 import { DockerModule } from './docker/docker.module';
 import { GatewayModule } from './gateway/gateway.module';
+import { RealtimeModule } from './realtime/realtime.module';
 import { ServersModule } from './servers/servers.module';
 import { SetupModule } from './setup/setup.module';
 import { SystemEventsModule } from './system-events/system-events.module';
@@ -41,6 +42,7 @@ import { UsersModule } from './users/users.module';
     ServersModule,
     ConsoleModule,
     GatewayModule,
+    RealtimeModule,
   ],
   controllers: [AppController],
   providers: [

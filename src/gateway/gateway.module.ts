@@ -8,5 +8,6 @@ import { SystemMetricsService } from './system-metrics.service';
 @Module({
   imports: [AuthModule, DockerModule],
   providers: [SocketReservationService, SystemMetricsService, EventsGateway],
+  exports: [SocketReservationService],
 })
 export class GatewayModule {}
