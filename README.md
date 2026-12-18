@@ -22,7 +22,8 @@ socket, and serves the hosted protocol-1 dashboard ([`minepanel-pwa`](https://gi
 > **Status: v1.0 release candidate, no stable release published.** Authentication (JWT HttpOnly
 > cookies, TOTP, admin approval, Google sign-in), the transactional first-admin bootstrap, protocol-1
 > capability discovery, server lifecycle, per-server access control with MOD granular permissions, host
-> metrics over WebSocket, and the one-command Docker deployment (Caddy auto-HTTPS, boot migrations,
+> metrics over WebSocket, DB role separation (runtime app role, migration owner role, one-time
+> provisioning), and the one-command Docker deployment (Caddy auto-HTTPS, one-shot migrations,
 > multi-arch GHCR images) are shipped. There is no stable semver release yet; the `edge` image built
 > from `master` is the current channel. Planning state and gates: [`ROADMAP.md`](./ROADMAP.md).
 
@@ -113,6 +114,12 @@ Edit `.env` - the required values are:
 DOMAIN=your-domain.com
 CORS_ORIGIN=https://your-domain.com
 POSTGRES_PASSWORD=strong-random-password
+# Runtime role used by nestjs (DML only; audit_log/system_events SELECT/INSERT only)
+DATABASE_URL=postgresql://minepanel_app:<url-encoded-app-password>@postgres:5432/minepanel
+# Migration role used only by the one-shot migrate service (schema owner)
+MIGRATION_DATABASE_URL=postgresql://minepanel_owner:<url-encoded-owner-password>@postgres:5432/minepanel
+# One-time superuser URL for role/ownership convergence; remove after the first successful up
+ADMIN_DATABASE_URL=postgresql://minepanel:<url-encoded-postgres-password>@postgres:5432/minepanel
 JWT_SECRET=long-random-string
 # Generate exactly 32 random bytes encoded as 64 hexadecimal characters: openssl rand -hex 32
 ENCRYPTION_KEY=64-hex-character-output
@@ -125,6 +132,8 @@ MC_DATA_PATH_HOST=/absolute/path/to/mc-data
 ```bash
 docker compose pull && docker compose up -d
 ```
+
+Remove `ADMIN_DATABASE_URL` after the first successful `docker compose up -d`. The `migrate` service provisions the roles from the URL usernames (`minepanel_owner` / `minepanel_app` defaults) and runs migrations as the owner; `nestjs` starts only after it succeeds and connects as the runtime app role. Passwords must be URL-safe or percent-encoded. Role separation is a PostgreSQL-layer control: the `nestjs` container still runs as root with the Docker socket.
 
 The Compose service uses `pull_policy: missing`, so an ordinary `up` reuses a locally cached image;
 the explicit `docker compose pull` refreshes it. Caddy provisions the HTTPS certificate
@@ -173,6 +182,9 @@ variables an operator must set are in **Quick deploy** above; the ones that most
 | `MIN_FREE_DISK_MB` / `MAX_MEMORY_RATIO` | Admission thresholds for create and start | `2048` / `0.90` |
 | `STOP_WARN_SECONDS` | Player warning before a graceful shutdown (`0`-`300`) | `30` |
 | `GOOGLE_CLIENT_ID` | Enables Google sign-in and the `googleOAuth` capability | unset |
+| `DATABASE_URL` | Runtime app-role URL consumed by `nestjs` (DML only; append-only tables SELECT/INSERT only) | `minepanel_app` example in `.env.example` |
+| `MIGRATION_DATABASE_URL` | Migration-role URL consumed only by the one-shot `migrate` service and `bun run db:migrate` | `minepanel_owner` example in `.env.example` |
+| `ADMIN_DATABASE_URL` | One-time superuser URL for role/ownership provisioning; remove after first successful run | empty |
 
 The distinction between variables the application consumes and variables that exist only for Compose
 interpolation is documented in [`SPEC.md`](./SPEC.md) §13.2.
@@ -187,11 +199,11 @@ Schema: [`src/db/schema.ts`](./src/db/schema.ts) (the single authoritative schem
 ```bash
 bun db:push      # sync schema to the database (development)
 bun db:generate  # generate SQL migrations from schema changes
-bun db:migrate   # apply migrations (production)
+bun db:migrate   # apply migrations; MIGRATION_DATABASE_URL takes precedence over DATABASE_URL
 bun db:studio    # Drizzle Studio
 ```
 
-In production the container applies the whole migration chain before the API starts listening.
+Plain local development can keep using a single `DATABASE_URL` role; `drizzle.config.ts` falls back to it when `MIGRATION_DATABASE_URL` is unset. In production Compose the one-shot `migrate` service receives `MIGRATION_DATABASE_URL` (schema owner) and the optional one-time `ADMIN_DATABASE_URL` (superuser), provisions/converges the `minepanel_owner` and `minepanel_app` roles, runs migrations as the owner, and applies runtime grants (append-only `audit_log`/`system_events` are SELECT/INSERT-only, no DDL/trigger disable/`session_replication_role`/`drizzle` schema). `nestjs` receives only the runtime `DATABASE_URL`; boot migrations run only when `MIGRATION_DATABASE_URL` is explicitly present, otherwise the app logs `Database migrations delegated to the migrate service`. Without Compose, run `bun dist/src/db/migrate-cli.js` with `MIGRATION_DATABASE_URL` set, or set `MIGRATION_DATABASE_URL` for single-container boot migrations. Existing single-role deployments can upgrade explicitly by setting the three URLs for one `docker compose up -d`, then removing `ADMIN_DATABASE_URL`; `minepanel` remains a superuser for rollback. See [`docs/deployment.md`](./docs/deployment.md) "Database roles and upgrades".
 
 ---
 

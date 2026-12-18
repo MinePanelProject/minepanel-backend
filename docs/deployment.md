@@ -28,12 +28,16 @@ Edit `.env` and set the required values:
 |----------|-------------|
 | `DOMAIN` | Your domain (e.g. `panel.yourdomain.com`) — required for HTTPS |
 | `CORS_ORIGIN` | Exact origin of the frontend (e.g. `https://minepanel.xyz`) — never `*` |
-| `POSTGRES_PASSWORD` | Strong random password for the database |
-| `DATABASE_URL` | `postgresql://minepanel:<url-encoded password>@postgres:5432/minepanel` — use a URL-safe (percent-encoded) password |
+| `POSTGRES_PASSWORD` | Strong random password for the Postgres superuser/break-glass `minepanel` role; also used in `ADMIN_DATABASE_URL` |
+| `DATABASE_URL` | `postgresql://minepanel_app:<url-encoded app password>@postgres:5432/minepanel` — runtime app role (DML only; no DDL; append-only audit/event tables are SELECT/INSERT only) |
+| `MIGRATION_DATABASE_URL` | `postgresql://minepanel_owner:<url-encoded owner password>@postgres:5432/minepanel` — migration role, passed only to the one-shot `migrate` service |
+| `ADMIN_DATABASE_URL` | `postgresql://minepanel:<url-encoded Postgres password>@postgres:5432/minepanel` — **one-time** superuser URL for role/ownership convergence; remove/empty it after the first successful `up` |
 | `JWT_SECRET` | Long random string for JWT signing (min 32 chars; not the example placeholder) |
 | `ENCRYPTION_KEY` | Exactly 32 random bytes encoded as 64 hexadecimal characters. Generate with `openssl rand -hex 32`. |
 | `SETUP_TOKEN` | Required one-time secret for `POST /api/setup/init`; generate a random value and keep it private. If omitted, the backend generates and logs a one-time token once per incomplete process. |
 | `MC_DATA_PATH_HOST` | Absolute host directory for Minecraft data (e.g. `$HOME/.minepanel/mc-data`) — required, mounted read-only into the backend |
+
+Role passwords are read from the URL itself, so they must be non-empty, URL-safe or percent-encoded, and must not contain control characters, a backslash, `<` or `>`. The database name in every URL must be a lowercase identifier matching `^[a-z_][a-z0-9_]{0,62}$`, and all three URLs must target the same database and the same `host:port`. The role names are derived from the URL usernames (`minepanel_owner` / `minepanel_app` are the documented defaults, not hardcoded application constants). `POSTGRES_USER/POSTGRES_DATABASE` on the Postgres service stay unchanged (`minepanel`/`minepanel`); no init scripts provision roles.
 
 For today's pre-stable deployment, select the edge image explicitly:
 
@@ -49,7 +53,10 @@ docker compose pull && docker compose up -d
 - `docker compose pull` fetches the configured `MINEPANEL_IMAGE` and `MINECRAFT_IMAGE` before any container is recreated. Both services use `pull_policy: missing` semantics through Compose's explicit pull workflow.
 - `MINECRAFT_IMAGE` is required and is the single image identity for the prefetch helper and every managed Minecraft container. The template pins a verified amd64/arm64 manifest digest; changing it is an explicit operator decision.
 - The `nestjs` container runs as `root` (documented runtime) so it can read the local Docker socket.
-- Database migrations run inside the container **before** the API starts listening on port 3000.
+- Database role provisioning, ownership sweep and migrations run in the one-shot `migrate` service **before** `nestjs` starts (`depends_on: condition: service_completed_successfully`). The `nestjs` service listens only after that service exits successfully.
+- `migrate` is the only service that receives `MIGRATION_DATABASE_URL` (schema owner) and the optional one-time `ADMIN_DATABASE_URL` (superuser). It has no volumes, ports, Docker socket or application secrets; it only runs `bun dist/src/db/migrate-cli.js` against the database.
+- `nestjs` receives only `DATABASE_URL` (`minepanel_app` by default): DML on runtime tables, SELECT/INSERT only on `audit_log`/`system_events`, no DDL, no `ALTER TABLE ... DISABLE TRIGGER`, no `session_replication_role`, and no access to the `drizzle` schema. The app has no admin or migration URL. `main.ts` runs boot migrations only when `MIGRATION_DATABASE_URL` is explicitly present; otherwise it logs `Database migrations delegated to the migrate service`.
+- Role separation is a **database-layer control**, not container isolation: `nestjs` still runs as root with the Docker socket (documented runtime), which grants host-level Docker authority.
 - The backend only exposes port 3000 internally; Caddy is the only service reachable from the internet on 80/443.
 - Minecraft server containers are attached to a dedicated bridge network (`minepanel_network` by default).
 - The host MC data directory is mounted **read-only** into the backend; the actual Minecraft containers mount the same host path read/write.
@@ -89,8 +96,10 @@ Key variables:
 | `DOMAIN` | — | **Required.** Caddy uses this for HTTPS. |
 | `CORS_ORIGIN` | — | **Required.** Exact frontend origin; not derived from `DOMAIN`. Never `*` in production. |
 | `MINEPANEL_IMAGE` | `ghcr.io/minepanelproject/minepanel-backend:latest` | Image used by the `nestjs` service. `latest` is reserved for a future stable release; use `:edge`, a semver tag, or a full SHA tag explicitly. |
-| `POSTGRES_PASSWORD` | — | **Required.** Used by the Postgres service; embedded in `DATABASE_URL`. |
-| `DATABASE_URL` | — | **Required.** PostgreSQL connection string. In Compose this is injected verbatim; never constructed inside `docker-compose.yml`. |
+| `POSTGRES_PASSWORD` | — | **Required.** Break-glass Postgres superuser (`minepanel`) password; used by the Postgres service and in the one-time `ADMIN_DATABASE_URL`. |
+| `DATABASE_URL` | — | **Required.** Runtime app-role PostgreSQL URL (`minepanel_app` default). In Compose this is injected verbatim into `nestjs`; never constructed inside `docker-compose.yml`. |
+| `MIGRATION_DATABASE_URL` | — | **Required for the `migrate` service.** Migration-role URL (`minepanel_owner` default); also used by `bun run db:migrate` when set (`drizzle.config.ts` precedence `MIGRATION_DATABASE_URL ?? DATABASE_URL`). Not passed to `nestjs`. |
+| `ADMIN_DATABASE_URL` | empty | One-time superuser URL for `migrate` to create/converge the two roles, transfer ownership and set passwords. Leave empty after the first successful run; without it, migrations fail closed if objects are not owned by the migration role. |
 | `JWT_SECRET` | — | **Required.** Min 32 chars recommended. |
 | `ENCRYPTION_KEY` | — | **Required.** Exactly 64 hex characters. |
 | `SETUP_TOKEN` | — | One-time first-admin bootstrap secret; configure it explicitly and send it as `X-Setup-Token`. |
@@ -151,6 +160,27 @@ ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
 
 On Windows, Docker Desktop exposes the engine socket at `/var/run/docker.sock` inside containers by default, and translates Windows host paths in bind mounts (`C:\Users\...` for `MC_DATA_PATH_HOST`) to the WSL2/VM filesystem — the shipped defaults in `setup.ps1` work without changes.
 
+## Database roles and upgrades
+
+The database deployment uses three PostgreSQL roles:
+
+- `minepanel` (superuser, `POSTGRES_USER` unchanged): break-glass/administrative role and the one-time `ADMIN_DATABASE_URL` connection.
+- `minepanel_owner`: migration role and schema/database owner; used only by the one-shot `migrate` service.
+- `minepanel_app`: runtime application role; DML only, with SELECT/INSERT-only privileges on append-only `audit_log` and `system_events`, no DDL, no trigger-disabling privilege, no `session_replication_role`, and no `drizzle` schema access.
+
+These are defaults derived from the usernames in `MIGRATION_DATABASE_URL` and `DATABASE_URL`; changing the names only requires updating `.env`. **`ADMIN_DATABASE_URL` must connect as the existing superuser role `minepanel`, while `MIGRATION_DATABASE_URL` must use the new owner role (not the old superuser URL).** The CLI rejects an admin URL whose role matches either the migration or runtime role before opening any connection, so it cannot demote the only superuser; passwords come from those URLs and must be non-empty, URL-safe or percent-encoded (control characters, backslashes, `<` and `>` are rejected). `migrate` creates the roles idempotently, strips role memberships, sets `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`, transfers database/`public`/`drizzle` ownership and existing objects, runs migrations as the owner, then applies runtime grants (including a dynamic revoke on every table carrying `minepanel_append_only_guard` and a fail-closed self-check). Without `ADMIN_DATABASE_URL`, ownership is never changed implicitly; if it encounters objects not owned by the migration role, it fails with `Database objects are not owned by the migration role; run once with ADMIN_DATABASE_URL`.
+
+**Existing single-role deployments (operator explicit upgrade):**
+
+1. In `.env` set the final `DATABASE_URL` (`minepanel_app:<app password>`), `MIGRATION_DATABASE_URL` (`minepanel_owner:<owner password>`), and one-time `ADMIN_DATABASE_URL` (`minepanel:<POSTGRES_PASSWORD>`), then run `docker compose pull && docker compose up -d`.
+2. `migrate` provisions/converges both roles, reassigns ownership to `minepanel_owner`, applies migrations as the owner and reapplies grants; its log reports role names and reassignment counts (never URLs or passwords). `nestjs` starts only after `migrate` exits 0.
+3. Remove or empty `ADMIN_DATABASE_URL` from `.env` after the first successful run. Re-running `docker compose up -d` then skips provisioning, applies no pending migrations and reapplies grants idempotently.
+4. Rollback during the migration window: `minepanel` remains a superuser, so reverting `.env` to the previous `DATABASE_URL=postgresql://minepanel:...` and the previous Compose/image restores the old behavior immediately; the new roles can stay unused. Data is not migrated. `ALTER DATABASE ... OWNER TO minepanel` is the optional full revert.
+
+Fresh installs use the same `.env` including `ADMIN_DATABASE_URL` for the first `docker compose up -d`, then remove it. Role password rotation: update the relevant URL password in `.env` and run `migrate` once with `ADMIN_DATABASE_URL` set. Default privileges cover objects created by `minepanel_owner`; emergency DDL run as the `minepanel` superuser creates objects the app cannot use until `migrate` runs the grants step again. If PostgreSQL server logging is configured with `log_statement=ddl` or `all`, role password statements from the one-time provisioning run may appear in PostgreSQL logs (not enabled by default). `ADMIN_DATABASE_URL` is a superuser credential: do not leave it in `.env` longer than needed.
+
+Direct non-Compose image execution: production boot runs migrations only when `MIGRATION_DATABASE_URL` is explicitly set (or run `bun dist/src/db/migrate-cli.js` with the migration/admin URLs first). When boot runs with `MIGRATION_DATABASE_URL` and the runtime `DATABASE_URL` role differs from the migration role, boot also calls `applyRuntimeGrants` (dynamic append-only revoke and self-check), so future append-only tables stay covered without a separate migrate run; initial role provisioning/ownership sweep still requires `migrate-cli` with `ADMIN_DATABASE_URL` once. Without `MIGRATION_DATABASE_URL` the app logs `Database migrations delegated to the migrate service` and expects an already-migrated database; an unreachable or unmigrated database still fails loudly at startup. `migrate-cli` logs constant configuration diagnostics (missing env, invalid URL/role/password, host/database mismatch, ownership guard) but prints only the generic `Database migration failed` for driver/database errors, so URLs and passwords never reach the logs.
+
 ## Updating
 
 For a stable release, download the root deployment assets from its matching
@@ -160,12 +190,11 @@ For a stable release, download the root deployment assets from its matching
 docker compose pull && docker compose up -d
 ```
 
-This refreshes the image and recreates changed services; migrations run
-automatically before the API starts. An edge deployment follows `:edge` and is
+This refreshes the image and recreates changed services; the one-shot `migrate` service runs before the API starts. An edge deployment follows `:edge` and is
 development/cutting edge, not a stability promise. A semver or SHA-pinned
 deployment stays pinned until `MINEPANEL_IMAGE` is changed deliberately.
 Migrations are forward-only; to roll back an image, restore a database backup
-taken before the migration, then deploy the previous image tag.
+taken before the migration, then deploy the previous image tag. During a role-separation upgrade rollback, `minepanel` remains a superuser so the previous `DATABASE_URL=postgresql://minepanel:...` and previous Compose/image restore the old behavior immediately; see "Database roles and upgrades" above.
 The Compose service uses `pull_policy: missing`, so ordinary `up` reuses an
 image already present locally; use the explicit pull command when updating.
 
@@ -212,7 +241,7 @@ docker login ghcr.io
 
 ### Migration failure
 
-If the `nestjs` container exits during startup, migrations failed before the API opened port 3000. Inspect logs with `docker compose logs nestjs`. Do not edit `drizzle/` SQL or the journal by hand; fix the generation inputs and regenerate.
+If migrations fail, the one-shot `migrate` service exits non-zero and `nestjs` does not start (`depends_on: service_completed_successfully`). Inspect `docker compose logs migrate` (its error line is the generic `Database migration failed`, never a URL or password) and `docker compose logs nestjs`. For `Database objects are not owned by the migration role`, set the one-time `ADMIN_DATABASE_URL` and rerun `docker compose up -d`, then remove it. Do not edit `drizzle/` SQL or the journal by hand; fix the generation inputs and regenerate. If the app starts with an unreachable or unmigrated database it fails at database connect, not with a silent degraded state.
 
 ### Socket permission errors
 

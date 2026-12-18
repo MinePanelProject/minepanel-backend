@@ -125,7 +125,7 @@ grants, host metrics). Contracts: `minepanel-pwa/SPEC.md`.
 Framework-neutral foundations that later operations and integrations consume, and that nothing else
 can replace.
 
-**Implementation note (2026-12-18):** Phase 2A is complete. The foundation primitives (`audit_log`, `system_events`, migrations `0007`–`0008`, append-only triggers, internal services, centralized vocabulary in `src/audit/audit-actions.ts` and `AsyncLocalStorage` request context) are implemented, and service-level audit/event emission covers 28 of 30 mutating HTTP endpoints (2 documented exceptions in SPEC §15) plus non-HTTP mutations (first-admin bootstrap, startup reconciliation, create compensation/lifecycle transitions and session revocations). The acceptance conditions below are satisfied and recorded in `SPEC.md` §6.1.1 and §15; verification passed `bun run lint:ci`, `bun run build`, 49 unit suites (816 tests), and 14 PostgreSQL e2e suites (98 tests, including 9 migration e2e tests and the new audit-wiring suite). The real-Docker lifecycle was not re-run in this pass, and DB role separation/retention remain Phase 3 follow-ups (not Phase 2A blockers). `roadmap.json` phase `2a` is `completed` (progress 100, both items done).
+**Implementation note (2026-12-18):** Phase 2A is complete. The foundation primitives (`audit_log`, `system_events`, migrations `0007`–`0008`, append-only triggers, internal services, centralized vocabulary in `src/audit/audit-actions.ts` and `AsyncLocalStorage` request context) are implemented, and service-level audit/event emission covers 28 of 30 mutating HTTP endpoints (2 documented exceptions in SPEC §15) plus non-HTTP mutations (first-admin bootstrap, startup reconciliation, create compensation/lifecycle transitions and session revocations). The acceptance conditions below are satisfied and recorded in `SPEC.md` §6.1.1 and §15; verification passed `bun run lint:ci`, `bun run build`, 49 unit suites (816 tests), and 14 PostgreSQL e2e suites (98 tests, including 9 migration e2e tests and the new audit-wiring suite). The real-Docker lifecycle was not re-run in this pass. DB role separation (the Phase 3 prerequisite) is implemented on the 2026-12-18 working tree on `214a4f7` and documented in `SPEC.md` §6.1.1 ("Database role separation") and §B.5; audit/event retention remains a Phase 3 follow-up (not a Phase 2A blocker). `roadmap.json` phase `2a` is `completed` (progress 100, both items done).
 
 | Item | Objective | Repository | Dependencies | Acceptance condition | Status |
 |------|-----------|------------|--------------|----------------------|--------|
@@ -143,6 +143,10 @@ MUST NOT gate the core Minecraft management path.
 Item order is the published order in `roadmap.json`; it expresses dependency order, not a schedule.
 No item has a normative design today: each requires its own product and architecture decision before
 implementation, and none is implemented in the current revision.
+
+**Delivered prerequisite:** database role separation (break-glass superuser, migration/owner role,
+runtime DML role with append-only SELECT/INSERT-only privileges) is implemented and verified; it
+does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.1, §B.5).
 
 | # | Item | Depends on / constraint |
 |---|------|-------------------------|

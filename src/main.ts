@@ -11,6 +11,7 @@ import { CustomLogger } from './common/custom-logger';
 import { DbExceptionFilter } from './common/filters/db-exception.filter';
 import { requestIdMiddleware } from './common/request-id.middleware';
 import { runProductionMigrations } from './db/migrate';
+import { applyRuntimeGrants, parseRoleFromUrl } from './db/roles';
 import { SocketIoAdapter } from './gateway/socket-io.adapter';
 import { SocketReservationService } from './gateway/socket-reservation.service';
 
@@ -25,6 +26,16 @@ const isValidJwtSecret = (value: string | undefined): value is string =>
 
 const isEncryptionKey = (value: string | undefined): value is string =>
   typeof value === 'string' && /^[0-9a-f]{64}$/iu.test(value);
+
+const isValidPostgresUrl = (value: string | undefined): value is string => {
+  if (!isTrimmedNonEmptyString(value)) return false;
+  try {
+    const parsedUrl = new URL(value);
+    return parsedUrl.protocol === 'postgres:' || parsedUrl.protocol === 'postgresql:';
+  } catch {
+    return false;
+  }
+};
 
 const isDockerSocket = (value: string | undefined): value is string =>
   isNonEmptyString(value) && value.startsWith('/') && !value.startsWith('tcp://');
@@ -49,6 +60,16 @@ function runProductionPreflight(configService: ConfigService): void {
   }
 
   if (parsedUrl.protocol !== 'postgres:' && parsedUrl.protocol !== 'postgresql:') {
+    throw new Error('Missing required environment configuration');
+  }
+
+  const migrationDatabaseUrl = configService.get<string>('MIGRATION_DATABASE_URL');
+
+  if (
+    migrationDatabaseUrl !== undefined &&
+    migrationDatabaseUrl !== '' &&
+    !isValidPostgresUrl(migrationDatabaseUrl)
+  ) {
     throw new Error('Missing required environment configuration');
   }
 
@@ -100,10 +121,20 @@ async function bootstrap() {
 
   if (process.env.NODE_ENV === 'production') {
     runProductionPreflight(configService);
-    await runProductionMigrations(
-      configService.get<string>('DATABASE_URL')!,
-      path.resolve(process.cwd(), 'drizzle'),
-    );
+    const migrationDatabaseUrl = configService.get<string>('MIGRATION_DATABASE_URL');
+    if (isTrimmedNonEmptyString(migrationDatabaseUrl)) {
+      await runProductionMigrations(migrationDatabaseUrl, path.resolve(process.cwd(), 'drizzle'));
+      const runtimeDatabaseUrl = configService.get<string>('DATABASE_URL');
+      if (isTrimmedNonEmptyString(runtimeDatabaseUrl)) {
+        const migratorRole = parseRoleFromUrl(migrationDatabaseUrl).role;
+        const runtimeRole = parseRoleFromUrl(runtimeDatabaseUrl).role;
+        if (runtimeRole !== migratorRole) {
+          await applyRuntimeGrants(migrationDatabaseUrl, { appRole: runtimeRole });
+        }
+      }
+    } else {
+      Logger.log('Database migrations delegated to the migrate service', 'Bootstrap');
+    }
   }
 
   const app = await NestFactory.create(AppModule, { logger });

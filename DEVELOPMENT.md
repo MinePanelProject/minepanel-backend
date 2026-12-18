@@ -45,7 +45,8 @@ cookie attributes, boot migrations — differs from development; see §4.
 `.env.example` documents every variable. For a working local API the essentials are:
 
 * `DATABASE_URL` — the `docker-compose.dev.yml` default is
-  `postgresql://minepanel:changeme@localhost:5432/minepanel`.
+  `postgresql://minepanel:changeme@localhost:5432/minepanel`. Plain local development uses a single role and `drizzle.config.ts` falls back to `DATABASE_URL` when `MIGRATION_DATABASE_URL` is unset. Production Compose uses the split roles (`minepanel` break-glass superuser, `minepanel_owner` migrator, `minepanel_app` runtime); `MIGRATION_DATABASE_URL` and one-time `ADMIN_DATABASE_URL` are documented in `.env.example` and `docs/deployment.md`.
+* `MIGRATION_DATABASE_URL` — optional for local dev; takes precedence over `DATABASE_URL` for `bun db:migrate`. If set in a local production-like run, boot migrations use it; otherwise production boot skips migrations and logs `Database migrations delegated to the migrate service`.
 * `JWT_SECRET` — any string ≥ 32 characters.
 * `JWT_EXPIRES_IN` — e.g. `15m`.
 * `ENCRYPTION_KEY` — exactly 64 hex characters; generate with `openssl rand -hex 32`. Required for
@@ -78,7 +79,7 @@ for Compose only, are in `SPEC.md` §13.2 and `.env.example`.
 | Unit tests, CI mode | `bun run test:ci` |
 | e2e tests | `bun run test:e2e` |
 | Generate a migration | `bun db:generate` |
-| Apply migrations | `bun db:migrate` |
+| Apply migrations | `bun db:migrate` (`MIGRATION_DATABASE_URL ?? DATABASE_URL`) |
 | Push schema (development) | `bun db:push` |
 | Drizzle Studio | `bun db:studio` |
 | Package-script contract | `bun run check:scripts` |
@@ -140,6 +141,7 @@ Docker boundary. It is guarded by `test/test-database.ts`:
 
 Suites create and drop databases on that server, so point `TEST_DATABASE_URL` at a throwaway
 instance. Apply migrations to it first (`DATABASE_URL=$TEST_DATABASE_URL bun run db:migrate`).
+`test/database-roles.e2e-spec.ts` additionally creates/drops cluster-global roles and blank databases, so the `TEST_DATABASE_URL` user must be a superuser on that throwaway server; it provisions roles, runs migrations and applies grants itself, and cleans roles/databases in `afterAll`. `src/db/roles.spec.ts` is a unit suite (no DB) for URL parsing and validation.
 
 No e2e suite creates a real Minecraft container. Real Docker coverage lives in
 `scripts/docker-lifecycle-smoke.mjs`, exercised by the release-gated `trusted-lifecycle` CI job.
@@ -157,7 +159,7 @@ stop → delete, asserts the retained data directory, and cleans up.
 |--------|--------------------|
 | Documentation only | Link/path sanity; the contract scripts below if the touched files are validated by them |
 | `src/**` behaviour | `bun run lint:ci`, `bun run test:ci`, `bun run build` |
-| Database schema or migrations | Above + `bun db:migrate` on a fresh database + `bun run test:e2e` |
+| Database schema or migrations | Above + `bun db:migrate` on a fresh database + `bun run test:e2e` (including `database-roles` and `database-migration` suites against a throwaway superuser PostgreSQL) |
 | Docker boundary, lifecycle, Compose, Dockerfile | Above + `bun run check:deployment` + `bun run docker:lifecycle` |
 | `package.json` scripts | `bun run check:scripts` |
 | Anything touching `README.md` or `docs/deployment.md` deployment claims | `bun run check:deployment` |

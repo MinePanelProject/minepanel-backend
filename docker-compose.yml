@@ -41,6 +41,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       minecraft-image:
         condition: service_completed_successfully
     networks:
@@ -51,6 +53,24 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+
+  migrate:
+    image: ${MINEPANEL_IMAGE:-ghcr.io/minepanelproject/minepanel-backend:latest}
+    pull_policy: missing
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    command: ["bun", "dist/src/db/migrate-cli.js"]
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?}
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:?}
+      ADMIN_DATABASE_URL: ${ADMIN_DATABASE_URL:-}
+    networks:
+      - app
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   postgres:
     image: postgres:16-alpine

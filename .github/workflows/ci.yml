@@ -107,6 +107,26 @@ jobs:
       - name: Apply full migration chain (fresh database)
         run: bun run db:migrate
 
+      - name: Create scratch database for role-separation smoke
+        run: psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE minepanel_roles'
+        env:
+          ADMIN_DATABASE_URL: postgresql://minepanel:minepanel@localhost:5432/postgres
+
+      - name: Run migrate-cli role provisioning smoke (unbuilt, scratch database)
+        run: bun src/db/migrate-cli.ts
+        env:
+          NODE_ENV: production
+          ADMIN_DATABASE_URL: postgresql://minepanel:minepanel@localhost:5432/minepanel_roles
+          MIGRATION_DATABASE_URL: postgresql://minepanel_owner:owner_smoke_pass@localhost:5432/minepanel_roles
+          DATABASE_URL: postgresql://minepanel_app:app_smoke_pass@localhost:5432/minepanel_roles
+
+      - name: Assert role isolation in scratch database
+        run: |
+          test "$(psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM pg_roles WHERE rolname IN ('minepanel_owner', 'minepanel_app') AND rolsuper = false")" = "2"
+          test "$(psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -tAc "SELECT has_table_privilege('minepanel_app', 'public.audit_log', 'UPDATE')")" = "f"
+        env:
+          ADMIN_DATABASE_URL: postgresql://minepanel:minepanel@localhost:5432/minepanel_roles
+
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -194,6 +214,17 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Run one-shot migrate smoke (role provisioning + migrations)
+        run: |
+          migrate_output=$(docker run --rm --network host \
+            -e NODE_ENV=production \
+            -e ADMIN_DATABASE_URL=postgresql://minepanel:minepanel@localhost:5432/minepanel \
+            -e MIGRATION_DATABASE_URL=postgresql://minepanel_owner:owner_smoke_pass@localhost:5432/minepanel \
+            -e DATABASE_URL=postgresql://minepanel_app:app_smoke_pass@localhost:5432/minepanel \
+            minepanel-backend:smoke bun dist/src/db/migrate-cli.js 2>&1)
+          printf '%s\n' "$migrate_output"
+          printf '%s\n' "$migrate_output" | grep -F 'Database migrations complete'
+
       - name: Smoke test container (degraded mode, no daemon access)
         run: |
           # PR-built images never receive any Docker daemon socket (a daemon is
@@ -203,7 +234,7 @@ jobs:
           # trusted publish job only.
           docker run -d --name minepanel-smoke --network host \
             -e NODE_ENV=production \
-            -e DATABASE_URL=postgresql://minepanel:minepanel@localhost:5432/minepanel \
+            -e DATABASE_URL=postgresql://minepanel_app:app_smoke_pass@localhost:5432/minepanel \
             -e JWT_SECRET=smoke-jwt-secret-must-be-at-least-some-characters-long \
             -e JWT_EXPIRES_IN=15m \
             -e ENCRYPTION_KEY=0000000000000000000000000000000000000000000000000000000000000000 \
@@ -228,9 +259,10 @@ jobs:
             exit 1
           fi
 
-      - name: Verify migrations finished before listen
+      - name: Verify app delegates migrations and connects as runtime role
         run: |
-          docker logs minepanel-smoke 2>&1 | grep -F 'Database migrations complete'
+          docker logs minepanel-smoke 2>&1 | grep -F 'Database migrations delegated to the migrate service'
+          docker logs minepanel-smoke 2>&1 | grep -F 'Database connected'
 
       - name: Verify image contents
         run: |
@@ -292,7 +324,7 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     env:
-      DATABASE_URL: postgresql://minepanel:minepanel@localhost:5432/minepanel
+      DATABASE_URL: postgresql://minepanel_app:app_lifecycle_pass@localhost:5432/minepanel
       JWT_SECRET: trusted-lifecycle-jwt-secret-long-enough
       JWT_EXPIRES_IN: 15m
       JWT_REFRESH_EXPIRES_IN: 7d
@@ -312,11 +344,15 @@ jobs:
       - name: Install dependencies (frozen lockfile)
         run: bun install --frozen-lockfile
 
-      - name: Apply migrations
-        run: bun run db:migrate
-
       - name: Build production application
         run: bun run build
+
+      - name: Apply migrations (role provisioning + grants)
+        run: bun dist/src/db/migrate-cli.js
+        env:
+          NODE_ENV: production
+          ADMIN_DATABASE_URL: postgresql://minepanel:minepanel@localhost:5432/minepanel
+          MIGRATION_DATABASE_URL: postgresql://minepanel_owner:owner_lifecycle_pass@localhost:5432/minepanel
 
       - name: Run trusted real-Docker lifecycle
         run: bun run docker:lifecycle
@@ -388,6 +424,17 @@ jobs:
           platforms: linux/amd64
           cache-from: type=gha
 
+      - name: Run one-shot migrate smoke for published image
+        run: |
+          migrate_output=$(docker run --rm --network host \
+            -e NODE_ENV=production \
+            -e ADMIN_DATABASE_URL=postgresql://minepanel:minepanel@localhost:5432/minepanel \
+            -e MIGRATION_DATABASE_URL=postgresql://minepanel_owner:owner_smoke_pass@localhost:5432/minepanel \
+            -e DATABASE_URL=postgresql://minepanel_app:app_smoke_pass@localhost:5432/minepanel \
+            minepanel-backend:release-smoke bun dist/src/db/migrate-cli.js 2>&1)
+          printf '%s\n' "$migrate_output"
+          printf '%s\n' "$migrate_output" | grep -F 'Database migrations complete'
+
       - name: Smoke test published image with real daemon (trusted push only)
         run: |
           # trusted-push job: mounting the runner socket here is the same trust
@@ -395,7 +442,7 @@ jobs:
           # daemon — the image job runs degraded-mode only)
           docker run -d --name minepanel-release-smoke --network host \
             -e NODE_ENV=production \
-            -e DATABASE_URL=postgresql://minepanel:minepanel@localhost:5432/minepanel \
+            -e DATABASE_URL=postgresql://minepanel_app:app_smoke_pass@localhost:5432/minepanel \
             -e JWT_SECRET=smoke-jwt-secret-must-be-at-least-some-characters-long \
             -e JWT_EXPIRES_IN=15m \
             -e ENCRYPTION_KEY=0000000000000000000000000000000000000000000000000000000000000000 \
@@ -416,9 +463,10 @@ jobs:
           docker logs minepanel-release-smoke
           exit 1
 
-      - name: Verify migrations finished before listen
+      - name: Verify release smoke delegates migrations and connects as runtime role
         run: |
-          docker logs minepanel-release-smoke 2>&1 | grep -F 'Database migrations complete'
+          docker logs minepanel-release-smoke 2>&1 | grep -F 'Database migrations delegated to the migrate service'
+          docker logs minepanel-release-smoke 2>&1 | grep -F 'Database connected'
 
       - name: Stop release smoke container
         if: always()
