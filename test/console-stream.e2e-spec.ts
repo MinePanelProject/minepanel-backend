@@ -925,7 +925,10 @@ describe('Console log streaming Slice 1 (PostgreSQL e2e, mocked Docker log seam)
 
   it('revokes an in-flight stream on a direct status change that keeps the session and releases the slot', async () => {
     const fixture = await openFreshModStream('revoke-status-direct');
-    await db.update(schema.users).set({ status: 'BANNED' }).where(eq(schema.users.id, fixture.mod.id));
+    await db
+      .update(schema.users)
+      .set({ status: 'BANNED' })
+      .where(eq(schema.users.id, fixture.mod.id));
     await expect(fixture.collector.stopped).resolves.toMatchObject({ code: 'STREAM_REVOKED' });
     await expectNoChunkAfterStop(fixture.collector, fixture.managed);
     await expectSlotReleased('after-status-direct');
