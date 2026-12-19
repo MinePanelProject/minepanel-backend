@@ -746,6 +746,11 @@ const assertStreamAuditPersistence = async ({
 
 const startExecEventWatcher = async (targetContainerId) => {
   const actions = [];
+  // Docker can deliver an event created just before the watcher attaches
+  // (the preceding console list is the usual one). Compare the event's own
+  // creation time, not its delivery time, so a late replay cannot be counted
+  // as a command issued inside this window.
+  const watcherStartedAtNano = BigInt(Date.now()) * 1_000_000n;
   let buffer = '';
   execEventStream = await docker.getEvents({
     filters: { type: ['container'] },
@@ -760,7 +765,13 @@ const startExecEventWatcher = async (targetContainerId) => {
         const event = JSON.parse(line);
         const action = String(event.Action ?? event.status ?? '');
         const containerRef = event.Actor?.Attributes?.container ?? event.Actor?.ID ?? null;
-        if (action.startsWith('exec_create') && containerRef === targetContainerId) {
+        const createdNano = event.timeNano === undefined ? null : BigInt(event.timeNano);
+        if (
+          action.startsWith('exec_create') &&
+          containerRef === targetContainerId &&
+          createdNano !== null &&
+          createdNano >= watcherStartedAtNano
+        ) {
           actions.push(action);
         }
       } catch {}
