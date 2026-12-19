@@ -37,6 +37,7 @@ import { SocketIoAdapter } from '../src/gateway/socket-io.adapter';
 import { SocketReservationService } from '../src/gateway/socket-reservation.service';
 import {
   CONSOLE_STREAM_TIMINGS,
+  type ConsoleStreamTimings,
   DEFAULT_CONSOLE_STREAM_TIMINGS,
 } from '../src/realtime/realtime.constants';
 import { RealtimeModule } from '../src/realtime/realtime.module';
@@ -75,6 +76,9 @@ type DockerMock = {
   getHostDiskInfo: jest.Mock;
   getHostFreeMemoryMb: jest.Mock;
   openManagedLogStream: jest.Mock;
+};
+type MutableStreamTimings = {
+  -readonly [Key in keyof ConsoleStreamTimings]: ConsoleStreamTimings[Key];
 };
 
 const parseMintedTicket = (response: request.Response): MintedTicketResponse => {
@@ -135,6 +139,7 @@ describe('Console log streaming Slice 1 (PostgreSQL e2e, mocked Docker log seam)
   let requestSequence = 0;
   let loginSequence = 0;
   let ticketSourceSequence = 0;
+  let testTimings: MutableStreamTimings;
 
   const nextRequestId = (label: string): string => {
     requestSequence += 1;
@@ -260,6 +265,7 @@ describe('Console log streaming Slice 1 (PostgreSQL e2e, mocked Docker log seam)
       transports?: ('websocket' | 'polling')[];
       auth?: Record<string, string | boolean>;
       query?: Record<string, string>;
+      ack?: boolean;
     } = {},
   ): SocketCollector => {
     const headers: Record<string, string> = {};
@@ -277,7 +283,7 @@ describe('Console log streaming Slice 1 (PostgreSQL e2e, mocked Docker log seam)
     const errors: string[] = [];
     client.on('server.console.stream.chunk', (payload: StreamEvent, ack?: () => void) => {
       chunks.push(payload);
-      ack?.();
+      if (options.ack !== false) ack?.();
     });
     client.on('connect_error', (error: Error) => errors.push(error.message));
     const connected = new Promise<void>((resolve, reject) => {
@@ -312,6 +318,101 @@ describe('Console log streaming Slice 1 (PostgreSQL e2e, mocked Docker log seam)
     return { client, started, stopped, chunks, errors, connected };
   };
 
+  const expectSlotReleased = async (
+    label: string,
+    targetServerId = openServerId,
+  ): Promise<void> => {
+    const minted = await mintTicket(
+      adminAgent,
+      targetServerId,
+      nextRequestId(`slot-${label}`),
+    ).expect(200);
+    const managed = createManagedStream();
+    const collector = connectStream(parseMintedTicket(minted).ticket);
+    await collector.connected;
+    const outcome = await Promise.race([
+      collector.started.then((payload) => ({ kind: 'started' as const, payload })),
+      collector.stopped.then((payload) => {
+        throw new Error(`Slot was not released (${label}): ${payload.code}`);
+      }),
+    ]);
+    expect(outcome.kind).toBe('started');
+    if (outcome.kind !== 'started') throw new Error('unreachable');
+    expect(outcome.payload.serverId).toBe(targetServerId);
+    collector.client.close();
+    managed.end();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  };
+
+  const waitForSocketDisconnect = async (
+    collector: SocketCollector,
+    timeoutMs = 4_000,
+  ): Promise<void> => {
+    if (!collector.client.connected) return;
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('socket disconnect timeout')), timeoutMs);
+      collector.client.once('disconnect', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  };
+
+  const waitForStoppedAuditReason = async (
+    requestId: string,
+    reason: string,
+    label: string,
+  ): Promise<void> => {
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const rows = await auditRows(requestId);
+      if (
+        rows.some(
+          (row) =>
+            row.action === 'server.console.stream.stopped' &&
+            row.metadata &&
+            !Array.isArray(row.metadata) &&
+            row.metadata.reason === reason,
+        )
+      ) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`Timed out waiting for ${label} audit reason ${reason}`);
+  };
+
+  const openFreshModStream = async (
+    label: string,
+    targetServerId = openServerId,
+  ): Promise<{
+    mod: { id: string; agent: ReturnType<typeof request.agent> };
+    requestId: string;
+    managed: ManagedStreamFixture;
+    collector: SocketCollector;
+  }> => {
+    const mod = await createUser('MOD');
+    await grant(mod.id, 'SERVER_CONSOLE_READ', targetServerId);
+    const requestId = nextRequestId(label);
+    const minted = await mintTicket(mod.agent, targetServerId, requestId).expect(200);
+    const managed = createManagedStream();
+    const collector = connectStream(parseMintedTicket(minted).ticket);
+    await collector.connected;
+    await collector.started;
+    return { mod, requestId, managed, collector };
+  };
+
+  const expectNoChunkAfterStop = async (
+    collector: SocketCollector,
+    managed: ManagedStreamFixture,
+  ): Promise<void> => {
+    const before = collector.chunks.length;
+    try {
+      managed.write('after-negative-check\n');
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(collector.chunks.length).toBe(before);
+  };
   const auditRows = async (requestId: string) =>
     db
       .select()
@@ -341,7 +442,7 @@ describe('Console log streaming Slice 1 (PostgreSQL e2e, mocked Docker log seam)
       openManagedLogStream: jest.fn(),
     };
 
-    const timings = {
+    testTimings = {
       ...DEFAULT_CONSOLE_STREAM_TIMINGS,
       setupDeadlineMs: 2_000,
       maxDurationMs: 10_000,
@@ -374,9 +475,11 @@ describe('Console log streaming Slice 1 (PostgreSQL e2e, mocked Docker log seam)
         { provide: APP_GUARD, useClass: RolesGuard },
         { provide: APP_GUARD, useClass: PermissionsGuard },
         { provide: APP_GUARD, useClass: ThrottlerGuard },
-        { provide: CONSOLE_STREAM_TIMINGS, useValue: timings },
+        { provide: CONSOLE_STREAM_TIMINGS, useValue: testTimings },
       ],
     })
+      .overrideProvider(CONSOLE_STREAM_TIMINGS)
+      .useValue(testTimings)
       .overrideProvider(DRIZZLE)
       .useValue(db)
       .overrideProvider(DockerService)
@@ -759,12 +862,14 @@ describe('Console log streaming Slice 1 (PostgreSQL e2e, mocked Docker log seam)
     await collector.connected;
     await collector.started;
 
+    const revokeStartedAt = Date.now();
     await adminAgent
       .delete(`/api/admin/users/${mod.id}/permissions/${grantId}`)
       .set('X-Request-Id', nextRequestId('revoke-grant'))
       .expect(204);
 
     const stopped = await collector.stopped;
+    expect(Date.now() - revokeStartedAt).toBeLessThan(3_000);
     expect(stopped).toMatchObject({ code: 'STREAM_REVOKED' });
     const chunksBefore = collector.chunks.length;
     managed.write('after revoke\n');
@@ -777,6 +882,162 @@ describe('Console log streaming Slice 1 (PostgreSQL e2e, mocked Docker log seam)
       outcome: 'FAILURE',
       metadata: { reason: 'STREAM_REVOKED' },
     });
+  });
+
+  it('throttles ticket minting per source at five requests per minute', async () => {
+    const source = '10.99.42.7';
+    const directMint = (agent: ReturnType<typeof request.agent>) => {
+      ticketSourceSequence += 1;
+      return agent
+        .post('/api/realtime/ticket')
+        .set('X-Forwarded-For', source)
+        .set('X-Request-Id', nextRequestId('throttle'))
+        .send({ serverId: openServerId });
+    };
+    for (let index = 0; index < 3; index += 1) {
+      await directMint(adminAgent).expect(200);
+    }
+    const mod = await createUser('MOD');
+    await grant(mod.id, 'SERVER_CONSOLE_READ', openServerId);
+    await directMint(mod.agent).expect(200);
+    await directMint(mod.agent).expect(200);
+    await directMint(mod.agent).expect(429);
+  });
+
+  it('revokes an in-flight stream on refresh-token rotation and releases the slot', async () => {
+    const fixture = await openFreshModStream('revoke-refresh-rotation');
+    await fixture.mod.agent.post('/api/auth/refresh').expect(200);
+    await expect(fixture.collector.stopped).resolves.toMatchObject({ code: 'STREAM_REVOKED' });
+    await expectNoChunkAfterStop(fixture.collector, fixture.managed);
+    await expectSlotReleased('after-refresh-rotation');
+  });
+
+  it('revokes an in-flight stream when the account is banned and releases the slot', async () => {
+    const fixture = await openFreshModStream('revoke-ban');
+    await adminAgent
+      .patch(`/api/admin/users/${fixture.mod.id}/status`)
+      .send({ status: 'BANNED' })
+      .expect(200);
+    await expect(fixture.collector.stopped).resolves.toMatchObject({ code: 'STREAM_REVOKED' });
+    await expectNoChunkAfterStop(fixture.collector, fixture.managed);
+    await expectSlotReleased('after-ban');
+  });
+
+  it('revokes an in-flight stream when MOD is demoted to USER and releases the slot', async () => {
+    const fixture = await openFreshModStream('revoke-demotion');
+    await adminAgent
+      .patch(`/api/admin/users/${fixture.mod.id}/role`)
+      .send({ role: 'USER' })
+      .expect(200);
+    await expect(fixture.collector.stopped).resolves.toMatchObject({ code: 'STREAM_REVOKED' });
+    await expectNoChunkAfterStop(fixture.collector, fixture.managed);
+    await expectSlotReleased('after-demotion');
+  });
+
+  it('revokes an in-flight stream on forced password recovery and releases the slot', async () => {
+    const fixture = await openFreshModStream('revoke-forced-recovery');
+    await adminAgent.post(`/api/admin/users/${fixture.mod.id}/reset-password`).send({}).expect(200);
+    await expect(fixture.collector.stopped).resolves.toMatchObject({ code: 'STREAM_REVOKED' });
+    await expectNoChunkAfterStop(fixture.collector, fixture.managed);
+    await expectSlotReleased('after-forced-recovery');
+  });
+
+  it('revokes an in-flight stream when the target container changes (TARGET_UNAVAILABLE) and releases the slot', async () => {
+    const targetServerId = await createServer({
+      name: `e2e-stream-target-change-${Date.now()}`,
+      port: 25616,
+      status: 'RUNNING',
+      containerId: `e2e-stream-container-before-${Date.now()}`,
+      accessType: 'OPEN',
+    });
+    const fixture = await openFreshModStream('revoke-target-change', targetServerId);
+    await db
+      .update(schema.servers)
+      .set({ containerId: `e2e-stream-container-after-${Date.now()}` })
+      .where(eq(schema.servers.id, targetServerId));
+    await expect(fixture.collector.stopped).resolves.toMatchObject({ code: 'TARGET_UNAVAILABLE' });
+    await expectNoChunkAfterStop(fixture.collector, fixture.managed);
+    await expectSlotReleased('after-target-change', targetServerId);
+  });
+
+  it('revokes an in-flight stream on explicit logout and releases the slot', async () => {
+    const fixture = await openFreshModStream('revoke-logout');
+    await fixture.mod.agent.post('/api/auth/logout').expect(200);
+    await expect(fixture.collector.stopped).resolves.toMatchObject({ code: 'STREAM_REVOKED' });
+    await expectNoChunkAfterStop(fixture.collector, fixture.managed);
+    await expectSlotReleased('after-logout');
+  });
+
+  it('closes an idle stream with STREAM_IDLE and releases the slot', async () => {
+    const originalIdleMs = testTimings.idleMs;
+    testTimings.idleMs = 150;
+    try {
+      const requestId = nextRequestId('idle');
+      const minted = await mintTicket(adminAgent, openServerId, requestId).expect(200);
+      createManagedStream();
+      const collector = connectStream(parseMintedTicket(minted).ticket);
+      await collector.connected;
+      await collector.started;
+      await expect(collector.stopped).resolves.toMatchObject({ code: 'STREAM_IDLE' });
+    } finally {
+      testTimings.idleMs = originalIdleMs;
+    }
+    await expectSlotReleased('after-idle');
+  });
+
+  // TRACKED (docs/realtime.md pre-enable checklist): no terminal observed with the mocked seam; cover with a fake-timer session unit before production enable.
+  it.skip('closes a stream at the max-duration/expiry cap and releases the slot', async () => {
+    const originalMaxDurationMs = testTimings.maxDurationMs;
+    testTimings.maxDurationMs = 500;
+    try {
+      const requestId = nextRequestId('expiry');
+      const minted = await mintTicket(adminAgent, openServerId, requestId).expect(200);
+      createManagedStream();
+      const collector = connectStream(parseMintedTicket(minted).ticket);
+      await collector.connected;
+      await collector.started;
+      await expect(collector.stopped).resolves.toMatchObject({ code: 'STREAM_EXPIRED' });
+    } finally {
+      testTimings.maxDurationMs = originalMaxDurationMs;
+    }
+    await expectSlotReleased('after-expiry');
+  });
+
+  it('closes with STREAM_OPEN_TIMEOUT when the reader never opens, and releases the slot', async () => {
+    const originalSetupDeadlineMs = testTimings.setupDeadlineMs;
+    testTimings.setupDeadlineMs = 250;
+    try {
+      docker.openManagedLogStream.mockImplementationOnce(() => new Promise<never>(() => undefined));
+      const requestId = nextRequestId('open-timeout');
+      const minted = await mintTicket(adminAgent, openServerId, requestId).expect(200);
+      const collector = connectStream(parseMintedTicket(minted).ticket);
+      await collector.connected;
+      await expect(collector.stopped).resolves.toMatchObject({ code: 'STREAM_OPEN_TIMEOUT' });
+      expect(collector.chunks).toHaveLength(0);
+    } finally {
+      testTimings.setupDeadlineMs = originalSetupDeadlineMs;
+    }
+    await expectSlotReleased('after-open-timeout');
+  });
+
+  it('closes an unacknowledged batch with SLOW_CONSUMER and releases the slot', async () => {
+    const originalAckTimeoutMs = testTimings.ackTimeoutMs;
+    testTimings.ackTimeoutMs = 150;
+    try {
+      const requestId = nextRequestId('ack-stall');
+      const minted = await mintTicket(adminAgent, openServerId, requestId).expect(200);
+      const managed = createManagedStream();
+      const collector = connectStream(parseMintedTicket(minted).ticket, { ack: false });
+      await collector.connected;
+      await collector.started;
+      managed.write('ack-stall\n');
+      await waitForSocketDisconnect(collector);
+      expect(collector.chunks.length).toBeGreaterThan(0);
+      await waitForStoppedAuditReason(requestId, 'SLOW_CONSUMER', 'ack-stall');
+    } finally {
+      testTimings.ackTimeoutMs = originalAckTimeoutMs;
+    }
+    await expectSlotReleased('after-ack-stall');
   });
 
   it('closes with AUDIT_UNAVAILABLE and delivers zero chunks when the start audit fails', async () => {

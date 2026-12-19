@@ -25,3 +25,20 @@ describe('ConsoleStreamSlotsService', () => {
     expect(slots.activeCount).toBe(0);
   });
 });
+
+describe('ConsoleStreamSlotsService cross-server isolation', () => {
+  it('does not leak a server slot between servers or users and restores capacity on release', () => {
+    const slots = new ConsoleStreamSlotsService();
+    const first = slots.reserve('user-a', 'server-a');
+    const second = slots.reserve('user-b', 'server-b');
+    if (!first.ok || !second.ok) throw new Error('expected leases');
+    expect(slots.reserve('user-c', 'server-a')).toEqual({ ok: false, code: 'STREAM_BUSY' });
+    expect(slots.reserve('user-a', 'server-b')).toEqual({ ok: false, code: 'STREAM_BUSY' });
+    first.lease.release();
+    const replacement = slots.reserve('user-c', 'server-a');
+    expect(replacement.ok).toBe(true);
+    if (replacement.ok) replacement.lease.release();
+    second.lease.release();
+    expect(slots.activeCount).toBe(0);
+  });
+});

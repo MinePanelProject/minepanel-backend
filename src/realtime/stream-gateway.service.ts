@@ -313,14 +313,13 @@ export class ConsoleStreamService implements OnModuleDestroy {
         Math.max(0, session.expiresAtMs - Date.now()),
       ),
     );
-    this.resetIdleTimer(session);
-
     session.socket.emit(CONSOLE_STREAM_EVENTS.started, {
       streamId: session.streamId,
       serverId: session.ticket.serverId,
       expiresAt: new Date(session.expiresAtMs).toISOString(),
     });
     session.startedEmitted = true;
+    this.resetIdleTimer(session);
     this.clearTimer(session, session.setupTimer);
     session.setupTimer = null;
     this.scheduleRevalidate(session);
