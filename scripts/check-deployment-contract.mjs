@@ -18,7 +18,8 @@ required(workflow, 'type=semver,pattern={{major}}.{{minor}},enable=${{ startsWit
 required(workflow, 'type=semver,pattern={{major}},enable=${{ startsWith(github.ref, \'refs/tags/v\') }}', 'workflow');
 required(workflow, 'type=raw,value=latest,enable=${{ startsWith(github.ref, \'refs/tags/v\') }}', 'workflow');
 forbidden(workflow, 'type=raw,value=latest,enable=${{ github.ref == \'refs/heads/master\' }}', 'workflow');
-required(workflow, 'needs: [test, migration, e2e, image, trusted-lifecycle]', 'publish gate');
+required(workflow, 'needs: [test, rust, migration, e2e, image, trusted-lifecycle]', 'publish gate');
+required(workflow, 'Rust format, clippy and unit tests', 'rust gate');
 required(workflow, 'platforms: linux/amd64,linux/arm64', 'publish platforms');
 required(workflow, 'provenance: mode=max', 'publish provenance');
 required(workflow, 'sbom: true', 'publish SBOM');

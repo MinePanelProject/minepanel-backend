@@ -1,0 +1,127 @@
+use std::time::Duration;
+
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use tokio::net::TcpListener;
+
+use minepanel_fs_helper::auth::is_authorized;
+use minepanel_fs_helper::config::Config;
+use minepanel_fs_helper::probe::{healthz, probe, startup_readiness, version, AppState};
+use std::sync::Arc;
+
+const BODY_LIMIT_BYTES: usize = 64 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[tokio::main]
+async fn main() {
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("fs-helper configuration error: {}", error.message());
+            std::process::exit(1);
+        }
+    };
+
+    let readiness = startup_readiness(&config.roots);
+    if readiness.is_none() {
+        eprintln!("fs-helper startup probe not ready");
+    }
+    let state = AppState {
+        roots: config.roots,
+        token_digest: config.token_digest,
+        probe_lock: Arc::new(tokio::sync::Mutex::new(())),
+        readiness: Arc::new(tokio::sync::Mutex::new(readiness)),
+    };
+    let version_route = Router::new()
+        .route("/v1/version", get(version))
+        .layer(middleware::from_fn(version_body_limit));
+    let protected = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/v1/probe", post(probe))
+        .merge(version_route)
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+    let app = Router::new()
+        .merge(protected)
+        .with_state(state)
+        .layer(middleware::from_fn(request_timeout))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES));
+
+    let listener = match TcpListener::bind(config.bind).await {
+        Ok(listener) => listener,
+        Err(_) => {
+            eprintln!("fs-helper bind error");
+            std::process::exit(1);
+        }
+    };
+    eprintln!("fs-helper listening");
+    if axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .is_err()
+    {
+        eprintln!("fs-helper server error");
+        std::process::exit(1);
+    }
+}
+
+async fn require_auth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: Request,
+    next: Next,
+) -> Response {
+    let authorized = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| is_authorized(value, &state.token_digest));
+    if !authorized {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(request).await
+}
+
+async fn request_timeout(request: Request, next: Next) -> Response {
+    match tokio::time::timeout(REQUEST_TIMEOUT, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    }
+}
+
+async fn version_body_limit(request: Request, next: Next) -> Response {
+    const VERSION_BODY_LIMIT: u64 = 4 * 1024;
+    let content_length_too_large = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .is_some_and(|length| length > VERSION_BODY_LIMIT);
+    let chunked_body = request.headers().contains_key(header::TRANSFER_ENCODING);
+    if content_length_too_large || chunked_body {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    next.run(request).await
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
