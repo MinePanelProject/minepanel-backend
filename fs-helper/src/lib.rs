@@ -8,3 +8,4 @@ pub mod probe;
 pub mod protocol;
 pub mod quota;
 pub mod store;
+pub mod verify;

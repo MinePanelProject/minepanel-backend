@@ -1,0 +1,20 @@
+{
+  "manifest": {
+    "manifestVersion": 1,
+    "backupId": "33333333-3333-4333-8333-333333333333",
+    "serverId": "11111111-1111-4111-8111-111111111111",
+    "version": "1.21.1",
+    "createdAt": "2026-12-19T10:00:00Z",
+    "format": "tar.gz",
+    "archiveBytes": 6,
+    "sourceBytes": 6,
+    "largestFileBytes": 6,
+    "entries": 1,
+    "durationMs": 1,
+    "sha256": "dd56de4137951d9c92681b03416ec15f886b4482a27e3a517d32f085244cbe5d",
+    "exclusionPolicy": "d8-v1"
+  },
+  "archiveSha256": "dd56de4137951d9c92681b03416ec15f886b4482a27e3a517d32f085244cbe5d",
+  "manifestSha256": "e19e3ef16962f1a39838bf3820174b53ac247ecdbe023fa11bfed78e0daec6c0",
+  "archiveHex": "676f6c64656e"
+}

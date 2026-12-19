@@ -20,6 +20,9 @@ use crate::protocol::{
     HARD_DURATION_MS, HARD_ENTRIES, HARD_FILE_BYTES, HARD_SOURCE_BYTES, PROTOCOL_VERSION,
 };
 use crate::quota::{capacity, Capacity, QuotaError};
+use crate::verify::{
+    bounded_reason, verify_pair, ArtifactOutcome, ArtifactVerification, TrustedArtifactEvidence,
+};
 
 const STAGE_ROOT: &str = ".stage/v1";
 const OPS_ROOT: &str = ".ops/v1";
@@ -140,6 +143,9 @@ impl Store {
             }
             for marker in fs::read_dir(server.path()).map_err(|_| StoreError::NotReady)? {
                 let marker = marker.map_err(|_| StoreError::NotReady)?;
+                if marker.file_name() == "quarantine" {
+                    continue;
+                }
                 if marker.path().extension().and_then(|value| value.to_str()) != Some("json") {
                     continue;
                 }
@@ -223,6 +229,295 @@ impl Store {
         let marker =
             read_marker(&self.marker_path(server_id, backup_id))?.ok_or(StoreError::NotFound)?;
         Ok(status_with_ids(&marker, server_id, backup_id))
+    }
+
+    /// Re-verify a completed pair against trusted DB evidence. The control
+    /// mutex covers the marker read, pair verification and quarantine decision
+    /// so a writer cannot be mistaken for a corrupted pair.
+    pub fn verify_artifact(&self, evidence: &TrustedArtifactEvidence) -> ArtifactVerification {
+        if !evidence_ids_valid(evidence) {
+            return invalid_evidence();
+        }
+        let control = match self.control.lock() {
+            Ok(control) => control,
+            Err(_) => return artifact_store_error(StoreError::NotReady),
+        };
+        self.verify_artifact_locked(evidence, &control)
+    }
+
+    fn verify_artifact_locked(
+        &self,
+        evidence: &TrustedArtifactEvidence,
+        control: &Control,
+    ) -> ArtifactVerification {
+        if control.busy {
+            return ArtifactVerification {
+                outcome: ArtifactOutcome::Mismatch(bounded_reason("ACTIVE_WRITER")),
+                proof: None,
+                recovered: false,
+                marker_state: None,
+            };
+        }
+        let marker_path = self.marker_path(&evidence.server_id, &evidence.backup_id);
+        let marker = match read_marker(&marker_path) {
+            Ok(value) => value,
+            Err(error) => return artifact_store_error(error),
+        };
+        let mut result = verify_pair(
+            &self.roots,
+            &evidence.server_id,
+            &evidence.backup_id,
+            evidence,
+        );
+        result.marker_state = marker.as_ref().map(|value| value.state.clone());
+        if let Some(marker) = marker.as_ref() {
+            if marker.state != "SUCCEEDED" || !marker_agrees_with_evidence(marker, evidence) {
+                result.outcome =
+                    ArtifactOutcome::Mismatch(bounded_reason("MARKER_RECEIPT_MISMATCH"));
+                result.proof = None;
+            }
+        } else if result.is_verified() {
+            // A missing marker is not proof of corruption. recover_artifact
+            // may reconstruct it from a trusted DB SUCCEEDED receipt.
+            result.outcome = ArtifactOutcome::Mismatch(bounded_reason("MARKER_REQUIRED"));
+            result.proof = None;
+            return result;
+        }
+        if let ArtifactOutcome::Mismatch(reason) = &result.outcome {
+            if reason == "MARKER_REQUIRED" {
+                return result;
+            }
+            self.quarantine_result_locked(evidence, reason, result.marker_state)
+        } else {
+            result
+        }
+    }
+
+    /// Recover only the exact on-demand IDs. A running job keeps ownership;
+    /// a trusted matching marker or a DB-backed markerless pair can be repaired
+    /// under the store's lifetime lock. There is no startup batch rehash or
+    /// automatic dispatch/replay here.
+    pub fn recover_artifact(
+        &self,
+        evidence: Option<&TrustedArtifactEvidence>,
+    ) -> ArtifactVerification {
+        let Some(evidence) = evidence else {
+            return ArtifactVerification {
+                outcome: ArtifactOutcome::Mismatch(bounded_reason("TRUSTED_RECEIPT_REQUIRED")),
+                proof: None,
+                recovered: false,
+                marker_state: None,
+            };
+        };
+        if !evidence_ids_valid(evidence) {
+            return invalid_evidence();
+        }
+        let control = match self.control.lock() {
+            Ok(control) => control,
+            Err(_) => return artifact_store_error(StoreError::NotReady),
+        };
+        self.recover_artifact_locked(evidence, &control)
+    }
+
+    fn recover_artifact_locked(
+        &self,
+        evidence: &TrustedArtifactEvidence,
+        control: &Control,
+    ) -> ArtifactVerification {
+        let marker_path = self.marker_path(&evidence.server_id, &evidence.backup_id);
+        let mut marker = match read_marker(&marker_path) {
+            Ok(value) => value,
+            Err(error) => return artifact_store_error(error),
+        };
+        if control.busy {
+            return ArtifactVerification {
+                outcome: ArtifactOutcome::Mismatch(bounded_reason("ACTIVE_WRITER")),
+                proof: None,
+                recovered: false,
+                marker_state: marker.as_ref().map(|value| value.state.clone()),
+            };
+        }
+        if let Some(current) = marker.as_mut() {
+            if current.cancelled && current.state != "SUCCEEDED" {
+                return ArtifactVerification {
+                    outcome: ArtifactOutcome::Mismatch(bounded_reason("CANCELLED")),
+                    proof: None,
+                    recovered: false,
+                    marker_state: Some(current.state.clone()),
+                };
+            }
+            if current.state == "SUCCEEDED" {
+                let result = self.verify_artifact_locked(evidence, control);
+                if !result.is_verified() {
+                    return result;
+                }
+                return result;
+            }
+            if current.state != "AMBIGUOUS" && current.state != "RUNNING" {
+                return ArtifactVerification {
+                    outcome: ArtifactOutcome::Mismatch(bounded_reason("TERMINAL_MARKER")),
+                    proof: None,
+                    recovered: false,
+                    marker_state: Some(current.state.clone()),
+                };
+            }
+            if !marker_identity_matches(current, evidence) {
+                return self.quarantine_result_locked(
+                    evidence,
+                    "MARKER_IDENTITY_MISMATCH",
+                    Some(current.state.clone()),
+                );
+            }
+            let mut result = verify_pair(
+                &self.roots,
+                &evidence.server_id,
+                &evidence.backup_id,
+                evidence,
+            );
+            result.marker_state = Some(current.state.clone());
+            if !result.is_verified() {
+                return self.handle_recovery_failure_locked(
+                    evidence,
+                    result,
+                    Some(current.state.clone()),
+                );
+            }
+            current.state = "SUCCEEDED".to_string();
+            current.manifest = result.proof.as_ref().map(|proof| proof.manifest.clone());
+            current.manifest_sha256 = Some(evidence.manifest_sha256.clone());
+            current.error = None;
+            current.cancelled = false;
+            if let Err(error) = write_marker(&marker_path, current) {
+                return artifact_store_error(error);
+            }
+            result.recovered = true;
+            return result;
+        }
+
+        if !self
+            .final_path(&evidence.server_id, &evidence.backup_id)
+            .exists()
+        {
+            return ArtifactVerification {
+                outcome: ArtifactOutcome::Missing,
+                proof: None,
+                recovered: false,
+                marker_state: None,
+            };
+        }
+        let mut result = verify_pair(
+            &self.roots,
+            &evidence.server_id,
+            &evidence.backup_id,
+            evidence,
+        );
+        result.marker_state = None;
+        if !result.is_verified() {
+            if matches!(result.outcome, ArtifactOutcome::Mismatch(_)) {
+                return self.quarantine_result_locked(evidence, "UNTRUSTED_MARKERLESS", None);
+            }
+            return result;
+        }
+        let recovered = Marker {
+            version: PROTOCOL_VERSION,
+            request: None,
+            state: "SUCCEEDED".to_string(),
+            manifest: result.proof.as_ref().map(|proof| proof.manifest.clone()),
+            manifest_sha256: Some(evidence.manifest_sha256.clone()),
+            error: None,
+            cancelled: false,
+            created_at: format_utc_iso(now_unix()),
+        };
+        if let Err(error) = write_marker(&marker_path, &recovered) {
+            return artifact_store_error(error);
+        }
+        result.recovered = true;
+        result
+    }
+
+    pub fn quarantine_artifact(
+        &self,
+        server_id: &str,
+        backup_id: &str,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        let _control = self.control.lock().map_err(|_| StoreError::NotReady)?;
+        self.quarantine_artifact_locked(server_id, backup_id, reason)
+    }
+
+    fn quarantine_artifact_locked(
+        &self,
+        server_id: &str,
+        backup_id: &str,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        if !crate::protocol::is_canonical_uuid_v4(server_id)
+            || !crate::protocol::is_canonical_uuid_v4(backup_id)
+        {
+            return Err(StoreError::LimitExceeded);
+        }
+        let path = self
+            .roots
+            .backup_root_path
+            .join(OPS_ROOT)
+            .join("quarantine")
+            .join(server_id)
+            .join(format!("{backup_id}.json"));
+        if path.exists() {
+            return Ok(());
+        }
+        let parent = path.parent().ok_or(StoreError::IoFailed)?;
+        fs::create_dir_all(parent).map_err(|_| StoreError::IoFailed)?;
+        let payload = serde_json::json!({
+            "version": PROTOCOL_VERSION,
+            "serverId": server_id,
+            "backupId": backup_id,
+            "reason": bounded_reason(reason),
+            "createdAt": format_utc_iso(now_unix()),
+        });
+        let temporary = path.with_extension("json.tmp");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temporary)
+            .map_err(|_| StoreError::IoFailed)?;
+        serde_json::to_writer(&mut file, &payload).map_err(|_| StoreError::IoFailed)?;
+        file.sync_all().map_err(|_| StoreError::IoFailed)?;
+        fs::rename(&temporary, &path).map_err(|_| StoreError::IoFailed)?;
+        File::open(parent)
+            .and_then(|file| file.sync_all())
+            .map_err(|_| StoreError::IoFailed)?;
+        Ok(())
+    }
+
+    fn quarantine_result_locked(
+        &self,
+        evidence: &TrustedArtifactEvidence,
+        reason: &str,
+        marker_state: Option<String>,
+    ) -> ArtifactVerification {
+        match self.quarantine_artifact_locked(&evidence.server_id, &evidence.backup_id, reason) {
+            Ok(()) => ArtifactVerification {
+                outcome: ArtifactOutcome::Quarantined(bounded_reason(reason)),
+                proof: None,
+                recovered: false,
+                marker_state,
+            },
+            Err(error) => artifact_store_error(error),
+        }
+    }
+
+    fn handle_recovery_failure_locked(
+        &self,
+        evidence: &TrustedArtifactEvidence,
+        result: ArtifactVerification,
+        marker_state: Option<String>,
+    ) -> ArtifactVerification {
+        if let ArtifactOutcome::Mismatch(reason) = &result.outcome {
+            return self.quarantine_result_locked(evidence, reason, marker_state);
+        }
+        result
     }
 
     pub fn cancel(&self, server_id: &str, backup_id: &str) -> Result<BackupStatus, StoreError> {
@@ -498,6 +793,60 @@ impl Store {
     }
 }
 
+fn artifact_store_error(error: StoreError) -> ArtifactVerification {
+    ArtifactVerification {
+        outcome: ArtifactOutcome::Io(bounded_reason(error.code())),
+        proof: None,
+        recovered: false,
+        marker_state: None,
+    }
+}
+
+fn marker_identity_matches(marker: &Marker, evidence: &TrustedArtifactEvidence) -> bool {
+    marker.request.as_ref().is_some_and(|request| {
+        request.server_id == evidence.server_id
+            && request.backup_id == evidence.backup_id
+            && request.minecraft_version == evidence.minecraft_version
+    })
+}
+
+fn marker_agrees_with_evidence(marker: &Marker, evidence: &TrustedArtifactEvidence) -> bool {
+    if let Some(request) = marker.request.as_ref() {
+        if request.server_id != evidence.server_id
+            || request.backup_id != evidence.backup_id
+            || request.minecraft_version != evidence.minecraft_version
+        {
+            return false;
+        }
+    }
+    let Some(manifest) = marker.manifest.as_ref() else {
+        return false;
+    };
+    manifest.server_id == evidence.server_id
+        && manifest.backup_id == evidence.backup_id
+        && manifest.version == evidence.minecraft_version
+        && manifest.archive_bytes == evidence.archive_bytes
+        && manifest.source_bytes == evidence.source_bytes
+        && manifest.largest_file_bytes == evidence.largest_file_bytes
+        && manifest.entries == evidence.entries
+        && manifest.sha256 == evidence.archive_sha256
+        && marker.manifest_sha256.as_deref() == Some(evidence.manifest_sha256.as_str())
+}
+
+fn evidence_ids_valid(evidence: &TrustedArtifactEvidence) -> bool {
+    crate::protocol::is_canonical_uuid_v4(&evidence.server_id)
+        && crate::protocol::is_canonical_uuid_v4(&evidence.backup_id)
+}
+
+fn invalid_evidence() -> ArtifactVerification {
+    ArtifactVerification {
+        outcome: ArtifactOutcome::Mismatch(bounded_reason("IDS_INVALID")),
+        proof: None,
+        recovered: false,
+        marker_state: None,
+    }
+}
+
 fn validate_request(request: &BackupRequest) -> Result<(), StoreError> {
     if !crate::protocol::is_canonical_uuid_v4(&request.server_id)
         || !crate::protocol::is_canonical_uuid_v4(&request.backup_id)
@@ -621,6 +970,7 @@ fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::sync::atomic::AtomicU64;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -859,5 +1209,207 @@ mod tests {
             .join(&registered.request.backup_id);
         assert!(final_path.join("archive.tar.gz").exists());
         assert!(final_path.join("manifest.json").exists());
+    }
+    fn artifact_manifest(request: &BackupRequest, archive: &[u8]) -> ManifestV1 {
+        ManifestV1 {
+            manifest_version: MANIFEST_VERSION,
+            backup_id: request.backup_id.clone(),
+            server_id: request.server_id.clone(),
+            version: request.minecraft_version.clone(),
+            created_at: "2026-12-19T10:00:00Z".into(),
+            format: "tar.gz".into(),
+            archive_bytes: archive.len() as u64,
+            source_bytes: 5,
+            largest_file_bytes: 5,
+            entries: 1,
+            duration_ms: 1,
+            sha256: crate::manifest::hex_lower(&Sha256::digest(archive)),
+            exclusion_policy: EXCLUSION_POLICY.into(),
+        }
+    }
+
+    fn artifact_evidence(manifest: &ManifestV1) -> TrustedArtifactEvidence {
+        TrustedArtifactEvidence {
+            server_id: manifest.server_id.clone(),
+            backup_id: manifest.backup_id.clone(),
+            minecraft_version: manifest.version.clone(),
+            archive_bytes: manifest.archive_bytes,
+            source_bytes: manifest.source_bytes,
+            largest_file_bytes: manifest.largest_file_bytes,
+            entries: manifest.entries,
+            archive_sha256: manifest.sha256.clone(),
+            manifest_sha256: crate::manifest::manifest_sha256(manifest).expect("manifest sha"),
+        }
+    }
+
+    fn write_artifact(
+        store: &Store,
+        request: &BackupRequest,
+        manifest: &ManifestV1,
+        archive: &[u8],
+    ) {
+        let path = store.final_path(&request.server_id, &request.backup_id);
+        fs::create_dir_all(&path).expect("final dir");
+        fs::write(path.join("archive.tar.gz"), archive).expect("archive");
+        fs::write(
+            path.join("manifest.json"),
+            crate::manifest::manifest_bytes(manifest).expect("manifest bytes"),
+        )
+        .expect("manifest");
+    }
+
+    #[test]
+    fn ambiguous_marker_recovery_repairs_only_after_exact_hashes() {
+        let fixture = Fixture::new();
+        let store = make_store(&fixture);
+        let request = request();
+        let archive = b"verified-compressed-artifact";
+        let manifest = artifact_manifest(&request, archive);
+        write_artifact(&store, &request, &manifest, archive);
+        write_marker(
+            &store.marker_path(&request.server_id, &request.backup_id),
+            &marker_for(&request, "AMBIGUOUS"),
+        )
+        .expect("marker");
+        let result = store.recover_artifact(Some(&artifact_evidence(&manifest)));
+        assert!(result.is_verified(), "{:?}", result.outcome);
+        assert!(result.recovered);
+        let marker = read_marker_file(&store.marker_path(&request.server_id, &request.backup_id))
+            .expect("marker");
+        assert_eq!(marker.state, "SUCCEEDED");
+        assert!(marker.manifest_sha256.is_some());
+    }
+
+    #[test]
+    fn markerless_pair_is_reconstructed_from_db_evidence() {
+        let fixture = Fixture::new();
+        let store = make_store(&fixture);
+        let request = request();
+        let archive = b"verified-compressed-artifact";
+        let manifest = artifact_manifest(&request, archive);
+        write_artifact(&store, &request, &manifest, archive);
+        let result = store.recover_artifact(Some(&artifact_evidence(&manifest)));
+        assert!(result.is_verified(), "{:?}", result.outcome);
+        assert!(result.recovered);
+        let marker = read_marker_file(&store.marker_path(&request.server_id, &request.backup_id))
+            .expect("reconstructed marker");
+        assert_eq!(marker.state, "SUCCEEDED");
+        assert!(marker.request.is_none());
+    }
+
+    #[test]
+    fn markerless_conflict_quarantines_without_unlink_or_second_marker() {
+        let fixture = Fixture::new();
+        let store = make_store(&fixture);
+        let request = request();
+        let archive = b"verified-compressed-artifact";
+        let manifest = artifact_manifest(&request, archive);
+        write_artifact(&store, &request, &manifest, archive);
+        let mut evidence = artifact_evidence(&manifest);
+        evidence.archive_sha256 = "0".repeat(64);
+        let first = store.recover_artifact(Some(&evidence));
+        assert!(matches!(first.outcome, ArtifactOutcome::Quarantined(_)));
+        assert!(store
+            .final_path(&request.server_id, &request.backup_id)
+            .join("archive.tar.gz")
+            .exists());
+        let second = store.recover_artifact(Some(&evidence));
+        assert!(matches!(second.outcome, ArtifactOutcome::Quarantined(_)));
+        assert!(!store
+            .marker_path(&request.server_id, &request.backup_id)
+            .exists());
+        assert!(store
+            .roots
+            .backup_root_path
+            .join(OPS_ROOT)
+            .join("quarantine")
+            .join(&request.server_id)
+            .join(format!("{}.json", request.backup_id))
+            .exists());
+    }
+
+    #[test]
+    fn active_writer_blocks_recovery() {
+        let fixture = Fixture::new();
+        let store = Arc::new(make_store(&fixture));
+        let first = store.register(request()).expect("register");
+        let request = first.request.clone();
+        let archive = b"verified-compressed-artifact";
+        let manifest = artifact_manifest(&request, archive);
+        write_artifact(store.as_ref(), &request, &manifest, archive);
+        let result = store.recover_artifact(Some(&artifact_evidence(&manifest)));
+        assert!(matches!(
+            result.outcome,
+            ArtifactOutcome::Mismatch(ref reason) if reason == "ACTIVE_WRITER"
+        ));
+    }
+    fn quarantine_root(store: &Store) -> PathBuf {
+        store
+            .roots
+            .backup_root_path
+            .join(OPS_ROOT)
+            .join("quarantine")
+    }
+
+    #[test]
+    fn verify_markerless_matching_pair_does_not_quarantine() {
+        let fixture = Fixture::new();
+        let store = make_store(&fixture);
+        let request = request();
+        let archive = b"verified-compressed-artifact";
+        let manifest = artifact_manifest(&request, archive);
+        write_artifact(&store, &request, &manifest, archive);
+        let result = store.verify_artifact(&artifact_evidence(&manifest));
+        assert!(matches!(
+            result.outcome,
+            ArtifactOutcome::Mismatch(ref reason) if reason == "MARKER_REQUIRED"
+        ));
+        assert!(!quarantine_root(&store).exists());
+        let recovered = store.recover_artifact(Some(&artifact_evidence(&manifest)));
+        assert!(recovered.is_verified(), "{:?}", recovered.outcome);
+        assert!(recovered.recovered);
+        assert!(!quarantine_root(&store).exists());
+        let marker = read_marker_file(&store.marker_path(&request.server_id, &request.backup_id))
+            .expect("reconstructed marker");
+        assert_eq!(marker.state, "SUCCEEDED");
+    }
+
+    #[test]
+    fn verify_while_writer_active_does_not_quarantine() {
+        let fixture = Fixture::new();
+        let store = Arc::new(make_store(&fixture));
+        let registered = store.register(request()).expect("register");
+        let request = registered.request.clone();
+        let archive = b"verified-compressed-artifact";
+        let manifest = artifact_manifest(&request, archive);
+        write_artifact(store.as_ref(), &request, &manifest, archive);
+        let result = store.verify_artifact(&artifact_evidence(&manifest));
+        assert!(matches!(
+            result.outcome,
+            ArtifactOutcome::Mismatch(ref reason) if reason == "ACTIVE_WRITER"
+        ));
+        assert!(!quarantine_root(store.as_ref()).exists());
+    }
+
+    #[test]
+    fn invalid_evidence_ids_never_touch_paths_or_quarantine() {
+        let fixture = Fixture::new();
+        let store = make_store(&fixture);
+        let request = request();
+        let archive = b"verified-compressed-artifact";
+        let manifest = artifact_manifest(&request, archive);
+        let mut evidence = artifact_evidence(&manifest);
+        evidence.server_id = "not-a-uuid".into();
+        let verified = store.verify_artifact(&evidence);
+        assert!(matches!(
+            verified.outcome,
+            ArtifactOutcome::Mismatch(ref reason) if reason == "IDS_INVALID"
+        ));
+        let recovered = store.recover_artifact(Some(&evidence));
+        assert!(matches!(
+            recovered.outcome,
+            ArtifactOutcome::Mismatch(ref reason) if reason == "IDS_INVALID"
+        ));
+        assert!(!quarantine_root(&store).exists());
     }
 }
