@@ -193,14 +193,25 @@ try {
   if (mounts.get('/data') !== false || mounts.get('/probe') !== true || mounts.get('/backups') !== true) {
     throw new Error('helper mount modes are wrong');
   }
-  await waitFor(async () => {
-    try {
-      const response = await helperFetch('/healthz');
-      return response.status === 200;
-    } catch {
-      return false;
-    }
-  }, 60_000, 'helper readiness');
+  try {
+    await waitFor(async () => {
+      try {
+        const response = await helperFetch('/healthz');
+        return response.status === 200;
+      } catch {
+        return false;
+      }
+    }, 60_000, 'helper readiness');
+  } catch (error) {
+    const state = await helper.inspect().then((info) => info.State).catch(() => null);
+    const logs = await helper
+      .logs({ stdout: true, stderr: true })
+      .then((buffer) => buffer.toString('utf8'))
+      .catch(() => '');
+    console.error(`helper readiness failed: ${JSON.stringify(state)}`);
+    console.error(logs.slice(-4000));
+    throw error;
+  }
 
   sql = postgres(databaseUrl, { max: 1 });
   const helperInfo = await helper.inspect();

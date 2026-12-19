@@ -63,6 +63,9 @@ required(overlay, 'FS_HELPER_TOKEN_FILE: /run/secrets/fs-helper-token', 'backup 
 required(overlay, 'SERVER_FILESYSTEM_ENABLED: ${SERVER_FILESYSTEM_ENABLED:-false}', 'backup overlay flag-off default');
 required(overlay, 'FS_HELPER_URL: http://fs-helper:8091', 'backup overlay helper URL');
 required(overlay, 'condition: service_started', 'backup overlay helper dependency');
+forbidden(overlay, 'ports:', 'backup overlay helper ports');
+required(overlay, 'FS_PROBE_ROOT: /probe', 'backup overlay probe root');
+required(overlay, ':/probe:rw', 'backup overlay probe mount rw');
 required(overlay, 'healthcheck:', 'backup overlay helper healthcheck');
 required(overlay, 'test: ["CMD", "/fs-helper", "healthcheck"]', 'backup overlay helper healthcheck command');
 required(overlay, 'fsbackup:', 'backup overlay network');

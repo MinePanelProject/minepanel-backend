@@ -132,6 +132,8 @@ bun run check:deployment
 bun run backup:smoke   # when Docker, PostgreSQL and the pinned MC image are available
 ```
 
-Record the published helper digest and the trusted job URL/digest. Keep the
+Record the published helper digest and the trusted job URL/digest. The trusted
+job tests the amd64 image built from the same commit/Dockerfile/lockfile; the
+multi-arch digest published afterwards is the artifact the overlay must pin. Keep the
 flag off after a failed smoke; rollback is `SERVER_FILESYSTEM_ENABLED=false`
 plus recreating only `nestjs`, preserving archives, audit rows and leases.
