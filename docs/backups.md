@@ -96,12 +96,15 @@ in-flight rows `AMBIGUOUS` and keeps the lease. Recovery contacts the helper for
 the matching job; unresolved operations stay ambiguous and are never replayed
 automatically. Crash recovery does not delete published artifacts.
 
-## Slice 2 design (adopted 2026-12-19, not implemented)
+## Slice 2 (increment A landed, B in progress)
 
 Verified download and stopped-server restore are specified in
 `plans/minepanel-phase3-d8-slice2-design-20261219.md` (five increments A–E,
-44–68 h). Download is independently shippable after its own trusted gate and
-needs no host-quota proof. Restore adds a per-operation networkless
+44–68 h). Increment A (artifact proof and recovery) landed on `master`
+`4452533` with CI `50504973185` green; increment B (download relay and audit)
+is in progress; restore increments C–E are not implemented. Download is
+independently shippable after its own trusted gate and needs no host-quota
+proof. Restore adds a per-operation networkless
 `restore-agent`, a `server_restores` table (`0012`), hard ext4 project quota (or
 an independently verified quota volume), one `renameat2(RENAME_EXCHANGE)` with
 the old tree retained until boot proof, and `SERVER_FILESYSTEM_RESTORE_ENABLED=false`
