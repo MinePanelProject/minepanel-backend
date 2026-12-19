@@ -74,6 +74,7 @@ struct Marker {
 #[derive(Default)]
 struct Control {
     busy: bool,
+    active: Option<(String, String)>,
     cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -208,6 +209,7 @@ impl Store {
         write_marker(&marker_path, &marker)?;
         let cancel = Arc::new(AtomicBool::new(false));
         control.busy = true;
+        control.active = Some((request.server_id.clone(), request.backup_id.clone()));
         control.cancel = Some(cancel.clone());
         Ok(RegisteredJob {
             status: status_from_marker(&marker),
@@ -220,7 +222,7 @@ impl Store {
     pub fn status(&self, server_id: &str, backup_id: &str) -> Result<BackupStatus, StoreError> {
         let marker =
             read_marker(&self.marker_path(server_id, backup_id))?.ok_or(StoreError::NotFound)?;
-        Ok(status_from_marker(&marker))
+        Ok(status_with_ids(&marker, server_id, backup_id))
     }
 
     pub fn cancel(&self, server_id: &str, backup_id: &str) -> Result<BackupStatus, StoreError> {
@@ -228,20 +230,56 @@ impl Store {
         let control = self.control.lock().map_err(|_| StoreError::NotReady)?;
         if let Some(mut marker) = read_marker(&marker_path)? {
             if marker.state == "SUCCEEDED" || marker.state == "FAILED" {
-                return Ok(status_from_marker(&marker));
+                return Ok(status_with_ids(&marker, server_id, backup_id));
             }
             marker.cancelled = true;
+            let same_active =
+                control
+                    .active
+                    .as_ref()
+                    .is_some_and(|(active_server, active_backup)| {
+                        active_server == server_id && active_backup == backup_id
+                    });
             if control.busy {
-                if let Some(cancel) = &control.cancel {
-                    cancel.store(true, Ordering::Relaxed);
+                if same_active {
+                    if let Some(cancel) = &control.cancel {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
                 }
                 write_marker(&marker_path, &marker)?;
-                return Ok(status_from_marker(&marker));
+                return Ok(status_with_ids(&marker, server_id, backup_id));
+            }
+            let final_path = self.final_path(server_id, backup_id);
+            if final_path.exists() {
+                // A final pair exists but no worker is active: do not certify
+                // failure over a possible published artifact. Slice 2/verification
+                // resolves this later; keep the durable ambiguous state.
+                marker.state = "AMBIGUOUS".to_string();
+                marker.error = Some("OUTCOME_UNKNOWN".to_string());
+                write_marker(&marker_path, &marker)?;
+                return Ok(status_with_ids(&marker, server_id, backup_id));
+            }
+            let stage_path = self
+                .roots
+                .backup_root_path
+                .join(STAGE_ROOT)
+                .join(server_id)
+                .join(backup_id);
+            if stage_path.exists() {
+                if fs::remove_dir_all(&stage_path).is_err() {
+                    marker.state = "AMBIGUOUS".to_string();
+                    marker.error = Some("OUTCOME_UNKNOWN".to_string());
+                    write_marker(&marker_path, &marker)?;
+                    return Ok(status_with_ids(&marker, server_id, backup_id));
+                }
+                if let Some(parent) = stage_path.parent() {
+                    let _ = File::open(parent).and_then(|file| file.sync_all());
+                }
             }
             marker.state = "FAILED".to_string();
             marker.error = Some("CANCELLED".to_string());
             write_marker(&marker_path, &marker)?;
-            return Ok(status_from_marker(&marker));
+            return Ok(status_with_ids(&marker, server_id, backup_id));
         }
         let marker = Marker {
             version: PROTOCOL_VERSION,
@@ -254,7 +292,7 @@ impl Store {
             created_at: format_utc_iso(now_unix()),
         };
         write_marker(&marker_path, &marker)?;
-        Ok(status_from_marker(&marker))
+        Ok(status_with_ids(&marker, server_id, backup_id))
     }
 
     pub fn run_job(self: Arc<Self>, request: BackupRequest, cancel: Arc<AtomicBool>) {
@@ -296,6 +334,7 @@ impl Store {
         }
         if let Ok(mut control) = self.control.lock() {
             control.busy = false;
+            control.active = None;
             control.cancel = None;
         }
     }
@@ -497,6 +536,13 @@ fn effective_limits(limits: &BackupLimits, remaining_seconds: i64) -> ArchiveLim
     }
 }
 
+fn status_with_ids(marker: &Marker, server_id: &str, backup_id: &str) -> BackupStatus {
+    let mut status = status_from_marker(marker);
+    status.server_id = server_id.to_string();
+    status.backup_id = backup_id.to_string();
+    status
+}
+
 fn status_from_marker(marker: &Marker) -> BackupStatus {
     BackupStatus {
         version: PROTOCOL_VERSION,
@@ -656,6 +702,111 @@ mod tests {
             .expect("cancel");
         assert_eq!(status.state, "FAILED");
         assert_eq!(status.error.as_deref(), Some("CANCELLED"));
+    }
+
+    fn marker_for(request: &BackupRequest, state: &str) -> Marker {
+        Marker {
+            version: PROTOCOL_VERSION,
+            request: Some(request.clone()),
+            state: state.to_string(),
+            manifest: None,
+            manifest_sha256: None,
+            error: None,
+            cancelled: false,
+            created_at: format_utc_iso(now_unix()),
+        }
+    }
+
+    #[test]
+    fn tombstone_and_status_use_path_ids() {
+        let fixture = Fixture::new();
+        let store = make_store(&fixture);
+        let server = "11111111-1111-4111-8111-111111111111";
+        let backup = "33333333-3333-4333-8333-333333333333";
+        let status = store.cancel(server, backup).expect("tombstone cancel");
+        assert_eq!(status.server_id, server);
+        assert_eq!(status.backup_id, backup);
+        assert_eq!(status.state, "FAILED");
+        assert_eq!(status.error.as_deref(), Some("CANCELLED"));
+        let read = store.status(server, backup).expect("tombstone status");
+        assert_eq!(read.server_id, server);
+        assert_eq!(read.backup_id, backup);
+        assert_eq!(read.state, "FAILED");
+    }
+
+    #[test]
+    fn cancel_other_op_does_not_cancel_the_active_job() {
+        let fixture = Fixture::new();
+        let store = Arc::new(make_store(&fixture));
+        let first = store.register(request()).expect("first register");
+        let mut second_request = request();
+        second_request.backup_id = "33333333-3333-4333-8333-333333333333".into();
+        write_marker(
+            &store.marker_path(&second_request.server_id, &second_request.backup_id),
+            &marker_for(&second_request, "RUNNING"),
+        )
+        .expect("second marker");
+        let second_status = store
+            .cancel(&second_request.server_id, &second_request.backup_id)
+            .expect("cancel second");
+        assert_eq!(second_status.state, "RUNNING");
+        let second_marker = read_marker_file(
+            &store.marker_path(&second_request.server_id, &second_request.backup_id),
+        )
+        .expect("second marker");
+        assert!(second_marker.cancelled);
+        assert!(!first.cancel.load(Ordering::Relaxed));
+        let first_status = store
+            .status(&first.request.server_id, &first.request.backup_id)
+            .expect("first status");
+        assert_eq!(first_status.state, "RUNNING");
+    }
+
+    #[test]
+    fn cancel_never_certifies_failed_over_a_final_artifact() {
+        let fixture = Fixture::new();
+        let store = make_store(&fixture);
+        let request = request();
+        let final_path = store.final_path(&request.server_id, &request.backup_id);
+        fs::create_dir_all(&final_path).expect("final dir");
+        fs::write(final_path.join("archive.tar.gz"), b"published").expect("archive");
+        write_marker(
+            &store.marker_path(&request.server_id, &request.backup_id),
+            &marker_for(&request, "AMBIGUOUS"),
+        )
+        .expect("marker");
+        let status = store
+            .cancel(&request.server_id, &request.backup_id)
+            .expect("cancel");
+        assert_eq!(status.state, "AMBIGUOUS");
+        assert_eq!(status.error.as_deref(), Some("OUTCOME_UNKNOWN"));
+        assert!(final_path.exists());
+    }
+
+    #[test]
+    fn cancel_removes_only_the_private_stage_before_failing() {
+        let fixture = Fixture::new();
+        let store = make_store(&fixture);
+        let request = request();
+        let stage_path = fixture
+            .roots
+            .backup_root_path
+            .join(STAGE_ROOT)
+            .join(&request.server_id)
+            .join(&request.backup_id);
+        fs::create_dir_all(&stage_path).expect("stage dir");
+        fs::write(stage_path.join("archive.tar.gz"), b"partial").expect("partial");
+        write_marker(
+            &store.marker_path(&request.server_id, &request.backup_id),
+            &marker_for(&request, "AMBIGUOUS"),
+        )
+        .expect("marker");
+        let status = store
+            .cancel(&request.server_id, &request.backup_id)
+            .expect("cancel");
+        assert_eq!(status.state, "FAILED");
+        assert_eq!(status.error.as_deref(), Some("CANCELLED"));
+        assert!(!stage_path.exists());
     }
 
     #[test]

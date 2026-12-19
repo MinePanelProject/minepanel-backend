@@ -107,11 +107,9 @@ pub fn is_valid_minecraft_version(value: &str) -> bool {
     if !(2..=3).contains(&parts.len()) {
         return false;
     }
-    parts.iter().all(|part| {
-        !part.is_empty()
-            && part.bytes().all(|byte| byte.is_ascii_digit())
-            && (part == &"0" || !part.starts_with('0'))
-    })
+    parts
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 pub fn parse_utc_iso(value: &str) -> Option<i64> {
@@ -223,7 +221,8 @@ mod tests {
         assert!(is_valid_minecraft_version("1.21.1"));
         assert!(!is_valid_minecraft_version("1"));
         assert!(!is_valid_minecraft_version("1.21.1.1"));
-        assert!(!is_valid_minecraft_version("1.021"));
+        assert!(is_valid_minecraft_version("1.02"));
+        assert!(is_valid_minecraft_version("01.002"));
         assert!(!is_valid_minecraft_version("1.x"));
         assert!(!is_valid_minecraft_version(""));
     }

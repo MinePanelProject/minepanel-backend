@@ -183,11 +183,17 @@ fn run_probe(roots: &Roots) -> Result<ProbeResponse, ProbeError> {
         return Err(ProbeError::IoFailed);
     }
     let source_root = source_root(roots)?;
-    let data_probe_root = roots.data_root_path.join(PROBE_DIR);
+    let probe_root_path = std::env::var("FS_PROBE_ROOT")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| roots.data_root_path.clone());
+    let probe_root = File::open(&probe_root_path).map_err(|_| ProbeError::IoFailed)?;
+    let data_probe_root = probe_root_path.join(PROBE_DIR);
     fs::create_dir_all(&data_probe_root).map_err(|_| ProbeError::IoFailed)?;
     let mut data_guard = TempArtifactGuard::new(data_probe_root.clone());
-    probe_openat2_data(roots, &data_probe_root, &mut data_guard)?;
-    probe_exchange_data(roots, &data_probe_root, &mut data_guard)?;
+    probe_openat2_data(&probe_root, &data_probe_root, &mut data_guard)?;
+    probe_exchange_data(&probe_root, &data_probe_root, &mut data_guard)?;
     if !data_guard.created_ok {
         return Err(ProbeError::IoFailed);
     }
@@ -210,7 +216,7 @@ fn run_probe(roots: &Roots) -> Result<ProbeResponse, ProbeError> {
 }
 
 fn probe_openat2_data(
-    roots: &Roots,
+    probe_root_fd: &File,
     probe_root: &Path,
     guard: &mut TempArtifactGuard,
 ) -> Result<(), ProbeError> {
@@ -220,13 +226,13 @@ fn probe_openat2_data(
     sync_dir(&dir)?;
     let relative = RelativePath::parse(&format!("{PROBE_DIR}/{dir_name}/probe.txt"))
         .map_err(|_| ProbeError::IoFailed)?;
-    open_beneath(roots.data_root.as_fd(), &relative, libc::O_RDONLY, 0).map_err(map_path_error)?;
+    open_beneath(probe_root_fd.as_fd(), &relative, libc::O_RDONLY, 0).map_err(map_path_error)?;
     sync_dir(probe_root)?;
     Ok(())
 }
 
 fn probe_exchange_data(
-    roots: &Roots,
+    probe_root_fd: &File,
     probe_root: &Path,
     guard: &mut TempArtifactGuard,
 ) -> Result<(), ProbeError> {
@@ -240,7 +246,7 @@ fn probe_exchange_data(
         .map_err(|_| ProbeError::IoFailed)?;
     let second_relative = RelativePath::parse(&format!("{PROBE_DIR}/{second_name}"))
         .map_err(|_| ProbeError::IoFailed)?;
-    rename_exchange(roots.data_root.as_fd(), &first_relative, &second_relative)
+    rename_exchange(probe_root_fd.as_fd(), &first_relative, &second_relative)
         .map_err(map_path_error)?;
     sync_dir(&first)?;
     sync_dir(&second)?;

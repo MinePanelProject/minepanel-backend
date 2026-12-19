@@ -633,6 +633,36 @@ mod tests {
     }
 
     #[test]
+    fn long_and_cjk_names_round_trip_through_the_tar_reader() {
+        let fixture = Fixture::new();
+        let server = fixture.root.join("data").join(&fixture.server_id);
+        let long_name = "a".repeat(120);
+        fs::write(server.join("world").join(&long_name), b"long").expect("long name");
+        fs::write(server.join("world").join("世界.dat"), b"cjk").expect("cjk name");
+        let outcome = archive(&fixture, limits()).expect("archive");
+        assert!(outcome.entries >= 4);
+        let file = File::open(fixture.root.join("out.tar.gz")).expect("archive file");
+        let decoder = flate2::read::GzDecoder::new(file);
+        let mut reader = tar::Archive::new(decoder);
+        let names: Vec<String> = reader
+            .entries()
+            .expect("entries")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .path()
+                    .expect("path")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(names
+            .iter()
+            .any(|name| name == &format!("world/{long_name}")));
+        assert!(names.iter().any(|name| name == "world/世界.dat"));
+    }
+
+    #[test]
     fn archives_regular_files_and_directories_with_exclusions() {
         let fixture = Fixture::new();
         let outcome = archive(&fixture, limits()).expect("archive");

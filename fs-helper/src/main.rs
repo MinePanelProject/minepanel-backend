@@ -1,3 +1,5 @@
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -20,6 +22,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        std::process::exit(run_healthcheck());
+    }
     let config = match Config::from_env() {
         Ok(config) => config,
         Err(error) => {
@@ -83,6 +88,50 @@ async fn main() {
     {
         eprintln!("fs-helper server error");
         std::process::exit(1);
+    }
+}
+
+fn run_healthcheck() -> i32 {
+    let secret_file = std::env::var("FS_HELPER_SECRET_FILE")
+        .unwrap_or_else(|_| "/run/secrets/fs-helper-token".to_string());
+    let token = match std::fs::read_to_string(secret_file) {
+        Ok(value) => value.trim_end_matches('\n').to_string(),
+        Err(_) => return 1,
+    };
+    if token.is_empty() {
+        return 1;
+    }
+    let bind = std::env::var("FS_HELPER_BIND").unwrap_or_else(|_| "0.0.0.0:8091".to_string());
+    let address = match bind.parse::<std::net::SocketAddr>() {
+        Ok(address) if address.ip().is_unspecified() => std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            address.port(),
+        ),
+        Ok(address) => address,
+        Err(_) => return 1,
+    };
+    let mut stream = match TcpStream::connect_timeout(&address, Duration::from_secs(3)) {
+        Ok(stream) => stream,
+        Err(_) => return 1,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let request = format!(
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return 1;
+    }
+    let mut response = [0_u8; 64];
+    let read = match stream.read(&mut response) {
+        Ok(read) => read,
+        Err(_) => return 1,
+    };
+    let line = String::from_utf8_lossy(&response[..read]);
+    if line.starts_with("HTTP/1.1 200") || line.starts_with("HTTP/1.0 200") {
+        0
+    } else {
+        1
     }
 }
 
