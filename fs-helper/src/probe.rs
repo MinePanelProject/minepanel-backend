@@ -189,6 +189,16 @@ fn run_probe(roots: &Roots) -> Result<ProbeResponse, ProbeError> {
         .map(PathBuf::from)
         .unwrap_or_else(|| roots.data_root_path.clone());
     let probe_root = File::open(&probe_root_path).map_err(|_| ProbeError::IoFailed)?;
+    let probe_meta = probe_root.metadata().map_err(|_| ProbeError::IoFailed)?;
+    let data_meta = roots
+        .data_root
+        .metadata()
+        .map_err(|_| ProbeError::IoFailed)?;
+    // the exchange probe must run on the real data filesystem, never on a
+    // different device (backup disk, tmpfs) and never on the data root itself
+    if probe_meta.dev() != data_meta.dev() || probe_meta.ino() == data_meta.ino() {
+        return Err(ProbeError::IoFailed);
+    }
     let data_probe_root = probe_root_path.join(PROBE_DIR);
     fs::create_dir_all(&data_probe_root).map_err(|_| ProbeError::IoFailed)?;
     let mut data_guard = TempArtifactGuard::new(data_probe_root.clone());

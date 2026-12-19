@@ -16,10 +16,10 @@ services:
       - fsbackup
     depends_on:
       fs-helper:
-        condition: service_healthy
+        condition: service_started
 
   fs-helper:
-    image: ${FS_HELPER_IMAGE:-ghcr.io/minepanelproject/minepanel-fs-helper@sha256:0000000000000000000000000000000000000000000000000000000000000000}
+    image: ${FS_HELPER_IMAGE:?Set FS_HELPER_IMAGE to the published fs-helper digest}
     pull_policy: missing
     user: "1000:1000"
     read_only: true

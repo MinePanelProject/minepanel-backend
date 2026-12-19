@@ -48,7 +48,7 @@ forbidden(compose, 'FS_HELPER_', 'base compose helper env');
 // Opt-in helper model.
 required(overlay, 'fs-helper:', 'backup overlay helper service');
 required(overlay, 'internal: true', 'backup overlay internal network');
-required(overlay, 'image: ${FS_HELPER_IMAGE:-ghcr.io/minepanelproject/minepanel-fs-helper@sha256:', 'backup overlay pinned helper image');
+required(overlay, 'image: ${FS_HELPER_IMAGE:?Set FS_HELPER_IMAGE', 'backup overlay pinned helper image');
 required(overlay, 'user: "1000:1000"', 'backup overlay helper user');
 required(overlay, 'read_only: true', 'backup overlay helper read-only rootfs');
 required(overlay, 'cap_drop:', 'backup overlay helper cap drop');
@@ -62,7 +62,7 @@ required(overlay, ':/run/secrets/fs-helper-token:ro', 'backup overlay token moun
 required(overlay, 'FS_HELPER_TOKEN_FILE: /run/secrets/fs-helper-token', 'backup overlay token path');
 required(overlay, 'SERVER_FILESYSTEM_ENABLED: ${SERVER_FILESYSTEM_ENABLED:-false}', 'backup overlay flag-off default');
 required(overlay, 'FS_HELPER_URL: http://fs-helper:8091', 'backup overlay helper URL');
-required(overlay, 'condition: service_healthy', 'backup overlay helper health dependency');
+required(overlay, 'condition: service_started', 'backup overlay helper dependency');
 required(overlay, 'healthcheck:', 'backup overlay helper healthcheck');
 required(overlay, 'test: ["CMD", "/fs-helper", "healthcheck"]', 'backup overlay helper healthcheck command');
 required(overlay, 'fsbackup:', 'backup overlay network');

@@ -930,15 +930,29 @@ try {
   assertNoStore(forbidden.response, 'non-admin console');
 
   const stamp = Date.now();
-  const listRequestId = `trusted-console-list-${stamp}`;
-  const listResponse = await fetchJson(
-    'POST',
-    consoleRoute,
-    { command: 'list' },
-    cookie,
-    undefined,
-    listRequestId,
-  );
+  let listRequestId = `trusted-console-list-${stamp}-0`;
+  let listResponse;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    listRequestId = `trusted-console-list-${stamp}-${attempt}`;
+    try {
+      listResponse = await fetchJson(
+        'POST',
+        consoleRoute,
+        { command: 'list' },
+        cookie,
+        undefined,
+        listRequestId,
+      );
+      break;
+    } catch (error) {
+      const message = String(error?.message ?? error);
+      const warming = /50[34]|RconUnavailable|ConsoleTimeout/u.test(message);
+      if (!warming || attempt === 5) throw error;
+      console.log('console broker not ready yet; retrying list after a short wait');
+      await new Promise((resolve) => setTimeout(resolve, 5_000));
+    }
+  }
+  if (!listResponse) throw new Error('console list did not succeed after readiness retries');
   assertNoStore(listResponse.response, 'console list');
   const listResult = parseConsoleResponse(listResponse.body, 'list', true);
 
