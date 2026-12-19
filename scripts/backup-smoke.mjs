@@ -320,6 +320,43 @@ try {
     }
   }
 
+  const downloadRoute = `http://127.0.0.1:${port}/api/servers/${serverId}/backups/${backupId}/download`;
+  let downloadResponse;
+  let downloadBytes;
+  await waitFor(async () => {
+    const response = await fetch(downloadRoute, {
+      headers: { cookie, 'cache-control': 'no-store' },
+    });
+    if (response.status === 202) {
+      await response.arrayBuffer();
+      return false;
+    }
+    downloadResponse = response;
+    downloadBytes = Buffer.from(await response.arrayBuffer());
+    return true;
+  }, 120_000, 'verified download');
+  if (downloadResponse?.status !== 200) {
+    throw new Error(`download ${downloadResponse?.status}: ${downloadBytes?.toString('utf8').slice(0, 300)}`);
+  }
+  if (downloadResponse.headers.get('x-archive-sha256') !== archiveSha) {
+    throw new Error('download archive digest header mismatch');
+  }
+  if (downloadResponse.headers.get('content-length') !== String(archive.length)) {
+    throw new Error('download content-length mismatch');
+  }
+  if (!downloadBytes.equals(archive)) throw new Error('download body differs from the archived file');
+  if (downloadResponse.headers.get('accept-ranges') !== 'none') {
+    throw new Error('download advertises range support');
+  }
+  const ranged = await fetch(downloadRoute, {
+    headers: { cookie, range: 'bytes=0-1' },
+  });
+  await ranged.arrayBuffer();
+  if (ranged.status !== 416) throw new Error(`range request was ${ranged.status}`);
+  const head = await fetch(downloadRoute, { method: 'HEAD', headers: { cookie } });
+  await head.arrayBuffer();
+  if (head.status !== 405) throw new Error(`HEAD was ${head.status}`);
+
   const replay = await backendFetch('POST', `/api/servers/${serverId}/backups`, {}, cookie, undefined, {
     'Idempotency-Key': key,
   });
