@@ -57,6 +57,7 @@ export class AppController {
   getInfo(@Res({ passthrough: true }) res: Pick<Response, 'setHeader'>): PanelInfo {
     res.setHeader('Cache-Control', 'no-store');
 
+    const filesystem = readFilesystemConfig(this.configService);
     return {
       name: this.configService.get<string>('PANEL_NAME', 'MinePanel'),
       version: resolvePanelVersion(this.configService.get<string>('PANEL_VERSION')),
@@ -78,9 +79,9 @@ export class AppController {
           consoleCommands: parseConsoleFlag(
             this.configService.get<string>('SERVER_CONSOLE_ENABLED'),
           ).enabled,
-          backups: readFilesystemConfig(this.configService).enabled,
-          backupDownload: readFilesystemConfig(this.configService).enabled,
-          backupRestore: false,
+          backups: filesystem.enabled,
+          backupDownload: filesystem.enabled,
+          backupRestore: filesystem.enabled && filesystem.restoreEnabled,
         },
       },
     };

@@ -297,6 +297,84 @@ export const serverBackups = pgTable(
   ],
 );
 
+export const restoreStatusEnum = pgEnum('restore_status', [
+  'PENDING',
+  'RUNNING',
+  'SUCCEEDED',
+  'FAILED',
+  'AMBIGUOUS',
+  'NEEDS_ROLLBACK',
+  'ROLLED_BACK',
+]);
+
+export const restorePhaseEnum = pgEnum('restore_phase', [
+  'ADMITTED',
+  'EXTRACTING',
+  'STAGED',
+  'EXCHANGE_INTENT',
+  'SWAPPED',
+  'START_INTENT',
+  'VERIFYING',
+  'BOOT_PROVED',
+  'SUCCEEDED',
+  'FAILED',
+  'AMBIGUOUS',
+  'NEEDS_ROLLBACK',
+  'ROLLED_BACK',
+]);
+
+export const serverRestores = pgTable(
+  'server_restores',
+  {
+    id: uuid('id').primaryKey(),
+    serverId: text('server_id')
+      .notNull()
+      .references(() => servers.id, { onDelete: 'cascade' }),
+    backupId: uuid('backup_id')
+      .notNull()
+      .references(() => serverBackups.id, { onDelete: 'cascade' }),
+    actorId: text('actor_id').notNull(),
+    requestId: text('request_id'),
+    idempotencyKey: uuid('idempotency_key').notNull(),
+    backupManifestSha256: text('backup_manifest_sha256').notNull(),
+    backupArchiveSha256: text('backup_archive_sha256').notNull(),
+    backupArchiveBytes: bigint('backup_archive_bytes', { mode: 'number' }).notNull(),
+    capturedContainerId: text('captured_container_id'),
+    capturedTargetGeneration: text('captured_target_generation'),
+    stageSlotId: uuid('stage_slot_id').notNull(),
+    attempts: integer('attempts').default(0).notNull(),
+    phase: restorePhaseEnum('phase').notNull(),
+    status: restoreStatusEnum('status').notNull(),
+    deadlineAt: timestamp('deadline_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    startedAt: timestamp('started_at', { withTimezone: true }),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+    intentId: uuid('intent_id'),
+    resultId: uuid('result_id'),
+    errorCode: text('error_code'),
+  },
+  (table) => [
+    uniqueIndex('server_restores_idempotency_idx').on(
+      table.serverId,
+      table.actorId,
+      table.idempotencyKey,
+    ),
+    index('server_restores_server_status_idx').on(table.serverId, table.status),
+    uniqueIndex('server_restores_host_slot_idx')
+      .on(sql`(true)`)
+      .where(sql`${table.status} IN ('PENDING', 'RUNNING', 'AMBIGUOUS', 'NEEDS_ROLLBACK')`),
+    check('server_restores_attempts_nonnegative_check', sql`${table.attempts} >= 0`),
+    check(
+      'server_restores_counters_nonnegative_check',
+      sql`${table.backupArchiveBytes} >= 0 AND (${table.errorCode} IS NULL OR length(${table.errorCode}) <= 64)`,
+    ),
+  ],
+);
+
 export const auditLog = pgTable(
   'audit_log',
   {

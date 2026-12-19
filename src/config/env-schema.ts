@@ -229,6 +229,23 @@ const envFields = {
     })
     .default('false')
     .catch('false'),
+  SERVER_FILESYSTEM_RESTORE_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'SERVER_FILESYSTEM_RESTORE_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
+  FS_BACKUP_PATH_HOST: z.string().optional(),
+  FS_RESTORE_STAGE_PATH_HOST: z.string().optional(),
+  FS_RESTORE_STAGE_ROOT: z.string().default('/restore-stage'),
+  FS_RESTORE_HOST_PROOF_DIR: z.string().optional(),
+  FS_RESTORE_WORKER_IMAGE: z.string().optional(),
+  MC_DATA_PATH_HOST: z
+    .string()
+    .optional()
+    .refine((value) => value === undefined || value === '' || isSafeAbsoluteDataPath(value), {
+      message: 'MC_DATA_PATH_HOST must be an absolute path without . or .. segments',
+    }),
   FS_HELPER_URL: z.string().optional(),
   FS_HELPER_TOKEN_FILE: z.string().optional(),
   FS_BACKUP_QUOTA_BYTES: z.string().optional(),
@@ -284,6 +301,13 @@ export const CONSUMED_ENV_KEYS = [
   'SERVER_CONSOLE_ENABLED',
   'SERVER_CONSOLE_STREAM_ENABLED',
   'SERVER_FILESYSTEM_ENABLED',
+  'SERVER_FILESYSTEM_RESTORE_ENABLED',
+  'FS_BACKUP_PATH_HOST',
+  'FS_RESTORE_STAGE_PATH_HOST',
+  'FS_RESTORE_STAGE_ROOT',
+  'FS_RESTORE_HOST_PROOF_DIR',
+  'FS_RESTORE_WORKER_IMAGE',
+  'MC_DATA_PATH_HOST',
   'FS_HELPER_URL',
   'FS_HELPER_TOKEN_FILE',
   'FS_BACKUP_QUOTA_BYTES',

@@ -12,3 +12,15 @@ export class BackupArtifactUnavailableError extends Error {}
 export class BackupNotReadyError extends Error {}
 export class DownloadSessionInvalidError extends Error {}
 export class DownloadSessionExpiringError extends Error {}
+export class RestoreNotFoundError extends Error {}
+export class RestoreForbiddenError extends Error {}
+export class RestoreTargetNotStoppedError extends Error {}
+export class RestoreUnsupportedProfileError extends Error {}
+export class RestoreInProgressError extends Error {}
+export class RestoreArtifactUnavailableError extends Error {}
+export class RestoreInsufficientResourcesError extends Error {}
+export class RestoreStateUnavailableError extends Error {}
+export class RestoreIdempotencyConflictError extends Error {}
+export class RestoreRecoveryUnavailableError extends Error {}
+export class RestoreNotRollbackReadyError extends Error {}
+export class RestoreValidationError extends Error {}

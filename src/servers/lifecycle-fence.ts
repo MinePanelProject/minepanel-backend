@@ -1,11 +1,17 @@
 import { ConflictException } from '@nestjs/common';
 import { sql } from 'drizzle-orm';
 import type { DrizzleDB } from 'src/db/db.module';
-import { serverBackups } from 'src/db/schema';
+import { serverBackups, serverRestores } from 'src/db/schema';
 
 export const LIFECYCLE_LOCK_KEY = 7332;
 
 export const BACKUP_LEASE_STATUSES = ['PENDING', 'RUNNING', 'AMBIGUOUS'] as const;
+export const RESTORE_LEASE_STATUSES = [
+  'PENDING',
+  'RUNNING',
+  'AMBIGUOUS',
+  'NEEDS_ROLLBACK',
+] as const;
 
 export type FenceTx = Parameters<Parameters<DrizzleDB['transaction']>[0]>[0];
 
@@ -24,11 +30,68 @@ export const hasActiveBackup = async (tx: FenceTx, serverId: string): Promise<bo
   return (rows?.length ?? 0) > 0;
 };
 
+export const hasActiveRestore = async (tx: FenceTx, serverId: string): Promise<boolean> => {
+  const rows = await tx.execute<{ present: number }>(sql`
+    SELECT 1 AS present FROM ${serverRestores}
+    WHERE ${serverRestores.serverId} = ${serverId}
+      AND ${serverRestores.status} IN ('PENDING', 'RUNNING', 'AMBIGUOUS', 'NEEDS_ROLLBACK')
+    LIMIT 1
+  `);
+
+  return (rows?.length ?? 0) > 0;
+};
+
+export const hasActiveLifecycle = async (tx: FenceTx, serverId: string): Promise<boolean> =>
+  (await hasActiveBackup(tx, serverId)) || (await hasActiveRestore(tx, serverId));
+
+export const hasAnyActiveBackup = async (tx: FenceTx): Promise<boolean> => {
+  const rows = await tx.execute<{ present: number }>(sql`
+    SELECT 1 AS present FROM ${serverBackups}
+    WHERE ${serverBackups.status} IN ('PENDING', 'RUNNING', 'AMBIGUOUS')
+    LIMIT 1
+  `);
+  return (rows?.length ?? 0) > 0;
+};
+
+export const hasAnyActiveRestore = async (tx: FenceTx): Promise<boolean> => {
+  const rows = await tx.execute<{ present: number }>(sql`
+    SELECT 1 AS present FROM ${serverRestores}
+    WHERE ${serverRestores.status} IN ('PENDING', 'RUNNING', 'AMBIGUOUS', 'NEEDS_ROLLBACK')
+    LIMIT 1
+  `);
+  return (rows?.length ?? 0) > 0;
+};
+
 export const assertNoActiveBackup = async (tx: FenceTx, serverId: string): Promise<void> => {
   if (await hasActiveBackup(tx, serverId)) {
     throw new ConflictException({
       error: 'BackupInProgress',
       message: 'A backup operation is in progress for this server',
+    });
+  }
+};
+
+export const assertNoActiveRestore = async (tx: FenceTx, serverId: string): Promise<void> => {
+  if (await hasActiveRestore(tx, serverId)) {
+    throw new ConflictException({
+      error: 'RestoreInProgress',
+      message: 'A restore operation is in progress for this server',
+    });
+  }
+};
+
+/** Same-server backup and restore admission, and public lifecycle claims, share this fence. */
+export const assertNoActiveLifecycle = async (tx: FenceTx, serverId: string): Promise<void> => {
+  if (await hasActiveBackup(tx, serverId)) {
+    throw new ConflictException({
+      error: 'BackupInProgress',
+      message: 'A backup operation is in progress for this server',
+    });
+  }
+  if (await hasActiveRestore(tx, serverId)) {
+    throw new ConflictException({
+      error: 'RestoreInProgress',
+      message: 'A restore operation is in progress for this server',
     });
   }
 };

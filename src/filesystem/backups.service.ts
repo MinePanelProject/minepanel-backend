@@ -13,7 +13,7 @@ import {
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { serverBackups, servers, users } from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
-import { type FenceTx, lockLifecycle } from 'src/servers/lifecycle-fence';
+import { type FenceTx, hasAnyActiveRestore, lockLifecycle } from 'src/servers/lifecycle-fence';
 import type { ServerPrincipal } from 'src/servers/server-access';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
@@ -305,7 +305,9 @@ export class BackupsService implements OnModuleInit {
         .from(serverBackups)
         .where(inArray(serverBackups.status, ['PENDING', 'RUNNING', 'AMBIGUOUS']))
         .limit(1);
-      if (active !== undefined) throw new BackupRateLimitedError();
+      if (active !== undefined || (await hasAnyActiveRestore(tx))) {
+        throw new BackupRateLimitedError();
+      }
 
       const [row] = await tx
         .insert(serverBackups)

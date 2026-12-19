@@ -61,9 +61,16 @@ describe('envSchema', () => {
       GOOGLE_CLIENT_ID: '',
       SETUP_TOKEN: 'setup-token',
       SERVER_FILESYSTEM_ENABLED: 'false',
+      SERVER_FILESYSTEM_RESTORE_ENABLED: 'false',
       FS_HELPER_URL: '',
       FS_HELPER_TOKEN_FILE: '',
       FS_BACKUP_QUOTA_BYTES: '',
+      FS_BACKUP_PATH_HOST: '',
+      FS_RESTORE_STAGE_PATH_HOST: '',
+      FS_RESTORE_STAGE_ROOT: '/restore-stage',
+      FS_RESTORE_HOST_PROOF_DIR: '',
+      FS_RESTORE_WORKER_IMAGE: '',
+      MC_DATA_PATH_HOST: '/host/mc-data',
     };
     expect(Object.keys(parseEnv(allProvided)).sort()).toEqual([...CONSUMED_ENV_KEYS].sort());
   });

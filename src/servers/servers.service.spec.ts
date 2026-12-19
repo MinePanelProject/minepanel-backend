@@ -908,15 +908,26 @@ describe('ServersService', () => {
   });
 
   describe('stopServer', () => {
-    it('does not block stop while a backup lease is active', async () => {
+    it('does not block stop while only a backup lease is active', async () => {
       selectResults.push([makeServer({ status: 'RUNNING' })]);
       updateResults.push([makeServer({ status: 'STOPPING' })], [makeServer({ status: 'STOPPED' })]);
-      db.execute.mockResolvedValue([{ present: 1 }]);
+      db.execute.mockResolvedValue([]);
 
       const result = await service.stopServer('server-1', adminPrincipal);
 
       expect(result.status).toBe('STOPPED');
       expect(docker.stopContainer).toHaveBeenCalledTimes(1);
+    });
+
+    it('blocks stop while a restore lease is active', async () => {
+      selectResults.push([makeServer({ status: 'RUNNING' })]);
+      db.execute.mockResolvedValue([{ present: 1 }]);
+
+      await expect(service.stopServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'RestoreInProgress' }),
+      });
+      expect(docker.stopContainer).not.toHaveBeenCalled();
     });
 
     it('claims RUNNING, stops the container, and finalizes STOPPED', async () => {

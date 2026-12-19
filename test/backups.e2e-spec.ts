@@ -35,6 +35,7 @@ import { DockerService } from '../src/docker/docker.service';
 import { BackupsService } from '../src/filesystem/backups.service';
 import { FilesystemModule } from '../src/filesystem/filesystem.module';
 import { GatewayModule } from '../src/gateway/gateway.module';
+import { lockLifecycle } from '../src/servers/lifecycle-fence';
 import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
 import { UsersModule } from '../src/users/users.module';
@@ -76,6 +77,13 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   let runningServerId: string;
   let privateServerId: string;
   let downloadBackupId = '';
+  let restoreServerId = '';
+  let restoreBackupId = '';
+  let restoreId = '';
+  let restoreProofDir = '';
+  let restoreStageRoot = '';
+  let restoreDataRoot = '';
+  let restoreBackupRoot = '';
   const trackedUserIds = new Set<string>();
   const trackedServerIds = new Set<string>();
   let requestSequence = 0;
@@ -214,6 +222,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       serverId === runningServerId ? { ok: false, code: 'NOT_STOPPED' } : { ok: true },
     ),
     findManagedContainer: jest.fn().mockResolvedValue(null),
+    removeContainer: jest.fn().mockResolvedValue(undefined),
     inspectContainer: jest.fn(),
     getHostInfo: jest.fn(),
     getHostDiskInfo: jest.fn(),
@@ -224,14 +233,16 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     port: number;
     status: schema.Server['status'];
     containerId: string | null;
+    provider?: schema.Server['provider'];
+    version?: string;
     accessType?: schema.Server['accessType'];
   }): Promise<string> => {
     const id = crypto.randomUUID();
     await db.insert(schema.servers).values({
       id,
       name: values.name,
-      provider: 'PAPER',
-      version: '1.21.1',
+      provider: values.provider ?? 'PAPER',
+      version: values.version ?? '1.21.1',
       port: values.port,
       containerId: values.containerId,
       status: values.status,
@@ -361,6 +372,46 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       containerId: null,
       accessType: 'PRIVATE',
     });
+    restoreServerId = await createServerRow({
+      name: 'restore-vanilla',
+      port: 25584,
+      status: 'STOPPED',
+      containerId: 'restore-container-1',
+      provider: 'VANILLA',
+      version: '1.21.1',
+    });
+    restoreBackupId = crypto.randomUUID();
+    await db.insert(schema.serverBackups).values({
+      id: restoreBackupId,
+      serverId: restoreServerId,
+      actorId: adminId,
+      requestId: null,
+      idempotencyKey: crypto.randomUUID(),
+      minecraftVersionAtClaim: '1.21.1',
+      archiveBudgetBytes: 10_000,
+      status: 'SUCCEEDED',
+      deadlineAt: new Date(Date.now() + 60_000),
+      archiveBytes: 1234,
+      sourceBytes: 2345,
+      largestFileBytes: 100,
+      entryCount: 7,
+      archiveSha256: 'a'.repeat(64),
+      manifestSha256: 'b'.repeat(64),
+    });
+    restoreId = crypto.randomUUID();
+    restoreProofDir = await fs.mkdtemp(path.join(os.tmpdir(), 'minepanel-restore-proof-'));
+    restoreStageRoot = path.join(restoreProofDir, 'stage');
+    restoreDataRoot = path.join(restoreProofDir, 'data');
+    restoreBackupRoot = path.join(restoreProofDir, 'backups');
+    await fs.mkdir(path.join(restoreStageRoot, restoreServerId), { recursive: true });
+    await fs.mkdir(restoreDataRoot, { recursive: true });
+    await fs.mkdir(restoreBackupRoot, { recursive: true });
+    process.env.FS_BACKUP_PATH_HOST = restoreBackupRoot;
+    process.env.FS_RESTORE_STAGE_PATH_HOST = restoreStageRoot;
+    process.env.MC_DATA_PATH_HOST = restoreDataRoot;
+    process.env.MC_DATA_BIND_SOURCE = restoreDataRoot;
+    process.env.FS_RESTORE_HOST_PROOF_DIR = restoreProofDir;
+    process.env.SERVER_FILESYSTEM_RESTORE_ENABLED = 'false';
   }, 60_000);
 
   afterAll(async () => {
@@ -374,6 +425,61 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     }
     await sql.end({ timeout: 5 });
   });
+
+  const setRestoreFlag = (enabled: boolean): void => {
+    process.env.SERVER_FILESYSTEM_RESTORE_ENABLED = enabled ? 'true' : 'false';
+  };
+
+  const writeRestoreProof = async (proofId: string): Promise<void> => {
+    const stageSlot = path.join(restoreStageRoot, restoreServerId, proofId);
+    await fs.mkdir(stageSlot, { recursive: true });
+    const now = Date.now();
+    await fs.writeFile(
+      path.join(restoreProofDir, 'proof.json'),
+      JSON.stringify({
+        version: 1,
+        deploymentId: 'e2e-deployment',
+        bootId: 'e2e-boot',
+        issuedAt: new Date(now - 60_000).toISOString(),
+        expiresAt: new Date(now + 10 * 60_000).toISOString(),
+        restoreId: proofId,
+        serverId: restoreServerId,
+        backupId: restoreBackupId,
+        backupManifestSha256: 'b'.repeat(64),
+        backupArchiveSha256: 'a'.repeat(64),
+        backupArchiveBytes: 1234,
+        roots: {
+          backup: restoreBackupRoot,
+          stage: restoreStageRoot,
+          data: restoreDataRoot,
+        },
+        stageSlot: { path: stageSlot, device: '1', inode: '2', empty: true },
+        mounts: [
+          {
+            source: path.join(restoreBackupRoot, 'v1', restoreServerId, restoreBackupId),
+            destination: `/backups/v1/${restoreServerId}/${restoreBackupId}`,
+            mode: 'ro',
+            device: '1',
+            inode: '3',
+          },
+          {
+            source: stageSlot,
+            destination: `/restore-stage/${restoreServerId}/${proofId}`,
+            mode: 'rw',
+            device: '1',
+            inode: '4',
+          },
+          { source: restoreDataRoot, destination: '/data', mode: 'rw', device: '1', inode: '5' },
+        ],
+        quota: { bytes: 10_000, inodes: 100, headroomBytes: 5_000, headroomInodes: 50 },
+        uidGid: [1000, 1000],
+        writeSearch: true,
+        probes: { openat2: true, exchange: true },
+        imageDigest: `minepanel/helper@sha256:${'c'.repeat(64)}`,
+      }),
+      { mode: 0o600 },
+    );
+  };
 
   const setFlag = async (enabled: boolean): Promise<void> => {
     process.env.SERVER_FILESYSTEM_ENABLED = enabled ? 'true' : 'false';
@@ -548,6 +654,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
           throw new Error(`unexpected error ${response.body?.error}`);
         }
       });
+    await db.delete(schema.serverBackups).where(eq(schema.serverBackups.id, pendingId));
   });
 
   it('returns 202 VERIFYING with Retry-After, then streams verified bytes with exact headers and audit', async () => {
@@ -649,6 +756,172 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
           throw new Error(`unexpected revoked error ${response.body?.error}`);
         }
       });
+  });
+
+  it('keeps restore create uniformly 404 when either flag is off and status/rollback accessible', async () => {
+    await setFlag(true);
+    setRestoreFlag(false);
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(404);
+    await writeRestoreProof(restoreId);
+    setRestoreFlag(true);
+    const created = await adminAgent
+      .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(202);
+    expect(created.body.restoreId).toBe(restoreId);
+    expect(created.headers.location).toBe(`/api/servers/${restoreServerId}/restores/${restoreId}`);
+    await adminAgent
+      .get(`/api/servers/${restoreServerId}/restores/${restoreId}`)
+      .expect(200)
+      .expect((response) => {
+        if (response.body.restoreId !== restoreId || response.body.status !== 'PENDING') {
+          throw new Error('restore status mismatch');
+        }
+      });
+    setRestoreFlag(false);
+    await adminAgent.get(`/api/servers/${restoreServerId}/restores/${restoreId}`).expect(200);
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/restores/${restoreId}/rollback`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(409);
+    setRestoreFlag(true);
+  });
+
+  it('fences lifecycle/delete and refuses restore with an active backup, and backup with an active restore', async () => {
+    await adminAgent.delete(`/api/servers/${restoreServerId}`).expect(409);
+    await db
+      .update(schema.serverRestores)
+      .set({ status: 'FAILED', phase: 'FAILED', updatedAt: new Date() })
+      .where(eq(schema.serverRestores.id, restoreId));
+    await fs.rm(path.join(restoreProofDir, 'proof.json'), { force: true });
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(422);
+    const activeBackupId = crypto.randomUUID();
+    await db.insert(schema.serverBackups).values({
+      id: activeBackupId,
+      serverId: stoppedServerId,
+      actorId: adminId,
+      idempotencyKey: crypto.randomUUID(),
+      minecraftVersionAtClaim: '1.21.1',
+      archiveBudgetBytes: 10_000,
+      status: 'PENDING',
+      deadlineAt: new Date(Date.now() + 60_000),
+    });
+    await writeRestoreProof(crypto.randomUUID());
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(409)
+      .expect((response) => {
+        if (response.body?.error !== 'RestoreInProgress') {
+          throw new Error(`unexpected error ${response.body?.error}`);
+        }
+      });
+    await db.delete(schema.serverBackups).where(eq(schema.serverBackups.id, activeBackupId));
+    await db
+      .update(schema.serverRestores)
+      .set({ status: 'PENDING', phase: 'ADMITTED', updatedAt: new Date() })
+      .where(eq(schema.serverRestores.id, restoreId));
+    await adminAgent
+      .post(`/api/servers/${stoppedServerId}/backups`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(429);
+    await db
+      .update(schema.serverRestores)
+      .set({ status: 'FAILED', phase: 'FAILED', updatedAt: new Date() })
+      .where(eq(schema.serverRestores.id, restoreId));
+  });
+
+  it('serializes backup-vs-restore admission across both tables in both lock orders', async () => {
+    const admit = async (kind: 'backup' | 'restore', serverId: string, id: string): Promise<void> =>
+      db.transaction(async (tx) => {
+        await lockLifecycle(tx);
+        const [backupActive] = await tx
+          .select({ id: schema.serverBackups.id })
+          .from(schema.serverBackups)
+          .where(inArray(schema.serverBackups.status, ['PENDING', 'RUNNING', 'AMBIGUOUS']))
+          .limit(1);
+        const [restoreActive] = await tx
+          .select({ id: schema.serverRestores.id })
+          .from(schema.serverRestores)
+          .where(
+            inArray(schema.serverRestores.status, [
+              'PENDING',
+              'RUNNING',
+              'AMBIGUOUS',
+              'NEEDS_ROLLBACK',
+            ]),
+          )
+          .limit(1);
+        if (backupActive !== undefined || restoreActive !== undefined) {
+          throw new Error('BUSY');
+        }
+        if (kind === 'backup') {
+          await tx.insert(schema.serverBackups).values({
+            id,
+            serverId,
+            actorId: adminId,
+            idempotencyKey: crypto.randomUUID(),
+            minecraftVersionAtClaim: '1.21.1',
+            archiveBudgetBytes: 10_000,
+            status: 'PENDING',
+            deadlineAt: new Date(Date.now() + 60_000),
+          });
+          return;
+        }
+        await tx.insert(schema.serverRestores).values({
+          id,
+          serverId,
+          backupId: restoreBackupId,
+          actorId: adminId,
+          idempotencyKey: crypto.randomUUID(),
+          backupManifestSha256: 'b'.repeat(64),
+          backupArchiveSha256: 'a'.repeat(64),
+          backupArchiveBytes: 1234,
+          capturedContainerId: 'restore-container-1',
+          capturedTargetGeneration: 'restore-container-1:1',
+          stageSlotId: crypto.randomUUID(),
+          phase: 'ADMITTED',
+          status: 'PENDING',
+          deadlineAt: new Date(Date.now() + 60_000),
+        });
+      });
+
+    for (const order of ['backup-first', 'restore-first'] as const) {
+      const backupId = crypto.randomUUID();
+      const restoreCandidateId = crypto.randomUUID();
+      const calls =
+        order === 'backup-first'
+          ? [
+              admit('backup', stoppedServerId, backupId),
+              admit('restore', restoreServerId, restoreCandidateId),
+            ]
+          : [
+              admit('restore', restoreServerId, restoreCandidateId),
+              admit('backup', stoppedServerId, backupId),
+            ];
+      try {
+        const results = await Promise.allSettled(calls);
+        expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+        expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
+      } finally {
+        await db.delete(schema.serverBackups).where(eq(schema.serverBackups.id, backupId));
+        await db
+          .delete(schema.serverRestores)
+          .where(eq(schema.serverRestores.id, restoreCandidateId));
+      }
+    }
   });
 
   it('returns 503 when the helper is unavailable', async () => {

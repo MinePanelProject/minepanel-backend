@@ -35,3 +35,17 @@ export class ListBackupsQueryDto {
   @IsOptional()
   offset = 0;
 }
+
+export class RestoreParamDto {
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID('4')
+  @IsString()
+  serverId!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID('4')
+  @IsString()
+  restoreId!: string;
+}
+
+export class EmptyRestoreBodyDto {}

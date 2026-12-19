@@ -4,9 +4,17 @@ import type { ConfigService } from '@nestjs/config';
 export type FilesystemConfig = {
   enabled: boolean;
   invalidFlag: boolean;
+  restoreEnabled: boolean;
+  restoreInvalidFlag: boolean;
   helperUrl: string | null;
   tokenFile: string | null;
   quotaBytes: number | null;
+  backupPathHost: string | null;
+  restoreStagePathHost: string | null;
+  dataPathHost: string | null;
+  dataBindSource: string | null;
+  hostProofDir: string | null;
+  restoreStageRoot: string;
 };
 
 const HELPER_URL = /^https?:\/\/[^/?#@\s]+$/u;
@@ -43,6 +51,13 @@ const parseTokenFile = (value: string | undefined): string | null => {
   return value;
 };
 
+const parseCanonicalAbsolute = (value: string | undefined): string | null => {
+  if (value === undefined || value.length === 0 || value !== value.trim()) return null;
+  if (!path.isAbsolute(value)) return null;
+  if (value.split(/[\\/]+/u).some((segment) => segment === '.' || segment === '..')) return null;
+  return path.resolve(value) === value ? value : null;
+};
+
 const parseQuota = (value: string | undefined): number | null => {
   if (value === undefined || !/^[1-9][0-9]*$/u.test(value)) return null;
   const parsed = Number(value);
@@ -51,12 +66,25 @@ const parseQuota = (value: string | undefined): number | null => {
 
 export const readFilesystemConfig = (configService: ConfigService): FilesystemConfig => {
   const flag = parseFlag(configService.get<string>('SERVER_FILESYSTEM_ENABLED'));
+  const restoreFlag = parseFlag(configService.get<string>('SERVER_FILESYSTEM_RESTORE_ENABLED'));
 
   return {
     enabled: flag.enabled,
     invalidFlag: flag.invalid,
+    restoreEnabled: restoreFlag.enabled,
+    restoreInvalidFlag: restoreFlag.invalid,
     helperUrl: parseHelperUrl(configService.get<string>('FS_HELPER_URL')),
     tokenFile: parseTokenFile(configService.get<string>('FS_HELPER_TOKEN_FILE')),
     quotaBytes: parseQuota(configService.get<string>('FS_BACKUP_QUOTA_BYTES')),
+    backupPathHost: parseCanonicalAbsolute(configService.get<string>('FS_BACKUP_PATH_HOST')),
+    restoreStagePathHost: parseCanonicalAbsolute(
+      configService.get<string>('FS_RESTORE_STAGE_PATH_HOST'),
+    ),
+    dataPathHost: parseCanonicalAbsolute(configService.get<string>('MC_DATA_PATH_HOST')),
+    dataBindSource: parseCanonicalAbsolute(configService.get<string>('MC_DATA_BIND_SOURCE')),
+    hostProofDir: parseCanonicalAbsolute(configService.get<string>('FS_RESTORE_HOST_PROOF_DIR')),
+    restoreStageRoot:
+      parseCanonicalAbsolute(configService.get<string>('FS_RESTORE_STAGE_ROOT')) ??
+      '/restore-stage',
   };
 };

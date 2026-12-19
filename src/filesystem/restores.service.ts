@@ -1,0 +1,356 @@
+import { Inject, Injectable } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { and, eq } from 'drizzle-orm';
+import { AuditService } from 'src/audit/audit.service';
+import {
+  AUDIT_ACTIONS,
+  AUDIT_TARGET_TYPES,
+  SYSTEM_EVENT_TYPES,
+  userActor,
+} from 'src/audit/audit-actions';
+import { currentRequestId } from 'src/common/request-context';
+import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
+import { serverBackups, serverRestores, servers, users } from 'src/db/schema';
+import {
+  type FenceTx,
+  hasAnyActiveBackup,
+  hasAnyActiveRestore,
+  lockLifecycle,
+} from 'src/servers/lifecycle-fence';
+import type { ServerPrincipal } from 'src/servers/server-access';
+import { ServersService } from 'src/servers/servers.service';
+import { SystemEventsService } from 'src/system-events/system-events.service';
+import {
+  RestoreArtifactUnavailableError,
+  RestoreForbiddenError,
+  RestoreIdempotencyConflictError,
+  RestoreInProgressError,
+  RestoreInsufficientResourcesError,
+  RestoreNotFoundError,
+  RestoreNotRollbackReadyError,
+  RestoreRecoveryUnavailableError,
+  RestoreStateUnavailableError,
+  RestoreTargetNotStoppedError,
+  RestoreUnsupportedProfileError,
+  RestoreValidationError,
+} from './backup.errors';
+import { isCanonicalUuidV4, readFilesystemConfig } from './filesystem-config';
+import { loadHostProof } from './restore-host-proof';
+
+const RESTORE_DURATION_MS = 30 * 60 * 1000;
+
+export type RestoreSummary = {
+  restoreId: string;
+  backupId: string;
+  serverId: string;
+  status: string;
+  phase: string;
+  error: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+};
+
+type RestoreRow = typeof serverRestores.$inferSelect;
+
+const toSummary = (row: RestoreRow): RestoreSummary => ({
+  restoreId: row.id,
+  backupId: row.backupId,
+  serverId: row.serverId,
+  status: row.status,
+  phase: row.phase,
+  error: row.errorCode,
+  createdAt: row.createdAt.toISOString(),
+  finishedAt: row.finishedAt?.toISOString() ?? null,
+});
+
+@Injectable()
+export class RestoresService {
+  constructor(
+    @Inject(DRIZZLE) private readonly db: DrizzleDB,
+    private readonly configService: ConfigService,
+    private readonly serversService: ServersService,
+    private readonly audit: AuditService,
+    private readonly systemEvents: SystemEventsService,
+  ) {}
+
+  async create(
+    principal: ServerPrincipal,
+    serverId: string,
+    backupId: string,
+    idempotencyKey: string,
+  ): Promise<{ restoreId: string; status: string }> {
+    const config = readFilesystemConfig(this.configService);
+    if (!config.enabled || !config.restoreEnabled) throw new RestoreNotFoundError();
+    if (
+      !isCanonicalUuidV4(serverId) ||
+      !isCanonicalUuidV4(backupId) ||
+      !isCanonicalUuidV4(idempotencyKey)
+    ) {
+      throw new RestoreValidationError();
+    }
+    await this.assertVisibleAdmin(principal, serverId);
+    const server = await this.loadServer(serverId);
+    const backup = await this.loadBackup(serverId, backupId);
+    const proof = await this.loadProof(config, server, backup);
+    const requestId = currentRequestId() ?? null;
+
+    return this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      await this.assertFreshAdminInTx(tx, principal.id);
+      const currentServer = await this.loadServerInTx(tx, serverId);
+      const currentBackup = await this.loadBackupInTx(tx, serverId, backupId);
+      this.assertEligible(currentServer, currentBackup);
+      if (
+        currentServer.containerId === null ||
+        currentBackup.manifestSha256 === null ||
+        currentBackup.archiveSha256 === null ||
+        currentBackup.archiveBytes === null
+      ) {
+        throw new RestoreArtifactUnavailableError();
+      }
+      const existing = await this.findIdempotent(tx, serverId, principal.id, idempotencyKey);
+      if (existing !== undefined) {
+        if (existing.backupId !== backupId) throw new RestoreIdempotencyConflictError();
+        return { restoreId: existing.id, status: existing.status };
+      }
+      const [claimed] = await tx
+        .select({ id: serverRestores.id })
+        .from(serverRestores)
+        .where(eq(serverRestores.id, proof.restoreId))
+        .limit(1);
+      if (claimed !== undefined) throw new RestoreIdempotencyConflictError();
+      if ((await hasAnyActiveBackup(tx)) || (await hasAnyActiveRestore(tx))) {
+        throw new RestoreInProgressError();
+      }
+      const [row] = await tx
+        .insert(serverRestores)
+        .values({
+          id: proof.restoreId,
+          serverId,
+          backupId,
+          actorId: principal.id,
+          requestId,
+          idempotencyKey,
+          backupManifestSha256: currentBackup.manifestSha256,
+          backupArchiveSha256: currentBackup.archiveSha256,
+          backupArchiveBytes: currentBackup.archiveBytes,
+          capturedContainerId: currentServer.containerId,
+          capturedTargetGeneration: `${currentServer.containerId}:${currentServer.updatedAt.getTime()}`,
+          stageSlotId: proof.restoreId,
+          attempts: 0,
+          phase: 'ADMITTED',
+          status: 'PENDING',
+          deadlineAt: new Date(Date.now() + RESTORE_DURATION_MS),
+        })
+        .returning();
+      const actor = userActor(principal.id);
+      await this.audit.record(
+        {
+          actor,
+          action: AUDIT_ACTIONS.serverFsDispatch,
+          targetType: AUDIT_TARGET_TYPES.server,
+          targetId: serverId,
+          outcome: 'SUCCESS',
+          metadata: { kind: 'restore', restoreId: row.id, backupId },
+        },
+        tx,
+      );
+      await this.systemEvents.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.serverBackupRestoreStatusChanged,
+          actor,
+          targetType: AUDIT_TARGET_TYPES.server,
+          targetId: serverId,
+          payload: { restoreId: row.id, backupId, from: null, to: 'PENDING' },
+        },
+        tx,
+      );
+      return { restoreId: row.id, status: row.status };
+    });
+  }
+
+  async status(
+    principal: ServerPrincipal,
+    serverId: string,
+    restoreId: string,
+  ): Promise<RestoreSummary> {
+    await this.assertVisibleAdmin(principal, serverId);
+    if (!isCanonicalUuidV4(restoreId)) throw new RestoreNotFoundError();
+    const [row] = await this.db
+      .select()
+      .from(serverRestores)
+      .where(and(eq(serverRestores.serverId, serverId), eq(serverRestores.id, restoreId)))
+      .limit(1);
+    if (row === undefined) throw new RestoreNotFoundError();
+    return toSummary(row);
+  }
+
+  async rollback(
+    principal: ServerPrincipal,
+    serverId: string,
+    restoreId: string,
+    idempotencyKey: string,
+  ): Promise<{ restoreId: string; status: string }> {
+    if (!isCanonicalUuidV4(restoreId) || !isCanonicalUuidV4(idempotencyKey)) {
+      throw new RestoreValidationError();
+    }
+    await this.assertVisibleAdmin(principal, serverId);
+    const [row] = await this.db
+      .select()
+      .from(serverRestores)
+      .where(and(eq(serverRestores.serverId, serverId), eq(serverRestores.id, restoreId)))
+      .limit(1);
+    if (row === undefined) throw new RestoreNotFoundError();
+    if (row.status !== 'NEEDS_ROLLBACK' && row.status !== 'AMBIGUOUS') {
+      throw new RestoreNotRollbackReadyError();
+    }
+    // Increment C exposes the exact-op recovery route without an agent or
+    // exchange implementation; fail closed until the recovery profile exists.
+    throw new RestoreRecoveryUnavailableError();
+  }
+
+  private async assertVisibleAdmin(principal: ServerPrincipal, serverId: string): Promise<void> {
+    const server = await this.serversService.findVisibleServerForConsole(serverId, principal);
+    if (server === null) throw new RestoreNotFoundError();
+    await this.assertFreshAdmin(principal.id);
+  }
+
+  private async assertFreshAdmin(userId: string): Promise<void> {
+    let row: { role: string; status: string; mustChangePassword: boolean } | undefined;
+    try {
+      [row] = await this.db
+        .select({
+          role: users.role,
+          status: users.status,
+          mustChangePassword: users.mustChangePassword,
+        })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
+    } catch {
+      throw new RestoreStateUnavailableError();
+    }
+    this.assertAdminRow(row);
+  }
+
+  private async assertFreshAdminInTx(tx: FenceTx, userId: string): Promise<void> {
+    const [row] = await tx
+      .select({
+        role: users.role,
+        status: users.status,
+        mustChangePassword: users.mustChangePassword,
+      })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    this.assertAdminRow(row);
+  }
+
+  private assertAdminRow(
+    row: { role: string; status: string; mustChangePassword: boolean } | undefined,
+  ): void {
+    if (row === undefined) throw new RestoreForbiddenError();
+    if (row.role !== 'ADMIN' || row.status !== 'ACTIVE' || row.mustChangePassword) {
+      throw new RestoreForbiddenError();
+    }
+  }
+
+  private async loadServer(serverId: string) {
+    const [row] = await this.db.select().from(servers).where(eq(servers.id, serverId)).limit(1);
+    if (row === undefined) throw new RestoreNotFoundError();
+    return row;
+  }
+
+  private async loadServerInTx(tx: FenceTx, serverId: string) {
+    const [row] = await tx.select().from(servers).where(eq(servers.id, serverId)).limit(1);
+    if (row === undefined) throw new RestoreNotFoundError();
+    return row;
+  }
+
+  private async loadBackup(serverId: string, backupId: string) {
+    const [row] = await this.db
+      .select()
+      .from(serverBackups)
+      .where(and(eq(serverBackups.serverId, serverId), eq(serverBackups.id, backupId)))
+      .limit(1);
+    if (row === undefined) throw new RestoreNotFoundError();
+    return row;
+  }
+
+  private async loadBackupInTx(tx: FenceTx, serverId: string, backupId: string) {
+    const [row] = await tx
+      .select()
+      .from(serverBackups)
+      .where(and(eq(serverBackups.serverId, serverId), eq(serverBackups.id, backupId)))
+      .limit(1);
+    if (row === undefined) throw new RestoreArtifactUnavailableError();
+    return row;
+  }
+
+  private async findIdempotent(
+    tx: FenceTx,
+    serverId: string,
+    actorId: string,
+    idempotencyKey: string,
+  ): Promise<RestoreRow | undefined> {
+    const [row] = await tx
+      .select()
+      .from(serverRestores)
+      .where(
+        and(
+          eq(serverRestores.serverId, serverId),
+          eq(serverRestores.actorId, actorId),
+          eq(serverRestores.idempotencyKey, idempotencyKey),
+        ),
+      )
+      .limit(1);
+    return row;
+  }
+
+  private assertEligible(
+    server: Awaited<ReturnType<RestoresService['loadServer']>>,
+    backup: Awaited<ReturnType<RestoresService['loadBackup']>>,
+  ): void {
+    if (server.status !== 'STOPPED' || server.containerId === null) {
+      throw new RestoreTargetNotStoppedError();
+    }
+    if (server.provider !== 'VANILLA') throw new RestoreUnsupportedProfileError();
+    if (server.version !== backup.minecraftVersionAtClaim) {
+      throw new RestoreUnsupportedProfileError();
+    }
+    if (
+      backup.status !== 'SUCCEEDED' ||
+      backup.manifestSha256 === null ||
+      backup.archiveSha256 === null ||
+      backup.archiveBytes === null
+    ) {
+      throw new RestoreArtifactUnavailableError();
+    }
+  }
+
+  private async loadProof(
+    config: ReturnType<typeof readFilesystemConfig>,
+    server: Awaited<ReturnType<RestoresService['loadServer']>>,
+    backup: Awaited<ReturnType<RestoresService['loadBackup']>>,
+  ) {
+    this.assertEligible(server, backup);
+    if (
+      backup.manifestSha256 === null ||
+      backup.archiveSha256 === null ||
+      backup.archiveBytes === null
+    ) {
+      throw new RestoreArtifactUnavailableError();
+    }
+    try {
+      return await loadHostProof(config, {
+        serverId: server.id,
+        backupId: backup.id,
+        backupManifestSha256: backup.manifestSha256,
+        backupArchiveSha256: backup.archiveSha256,
+        backupArchiveBytes: backup.archiveBytes,
+      });
+    } catch {
+      throw new RestoreInsufficientResourcesError();
+    }
+  }
+}

@@ -96,7 +96,7 @@ in-flight rows `AMBIGUOUS` and keeps the lease. Recovery contacts the helper for
 the matching job; unresolved operations stay ambiguous and are never replayed
 automatically. Crash recovery does not delete published artifacts.
 
-## Slice 2 (A and B landed; download smoke green, restore pending)
+## Slice 2 (A–C landed; download smoke green, restore preflight only)
 
 Verified download and stopped-server restore are specified in
 `plans/minepanel-phase3-d8-slice2-design-20261219.md` (five increments A–E,
@@ -104,13 +104,45 @@ Verified download and stopped-server restore are specified in
 `4452533` with CI `50504973185` green; increment B (download relay and audit)
 landed on `e8a7408` behind the flag; its real-Docker download smoke is green in
 CI `50531624038`, and pinned-image release evidence remains release-only; restore
-increments C–E are not implemented. Download is
+increments D–E are not implemented; C is admission/preflight only. Download is
 independently shippable after its own trusted gate and needs no host-quota
 proof. Restore adds a per-operation networkless
 `restore-agent`, a `server_restores` table (`0012`), hard ext4 project quota (or
 an independently verified quota volume), one `renameat2(RENAME_EXCHANGE)` with
 the old tree retained until boot proof, and `SERVER_FILESYSTEM_RESTORE_ENABLED=false`
 by default. The resident helper stays `/data:ro`; no enablement is implied.
+
+## Restore preflight (increment C)
+
+Increment C adds the durable `server_restores` admission/fence and host-proof
+precheck only. `SERVER_FILESYSTEM_ENABLED=false` still closes ordinary backup
+and download routes, and `SERVER_FILESYSTEM_RESTORE_ENABLED=false` additionally
+closes new restore admission with a uniform `404`. `/api/info` advertises
+`capabilities.servers.backupRestore=true` only when both flags are explicitly
+`true`; that advertises configured API, not actor permission, a verified archive
+or capacity.
+
+The create route requires an exact `{}` body, a UUID `Idempotency-Key`, an
+ACTIVE ADMIN, a visible STOPPED VANILLA server, a complete same-server backup
+whose version matches, and a fresh (≤15 min) host-owned proof found under
+`FS_RESTORE_HOST_PROOF_DIR`. The proof must bind the deployment/boot, exact
+seven-field DB receipt, canonical absolute data/backup/stage roots with
+`MC_DATA_BIND_SOURCE == MC_DATA_PATH_HOST`, the derived stage slot, exact three
+mounts with device/inode identity and ro/rw modes, positive byte/inode quota
+headroom, UID/GID `1000:1000` write/search and openat2/exchange probes. Invalid,
+stale, traversing or mismatched proof is `422 InsufficientResources` before any
+worker, lifecycle or candidate work. Admission inserts one fenced `PENDING` /
+`ADMITTED` row and records the dispatch audit and restore status event; it does
+not dispatch a worker or perform extraction, exchange, boot or rollback.
+
+Both backup and restore admission read both active tables and insert under
+`pg_advisory_xact_lock(7332)`. The partial singleton in `0012` is per table only;
+the application enforces the cross-table invariant. Active restores block
+start/restart/delete and stop with `409 RestoreInProgress`; stop remains allowed
+during an active backup. Exact-op status remains readable with flags off, and
+the rollback route stays reachable but fails closed (`503
+RestoreStateUnavailable`) until the recovery profile and a rollback-ready phase
+exist. No enablement claim is made for restore.
 
 ## Known Slice 1 limits
 

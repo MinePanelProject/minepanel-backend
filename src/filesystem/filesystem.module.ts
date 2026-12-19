@@ -12,13 +12,16 @@ import { BackupsService } from './backups.service';
 import { BackupsDownloadService } from './download.service';
 import { FilesystemsEnabledGuard } from './filesystems-enabled.guard';
 import { HelperClient } from './helper-client';
+import { RestoresController } from './restores.controller';
+import { RestoresService } from './restores.service';
 
 @Module({
   imports: [DockerModule, ServersModule, DbModule, AuditModule, SystemEventsModule, AuthModule],
-  controllers: [BackupsController],
+  controllers: [BackupsController, RestoresController],
   providers: [
     BackupsService,
     BackupsDownloadService,
+    RestoresService,
     RefreshSessionVerifier,
     HelperClient,
     FilesystemsEnabledGuard,

@@ -27,6 +27,7 @@ import {
   type Server,
   type ServerStatus,
   serverAccess,
+  serverRestores,
   servers,
 } from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
@@ -34,8 +35,9 @@ import { SystemEventsService } from 'src/system-events/system-events.service';
 import { CreateServerDto } from './dto/create-server.dto';
 import { ListServersQueryDto } from './dto/list-servers-query.dto';
 import {
-  assertNoActiveBackup,
-  hasActiveBackup,
+  assertNoActiveLifecycle,
+  assertNoActiveRestore,
+  hasActiveLifecycle,
   LIFECYCLE_LOCK_KEY,
   lockLifecycle,
 } from './lifecycle-fence';
@@ -99,7 +101,7 @@ export class ServersService implements OnModuleInit {
 
         await this.db.transaction(async (tx) => {
           await lockLifecycle(tx);
-          if (await hasActiveBackup(tx, row.id)) return;
+          if (await hasActiveLifecycle(tx, row.id)) return;
           const [updated] = await tx
             .update(servers)
             .set(set)
@@ -191,6 +193,66 @@ export class ServersService implements OnModuleInit {
     }
 
     return { kind: 'state', status: 'STOPPED', containerId: null };
+  }
+
+  /**
+   * Restore-owned lifecycle claims are the only path a future worker may use
+   * to start/stop a restored target. This increment validates the exact
+   * restore op, phase and captured target under the lifecycle lock; it does
+   * not start or stop anything.
+   */
+  async claimRestoreOwnedStart(
+    serverId: string,
+    restoreId: string,
+    expectedPhase: 'START_INTENT' | 'VERIFYING',
+    expectedContainerId: string,
+  ): Promise<void> {
+    await this.assertRestoreOwnedTarget(serverId, restoreId, expectedPhase, expectedContainerId);
+  }
+
+  async claimRestoreOwnedStop(
+    serverId: string,
+    restoreId: string,
+    expectedPhase: 'NEEDS_ROLLBACK' | 'SWAPPED',
+    expectedContainerId: string,
+  ): Promise<void> {
+    await this.assertRestoreOwnedTarget(serverId, restoreId, expectedPhase, expectedContainerId);
+  }
+
+  private async assertRestoreOwnedTarget(
+    serverId: string,
+    restoreId: string,
+    expectedPhase: string,
+    expectedContainerId: string,
+  ): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      const [row] = await tx
+        .select({
+          serverId: serverRestores.serverId,
+          phase: serverRestores.phase,
+          status: serverRestores.status,
+          containerId: serverRestores.capturedContainerId,
+        })
+        .from(serverRestores)
+        .where(eq(serverRestores.id, restoreId))
+        .limit(1);
+      if (
+        row === undefined ||
+        row.serverId !== serverId ||
+        row.phase !== expectedPhase ||
+        row.containerId !== expectedContainerId ||
+        (row.status !== 'PENDING' &&
+          row.status !== 'RUNNING' &&
+          row.status !== 'AMBIGUOUS' &&
+          row.status !== 'NEEDS_ROLLBACK')
+      ) {
+        throw new ConflictException({
+          error: 'RestoreTargetMismatch',
+          message: 'Restore operation does not own this lifecycle target',
+        });
+      }
+    });
   }
 
   async createServer(dto: CreateServerDto, principal: ServerPrincipal): Promise<PublicServer> {
@@ -390,7 +452,7 @@ export class ServersService implements OnModuleInit {
 
     const started = await this.db.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(${LIFECYCLE_LOCK_KEY})`);
-      await assertNoActiveBackup(tx, id);
+      await assertNoActiveLifecycle(tx, id);
 
       const currentAllocationMb = await this.getCurrentAllocationMb(tx, {
         excludeServerId: id,
@@ -470,14 +532,19 @@ export class ServersService implements OnModuleInit {
 
     const warnSeconds = this.parseStopWarnSeconds();
 
-    const stopping = await this.transition(
-      id,
-      'RUNNING',
-      'STOPPING',
-      containerId,
-      undefined,
-      principal.id,
-    );
+    const stopping = await this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      await assertNoActiveRestore(tx, id);
+      return this.transitionInTx(
+        tx,
+        id,
+        'RUNNING',
+        'STOPPING',
+        containerId,
+        undefined,
+        principal.id,
+      );
+    });
 
     if (!stopping) {
       throw new ConflictException('Server is not in RUNNING state');
@@ -541,7 +608,7 @@ export class ServersService implements OnModuleInit {
 
     const stopping = await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
-      await assertNoActiveBackup(tx, id);
+      await assertNoActiveLifecycle(tx, id);
       return this.transitionInTx(
         tx,
         id,
@@ -665,7 +732,7 @@ export class ServersService implements OnModuleInit {
 
     const deleting = await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
-      await assertNoActiveBackup(tx, id);
+      await assertNoActiveLifecycle(tx, id);
       return this.transitionInTx(
         tx,
         id,
@@ -698,7 +765,7 @@ export class ServersService implements OnModuleInit {
 
     await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
-      await assertNoActiveBackup(tx, id);
+      await assertNoActiveLifecycle(tx, id);
       const [deleted] = await tx
         .delete(servers)
         .where(and(eq(servers.id, id), eq(servers.status, 'STOPPING')))
