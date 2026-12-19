@@ -91,7 +91,7 @@ pub fn inspect_stage(
     let fd = open_beneath(
         stage_root.as_fd(),
         relative,
-        libc::O_PATH | libc::O_DIRECTORY,
+        libc::O_RDONLY | libc::O_DIRECTORY,
         0,
     )
     .map_err(|_| StageError::IoFailed)?;
