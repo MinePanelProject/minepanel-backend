@@ -142,9 +142,9 @@ MUST NOT gate the core Minecraft management path.
 ## 5. Committed — Core operations (phase `3`)
 
 Item order is the published order in `roadmap.json`; it expresses dependency order, not a schedule.
-Three features are implemented and trusted-smoke green, behind their default-off flags: the console
-command broker, read-only console log streaming, and stopped-server backups. Verified download
-(code behind the flag; real-Docker gate pending), restore, and the remaining features are pending.
+Four features are implemented and trusted-smoke green, behind their default-off flags: the console
+command broker, read-only console log streaming, stopped-server backups, and verified download.
+Restore and the remaining features are pending.
 
 **Delivered prerequisite:** database role separation (break-glass superuser, migration/owner role,
 runtime DML role with append-only SELECT/INSERT-only privileges) is implemented and verified; it
@@ -156,7 +156,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 2 | Read-only console log streaming | Done — flag-gated |
 | 3 | Player stats and events | Pending |
 | 4 | Stopped-server backups | Done — flag-gated |
-| 5 | Verified backup download | In progress — code behind flag, real-Docker gate pending |
+| 5 | Verified backup download | Done — flag-gated |
 | 6 | Stopped-server restore | Pending |
 | 7 | Controlled filesystem writes | Pending — helper boundary done, restore gate open |
 | 8 | Scheduler foundation | Pending |
@@ -170,8 +170,8 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 
 **Implementation note (2026-12-19):** Console broker, read-only log streaming and stopped-server
 backups are implemented, covered by unit/e2e and trusted real-Docker smokes, and remain off by
-default. Verified download has code behind the flag but still needs its real-Docker smoke before
-enablement; restore is not implemented. The long design details stay in SPEC §10.4/§17.2/§18 and
+default. Verified download is implemented behind the flag with a green real-Docker smoke; restore
+is not implemented. The long design details stay in SPEC §10.4/§17.2/§18 and
 the D-6/D-8 decision register.
 
 Open decisions and accepted engineering items that constrain this phase are listed in §8.
@@ -281,7 +281,7 @@ status markers for the implemented behaviour they touch live in SPEC §4, §8.9,
 | B-P3-5 | The 2FA failure lockout is in-process memory and is lost on restart (accepted: single-instance) | Accepted |
 | B-P3-10 | License reconciliation (D-11 adopted: MIT) across `package.json`, SPEC, README and PWA metadata | Adopted |
 | D-6 | Primary WebSocket auth path (cookie handshake vs one-time ticket) | Adopted (2026-12-18); Slice 1 implemented behind `SERVER_CONSOLE_STREAM_ENABLED=false`, unit + mocked-Docker PG e2e green, real-Docker trusted smoke green 2026-12-19 |
-| D-8 | Write architecture for data-tree mutations (sidecar vs read-write mount vs per-operation exec) | Adopted (2026-12-18); Slice 1 backups implemented behind the flag, trusted backup smoke green (run `50490451820`, helper digest `sha256:30f9f0b5…`); Slice 2 increment A landed (`4452533`, CI `50504973185`), B code landed (`e8a7408`, real-Docker download smoke pending), restore C–E pending; operator probes pending; owner decisions 2026-12-18: local backups with configurable quota, refuse at full, no auto-prune unless enabled in a future release, off-host/encryption deferred (storage boundary stays extensible to S3-compatible targets), standard extensible protected-file set, ADMIN-only pilot, MOD `FILE_MANAGER` deferred |
+| D-8 | Write architecture for data-tree mutations (sidecar vs read-write mount vs per-operation exec) | Adopted (2026-12-18); Slice 1 backups implemented behind the flag, trusted backup smoke green (run `50490451820`, helper digest `sha256:30f9f0b5…`); Slice 2 increment A landed (`4452533`, CI `50504973185`), B landed (`e8a7408`, real-Docker download smoke green in `50531624038`), restore C–E pending; operator probes pending; owner decisions 2026-12-18: local backups with configurable quota, refuse at full, no auto-prune unless enabled in a future release, off-host/encryption deferred (storage boundary stays extensible to S3-compatible targets), standard extensible protected-file set, ADMIN-only pilot, MOD `FILE_MANAGER` deferred |
 
 ---
 

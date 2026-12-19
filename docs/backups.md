@@ -102,8 +102,9 @@ Verified download and stopped-server restore are specified in
 `plans/minepanel-phase3-d8-slice2-design-20261219.md` (five increments A–E,
 44–68 h). Increment A (artifact proof and recovery) landed on `master`
 `4452533` with CI `50504973185` green; increment B (download relay and audit)
-landed on `e8a7408` behind the flag, but its real-Docker download smoke is still
-pending, so download is not enable-ready; restore increments C–E are not implemented. Download is
+landed on `e8a7408` behind the flag; its real-Docker download smoke is green in
+CI `50531624038`, and pinned-image release evidence remains release-only; restore
+increments C–E are not implemented. Download is
 independently shippable after its own trusted gate and needs no host-quota
 proof. Restore adds a per-operation networkless
 `restore-agent`, a `server_restores` table (`0012`), hard ext4 project quota (or
