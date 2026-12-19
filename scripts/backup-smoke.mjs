@@ -430,5 +430,28 @@ try {
       await sql.end({ timeout: 5 });
     } catch {}
   }
-  await fs.rm(root, { recursive: true, force: true });
+  try {
+    await fs.rm(root, { recursive: true, force: true });
+  } catch {
+    // helper-created directories are owned by uid 1000; use a throwaway root
+    // container to make the scratch tree removable, then never fail the run on
+    // cleanup alone
+    try {
+      await run('docker', [
+        'run',
+        '--rm',
+        '-v',
+        `${root}:/cleanup`,
+        'alpine:3.20',
+        'sh',
+        '-c',
+        'chmod -R 0777 /cleanup',
+      ]);
+    } catch {}
+    try {
+      await fs.rm(root, { recursive: true, force: true });
+    } catch (error) {
+      console.warn(`cleanup left ${root}: ${error.message}`);
+    }
+  }
 }
