@@ -144,6 +144,53 @@ the rollback route stays reachable but fails closed (`503
 RestoreStateUnavailable`) until the recovery profile and a rollback-ready phase
 exist. No enablement claim is made for restore.
 
+## Isolated extract mode (increment D)
+
+Increment D adds a non-HTTP extract mode to the pinned helper binary, not a
+restore worker, agent, exchange, boot proof, rollback or enablement. Invocation
+is exactly `minepanel-fs-helper extract <serverId> <backupId> <restoreId>`; the
+process must run as UID/GID `1000:1000` and reads fixed environment keys
+`FS_EXTRACT_BACKUP_ROOT` (default `/backups`), `FS_EXTRACT_STAGE_ROOT` (default
+`/restore-stage`), `FS_EXTRACT_ARCHIVE_SHA256`, `FS_EXTRACT_MANIFEST_SHA256`,
+`FS_EXTRACT_ARCHIVE_BYTES`, `FS_EXTRACT_SOURCE_BYTES`,
+`FS_EXTRACT_LARGEST_FILE_BYTES`, `FS_EXTRACT_ENTRIES`,
+`FS_EXTRACT_MINECRAFT_VERSION` and optional `FS_EXTRACT_DEADLINE_SECONDS`
+(1..1800, default 1800). It never loads the helper token, opens a socket or DB,
+or probes Docker; it derives the pair
+`<backupRoot>/v1/<serverId>/<backupId>` and the pre-provisioned slot
+`<stageRoot>/<serverId>/<restoreId>` using `openat2` confinement.
+
+The worker-equivalent container profile is fixed: only the verified pair
+`:ro` and the exact quota stage slot `:rw`, `network=none`, no bearer/socket/DB,
+UID/GID `1000:1000`, `cap_drop: ALL`, `no-new-privileges`, read-only rootfs,
+bounded CPU/RAM/PIDs and the 30-minute deadline. This increment does not create
+that container; the operator/worker wiring is increment E.
+
+The pipeline hashes the entire compressed archive and reads the bounded strict
+manifest before any tar parse. Limits are 10 GB compressed, 30 GB payload,
+31 GB raw decompressed stream, 100,000 logical entries, 200,000 physical
+headers, 2 GiB per file, 2 KiB/64-component paths and an 8 GiB per-extension
+payload cap. Pass 1 validates framing, checksum, canonical paths, duplicates,
+parent conflicts, extension layout and the exact manifest counters without
+writing. Pass 2 re-reads the same immutable descriptor and extracts only
+`world/` entries, requires `world/level.dat`, ignores `world/datapacks`, and
+discards archived modes/owners. It accepts ustar regular files/directories and
+one GNU `L` long name at `././@LongLink`; it rejects GNU `K`, PAX `x`/`g`,
+sparse, links, devices, FIFOs, absolute/traversal/duplicate/conflicting paths,
+trailing members and all unsupported extensions. A failed pass removes only
+the dedicated, identity-checked slot; the live server tree is never opened or
+written.
+
+The stage profile is fail-closed. It requires an empty pre-provisioned slot,
+the same stage-root filesystem/device and inode, a non-zero ext4 project ID
+read with `FS_IOC_FSGETXATTR`, byte/inode headroom for the receipt budget, and
+the actual project quota to return `EDQUOT` on byte or inode exhaustion. The
+current Pi root filesystem is plain `ext4` without `prjquota`; the code and
+unit test therefore return `QUOTA_PROFILE_UNAVAILABLE` before parsing and no
+real byte/inode `EDQUOT` claim is made. A loop-backed ext4 `prjquota` volume
+with `setquota`/project inheritance is the missing host prerequisite for an
+integration gate.
+
 ## Known Slice 1 limits
 
 - `SUCCEEDED` markers and markerless final directories are not re-stream-verified

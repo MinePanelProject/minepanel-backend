@@ -17,6 +17,7 @@ use minepanel_fs_helper::download::DownloadState;
 use minepanel_fs_helper::download::{
     archive, capabilities as download_capabilities, verify as verify_artifact,
 };
+use minepanel_fs_helper::extract::{self, TrustedExtract};
 use minepanel_fs_helper::probe::{healthz, probe, startup_readiness, version, AppState};
 use minepanel_fs_helper::store::Store;
 use std::sync::Arc;
@@ -26,8 +27,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() {
-    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+    let mut args = std::env::args();
+    let _program = args.next();
+    let mode = args.next();
+    if mode.as_deref() == Some("healthcheck") {
         std::process::exit(run_healthcheck());
+    }
+    if mode.as_deref() == Some("extract") {
+        std::process::exit(run_extract(args.collect()));
     }
     let config = match Config::from_env() {
         Ok(config) => config,
@@ -202,4 +209,126 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+}
+
+fn run_extract(args: Vec<String>) -> i32 {
+    if args.len() != 3 {
+        eprintln!("extract mode requires exactly serverId backupId restoreId");
+        return 2;
+    }
+    if unsafe { libc::geteuid() } != 1000 || unsafe { libc::getegid() } != 1000 {
+        eprintln!("extract mode requires uid:gid 1000:1000");
+        return 2;
+    }
+    let trusted = match trusted_from_env(&args[0], &args[1], &args[2]) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("extract configuration error: {}", error);
+            return 2;
+        }
+    };
+    let backup_root_path = match root_path("FS_EXTRACT_BACKUP_ROOT", "/backups") {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("extract configuration error: {}", error);
+            return 2;
+        }
+    };
+    let stage_root_path = match root_path("FS_EXTRACT_STAGE_ROOT", "/restore-stage") {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("extract configuration error: {}", error);
+            return 2;
+        }
+    };
+    let backup_root = match std::fs::File::open(&backup_root_path) {
+        Ok(value) => value,
+        Err(_) => {
+            eprintln!("extract backup root is unavailable");
+            return 1;
+        }
+    };
+    let stage_root = match std::fs::File::open(&stage_root_path) {
+        Ok(value) => value,
+        Err(_) => {
+            eprintln!("extract stage root is unavailable");
+            return 1;
+        }
+    };
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(
+            std::env::var("FS_EXTRACT_DEADLINE_SECONDS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| *value > 0 && *value <= extract::DEFAULT_DEADLINE_SECONDS)
+                .unwrap_or(extract::DEFAULT_DEADLINE_SECONDS),
+        );
+    match extract::extract_pair(
+        &backup_root,
+        &stage_root,
+        &stage_root_path,
+        &trusted,
+        deadline,
+    ) {
+        Ok(outcome) => {
+            println!(
+                "{{\"status\":\"STAGED\",\"files\":{},\"directories\":{},\"entries\":{},\"payloadBytes\":{},\"headers\":{}}}",
+                outcome.files, outcome.directories, outcome.entries, outcome.payload_bytes,
+                outcome.headers
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("extract failed: {}", error.code());
+            1
+        }
+    }
+}
+
+fn trusted_from_env(
+    server_id: &str,
+    backup_id: &str,
+    restore_id: &str,
+) -> Result<TrustedExtract, String> {
+    let receipt = TrustedExtract {
+        server_id: server_id.to_string(),
+        backup_id: backup_id.to_string(),
+        restore_id: restore_id.to_string(),
+        archive_sha256: required_env("FS_EXTRACT_ARCHIVE_SHA256")?,
+        manifest_sha256: required_env("FS_EXTRACT_MANIFEST_SHA256")?,
+        archive_bytes: required_u64("FS_EXTRACT_ARCHIVE_BYTES")?,
+        source_bytes: required_u64("FS_EXTRACT_SOURCE_BYTES")?,
+        largest_file_bytes: required_u64("FS_EXTRACT_LARGEST_FILE_BYTES")?,
+        entries: required_u64("FS_EXTRACT_ENTRIES")?,
+        minecraft_version: required_env("FS_EXTRACT_MINECRAFT_VERSION")?,
+    };
+    receipt
+        .validate()
+        .map_err(|error| error.code().to_string())?;
+    Ok(receipt)
+}
+
+fn required_env(name: &str) -> Result<String, String> {
+    std::env::var(name).map_err(|_| format!("{name} is required"))
+}
+
+fn required_u64(name: &str) -> Result<u64, String> {
+    let value = required_env(name)?;
+    if value.is_empty()
+        || (value != "0" && value.starts_with('0'))
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(format!("{name} is invalid"));
+    }
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("{name} is invalid"))
+}
+
+fn root_path(name: &str, default: &str) -> Result<std::path::PathBuf, String> {
+    let value = std::env::var(name).unwrap_or_else(|_| default.to_string());
+    if value.is_empty() || !value.starts_with('/') || value.split('/').any(|part| part == "..") {
+        return Err(format!("{name} is invalid"));
+    }
+    Ok(std::path::PathBuf::from(value))
 }

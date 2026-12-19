@@ -21,6 +21,7 @@ pub enum PathError {
     Nul,
     TooLong,
     Unsupported,
+    QuotaExceeded,
     Io(io::ErrorKind),
 }
 
@@ -34,6 +35,7 @@ impl fmt::Display for PathError {
             Self::Nul => "NUL bytes are rejected",
             Self::TooLong => "path is too long",
             Self::Unsupported => "required confinement syscall is unavailable",
+            Self::QuotaExceeded => "filesystem quota exceeded",
             Self::Io(_) => "path operation failed",
         })
     }
@@ -224,6 +226,7 @@ fn rename_with_flags(
 fn map_io_error(error: io::Error) -> PathError {
     match error.raw_os_error() {
         Some(libc::ENOSYS) | Some(libc::EINVAL) => PathError::Unsupported,
+        Some(libc::EDQUOT) => PathError::QuotaExceeded,
         _ => PathError::Io(error.kind()),
     }
 }
