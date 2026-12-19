@@ -292,6 +292,18 @@ try {
   if (detail.body?.status !== 'SUCCEEDED') throw new Error('backup did not succeed');
 
   const finalDir = path.join(backupRoot, 'v1', serverId, backupId);
+  // the helper owns its artifacts (0700/0600); a throwaway root container makes
+  // the scratch copy readable for independent hash/listing verification
+  await run('docker', [
+    'run',
+    '--rm',
+    '-v',
+    `${backupRoot}:/b`,
+    'alpine:3.20',
+    'sh',
+    '-c',
+    'chmod -R a+rX /b',
+  ]);
   const archive = await fs.readFile(path.join(finalDir, 'archive.tar.gz'));
   const manifest = await fs.readFile(path.join(finalDir, 'manifest.json'));
   const archiveSha = crypto.createHash('sha256').update(archive).digest('hex');
