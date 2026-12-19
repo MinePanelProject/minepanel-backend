@@ -223,6 +223,15 @@ const envFields = {
     })
     .default('false')
     .catch('false'),
+  SERVER_FILESYSTEM_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'SERVER_FILESYSTEM_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
+  FS_HELPER_URL: z.string().optional(),
+  FS_HELPER_TOKEN_FILE: z.string().optional(),
+  FS_BACKUP_QUOTA_BYTES: z.string().optional(),
   CORS_ORIGIN: z.string().refine(isProductionCorsOrigin, {
     message: 'CORS_ORIGIN must be a single https origin or a loopback http(s) origin',
   }),
@@ -274,6 +283,10 @@ export const CONSUMED_ENV_KEYS = [
   'REQUIRE_ADMIN_APPROVAL',
   'SERVER_CONSOLE_ENABLED',
   'SERVER_CONSOLE_STREAM_ENABLED',
+  'SERVER_FILESYSTEM_ENABLED',
+  'FS_HELPER_URL',
+  'FS_HELPER_TOKEN_FILE',
+  'FS_BACKUP_QUOTA_BYTES',
   'CORS_ORIGIN',
   'PORT',
   'PANEL_NAME',

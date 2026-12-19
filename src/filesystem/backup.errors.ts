@@ -1,0 +1,10 @@
+export class BackupValidationError extends Error {}
+export class BackupNotFoundError extends Error {}
+export class BackupForbiddenError extends Error {}
+export class BackupNotStoppedError extends Error {}
+export class BackupBusyError extends Error {}
+export class BackupRateLimitedError extends Error {}
+export class BackupInsufficientResourcesError extends Error {}
+export class BackupHelperUnavailableError extends Error {}
+export class BackupDockerUnavailableError extends Error {}
+export class BackupStateUnavailableError extends Error {}

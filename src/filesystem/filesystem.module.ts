@@ -1,0 +1,22 @@
+import { type MiddlewareConsumer, Module, type NestModule } from '@nestjs/common';
+import { AuditModule } from 'src/audit/audit.module';
+import { DbModule } from 'src/db/db.module';
+import { DockerModule } from 'src/docker/docker.module';
+import { ServersModule } from 'src/servers/servers.module';
+import { SystemEventsModule } from 'src/system-events/system-events.module';
+import { BackupNoStoreMiddleware } from './backup-no-store.middleware';
+import { BackupsController } from './backups.controller';
+import { BackupsService } from './backups.service';
+import { FilesystemsEnabledGuard } from './filesystems-enabled.guard';
+import { HelperClient } from './helper-client';
+
+@Module({
+  imports: [DockerModule, ServersModule, DbModule, AuditModule, SystemEventsModule],
+  controllers: [BackupsController],
+  providers: [BackupsService, HelperClient, FilesystemsEnabledGuard, BackupNoStoreMiddleware],
+})
+export class FilesystemModule implements NestModule {
+  configure(consumer: MiddlewareConsumer): void {
+    consumer.apply(BackupNoStoreMiddleware).forRoutes(BackupsController);
+  }
+}

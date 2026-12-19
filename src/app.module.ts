@@ -13,6 +13,7 @@ import { CsrfOriginGuard } from './common/guards/csrf-origin.guard';
 import { ConsoleModule } from './console/console.module';
 import { DbModule } from './db/db.module';
 import { DockerModule } from './docker/docker.module';
+import { FilesystemModule } from './filesystem/filesystem.module';
 import { GatewayModule } from './gateway/gateway.module';
 import { RealtimeModule } from './realtime/realtime.module';
 import { ServersModule } from './servers/servers.module';
@@ -41,6 +42,7 @@ import { UsersModule } from './users/users.module';
     DockerModule,
     ServersModule,
     ConsoleModule,
+    FilesystemModule,
     GatewayModule,
     RealtimeModule,
   ],

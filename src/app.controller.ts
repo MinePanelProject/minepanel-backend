@@ -4,6 +4,7 @@ import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { sql } from 'drizzle-orm';
 import type { Response } from 'express';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
+import { readFilesystemConfig } from 'src/filesystem/filesystem-config';
 import { Public } from './common/decorators/public.decorator';
 import { resolvePanelVersion } from './common/panel-version';
 import { parseConsoleFlag } from './console/console-config';
@@ -24,6 +25,7 @@ export interface PanelCapabilities {
   servers: {
     requestableDiscovery: boolean;
     consoleCommands: boolean;
+    backups: boolean;
   };
 }
 
@@ -74,6 +76,7 @@ export class AppController {
           consoleCommands: parseConsoleFlag(
             this.configService.get<string>('SERVER_CONSOLE_ENABLED'),
           ).enabled,
+          backups: readFilesystemConfig(this.configService).enabled,
         },
       },
     };

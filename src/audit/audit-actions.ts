@@ -34,6 +34,8 @@ export const AUDIT_ACTIONS = {
   serverConsoleExecute: 'server.console.execute',
   serverConsoleStreamStarted: 'server.console.stream.started',
   serverConsoleStreamStopped: 'server.console.stream.stopped',
+  serverFsDispatch: 'server.fs.dispatch',
+  serverBackupCreate: 'server.backup.create',
   serverReconcile: 'server.reconcile',
   serverCreateCompensate: 'server.create.compensate',
   serverLifecycleTransition: 'server.lifecycle.transition',
@@ -66,6 +68,7 @@ export const SYSTEM_EVENT_TYPES = {
   serverAccessApproved: 'server.access.approved',
   serverAccessRevoked: 'server.access.revoked',
   authSessionRevoked: 'auth.session.revoked',
+  serverBackupStatusChanged: 'server.backup.status.changed',
 } as const;
 
 export const userActor = (userId: string): EventActor => ({ type: 'USER', id: userId });

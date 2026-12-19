@@ -60,6 +60,10 @@ describe('envSchema', () => {
       NODE_ENV: 'production',
       GOOGLE_CLIENT_ID: '',
       SETUP_TOKEN: 'setup-token',
+      SERVER_FILESYSTEM_ENABLED: 'false',
+      FS_HELPER_URL: '',
+      FS_HELPER_TOKEN_FILE: '',
+      FS_BACKUP_QUOTA_BYTES: '',
     };
     expect(Object.keys(parseEnv(allProvided)).sort()).toEqual([...CONSUMED_ENV_KEYS].sort());
   });

@@ -75,6 +75,13 @@ export type DockerConfig = {
   portMax: number;
 };
 
+export type BackupQuiescenceResult =
+  | { ok: true }
+  | {
+      ok: false;
+      code: 'DOCKER_UNAVAILABLE' | 'STATE_UNCERTAIN' | 'NOT_STOPPED' | 'TARGET_MISMATCH';
+    };
+
 export type ManagedContainerLookupResult =
   | { id: string; running: boolean }
   | { unavailable: true }
@@ -755,6 +762,94 @@ export class DockerService {
       // unavailable rather than risk deleting a tracked row or orphaning a container.
       return { unavailable: true };
     }
+  }
+
+  async checkBackupQuiescence(
+    serverId: string,
+    expectedContainerId: string | null,
+  ): Promise<BackupQuiescenceResult> {
+    let candidates: ContainerSummaryCandidate[];
+    try {
+      // SAFETY: Dockerode listContainers returns entries with Id and State consumed below.
+      candidates = (await this.docker.listContainers({
+        all: true,
+        filters: { label: [`minepanel.server-id=${serverId}`, 'minepanel.managed=true'] },
+      })) as ContainerSummaryCandidate[];
+    } catch (error) {
+      if (
+        this.isDaemonUnreachable(error) ||
+        this.isStatusCode(error, 502) ||
+        this.isStatusCode(error, 503) ||
+        this.isStatusCode(error, 504)
+      ) {
+        return { ok: false, code: 'DOCKER_UNAVAILABLE' };
+      }
+      return { ok: false, code: 'STATE_UNCERTAIN' };
+    }
+
+    if (candidates.length > 1) return { ok: false, code: 'STATE_UNCERTAIN' };
+    if (candidates.length === 1) {
+      const id = isNonEmptyString(candidates[0].Id) ? candidates[0].Id : '';
+      if (!id) return { ok: false, code: 'STATE_UNCERTAIN' };
+      if (expectedContainerId === null || id !== expectedContainerId) {
+        return { ok: false, code: 'TARGET_MISMATCH' };
+      }
+    } else if (expectedContainerId !== null) {
+      // the tracked container is gone and no managed candidate exists: the panel
+      // cannot prove the data path is quiescent, so fail closed
+      return { ok: false, code: 'TARGET_MISMATCH' };
+    }
+
+    if (expectedContainerId === null) return { ok: true };
+
+    let info: {
+      Id?: unknown;
+      Config?: { Labels?: Record<string, string> };
+      State?: {
+        Running?: unknown;
+        Paused?: unknown;
+        Restarting?: unknown;
+        Status?: unknown;
+      };
+      HostConfig?: { Binds?: unknown };
+    };
+    try {
+      // SAFETY: Dockerode Container.inspect returns the container contract consumed below.
+      info = (await this.docker.getContainer(expectedContainerId).inspect()) as typeof info;
+    } catch (error) {
+      if (
+        this.isDaemonUnreachable(error) ||
+        this.isStatusCode(error, 502) ||
+        this.isStatusCode(error, 503) ||
+        this.isStatusCode(error, 504)
+      ) {
+        return { ok: false, code: 'DOCKER_UNAVAILABLE' };
+      }
+      return { ok: false, code: 'STATE_UNCERTAIN' };
+    }
+
+    if (info.Id !== expectedContainerId) return { ok: false, code: 'TARGET_MISMATCH' };
+    const labels = info.Config?.Labels;
+    if (labels?.['minepanel.managed'] !== 'true' || labels['minepanel.server-id'] !== serverId) {
+      return { ok: false, code: 'TARGET_MISMATCH' };
+    }
+
+    const dockerConfig = this.readDockerConfig();
+    const dataDir = this.resolveDataDir(dockerConfig.mcDataBindSource, serverId);
+    const binds = info.HostConfig?.Binds;
+    if (
+      info.State?.Running !== false ||
+      info.State?.Paused === true ||
+      info.State?.Restarting === true ||
+      (info.State?.Status !== 'exited' && info.State?.Status !== 'created') ||
+      !Array.isArray(binds) ||
+      binds.length !== 1 ||
+      binds[0] !== `${dataDir}:/data`
+    ) {
+      return { ok: false, code: 'NOT_STOPPED' };
+    }
+
+    return { ok: true };
   }
 
   async inspectContainer(containerId: string): Promise<ContainerInspectState> {
