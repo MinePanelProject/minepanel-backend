@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  bigint,
   bigserial,
   boolean,
   check,
@@ -12,6 +13,7 @@ import {
   timestamp,
   unique,
   uniqueIndex,
+  uuid,
   varchar,
 } from 'drizzle-orm/pg-core';
 
@@ -245,6 +247,56 @@ export const modPermissions = pgTable(
 // Phase 2A foundations: append-only audit log and framework-neutral system events.
 // No foreign keys are declared on actor/target ids on purpose: deleting a user
 // or server must never mutate or delete historical records.
+export const backupStatusEnum = pgEnum('backup_status', [
+  'PENDING',
+  'RUNNING',
+  'SUCCEEDED',
+  'FAILED',
+  'AMBIGUOUS',
+]);
+
+export const serverBackups = pgTable(
+  'server_backups',
+  {
+    id: uuid('id').primaryKey(),
+    serverId: text('server_id')
+      .notNull()
+      .references(() => servers.id, { onDelete: 'cascade' }),
+    actorId: text('actor_id').notNull(),
+    requestId: text('request_id'),
+    idempotencyKey: uuid('idempotency_key').notNull(),
+    containerIdAtClaim: text('container_id_at_claim'),
+    minecraftVersionAtClaim: text('minecraft_version_at_claim').notNull(),
+    archiveBudgetBytes: bigint('archive_budget_bytes', { mode: 'number' }).notNull(),
+    status: backupStatusEnum('status').notNull(),
+    deadlineAt: timestamp('deadline_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    startedAt: timestamp('started_at', { withTimezone: true }),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+    updatedAt: timestamp('updated_at')
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+    archiveBytes: bigint('archive_bytes', { mode: 'number' }),
+    sourceBytes: bigint('source_bytes', { mode: 'number' }),
+    largestFileBytes: bigint('largest_file_bytes', { mode: 'number' }),
+    entryCount: integer('entry_count'),
+    archiveSha256: text('archive_sha256'),
+    manifestKey: text('manifest_key'),
+    manifestSha256: text('manifest_sha256'),
+    errorCode: text('error_code'),
+  },
+  (table) => [
+    uniqueIndex('server_backups_idempotency_idx').on(
+      table.serverId,
+      table.actorId,
+      table.idempotencyKey,
+    ),
+    index('server_backups_server_created_idx').on(table.serverId, table.createdAt, table.id),
+    index('server_backups_status_idx').on(table.status),
+  ],
+);
+
 export const auditLog = pgTable(
   'audit_log',
   {
@@ -320,6 +372,9 @@ export type Gamemode = (typeof GamemodeEnum.enumValues)[number];
 export type UserStatus = (typeof userStatusEnum.enumValues)[number];
 export type ActorType = (typeof actorTypeEnum.enumValues)[number];
 export type AuditOutcome = (typeof auditOutcomeEnum.enumValues)[number];
+export type BackupStatus = (typeof backupStatusEnum.enumValues)[number];
+export type ServerBackup = typeof serverBackups.$inferSelect;
+export type NewServerBackup = typeof serverBackups.$inferInsert;
 export type AuditLogEntry = typeof auditLog.$inferSelect;
 export type NewAuditLogEntry = typeof auditLog.$inferInsert;
 export type SystemEventRow = typeof systemEvents.$inferSelect;

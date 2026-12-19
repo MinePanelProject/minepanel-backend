@@ -78,6 +78,13 @@
       "when": 1797631710369,
       "tag": "0010_nappy_valeria_richards",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797668685158,
+      "tag": "0011_glossy_jack_power",
+      "breakpoints": true
     }
   ]
 }
