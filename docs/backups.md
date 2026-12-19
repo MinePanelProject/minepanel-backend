@@ -12,7 +12,7 @@ The enable gate is deliberately separate from deployment:
 
 1. Trusted helper image (multi-arch digest) published by CI.
 2. Trusted `trusted-lifecycle` run green, including `scripts/backup-smoke.mjs`.
-3. Operator deployment-local probes and storage/UID/credential checks pass.
+3. Operator deployment-local probes and storage/UID/credential checks pass; the backup root and `/probe` must be writable by helper UID `1000`, and `/probe` must be on the data filesystem and never the data root.
 4. An explicit positive `FS_BACKUP_QUOTA_BYTES` is set.
 5. Only then set `SERVER_FILESYSTEM_ENABLED=true` and recreate `nestjs`.
 

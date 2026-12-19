@@ -143,8 +143,12 @@ try {
     await run('docker', ['build', '-f', 'fs-helper/Dockerfile', '-t', helperImage, '.']);
   }
   await fs.mkdir(dataRoot, { recursive: true, mode: 0o755 });
-  await fs.mkdir(probeRoot, { recursive: true, mode: 0o777 });
-  await fs.mkdir(backupRoot, { recursive: true, mode: 0o777 });
+  await fs.mkdir(probeRoot, { recursive: true });
+  await fs.mkdir(backupRoot, { recursive: true });
+  // mkdtemp is 0700 and mkdir honours the runner umask; the helper runs as
+  // uid 1000 and must be able to write the probe and backup projections
+  await fs.chmod(probeRoot, 0o777);
+  await fs.chmod(backupRoot, 0o777);
   // Scratch-only projection readable by helper uid 1000 on CI runners with a different host uid.
   await fs.writeFile(tokenFile, `${token}\n`, { mode: 0o644 });
 
