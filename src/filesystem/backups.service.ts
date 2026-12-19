@@ -28,6 +28,7 @@ import {
   BackupStateUnavailableError,
   BackupValidationError,
 } from './backup.errors';
+import { formatHelperDeadline } from './backup-deadline';
 import type { BackupStatusPayload } from './backup-protocol';
 import { readFilesystemConfig } from './filesystem-config';
 import { HelperClient } from './helper-client';
@@ -380,7 +381,7 @@ export class BackupsService implements OnModuleInit {
         serverId: row.serverId,
         backupId: row.id,
         minecraftVersion: row.minecraftVersionAtClaim,
-        deadlineAt: row.deadlineAt.toISOString(),
+        deadlineAt: formatHelperDeadline(row.deadlineAt),
         limits: {
           archiveBytes: row.archiveBudgetBytes,
           sourceBytes: BACKUP_SOURCE_MAX_BYTES,
