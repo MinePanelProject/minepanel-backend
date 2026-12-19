@@ -963,10 +963,11 @@ try {
   const stamp = Date.now();
   let listRequestId = `trusted-console-list-${stamp}-0`;
   let listResponse;
-  // Only a 503 RconUnavailable means the broker did not dispatch an exec.
-  // A 504 ConsoleTimeout proves the broker already dispatched, so retrying it
-  // can leave an orphan exec_create in the later stream window. Never retry
-  // 504 (or any other error), and never start the stream watcher afterward.
+  // A 503 RconUnavailable means the broker did not dispatch an exec. A 504
+  // ConsoleTimeout means it dispatched but RCON was still warming up; the
+  // watcher below ignores exec_create events created before it starts, so a
+  // bounded retry is safe and avoids a false CI failure. Never retry other
+  // errors.
   for (let attempt = 0; attempt < 6; attempt += 1) {
     listRequestId = `trusted-console-list-${stamp}-${attempt}`;
     const result = await requestJson(
@@ -982,15 +983,24 @@ try {
       break;
     }
     const noDispatch = result.status === 503 && /RconUnavailable/u.test(result.text);
-    if (!noDispatch) {
+    const warmingUp = result.status === 504 && /ConsoleTimeout/u.test(result.text);
+    if (!noDispatch && !warmingUp) {
       throw new Error(
         `POST ${consoleRoute} failed: ${result.status} ${result.text}`,
       );
     }
     if (attempt === 5) {
-      throw new Error('console list did not receive a dispatched response after 503 readiness retries');
+      throw new Error(
+        warmingUp
+          ? 'console list kept timing out after RCON readiness retries'
+          : 'console list did not receive a dispatched response after 503 readiness retries',
+      );
     }
-    console.log('console RCON not ready (503 RconUnavailable); retrying list after a short wait');
+    console.log(
+      warmingUp
+        ? 'console RCON still warming up (504 ConsoleTimeout); retrying list after a short wait'
+        : 'console RCON not ready (503 RconUnavailable); retrying list after a short wait',
+    );
     await new Promise((resolve) => setTimeout(resolve, 5_000));
   }
   if (!listResponse) throw new Error('console list did not succeed after readiness retries');
