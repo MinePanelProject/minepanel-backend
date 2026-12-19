@@ -38,6 +38,8 @@ import { isCanonicalUuidV4, readFilesystemConfig } from './filesystem-config';
 import { loadHostProof } from './restore-host-proof';
 
 const RESTORE_DURATION_MS = 30 * 60 * 1000;
+const MAX_ARCHIVE_BYTES = 10 * 1024 * 1024 * 1024;
+const MIN_HEADROOM_INODES = 1;
 
 export type RestoreSummary = {
   restoreId: string;
@@ -90,6 +92,14 @@ export class RestoresService {
     }
     await this.assertVisibleAdmin(principal, serverId);
     const server = await this.loadServer(serverId);
+    // Idempotent replay must not depend on a fresh host proof or a still-eligible
+    // target: once a key was admitted, the same actor/server/backup/key returns
+    // the same operation even after the proof expires or the target changes.
+    const replay = await this.findIdempotentOutside(serverId, principal.id, idempotencyKey);
+    if (replay !== undefined) {
+      if (replay.backupId !== backupId) throw new RestoreIdempotencyConflictError();
+      return { restoreId: replay.id, status: replay.status };
+    }
     const backup = await this.loadBackup(serverId, backupId);
     const proof = await this.loadProof(config, server, backup);
     const requestId = currentRequestId() ?? null;
@@ -210,9 +220,15 @@ export class RestoresService {
   }
 
   private async assertVisibleAdmin(principal: ServerPrincipal, serverId: string): Promise<void> {
-    const server = await this.serversService.findVisibleServerForConsole(serverId, principal);
-    if (server === null) throw new RestoreNotFoundError();
+    // Resolve the DB-fresh principal before visibility so a stale USER token
+    // cannot turn an admin-visible target into a misleading 404, and an active
+    // demotion cannot retain the admin path.
     await this.assertFreshAdmin(principal.id);
+    const server = await this.serversService.findVisibleServerForConsole(serverId, {
+      id: principal.id,
+      role: 'ADMIN',
+    });
+    if (server === null) throw new RestoreNotFoundError();
   }
 
   private async assertFreshAdmin(userId: string): Promise<void> {
@@ -287,6 +303,25 @@ export class RestoresService {
     return row;
   }
 
+  private async findIdempotentOutside(
+    serverId: string,
+    actorId: string,
+    idempotencyKey: string,
+  ): Promise<RestoreRow | undefined> {
+    const [row] = await this.db
+      .select()
+      .from(serverRestores)
+      .where(
+        and(
+          eq(serverRestores.serverId, serverId),
+          eq(serverRestores.actorId, actorId),
+          eq(serverRestores.idempotencyKey, idempotencyKey),
+        ),
+      )
+      .limit(1);
+    return row;
+  }
+
   private async findIdempotent(
     tx: FenceTx,
     serverId: string,
@@ -341,15 +376,26 @@ export class RestoresService {
     ) {
       throw new RestoreArtifactUnavailableError();
     }
+    if (backup.archiveBytes > MAX_ARCHIVE_BYTES) {
+      throw new RestoreInsufficientResourcesError();
+    }
     try {
-      return await loadHostProof(config, {
+      const proof = await loadHostProof(config, {
         serverId: server.id,
         backupId: backup.id,
         backupManifestSha256: backup.manifestSha256,
         backupArchiveSha256: backup.archiveSha256,
         backupArchiveBytes: backup.archiveBytes,
       });
-    } catch {
+      if (
+        proof.quota.headroomBytes < backup.archiveBytes ||
+        proof.quota.headroomInodes < MIN_HEADROOM_INODES
+      ) {
+        throw new RestoreInsufficientResourcesError();
+      }
+      return proof;
+    } catch (error) {
+      if (error instanceof RestoreInsufficientResourcesError) throw error;
       throw new RestoreInsufficientResourcesError();
     }
   }
