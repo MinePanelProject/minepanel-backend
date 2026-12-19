@@ -459,6 +459,25 @@ const waitForDockerLogText = async (container, text, description) => {
     400,
   );
 };
+const waitForRconReadiness = async (container) => {
+  const deadline = Date.now() + 15_000;
+  let sawMarker = false;
+  while (Date.now() < deadline) {
+    const logs = await container.logs({ stdout: true, stderr: true, tail: 1000 });
+    const text = logs.toString('utf8');
+    if (/RCON running/iu.test(text)) {
+      sawMarker = true;
+      break;
+    }
+    // Some itzg image versions do not print the RCON marker; Done is the
+    // documented readiness fallback. The settle below still gives RCON a
+    // short window before the first broker command.
+    if (/Done \(/u.test(text)) break;
+    await sleep(400);
+  }
+  await sleep(1_200);
+  if (sawMarker) console.log('trusted Minecraft RCON log marker observed');
+};
 
 const parseTicketResponse = (result, label) => {
   if (result.status !== 200) {
@@ -929,28 +948,39 @@ try {
   }
   assertNoStore(forbidden.response, 'non-admin console');
 
+  await waitForRconReadiness(container);
   const stamp = Date.now();
   let listRequestId = `trusted-console-list-${stamp}-0`;
   let listResponse;
+  // Only a 503 RconUnavailable means the broker did not dispatch an exec.
+  // A 504 ConsoleTimeout proves the broker already dispatched, so retrying it
+  // can leave an orphan exec_create in the later stream window. Never retry
+  // 504 (or any other error), and never start the stream watcher afterward.
   for (let attempt = 0; attempt < 6; attempt += 1) {
     listRequestId = `trusted-console-list-${stamp}-${attempt}`;
-    try {
-      listResponse = await fetchJson(
-        'POST',
-        consoleRoute,
-        { command: 'list' },
-        cookie,
-        undefined,
-        listRequestId,
-      );
+    const result = await requestJson(
+      'POST',
+      consoleRoute,
+      { command: 'list' },
+      cookie,
+      undefined,
+      listRequestId,
+    );
+    if (result.status >= 200 && result.status < 300) {
+      listResponse = result;
       break;
-    } catch (error) {
-      const message = String(error?.message ?? error);
-      const warming = /50[34]|RconUnavailable|ConsoleTimeout/u.test(message);
-      if (!warming || attempt === 5) throw error;
-      console.log('console broker not ready yet; retrying list after a short wait');
-      await new Promise((resolve) => setTimeout(resolve, 5_000));
     }
+    const noDispatch = result.status === 503 && /RconUnavailable/u.test(result.text);
+    if (!noDispatch) {
+      throw new Error(
+        `POST ${consoleRoute} failed: ${result.status} ${result.text}`,
+      );
+    }
+    if (attempt === 5) {
+      throw new Error('console list did not receive a dispatched response after 503 readiness retries');
+    }
+    console.log('console RCON not ready (503 RconUnavailable); retrying list after a short wait');
+    await new Promise((resolve) => setTimeout(resolve, 5_000));
   }
   if (!listResponse) throw new Error('console list did not succeed after readiness retries');
   assertNoStore(listResponse.response, 'console list');
