@@ -96,6 +96,17 @@ in-flight rows `AMBIGUOUS` and keeps the lease. Recovery contacts the helper for
 the matching job; unresolved operations stay ambiguous and are never replayed
 automatically. Crash recovery does not delete published artifacts.
 
+## Slice 2 design (adopted 2026-12-19, not implemented)
+
+Verified download and stopped-server restore are specified in
+`plans/minepanel-phase3-d8-slice2-design-20261219.md` (five increments A–E,
+44–68 h). Download is independently shippable after its own trusted gate and
+needs no host-quota proof. Restore adds a per-operation networkless
+`restore-agent`, a `server_restores` table (`0012`), hard ext4 project quota (or
+an independently verified quota volume), one `renameat2(RENAME_EXCHANGE)` with
+the old tree retained until boot proof, and `SERVER_FILESYSTEM_RESTORE_ENABLED=false`
+by default. The resident helper stays `/data:ro`; no enablement is implied.
+
 ## Known Slice 1 limits
 
 - `SUCCEEDED` markers and markerless final directories are not re-stream-verified

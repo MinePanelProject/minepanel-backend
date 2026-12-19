@@ -149,7 +149,7 @@ none of them is implemented in the current revision. D-6 was adopted on 2026-12-
 namespace, cookie-first unchanged for `/`); the read-only log-streaming Slice 1 design is accepted in
 SPEC §17.2.2 and implementation is pending its own review cycle. D-8 was adopted the same day
 (hybrid: `:ro` backend + filesystem-helper sidecar + isolated extract workers, SPEC §10.4/§18.2);
-Slice 1 (stopped-server backups, flag off) is implemented; the trusted backup smoke and helper publish are green (run `50490451820`, `e94a76e`), so the enable gate is satisfied and the flag remains off by default.
+Slice 1 (stopped-server backups, flag off) is implemented; the trusted backup smoke and helper publish are green (run `50490451820`, `e94a76e`), so the enable gate is satisfied and the flag remains off by default. Slice 2 (verified download + stopped-server restore) design is adopted 2026-12-19 (`plans/minepanel-phase3-d8-slice2-design-20261219.md`, 5 increments A–E, 44–68 h, not implemented): download can ship independently; restore requires a per-operation restore-agent and hard host quota, and stays off by default.
 
 **Delivered prerequisite:** database role separation (break-glass superuser, migration/owner role,
 runtime DML role with append-only SELECT/INSERT-only privileges) is implemented and verified; it
