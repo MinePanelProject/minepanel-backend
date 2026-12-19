@@ -1,5 +1,5 @@
 {
-  "updatedAt": "2026-12-18",
+  "updatedAt": "2026-12-19",
   "phases": [
     {
       "id": "1",
@@ -91,10 +91,10 @@
       "items": [
         { "text": "RCON / console command broker (Docker-exec default; Slice 1 ADMIN broker + Slice 2 MOD SERVER_CONSOLE_EXECUTE implemented; log streaming Slice 1 implemented behind its flag, MCP and TCP RCON pending)", "done": false },
         { "text": "Real-time server logs, stats, and player events (D-6 adopted 2026-12-18: one-time ticket on a dedicated console-stream namespace for read-only log streaming, cookie-first unchanged for /; Slice 1 implemented behind SERVER_CONSOLE_STREAM_ENABLED=false, mocked-Docker PG e2e green, real-Docker trusted smoke green 2026-12-19; flag off by default)", "done": false },
-        { "text": "Backup and restore (D-8 adopted 2026-12-18: hybrid helper + extract workers; Slice 1 stopped-server backups behind SERVER_FILESYSTEM_ENABLED=false, implementation pending; owner decisions: local backups + configurable quota, refuse at full, no auto-prune, ADMIN-only pilot, MOD FILE_MANAGER deferred)", "done": false },
+        { "text": "Backup and restore (D-8 adopted 2026-12-18: hybrid helper + extract workers; Slice 1 stopped-server backups behind SERVER_FILESYSTEM_ENABLED=false, implementation present with opt-in Compose overlay and trusted backup-smoke harness; enable gate pending CI; owner decisions: local backups + configurable quota, refuse at full, no auto-prune, ADMIN-only pilot, MOD FILE_MANAGER deferred)", "done": false },
         { "text": "Scheduler foundation when scheduled operations first require it", "done": false },
         { "text": "Scheduled tasks", "done": false },
-        { "text": "Controlled filesystem-write architecture (D-8 adopted 2026-12-18: :ro backend + filesystem-helper sidecar + isolated extract workers; completes when implemented and verified)", "done": false },
+        { "text": "Controlled filesystem-write architecture (D-8 adopted 2026-12-18: :ro backend + filesystem-helper sidecar + isolated extract workers; helper Slice 1 implemented, completes when trusted backup smoke and deployment probes are verified)", "done": false },
         { "text": "File manager", "done": false },
         { "text": "Player management", "done": false },
         { "text": "Microsoft Minecraft account linking for player-management consumers", "done": false },

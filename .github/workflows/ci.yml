@@ -254,6 +254,13 @@ jobs:
             exit 1
           fi
 
+      - name: Check filesystem helper static binary
+        run: |
+          container_id=$(docker create minepanel-fs-helper:smoke)
+          docker cp "$container_id:/fs-helper" /tmp/minepanel-fs-helper
+          file /tmp/minepanel-fs-helper | grep -F 'static-pie linked'
+          docker rm -f "$container_id" >/dev/null
+
       - name: Run one-shot migrate smoke (role provisioning + migrations)
         run: |
           migrate_output=$(docker run --rm --network host \
@@ -348,7 +355,7 @@ jobs:
 
   trusted-lifecycle:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     needs: [test, migration, e2e, image]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
     services:
@@ -399,6 +406,9 @@ jobs:
       - name: Run trusted real-Docker lifecycle
         run: bun run docker:lifecycle
 
+      - name: Run trusted stopped-server backup smoke
+        run: bun run backup:smoke
+
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -433,7 +443,9 @@ jobs:
 
       - name: Lowercase repository name
         id: repo
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "helper_image=ghcr.io/${GITHUB_REPOSITORY,,}-fs-helper" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
@@ -454,6 +466,18 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=semver,pattern={{major}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Generate filesystem helper image metadata
+        id: meta-helper
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.repo.outputs.helper_image }}
+          tags: |
+            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/master' }}
+            type=sha,prefix=sha-,format=long
+            type=semver,pattern={{version}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=semver,pattern={{major}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
       - name: Build image for trusted smoke (amd64, load)
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
@@ -530,3 +554,22 @@ jobs:
           sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Build and push multi-arch filesystem helper image
+        id: helper-push
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: ./fs-helper/Dockerfile
+          push: true
+          tags: ${{ steps.meta-helper.outputs.tags }}
+          labels: ${{ steps.meta-helper.outputs.labels }}
+          platforms: linux/amd64,linux/arm64
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Record filesystem helper image digest
+        run: |
+          printf 'filesystem helper digest: %s\n' "${{ steps.helper-push.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"

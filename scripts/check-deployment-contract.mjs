@@ -25,6 +25,9 @@ required(workflow, 'provenance: mode=max', 'publish provenance');
 required(workflow, 'sbom: true', 'publish SBOM');
 required(workflow, 'docker run -d --name minepanel-release-smoke', 'trusted smoke');
 required(workflow, 'Run trusted real-Docker lifecycle', 'trusted lifecycle');
+required(workflow, 'Run trusted stopped-server backup smoke', 'trusted backup smoke');
+required(workflow, 'filesystem helper digest:', 'helper digest evidence');
+required(workflow, 'file: ./fs-helper/Dockerfile', 'helper image build');
 
 const compose = read('docker-compose.yml');
 required(compose, 'image: ${MINEPANEL_IMAGE:-ghcr.io/minepanelproject/minepanel-backend:latest}', 'compose image');
@@ -36,6 +39,44 @@ required(compose, 'read_only: true', 'compose read_only');
 required(compose, 'tmpfs:', 'compose tmpfs');
 required(compose, 'group_add:', 'compose docker group_add');
 forbidden(compose, 'user: root', 'compose root user');
+
+const overlay = read('docker-compose.backups.yml');
+// Base install stays helper-free and flag-off.
+forbidden(compose, 'fs-helper', 'base compose helper');
+forbidden(compose, 'SERVER_FILESYSTEM_ENABLED', 'base compose filesystem flag');
+forbidden(compose, 'FS_HELPER_', 'base compose helper env');
+// Opt-in helper model.
+required(overlay, 'fs-helper:', 'backup overlay helper service');
+required(overlay, 'internal: true', 'backup overlay internal network');
+required(overlay, 'image: ${FS_HELPER_IMAGE:-ghcr.io/minepanelproject/minepanel-fs-helper@sha256:', 'backup overlay pinned helper image');
+required(overlay, 'user: "1000:1000"', 'backup overlay helper user');
+required(overlay, 'read_only: true', 'backup overlay helper read-only rootfs');
+required(overlay, 'cap_drop:', 'backup overlay helper cap drop');
+required(overlay, 'no-new-privileges:true', 'backup overlay helper no-new-privileges');
+required(overlay, 'FS_DATA_ROOT: /data', 'backup overlay helper data root');
+required(overlay, 'FS_BACKUP_ROOT: /backups', 'backup overlay helper backup root');
+required(overlay, 'FS_BACKUP_QUOTA_BYTES:', 'backup overlay helper quota');
+required(overlay, 'MC_DATA_PATH_HOST:?}:/data:ro', 'backup overlay data mount ro');
+required(overlay, ':/backups:rw', 'backup overlay backups mount rw');
+required(overlay, ':/run/secrets/fs-helper-token:ro', 'backup overlay token mount ro');
+required(overlay, 'FS_HELPER_TOKEN_FILE: /run/secrets/fs-helper-token', 'backup overlay token path');
+required(overlay, 'SERVER_FILESYSTEM_ENABLED: ${SERVER_FILESYSTEM_ENABLED:-false}', 'backup overlay flag-off default');
+required(overlay, 'FS_HELPER_URL: http://fs-helper:8091', 'backup overlay helper URL');
+required(overlay, 'condition: service_healthy', 'backup overlay helper health dependency');
+required(overlay, 'healthcheck:', 'backup overlay helper healthcheck');
+required(overlay, 'test: ["CMD", "/fs-helper", "healthcheck"]', 'backup overlay helper healthcheck command');
+required(overlay, 'fsbackup:', 'backup overlay network');
+required(overlay, 'networks:\n      - fsbackup', 'backup overlay helper network membership');
+forbidden(overlay, 'ports:', 'backup overlay published ports');
+forbidden(overlay, 'privileged:', 'backup overlay privileged');
+forbidden(overlay, 'FS_HELPER_SECRET_FILE: /run/secrets/fs_helper_token', 'backup overlay wrong token path');
+
+const helperBlock = overlay.split('\n  fs-helper:\n')[1]?.split('\nnetworks:')[0] ?? '';
+required(helperBlock, 'networks:\n      - fsbackup', 'helper only on fsbackup');
+forbidden(helperBlock, '- app', 'helper app network');
+forbidden(helperBlock, 'ports:', 'helper published port');
+forbidden(helperBlock, 'privileged:', 'helper privileged');
+
 
 const dockerfile = read('Dockerfile');
 required(dockerfile, 'addgroup -g 10001', 'dockerfile non-root group');

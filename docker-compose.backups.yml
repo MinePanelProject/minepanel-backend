@@ -1,0 +1,62 @@
+# Opt-in D-8 filesystem-helper overlay. The stock docker-compose.yml remains
+# helper-free and SERVER_FILESYSTEM_ENABLED=false. Merge only when the operator
+# explicitly enables backups:
+#   docker compose -f docker-compose.yml -f docker-compose.backups.yml up -d
+services:
+  nestjs:
+    environment:
+      SERVER_FILESYSTEM_ENABLED: ${SERVER_FILESYSTEM_ENABLED:-false}
+      FS_HELPER_URL: http://fs-helper:8091
+      FS_HELPER_TOKEN_FILE: /run/secrets/fs-helper-token
+      FS_BACKUP_QUOTA_BYTES: ${FS_BACKUP_QUOTA_BYTES:?Set FS_BACKUP_QUOTA_BYTES in .env}
+    volumes:
+      - ${FS_HELPER_TOKEN_PATH_HOST:?Set FS_HELPER_TOKEN_PATH_HOST in .env}:/run/secrets/fs-helper-token:ro
+    networks:
+      - app
+      - fsbackup
+    depends_on:
+      fs-helper:
+        condition: service_healthy
+
+  fs-helper:
+    image: ${FS_HELPER_IMAGE:-ghcr.io/minepanelproject/minepanel-fs-helper@sha256:0000000000000000000000000000000000000000000000000000000000000000}
+    pull_policy: missing
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    tmpfs:
+      - "/tmp:rw,nosuid,nodev,size=16m,mode=1777"
+    cpus: "1.0"
+    mem_limit: 256m
+    pids_limit: 64
+    environment:
+      FS_HELPER_BIND: 0.0.0.0:8091
+      FS_HELPER_SECRET_FILE: /run/secrets/fs-helper-token
+      FS_DATA_ROOT: /data
+      FS_PROBE_ROOT: /probe
+      FS_BACKUP_ROOT: /backups
+      FS_BACKUP_QUOTA_BYTES: ${FS_BACKUP_QUOTA_BYTES:?Set FS_BACKUP_QUOTA_BYTES in .env}
+      MIN_FREE_DISK_MB: ${MIN_FREE_DISK_MB:-2048}
+    volumes:
+      - ${MC_DATA_PATH_HOST:?}:/data:ro
+      - ${FS_HELPER_PROBE_PATH_HOST:?Set FS_HELPER_PROBE_PATH_HOST in .env}:/probe:rw
+      - ${FS_BACKUP_PATH_HOST:?Set FS_BACKUP_PATH_HOST in .env}:/backups:rw
+      - ${FS_HELPER_TOKEN_PATH_HOST:?Set FS_HELPER_TOKEN_PATH_HOST in .env}:/run/secrets/fs-helper-token:ro
+    networks:
+      - fsbackup
+    healthcheck:
+      test: ["CMD", "/fs-helper", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+networks:
+  fsbackup:
+    name: ${FS_BACKUP_NETWORK:-minepanel-fsbackup-network}
+    driver: bridge
+    internal: true

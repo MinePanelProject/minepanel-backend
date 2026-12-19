@@ -403,6 +403,17 @@ versioned raw GitHub ref so the Compose file, `.env.example` and `Caddyfile` mat
 
 ---
 
+## 10.1 Backup write flow (D-8 Slice 1, opt-in)
+
+`Caddy -> nestjs (app network) -> fsbackup internal bridge -> fs-helper`. The
+backend keeps its read-only `/mc-data` mount and the Docker socket; the helper
+reads `/data` read-only, writes only `/backups` and the separate `/probe`
+`.minepanel-ops` projection, and never reaches PostgreSQL, the Docker socket,
+Caddy or the Minecraft network. The backend owns the durable `server_backups`
+row and lifecycle lease; the helper owns the archive/manifest staging and
+no-replace publication. `SERVER_FILESYSTEM_ENABLED=false` and the absence of
+the overlay are the stock model. Details: `docs/backups.md`, SPEC §10.4/§18.2.
+
 ## 11. Trust boundaries (summary)
 
 The normative, per-boundary statement with hard prohibitions is `SPEC.md` §4.2. Architecturally:
@@ -419,8 +430,11 @@ The normative, per-boundary statement with hard prohibitions is `SPEC.md` §4.2.
    added capabilities, all attached to one shared user-defined bridge (`DOCKER_NETWORK`). Docker ICC
    is enabled by default, so containers can reach each other on listening container ports and can
    reach outbound networks through NAT; per-server networks remain proposed (backlog B-P2-4).
-5. The backend data mount is read-only; filesystem mutation is blocked until decision **D-8**
-   selects a write architecture (`SPEC.md` §10.4).
+5. The backend data mount is read-only. D-8 Slice 1 routes stopped-server backup writes through
+   the opt-in `fs-helper` sidecar on an internal bridge; the stock install remains helper-free and
+   `SERVER_FILESYSTEM_ENABLED=false` until the trusted backup smoke and operator probes pass
+   (`SPEC.md` §10.4, `docs/backups.md`). The helper reads `/data` read-only and uses a separate
+   `/probe` projection on the same filesystem for its data-FS probe.
 6. Database role separation limits the application's PostgreSQL capabilities: the runtime role is
    non-superuser DML-only, append-only tables are SELECT/INSERT at privilege level (owner-disabled
    triggers do not lift the 42501 denial), and the `drizzle` schema is inaccessible. It does not

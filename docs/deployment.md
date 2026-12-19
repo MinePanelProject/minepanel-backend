@@ -49,6 +49,41 @@ docker compose pull && docker compose up -d
 
 > The first-admin endpoint requires `X-Setup-Token: $SETUP_TOKEN`. A configured token is never logged or returned. If `SETUP_TOKEN` is omitted, retrieve the generated token from `docker compose logs nestjs` and use it before setup completes; it changes on restart.
 
+## Optional backups overlay (D-8, opt-in)
+
+The stock Compose model is unchanged: no helper, no filesystem routes and
+`SERVER_FILESYSTEM_ENABLED=false`. Backups require the separate overlay:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.backups.yml up -d
+```
+
+Set these operator values in `.env` first (see `.env.example`):
+
+| Variable | Purpose |
+|---|---|
+| `FS_HELPER_IMAGE` | Digest-pinned helper artifact published by CI (`ghcr.io/minepanelproject/minepanel-fs-helper@sha256:...`); a local tag is acceptable only for a dry run |
+| `FS_BACKUP_QUOTA_BYTES` | Positive canonical decimal, identical in backend and helper; no auto-prune |
+| `FS_BACKUP_PATH_HOST` | Host directory for published backups, mounted rw at `/backups` |
+| `FS_HELPER_TOKEN_PATH_HOST` | Narrowly readable token file mounted ro at `/run/secrets/fs-helper-token` for both services |
+| `FS_HELPER_PROBE_PATH_HOST` | Writable `.minepanel-ops` directory on the same filesystem as the data root, mounted at `/probe`; `/data` itself stays read-only |
+| `FS_BACKUP_NETWORK` | Name of the private `internal: true` bridge (default `minepanel-fsbackup-network`) |
+
+The helper runs as `1000:1000`, with `read_only: true`, `cap_drop: [ALL]`,
+`no-new-privileges`, a tmpfs `/tmp`, CPU/RAM/PID limits and no published ports.
+It joins only the private bridge; `nestjs` joins the default app network plus
+that bridge. Its rootless healthcheck executes `/fs-helper healthcheck`, which
+reads the read-only token and calls the authenticated `/healthz`; no shell or
+curl is present in the scratch image.
+
+CI builds the helper image in the image job and publishes a multi-arch
+(amd64/arm64) artifact from the same commit after `trusted-lifecycle`; the
+published digest is recorded in the workflow summary. Do not claim enablement
+until the trusted `backup-smoke` step and the operator-local probes in
+[`docs/backups.md`](./backups.md) pass. Rollback is setting
+`SERVER_FILESYSTEM_ENABLED=false` and recreating `nestjs`; archives, audit rows
+and leases are preserved.
+
 ## How it works
 
 - `docker compose pull` fetches the configured `MINEPANEL_IMAGE` and `MINECRAFT_IMAGE` before any container is recreated. Both services use `pull_policy: missing` semantics through Compose's explicit pull workflow.

@@ -12,6 +12,7 @@ const requiredScripts = [
   'format',
   'smoke:totp',
   'docker:lifecycle',
+  'backup:smoke',
   'typecheck',
   'lint',
   'lint:ci',
