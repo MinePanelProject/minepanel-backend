@@ -787,6 +787,17 @@ describe('ServersService', () => {
   });
 
   describe('startServer', () => {
+    it('rejects a start while a backup lease is active', async () => {
+      selectResults.push([makeServer({ status: 'STOPPED' })]);
+      db.execute.mockResolvedValue([{ present: 1 }]);
+
+      await expect(service.startServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'BackupInProgress' }),
+      });
+      expect(docker.startContainer).not.toHaveBeenCalled();
+    });
+
     it('claims STOPPED before Docker start and finalizes RUNNING', async () => {
       const stopped = makeServer({ status: 'STOPPED' });
       const starting = makeServer({ status: 'STARTING' });
@@ -897,6 +908,17 @@ describe('ServersService', () => {
   });
 
   describe('stopServer', () => {
+    it('does not block stop while a backup lease is active', async () => {
+      selectResults.push([makeServer({ status: 'RUNNING' })]);
+      updateResults.push([makeServer({ status: 'STOPPING' })], [makeServer({ status: 'STOPPED' })]);
+      db.execute.mockResolvedValue([{ present: 1 }]);
+
+      const result = await service.stopServer('server-1', adminPrincipal);
+
+      expect(result.status).toBe('STOPPED');
+      expect(docker.stopContainer).toHaveBeenCalledTimes(1);
+    });
+
     it('claims RUNNING, stops the container, and finalizes STOPPED', async () => {
       selectResults.push([makeServer({ status: 'RUNNING' })]);
       updateResults.push([makeServer({ status: 'STOPPING' })], [makeServer({ status: 'STOPPED' })]);
@@ -941,6 +963,17 @@ describe('ServersService', () => {
   });
 
   describe('restartServer', () => {
+    it('rejects a restart while a backup lease is active', async () => {
+      selectResults.push([makeServer({ status: 'RUNNING' })]);
+      db.execute.mockResolvedValue([{ present: 1 }]);
+
+      await expect(service.restartServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'BackupInProgress' }),
+      });
+      expect(docker.stopContainer).not.toHaveBeenCalled();
+    });
+
     it('stops then starts without publishing STOPPED or using a Docker restart primitive', async () => {
       const running = makeServer({ status: 'RUNNING' });
       selectResults.push([running], []);
@@ -1350,6 +1383,17 @@ describe('ServersService', () => {
     });
   });
   describe('deleteServer', () => {
+    it('rejects a delete while a backup lease is active', async () => {
+      selectResults.push([makeServer({ status: 'STOPPED' })]);
+      db.execute.mockResolvedValue([{ present: 1 }]);
+
+      await expect(service.deleteServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'BackupInProgress' }),
+      });
+      expect(docker.removeContainer).not.toHaveBeenCalled();
+    });
+
     it('claims STOPPED, removes the container, and deletes only the claimed row', async () => {
       selectResults.push([makeServer({ status: 'STOPPED' })]);
       updateResults.push([makeServer({ status: 'STOPPING' })]);
@@ -1525,6 +1569,20 @@ describe('ServersService', () => {
 
       expect(docker.inspectContainer).toHaveBeenCalledTimes(2);
       expect(updatedValues.map((value) => value.status)).toEqual(['RUNNING', 'STOPPED']);
+    });
+
+    it('skips a row that holds an active backup lease', async () => {
+      const leased = makeServer({ status: 'STARTING', containerId: 'running-c' });
+      selectResults.push([leased]);
+      docker.inspectContainer = jest
+        .fn()
+        .mockResolvedValue(makeInspect({ id: 'running-c', running: true }));
+      db.execute.mockResolvedValue([{ present: 1 }]);
+
+      await service.onModuleInit();
+
+      expect(docker.inspectContainer).toHaveBeenCalledTimes(1);
+      expect(updatedValues).toEqual([]);
     });
 
     it('uses managed-container lookup for null ids and clears a confirmed absence', async () => {

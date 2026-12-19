@@ -1,5 +1,5 @@
 import { ConflictException } from '@nestjs/common';
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import type { DrizzleDB } from 'src/db/db.module';
 import { serverBackups } from 'src/db/schema';
 
@@ -14,18 +14,14 @@ export const lockLifecycle = async (tx: FenceTx): Promise<void> => {
 };
 
 export const hasActiveBackup = async (tx: FenceTx, serverId: string): Promise<boolean> => {
-  const [row] = await tx
-    .select({ id: serverBackups.id })
-    .from(serverBackups)
-    .where(
-      and(
-        eq(serverBackups.serverId, serverId),
-        inArray(serverBackups.status, [...BACKUP_LEASE_STATUSES]),
-      ),
-    )
-    .limit(1);
+  const rows = await tx.execute<{ present: number }>(sql`
+    SELECT 1 AS present FROM ${serverBackups}
+    WHERE ${serverBackups.serverId} = ${serverId}
+      AND ${serverBackups.status} IN ('PENDING', 'RUNNING', 'AMBIGUOUS')
+    LIMIT 1
+  `);
 
-  return row !== undefined;
+  return (rows?.length ?? 0) > 0;
 };
 
 export const assertNoActiveBackup = async (tx: FenceTx, serverId: string): Promise<void> => {

@@ -33,6 +33,12 @@ import { DockerService } from 'src/docker/docker.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { CreateServerDto } from './dto/create-server.dto';
 import { ListServersQueryDto } from './dto/list-servers-query.dto';
+import {
+  assertNoActiveBackup,
+  hasActiveBackup,
+  LIFECYCLE_LOCK_KEY,
+  lockLifecycle,
+} from './lifecycle-fence';
 import { type PublicServer, toPublicServer } from './public-server';
 import { type RequestableServerProjection, type ServerPrincipal } from './server-access';
 
@@ -40,7 +46,6 @@ type Tx = Parameters<Parameters<DrizzleDB['transaction']>[0]>[0];
 
 // Serializes memory admission and create/start/restart claims across the
 // backend. Distinct from AdminService's LAST_ADMIN_LOCK_KEY (7331).
-const LIFECYCLE_LOCK_KEY = 7332;
 const DEFAULT_MIN_FREE_DISK_MB = 2048;
 const DEFAULT_MAX_MEMORY_RATIO = 0.9;
 
@@ -93,6 +98,8 @@ export class ServersService implements OnModuleInit {
         };
 
         await this.db.transaction(async (tx) => {
+          await lockLifecycle(tx);
+          if (await hasActiveBackup(tx, row.id)) return;
           const [updated] = await tx
             .update(servers)
             .set(set)
@@ -383,6 +390,7 @@ export class ServersService implements OnModuleInit {
 
     const started = await this.db.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(${LIFECYCLE_LOCK_KEY})`);
+      await assertNoActiveBackup(tx, id);
 
       const currentAllocationMb = await this.getCurrentAllocationMb(tx, {
         excludeServerId: id,
@@ -531,14 +539,19 @@ export class ServersService implements OnModuleInit {
 
     const warnSeconds = this.parseStopWarnSeconds();
 
-    const stopping = await this.transition(
-      id,
-      'RUNNING',
-      'STOPPING',
-      containerId,
-      undefined,
-      principal.id,
-    );
+    const stopping = await this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      await assertNoActiveBackup(tx, id);
+      return this.transitionInTx(
+        tx,
+        id,
+        'RUNNING',
+        'STOPPING',
+        containerId,
+        undefined,
+        principal.id,
+      );
+    });
 
     if (!stopping) {
       throw new ConflictException('Server is not in RUNNING state');
@@ -650,14 +663,19 @@ export class ServersService implements OnModuleInit {
       throw new ConflictException('Server is not in STOPPED state');
     }
 
-    const deleting = await this.transition(
-      id,
-      'STOPPED',
-      'STOPPING',
-      row.containerId,
-      undefined,
-      principal.id,
-    );
+    const deleting = await this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      await assertNoActiveBackup(tx, id);
+      return this.transitionInTx(
+        tx,
+        id,
+        'STOPPED',
+        'STOPPING',
+        row.containerId,
+        undefined,
+        principal.id,
+      );
+    });
 
     if (!deleting) {
       throw new ConflictException('Server is not in STOPPED state');
@@ -679,6 +697,8 @@ export class ServersService implements OnModuleInit {
     }
 
     await this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      await assertNoActiveBackup(tx, id);
       const [deleted] = await tx
         .delete(servers)
         .where(and(eq(servers.id, id), eq(servers.status, 'STOPPING')))
