@@ -121,11 +121,11 @@ namespace is unavailable, `POST /api/realtime/ticket` returns 404, and `/api/inf
   `trusted-lifecycle` job. **Evidence (2026-12-19):** run `50415735885` at `b9ab5fb` logged
   `trusted console stream Slice 1 smoke checks passed`, so the enable gate is **satisfied**; the flag
   still defaults to `false`.
-  Recommended before enabling in production: the expiry-cap terminal test (fake-timer session unit) and
-  isolating ban/forced-recovery from the refresh-row branch are still open. Covered by PG e2e/unit:
-  rotation, demotion, logout, target-change, source throttle bucket, 8-global slot cap,
-  open-timeout/`SLOW_CONSUMER`/ACK-stall timing and the idle close (one-line timer-arming fix in
-  `stream-gateway.service.ts`).
+  Recommended before enabling in production: isolating ban/forced-recovery from the refresh-row
+  branch remains open. Covered by PG e2e/unit: rotation, demotion, logout, target-change,
+  expiry-cap and idle close, source throttle bucket, 8-global slot cap, open-timeout/`SLOW_CONSUMER`/
+  ACK-stall timing (injected timings through `.overrideProvider(CONSOLE_STREAM_TIMINGS)`; the idle
+  close also needs the one-line timer-arming fix in `stream-gateway.service.ts`).
 
 ## Deferred to later phases
 

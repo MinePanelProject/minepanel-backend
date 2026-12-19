@@ -985,8 +985,7 @@ describe('Console log streaming Slice 1 (PostgreSQL e2e, mocked Docker log seam)
     await expectSlotReleased('after-idle');
   });
 
-  // TRACKED (docs/realtime.md pre-enable checklist): no terminal observed with the mocked seam; cover with a fake-timer session unit before production enable.
-  it.skip('closes a stream at the max-duration/expiry cap and releases the slot', async () => {
+  it('closes a stream at the max-duration/expiry cap and releases the slot', async () => {
     const originalMaxDurationMs = testTimings.maxDurationMs;
     testTimings.maxDurationMs = 500;
     try {
