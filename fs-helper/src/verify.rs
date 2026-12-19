@@ -2,6 +2,8 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -16,6 +18,13 @@ use crate::protocol::{
 pub const MANIFEST_MAX_BYTES: u64 = 16 * 1024;
 pub const ARCHIVE_NAME: &str = "archive.tar.gz";
 pub const MANIFEST_NAME: &str = "manifest.json";
+#[cfg(test)]
+static TEST_HASH_PAUSE_MS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub fn set_test_hash_pause(ms: u64) {
+    TEST_HASH_PAUSE_MS.store(ms, Ordering::Relaxed);
+}
 const MAX_REASON_BYTES: usize = 64;
 
 /// Trusted evidence supplied by the backend from the durable `server_backups`
@@ -189,6 +198,13 @@ fn hash_archive(descriptor: &File) -> Result<(String, FileFingerprint), Artifact
     if before.size > HARD_ARCHIVE_BYTES {
         return Err(mismatch("ARCHIVE_OVERSIZE"));
     }
+    #[cfg(test)]
+    {
+        let pause = TEST_HASH_PAUSE_MS.load(Ordering::Relaxed);
+        if pause > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(pause));
+        }
+    }
     let mut hasher = Sha256::new();
     let mut reader = descriptor;
     let mut buffer = [0_u8; 64 * 1024];
@@ -255,6 +271,28 @@ fn validate_manifest(
         return Err("MANIFEST_DIGEST");
     }
     Ok(())
+}
+
+/// Read the two pair fingerprints without hashing. Used by the store to detect
+/// a pair replacement between the unlocked verification and the locked commit.
+pub fn pair_fingerprints(
+    roots: &Roots,
+    server_id: &str,
+    backup_id: &str,
+) -> Option<(FileFingerprint, FileFingerprint)> {
+    if !is_canonical_uuid_v4(server_id) || !is_canonical_uuid_v4(backup_id) {
+        return None;
+    }
+    let archive_path = pair_path(server_id, backup_id, ARCHIVE_NAME).ok()?;
+    let manifest_path = pair_path(server_id, backup_id, MANIFEST_NAME).ok()?;
+    let archive = open_beneath(roots.backup_root.as_fd(), &archive_path, libc::O_RDONLY, 0).ok()?;
+    let manifest =
+        open_beneath(roots.backup_root.as_fd(), &manifest_path, libc::O_RDONLY, 0).ok()?;
+    let archive_file = File::from(archive);
+    let manifest_file = File::from(manifest);
+    let archive_fp = fingerprint(&archive_file).ok()?;
+    let manifest_fp = fingerprint(&manifest_file).ok()?;
+    Some((archive_fp, manifest_fp))
 }
 
 /// Verify the fixed pair for exact IDs. This function is read-only and never

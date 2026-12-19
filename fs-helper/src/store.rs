@@ -232,71 +232,93 @@ impl Store {
     }
 
     /// Re-verify a completed pair against trusted DB evidence. The control
-    /// mutex covers the marker read, pair verification and quarantine decision
-    /// so a writer cannot be mistaken for a corrupted pair.
+    /// mutex is only held for snapshot/recheck/commit; the full hash runs
+    /// unlocked so backup create/cancel are not blocked for minutes.
     pub fn verify_artifact(&self, evidence: &TrustedArtifactEvidence) -> ArtifactVerification {
         if !evidence_ids_valid(evidence) {
             return invalid_evidence();
         }
-        let control = match self.control.lock() {
-            Ok(control) => control,
-            Err(_) => return artifact_store_error(StoreError::NotReady),
-        };
-        self.verify_artifact_locked(evidence, &control)
-    }
-
-    fn verify_artifact_locked(
-        &self,
-        evidence: &TrustedArtifactEvidence,
-        control: &Control,
-    ) -> ArtifactVerification {
-        if control.busy {
-            return ArtifactVerification {
-                outcome: ArtifactOutcome::Mismatch(bounded_reason("ACTIVE_WRITER")),
-                proof: None,
-                recovered: false,
-                marker_state: None,
+        let (snapshot, pair_before) = {
+            let control = match self.control.lock() {
+                Ok(control) => control,
+                Err(_) => return artifact_store_error(StoreError::NotReady),
             };
-        }
-        let marker_path = self.marker_path(&evidence.server_id, &evidence.backup_id);
-        let marker = match read_marker(&marker_path) {
-            Ok(value) => value,
-            Err(error) => return artifact_store_error(error),
+            if control.busy {
+                return active_writer_result(None);
+            }
+            let snapshot = match self.marker_snapshot(&evidence.server_id, &evidence.backup_id) {
+                Ok(value) => value,
+                Err(error) => return artifact_store_error(error),
+            };
+            let pair = crate::verify::pair_fingerprints(
+                &self.roots,
+                &evidence.server_id,
+                &evidence.backup_id,
+            );
+            (snapshot, pair)
         };
-        let mut result = verify_pair(
+        let result = verify_pair(
             &self.roots,
             &evidence.server_id,
             &evidence.backup_id,
             evidence,
         );
-        result.marker_state = marker.as_ref().map(|value| value.state.clone());
-        if let Some(marker) = marker.as_ref() {
-            if marker.state != "SUCCEEDED" || !marker_agrees_with_evidence(marker, evidence) {
-                result.outcome =
-                    ArtifactOutcome::Mismatch(bounded_reason("MARKER_RECEIPT_MISMATCH"));
-                result.proof = None;
-            }
-        } else if result.is_verified() {
-            // A missing marker is not proof of corruption. recover_artifact
-            // may reconstruct it from a trusted DB SUCCEEDED receipt.
-            result.outcome = ArtifactOutcome::Mismatch(bounded_reason("MARKER_REQUIRED"));
-            result.proof = None;
-            return result;
+        let control = match self.control.lock() {
+            Ok(control) => control,
+            Err(_) => return artifact_store_error(StoreError::NotReady),
+        };
+        if control.busy {
+            return active_writer_result(snapshot.marker.as_ref().map(|m| m.state.clone()));
         }
-        if let ArtifactOutcome::Mismatch(reason) = &result.outcome {
-            if reason == "MARKER_REQUIRED" {
+        let current = match self.marker_snapshot(&evidence.server_id, &evidence.backup_id) {
+            Ok(value) => value,
+            Err(error) => return artifact_store_error(error),
+        };
+        if !snapshot.same_marker(&current) {
+            return marker_changed(snapshot.marker.as_ref().map(|m| m.state.clone()));
+        }
+        let pair_after =
+            crate::verify::pair_fingerprints(&self.roots, &evidence.server_id, &evidence.backup_id);
+        if pair_before != pair_after {
+            return artifact_changed(snapshot.marker.as_ref().map(|m| m.state.clone()));
+        }
+        let Some(marker) = snapshot.marker.as_ref() else {
+            if matches!(result.outcome, ArtifactOutcome::Missing) {
                 return result;
             }
-            self.quarantine_result_locked(evidence, reason, result.marker_state)
-        } else {
-            result
+            return ArtifactVerification {
+                outcome: ArtifactOutcome::Mismatch(bounded_reason("MARKER_REQUIRED")),
+                proof: None,
+                recovered: false,
+                marker_state: None,
+            };
+        };
+        if marker.state != "SUCCEEDED" {
+            return ArtifactVerification {
+                outcome: ArtifactOutcome::Mismatch(bounded_reason("MARKER_STATE_NOT_SUCCEEDED")),
+                proof: None,
+                recovered: false,
+                marker_state: Some(marker.state.clone()),
+            };
         }
+        if !result.is_verified() {
+            if let ArtifactOutcome::Mismatch(reason) = &result.outcome {
+                return self.quarantine_result_locked(evidence, reason, Some(marker.state.clone()));
+            }
+            return result;
+        }
+        if !marker_agrees_with_evidence(marker, evidence) {
+            return self.quarantine_result_locked(
+                evidence,
+                "MARKER_RECEIPT_MISMATCH",
+                Some(marker.state.clone()),
+            );
+        }
+        result
     }
 
-    /// Recover only the exact on-demand IDs. A running job keeps ownership;
-    /// a trusted matching marker or a DB-backed markerless pair can be repaired
-    /// under the store's lifetime lock. There is no startup batch rehash or
-    /// automatic dispatch/replay here.
+    /// Recover only the exact on-demand IDs. Snapshot/recheck/commit are under
+    /// the control mutex; the full hash and archive reads run unlocked.
     pub fn recover_artifact(
         &self,
         evidence: Option<&TrustedArtifactEvidence>,
@@ -312,32 +334,52 @@ impl Store {
         if !evidence_ids_valid(evidence) {
             return invalid_evidence();
         }
+        let (snapshot, pair_before) = {
+            let control = match self.control.lock() {
+                Ok(control) => control,
+                Err(_) => return artifact_store_error(StoreError::NotReady),
+            };
+            if control.busy {
+                return active_writer_result(None);
+            }
+            let snapshot = match self.marker_snapshot(&evidence.server_id, &evidence.backup_id) {
+                Ok(value) => value,
+                Err(error) => return artifact_store_error(error),
+            };
+            let pair = crate::verify::pair_fingerprints(
+                &self.roots,
+                &evidence.server_id,
+                &evidence.backup_id,
+            );
+            (snapshot, pair)
+        };
+        let mut result = verify_pair(
+            &self.roots,
+            &evidence.server_id,
+            &evidence.backup_id,
+            evidence,
+        );
         let control = match self.control.lock() {
             Ok(control) => control,
             Err(_) => return artifact_store_error(StoreError::NotReady),
         };
-        self.recover_artifact_locked(evidence, &control)
-    }
-
-    fn recover_artifact_locked(
-        &self,
-        evidence: &TrustedArtifactEvidence,
-        control: &Control,
-    ) -> ArtifactVerification {
-        let marker_path = self.marker_path(&evidence.server_id, &evidence.backup_id);
-        let mut marker = match read_marker(&marker_path) {
+        if control.busy {
+            return active_writer_result(snapshot.marker.as_ref().map(|m| m.state.clone()));
+        }
+        let current = match self.marker_snapshot(&evidence.server_id, &evidence.backup_id) {
             Ok(value) => value,
             Err(error) => return artifact_store_error(error),
         };
-        if control.busy {
-            return ArtifactVerification {
-                outcome: ArtifactOutcome::Mismatch(bounded_reason("ACTIVE_WRITER")),
-                proof: None,
-                recovered: false,
-                marker_state: marker.as_ref().map(|value| value.state.clone()),
-            };
+        if !snapshot.same_marker(&current) {
+            return marker_changed(snapshot.marker.as_ref().map(|m| m.state.clone()));
         }
-        if let Some(current) = marker.as_mut() {
+        let pair_after =
+            crate::verify::pair_fingerprints(&self.roots, &evidence.server_id, &evidence.backup_id);
+        if pair_before != pair_after {
+            return artifact_changed(snapshot.marker.as_ref().map(|m| m.state.clone()));
+        }
+        let marker_path = self.marker_path(&evidence.server_id, &evidence.backup_id);
+        if let Some(current) = snapshot.marker.as_ref() {
             if current.cancelled && current.state != "SUCCEEDED" {
                 return ArtifactVerification {
                     outcome: ArtifactOutcome::Mismatch(bounded_reason("CANCELLED")),
@@ -347,9 +389,22 @@ impl Store {
                 };
             }
             if current.state == "SUCCEEDED" {
-                let result = self.verify_artifact_locked(evidence, control);
                 if !result.is_verified() {
+                    if let ArtifactOutcome::Mismatch(reason) = &result.outcome {
+                        return self.quarantine_result_locked(
+                            evidence,
+                            reason,
+                            Some(current.state.clone()),
+                        );
+                    }
                     return result;
+                }
+                if !marker_agrees_with_evidence(current, evidence) {
+                    return self.quarantine_result_locked(
+                        evidence,
+                        "MARKER_RECEIPT_MISMATCH",
+                        Some(current.state.clone()),
+                    );
                 }
                 return result;
             }
@@ -368,12 +423,6 @@ impl Store {
                     Some(current.state.clone()),
                 );
             }
-            let mut result = verify_pair(
-                &self.roots,
-                &evidence.server_id,
-                &evidence.backup_id,
-                evidence,
-            );
             result.marker_state = Some(current.state.clone());
             if !result.is_verified() {
                 return self.handle_recovery_failure_locked(
@@ -382,12 +431,13 @@ impl Store {
                     Some(current.state.clone()),
                 );
             }
-            current.state = "SUCCEEDED".to_string();
-            current.manifest = result.proof.as_ref().map(|proof| proof.manifest.clone());
-            current.manifest_sha256 = Some(evidence.manifest_sha256.clone());
-            current.error = None;
-            current.cancelled = false;
-            if let Err(error) = write_marker(&marker_path, current) {
+            let mut repaired = current.clone();
+            repaired.state = "SUCCEEDED".to_string();
+            repaired.manifest = result.proof.as_ref().map(|proof| proof.manifest.clone());
+            repaired.manifest_sha256 = Some(evidence.manifest_sha256.clone());
+            repaired.error = None;
+            repaired.cancelled = false;
+            if let Err(error) = write_marker(&marker_path, &repaired) {
                 return artifact_store_error(error);
             }
             result.recovered = true;
@@ -405,12 +455,6 @@ impl Store {
                 marker_state: None,
             };
         }
-        let mut result = verify_pair(
-            &self.roots,
-            &evidence.server_id,
-            &evidence.backup_id,
-            evidence,
-        );
         result.marker_state = None;
         if !result.is_verified() {
             if matches!(result.outcome, ArtifactOutcome::Mismatch(_)) {
@@ -433,6 +477,24 @@ impl Store {
         }
         result.recovered = true;
         result
+    }
+
+    fn marker_snapshot(
+        &self,
+        server_id: &str,
+        backup_id: &str,
+    ) -> Result<MarkerSnapshot, StoreError> {
+        let path = self.marker_path(server_id, backup_id);
+        let raw = match fs::read(&path) {
+            Ok(value) => Some(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(StoreError::IoFailed),
+        };
+        let marker = raw
+            .as_ref()
+            .map(|bytes| serde_json::from_slice(bytes).map_err(|_| StoreError::NotReady))
+            .transpose()?;
+        Ok(MarkerSnapshot { raw, marker })
     }
 
     pub fn quarantine_artifact(
@@ -831,6 +893,45 @@ fn marker_agrees_with_evidence(marker: &Marker, evidence: &TrustedArtifactEviden
         && manifest.entries == evidence.entries
         && manifest.sha256 == evidence.archive_sha256
         && marker.manifest_sha256.as_deref() == Some(evidence.manifest_sha256.as_str())
+}
+
+#[derive(Clone)]
+struct MarkerSnapshot {
+    raw: Option<Vec<u8>>,
+    marker: Option<Marker>,
+}
+
+impl MarkerSnapshot {
+    fn same_marker(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+fn active_writer_result(marker_state: Option<String>) -> ArtifactVerification {
+    ArtifactVerification {
+        outcome: ArtifactOutcome::Mismatch(bounded_reason("ACTIVE_WRITER")),
+        proof: None,
+        recovered: false,
+        marker_state,
+    }
+}
+
+fn marker_changed(marker_state: Option<String>) -> ArtifactVerification {
+    ArtifactVerification {
+        outcome: ArtifactOutcome::Mismatch(bounded_reason("MARKER_CHANGED")),
+        proof: None,
+        recovered: false,
+        marker_state,
+    }
+}
+
+fn artifact_changed(marker_state: Option<String>) -> ArtifactVerification {
+    ArtifactVerification {
+        outcome: ArtifactOutcome::Mismatch(bounded_reason("ARTIFACT_CHANGED")),
+        proof: None,
+        recovered: false,
+        marker_state,
+    }
 }
 
 fn evidence_ids_valid(evidence: &TrustedArtifactEvidence) -> bool {
@@ -1281,6 +1382,38 @@ mod tests {
     }
 
     #[test]
+    fn verify_artifact_does_not_quarantine_an_ambiguous_marker() {
+        let fixture = Fixture::new();
+        let store = make_store(&fixture);
+        let request = request();
+        let archive = b"verified-compressed-artifact";
+        let manifest = artifact_manifest(&request, archive);
+        write_artifact(&store, &request, &manifest, archive);
+        write_marker(
+            &store.marker_path(&request.server_id, &request.backup_id),
+            &marker_for(&request, "AMBIGUOUS"),
+        )
+        .expect("marker");
+        let evidence = artifact_evidence(&manifest);
+        let result = store.verify_artifact(&evidence);
+        assert!(matches!(
+            result.outcome,
+            ArtifactOutcome::Mismatch(ref reason) if reason == "MARKER_STATE_NOT_SUCCEEDED"
+        ));
+        assert!(!store
+            .roots
+            .backup_root_path
+            .join(OPS_ROOT)
+            .join("quarantine")
+            .join(&request.server_id)
+            .join(format!("{}.json", request.backup_id))
+            .exists());
+        let recovered = store.recover_artifact(Some(&evidence));
+        assert!(recovered.is_verified(), "{:?}", recovered.outcome);
+        assert!(recovered.recovered);
+    }
+
+    #[test]
     fn markerless_pair_is_reconstructed_from_db_evidence() {
         let fixture = Fixture::new();
         let store = make_store(&fixture);
@@ -1411,5 +1544,85 @@ mod tests {
             ArtifactOutcome::Mismatch(ref reason) if reason == "IDS_INVALID"
         ));
         assert!(!quarantine_root(&store).exists());
+    }
+    fn succeeded_marker(request: &BackupRequest, manifest: &ManifestV1) -> Marker {
+        let mut marker = marker_for(request, "SUCCEEDED");
+        marker.manifest = Some(manifest.clone());
+        marker.manifest_sha256 =
+            Some(crate::manifest::manifest_sha256(manifest).expect("manifest sha"));
+        marker
+    }
+
+    #[test]
+    fn register_and_cancel_are_not_blocked_by_a_long_verification_hash() {
+        let fixture = Fixture::new();
+        let store = Arc::new(make_store(&fixture));
+        let request = request();
+        let archive = b"verified-compressed-artifact";
+        let manifest = artifact_manifest(&request, archive);
+        write_artifact(&store, &request, &manifest, archive);
+        let marker = succeeded_marker(&request, &manifest);
+        write_marker(
+            &store.marker_path(&request.server_id, &request.backup_id),
+            &marker,
+        )
+        .expect("marker");
+
+        crate::verify::set_test_hash_pause(500);
+        let evidence = artifact_evidence(&manifest);
+        let verify_store = store.clone();
+        let handle = std::thread::spawn(move || verify_store.verify_artifact(&evidence));
+        std::thread::sleep(std::time::Duration::from_millis(80));
+
+        let mut other = request.clone();
+        other.backup_id = "33333333-3333-4333-8333-333333333333".into();
+        let registered = store
+            .register(other.clone())
+            .expect("register while hashing");
+        assert_eq!(registered.status.state, "RUNNING");
+        let cancelled = store
+            .cancel(&other.server_id, &other.backup_id)
+            .expect("cancel while hashing");
+        assert_eq!(cancelled.state, "RUNNING");
+
+        crate::verify::set_test_hash_pause(0);
+        let _ = handle.join().expect("verify thread");
+    }
+
+    #[test]
+    fn marker_changed_during_verification_is_not_quarantined_or_repaired() {
+        let fixture = Fixture::new();
+        let store = Arc::new(make_store(&fixture));
+        let request = request();
+        let archive = b"verified-compressed-artifact";
+        let manifest = artifact_manifest(&request, archive);
+        write_artifact(&store, &request, &manifest, archive);
+        let marker = succeeded_marker(&request, &manifest);
+        write_marker(
+            &store.marker_path(&request.server_id, &request.backup_id),
+            &marker,
+        )
+        .expect("marker");
+
+        crate::verify::set_test_hash_pause(500);
+        let evidence = artifact_evidence(&manifest);
+        let verify_store = store.clone();
+        let handle = std::thread::spawn(move || verify_store.verify_artifact(&evidence));
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        write_marker(
+            &store.marker_path(&request.server_id, &request.backup_id),
+            &marker_for(&request, "AMBIGUOUS"),
+        )
+        .expect("changed marker");
+        crate::verify::set_test_hash_pause(0);
+        let result = handle.join().expect("verify thread");
+        assert!(matches!(
+            result.outcome,
+            ArtifactOutcome::Mismatch(ref reason) if reason == "MARKER_CHANGED"
+        ));
+        assert!(!quarantine_root(store.as_ref()).exists());
+        let marker = read_marker_file(&store.marker_path(&request.server_id, &request.backup_id))
+            .expect("marker");
+        assert_eq!(marker.state, "AMBIGUOUS");
     }
 }
