@@ -331,6 +331,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "flate2",
+ "futures-core",
  "libc",
  "serde",
  "serde_json",

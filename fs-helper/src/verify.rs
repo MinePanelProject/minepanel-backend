@@ -208,12 +208,17 @@ fn hash_archive(descriptor: &File) -> Result<(String, FileFingerprint), Artifact
     let mut hasher = Sha256::new();
     let mut reader = descriptor;
     let mut buffer = [0_u8; 64 * 1024];
+    let mut total = 0_u64;
     loop {
         let read = reader
             .read(&mut buffer)
             .map_err(|_| io_failure("ARCHIVE_READ"))?;
         if read == 0 {
             break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > HARD_ARCHIVE_BYTES {
+            return Err(mismatch("ARCHIVE_OVERSIZE"));
         }
         hasher.update(&buffer[..read]);
     }
@@ -271,6 +276,28 @@ fn validate_manifest(
         return Err("MANIFEST_DIGEST");
     }
     Ok(())
+}
+
+/// Public descriptor fingerprint used by the download proof pin.
+pub fn fingerprint_file(file: &File) -> io::Result<FileFingerprint> {
+    fingerprint(file)
+}
+
+/// Open the exact verified archive path through the configured backup-root
+/// dirfd. Callers must still fingerprint and compare it before streaming.
+#[allow(clippy::result_large_err)]
+pub fn open_archive_descriptor(
+    roots: &Roots,
+    server_id: &str,
+    backup_id: &str,
+) -> Result<File, ArtifactVerification> {
+    if !is_canonical_uuid_v4(server_id) || !is_canonical_uuid_v4(backup_id) {
+        return Err(mismatch("IDS_INVALID"));
+    }
+    let path = pair_path(server_id, backup_id, ARCHIVE_NAME).map_err(path_failure)?;
+    let fd =
+        open_beneath(roots.backup_root.as_fd(), &path, libc::O_RDONLY, 0).map_err(path_failure)?;
+    Ok(File::from(fd))
 }
 
 /// Read the two pair fingerprints without hashing. Used by the store to detect

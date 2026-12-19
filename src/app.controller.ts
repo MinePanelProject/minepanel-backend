@@ -26,6 +26,8 @@ export interface PanelCapabilities {
     requestableDiscovery: boolean;
     consoleCommands: boolean;
     backups: boolean;
+    backupDownload: boolean;
+    backupRestore: boolean;
   };
 }
 
@@ -77,6 +79,8 @@ export class AppController {
             this.configService.get<string>('SERVER_CONSOLE_ENABLED'),
           ).enabled,
           backups: readFilesystemConfig(this.configService).enabled,
+          backupDownload: readFilesystemConfig(this.configService).enabled,
+          backupRestore: false,
         },
       },
     };

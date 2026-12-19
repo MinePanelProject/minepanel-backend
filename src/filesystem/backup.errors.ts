@@ -8,3 +8,7 @@ export class BackupInsufficientResourcesError extends Error {}
 export class BackupHelperUnavailableError extends Error {}
 export class BackupDockerUnavailableError extends Error {}
 export class BackupStateUnavailableError extends Error {}
+export class BackupArtifactUnavailableError extends Error {}
+export class BackupNotReadyError extends Error {}
+export class DownloadSessionInvalidError extends Error {}
+export class DownloadSessionExpiringError extends Error {}

@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = "0.8.4"
+futures-core = "0.3"
 flate2 = { version = "1.0.35", default-features = false, features = ["rust_backend"] }
 tar = "0.4.44"
 libc = "0.2.174"
@@ -23,4 +24,4 @@ serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.143"
 sha2 = "0.10.9"
 subtle = "2.6.1"
-tokio = { version = "1.47.1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1.47.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

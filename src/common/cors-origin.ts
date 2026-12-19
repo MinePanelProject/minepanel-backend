@@ -1,3 +1,5 @@
+export const EXPOSED_HEADERS = ['X-Archive-Sha256'] as const;
+
 export type CorsConfig = { get: (key: string, fallback: string) => string | undefined };
 
 const DEFAULT_ORIGIN = 'http://localhost:5173';

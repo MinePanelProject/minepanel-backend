@@ -45,10 +45,27 @@ export const readinessSchema = z.object({
   sourceRoot: z.object({ device: z.string().min(1), inode: z.string().min(1) }),
 });
 
+export const verifyArtifactPayloadSchema = z.object({
+  archiveBytes: nonNegativeInt,
+  archiveSha256: sha256Hex,
+  manifestSha256: sha256Hex,
+  minecraftVersion: z.string().min(1).max(32),
+  sourceBytes: nonNegativeInt,
+  largestFileBytes: nonNegativeInt,
+  entries: nonNegativeInt,
+});
+
+export const verifyArtifactStatusSchema = z.object({
+  version: z.literal(1),
+  status: z.enum(['VERIFYING', 'VERIFIED']),
+});
+
 export const helperErrorSchema = z.object({
   version: z.literal(1),
   error: z.string().min(1).max(64),
 });
 
 export type BackupStatusPayload = z.infer<typeof backupStatusSchema>;
+export type VerifyArtifactPayload = z.infer<typeof verifyArtifactPayloadSchema>;
+export type VerifyArtifactStatus = z.infer<typeof verifyArtifactStatusSchema>;
 export type CapacityPayload = z.infer<typeof capacitySchema>;

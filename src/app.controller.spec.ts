@@ -57,6 +57,8 @@ describe('AppController', () => {
           requestableDiscovery: true,
           consoleCommands: false,
           backups: false,
+          backupDownload: false,
+          backupRestore: false,
         },
       },
     });

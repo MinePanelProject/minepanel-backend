@@ -13,6 +13,10 @@ use tokio::net::TcpListener;
 use minepanel_fs_helper::auth::is_authorized;
 use minepanel_fs_helper::backup::{cancel, capacity, create, status as backup_status};
 use minepanel_fs_helper::config::Config;
+use minepanel_fs_helper::download::DownloadState;
+use minepanel_fs_helper::download::{
+    archive, capabilities as download_capabilities, verify as verify_artifact,
+};
 use minepanel_fs_helper::probe::{healthz, probe, startup_readiness, version, AppState};
 use minepanel_fs_helper::store::Store;
 use std::sync::Arc;
@@ -54,6 +58,7 @@ async fn main() {
         probe_lock: Arc::new(tokio::sync::Mutex::new(())),
         readiness: Arc::new(tokio::sync::Mutex::new(readiness)),
         store,
+        download: Arc::new(DownloadState::default()),
     };
     let version_route = Router::new()
         .route("/v1/version", get(version))
@@ -65,6 +70,12 @@ async fn main() {
         .route("/v1/backups", post(create))
         .route("/v1/backups/{serverId}/{backupId}", get(backup_status))
         .route("/v1/backups/{serverId}/{backupId}/cancel", post(cancel))
+        .route(
+            "/v1/backups/{serverId}/{backupId}/verify",
+            post(verify_artifact),
+        )
+        .route("/v1/backups/{serverId}/{backupId}/archive", get(archive))
+        .route("/v1/capabilities", get(download_capabilities))
         .merge(version_route)
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
     let app = Router::new()

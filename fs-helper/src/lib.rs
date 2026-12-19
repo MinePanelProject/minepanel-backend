@@ -2,6 +2,7 @@ pub mod archive;
 pub mod auth;
 pub mod backup;
 pub mod config;
+pub mod download;
 pub mod manifest;
 pub mod paths;
 pub mod probe;

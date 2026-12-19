@@ -65,6 +65,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   let helperServer: http.Server;
   let helperUrl: string;
   let helperDown = false;
+  let verifyMode: 'verified' | 'verifying' | 'conflict' = 'verified';
   const helperCalls: string[] = [];
   let tokenDir: string;
   let mcDataDir: string;
@@ -74,6 +75,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   let stoppedServerId: string;
   let runningServerId: string;
   let privateServerId: string;
+  let downloadBackupId = '';
   const trackedUserIds = new Set<string>();
   const trackedServerIds = new Set<string>();
   let requestSequence = 0;
@@ -138,6 +140,43 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
             error: null,
           }),
         );
+        return;
+      }
+      if (req.method === 'POST' && req.url?.endsWith('/verify')) {
+        let body = '';
+        req.on('data', (chunk: Buffer) => {
+          body += chunk.toString('utf8');
+        });
+        req.on('end', () => {
+          req.resume();
+          if (verifyMode === 'conflict') {
+            send(409, JSON.stringify({ version: 1, error: 'CONFLICT' }));
+            return;
+          }
+          if (verifyMode === 'verifying') {
+            send(202, JSON.stringify({ version: 1, status: 'VERIFYING' }));
+            return;
+          }
+          if (!body.includes('"archiveSha256"') || !body.includes('"manifestSha256"')) {
+            send(400, JSON.stringify({ version: 1, error: 'INVALID_REQUEST' }));
+            return;
+          }
+          send(200, JSON.stringify({ version: 1, status: 'VERIFIED' }));
+        });
+        return;
+      }
+      if (req.method === 'GET' && req.url?.endsWith('/archive')) {
+        if (req.headers['x-minepanel-expected-manifest-sha256'] !== 'b'.repeat(64)) {
+          send(409, JSON.stringify({ version: 1, error: 'PROOF_MISMATCH' }));
+          return;
+        }
+        const bytes = Buffer.alloc(manifest.archiveBytes, 0x61);
+        res.writeHead(200, {
+          'content-type': 'application/gzip',
+          'content-length': String(manifest.archiveBytes),
+          'x-archive-sha256': 'a'.repeat(64),
+        });
+        res.end(bytes);
         return;
       }
       if (req.method === 'GET' && req.url?.startsWith('/v1/backups/')) {
@@ -382,6 +421,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .expect(202);
     // SAFETY: the 202 response body is the controller's { backupId, status } contract.
     const backupId = created.body.backupId as string;
+    downloadBackupId = backupId;
     if (!created.headers.location?.endsWith(`/backups/${backupId}`)) {
       throw new Error('missing Location header');
     }
@@ -469,6 +509,146 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     if (running?.status !== 'SUCCEEDED') {
       throw new Error(`running recovery: ${running?.status}`);
     }
+  });
+
+  it('download is uniformly 404 while the flag is off, 403 for a visible non-ADMIN, and 404 for hidden/wrong IDs', async () => {
+    await setFlag(false);
+    await adminAgent
+      .get(`/api/servers/${stoppedServerId}/backups/${downloadBackupId}/download`)
+      .expect(404);
+    await setFlag(true);
+    await userAgent
+      .get(`/api/servers/${stoppedServerId}/backups/${downloadBackupId}/download`)
+      .expect(403);
+    await userAgent
+      .get(`/api/servers/${privateServerId}/backups/${downloadBackupId}/download`)
+      .expect(404);
+    await adminAgent
+      .get(`/api/servers/${stoppedServerId}/backups/${crypto.randomUUID()}/download`)
+      .expect(404);
+  });
+
+  it('returns 409 BackupNotReady for a non-complete row', async () => {
+    const pendingId = crypto.randomUUID();
+    await db.insert(schema.serverBackups).values({
+      id: pendingId,
+      serverId: stoppedServerId,
+      actorId: adminId,
+      idempotencyKey: crypto.randomUUID(),
+      minecraftVersionAtClaim: '1.21.1',
+      archiveBudgetBytes: 1000,
+      status: 'PENDING',
+      deadlineAt: new Date(Date.now() + 60_000),
+    });
+    await adminAgent
+      .get(`/api/servers/${stoppedServerId}/backups/${pendingId}/download`)
+      .expect(409)
+      .expect((response) => {
+        if (response.body?.error !== 'BackupNotReady') {
+          throw new Error(`unexpected error ${response.body?.error}`);
+        }
+      });
+  });
+
+  it('returns 202 VERIFYING with Retry-After, then streams verified bytes with exact headers and audit', async () => {
+    verifyMode = 'verifying';
+    const pending = await adminAgent
+      .get(`/api/servers/${stoppedServerId}/backups/${downloadBackupId}/download`)
+      .expect(202);
+    expect(pending.headers['retry-after']).toBe('6');
+    expect(pending.body).toEqual({ status: 'VERIFYING' });
+
+    verifyMode = 'verified';
+    const requestId = nextRequestId('download');
+    const downloaded = await adminAgent
+      .get(`/api/servers/${stoppedServerId}/backups/${downloadBackupId}/download`)
+      .set('X-Request-Id', requestId)
+      .expect(200);
+    expect(downloaded.headers['content-type']).toBe('application/gzip');
+    expect(downloaded.headers['content-length']).toBe(String(manifest.archiveBytes));
+    expect(downloaded.headers['content-disposition']).toBe(
+      `attachment; filename="minepanel-${downloadBackupId}.tar.gz"`,
+    );
+    expect(downloaded.headers['x-archive-sha256']).toBe('a'.repeat(64));
+    expect(downloaded.headers['x-content-type-options']).toBe('nosniff');
+    expect(downloaded.headers['cache-control']).toBe('no-store, private');
+    expect(downloaded.headers['accept-ranges']).toBe('none');
+    expect(downloaded.body.length).toBe(manifest.archiveBytes);
+    const auditRows = await db
+      .select()
+      .from(schema.auditLog)
+      .where(eq(schema.auditLog.requestId, requestId));
+    expect(auditRows.map((row) => row.action)).toContain('server.backup.download.started');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const finishedRows = await db
+      .select()
+      .from(schema.auditLog)
+      .where(eq(schema.auditLog.requestId, requestId));
+    expect(finishedRows.map((row) => row.action)).toContain('server.backup.download.finished');
+  });
+
+  it('rejects Range/If-Range with 416 and explicit HEAD with 405', async () => {
+    await adminAgent
+      .get(`/api/servers/${stoppedServerId}/backups/${downloadBackupId}/download`)
+      .set('Range', 'bytes=0-1')
+      .expect(416)
+      .expect((response) => {
+        if (response.body?.error !== 'RANGE_NOT_SUPPORTED') {
+          throw new Error(`unexpected range error ${response.body?.error}`);
+        }
+      });
+    await adminAgent
+      .head(`/api/servers/${stoppedServerId}/backups/${downloadBackupId}/download`)
+      .expect(405);
+  });
+
+  it('maps helper conflict to 409 and helper outage to 503', async () => {
+    verifyMode = 'conflict';
+    await adminAgent
+      .get(`/api/servers/${stoppedServerId}/backups/${downloadBackupId}/download`)
+      .expect(409)
+      .expect((response) => {
+        if (response.body?.error !== 'BackupArtifactUnavailable') {
+          throw new Error(`unexpected conflict error ${response.body?.error}`);
+        }
+      });
+    verifyMode = 'verified';
+    helperDown = true;
+    try {
+      await adminAgent
+        .get(`/api/servers/${stoppedServerId}/backups/${downloadBackupId}/download`)
+        .expect(503);
+    } finally {
+      helperDown = false;
+    }
+  });
+
+  it('refuses a refresh session below the 60s floor and a revoked session', async () => {
+    await db
+      .update(schema.refreshTokens)
+      .set({ expiresAt: new Date(Date.now() + 30_000) })
+      .where(eq(schema.refreshTokens.userId, adminId));
+    await adminAgent
+      .get(`/api/servers/${stoppedServerId}/backups/${downloadBackupId}/download`)
+      .expect(401)
+      .expect((response) => {
+        if (response.body?.error !== 'DownloadSessionExpiring') {
+          throw new Error(`unexpected expiry error ${response.body?.error}`);
+        }
+      });
+    await db
+      .update(schema.refreshTokens)
+      .set({ expiresAt: new Date(Date.now() + 60 * 60 * 1000) })
+      .where(eq(schema.refreshTokens.userId, adminId));
+    await db.delete(schema.refreshTokens).where(eq(schema.refreshTokens.userId, adminId));
+    await adminAgent
+      .get(`/api/servers/${stoppedServerId}/backups/${downloadBackupId}/download`)
+      .expect(401)
+      .expect((response) => {
+        if (response.body?.error !== 'DownloadSessionInvalid') {
+          throw new Error(`unexpected revoked error ${response.body?.error}`);
+        }
+      });
   });
 
   it('returns 503 when the helper is unavailable', async () => {

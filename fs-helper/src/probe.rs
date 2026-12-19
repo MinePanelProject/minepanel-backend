@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::config::Roots;
+use crate::download::DownloadState;
 use crate::paths::{open_beneath, rename_exchange, rename_no_replace, PathError, RelativePath};
 use crate::store::Store;
 
@@ -26,6 +27,7 @@ pub struct AppState {
     pub probe_lock: Arc<Mutex<()>>,
     pub readiness: Arc<Mutex<Option<SourceRoot>>>,
     pub store: Arc<Store>,
+    pub download: Arc<DownloadState>,
 }
 
 #[derive(Debug, Clone, Serialize)]

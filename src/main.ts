@@ -5,7 +5,7 @@ import { NestFactory } from '@nestjs/core';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
-import { getCanonicalCorsOrigin } from './common/cors-origin';
+import { EXPOSED_HEADERS, getCanonicalCorsOrigin } from './common/cors-origin';
 import { CustomLogger } from './common/custom-logger';
 import { DbExceptionFilter } from './common/filters/db-exception.filter';
 import { requestIdMiddleware } from './common/request-id.middleware';
@@ -94,6 +94,7 @@ async function bootstrap() {
   app.enableCors({
     origin: canonicalOrigin,
     credentials: true,
+    exposedHeaders: [...EXPOSED_HEADERS],
   });
 
   app.useWebSocketAdapter(

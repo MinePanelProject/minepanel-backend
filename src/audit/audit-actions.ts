@@ -36,6 +36,8 @@ export const AUDIT_ACTIONS = {
   serverConsoleStreamStopped: 'server.console.stream.stopped',
   serverFsDispatch: 'server.fs.dispatch',
   serverBackupCreate: 'server.backup.create',
+  serverBackupDownloadStarted: 'server.backup.download.started',
+  serverBackupDownloadFinished: 'server.backup.download.finished',
   serverReconcile: 'server.reconcile',
   serverCreateCompensate: 'server.create.compensate',
   serverLifecycleTransition: 'server.lifecycle.transition',

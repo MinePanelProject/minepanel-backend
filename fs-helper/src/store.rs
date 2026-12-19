@@ -141,6 +141,9 @@ impl Store {
             {
                 return Err(StoreError::NotReady);
             }
+            if server.file_name() == "quarantine" {
+                continue;
+            }
             for marker in fs::read_dir(server.path()).map_err(|_| StoreError::NotReady)? {
                 let marker = marker.map_err(|_| StoreError::NotReady)?;
                 if marker.file_name() == "quarantine" {
