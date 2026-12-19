@@ -96,7 +96,7 @@ in-flight rows `AMBIGUOUS` and keeps the lease. Recovery contacts the helper for
 the matching job; unresolved operations stay ambiguous and are never replayed
 automatically. Crash recovery does not delete published artifacts.
 
-## Slice 2 (increment A landed; B code landed, enable gate pending)
+## Slice 2 (A and B landed; download smoke green, restore pending)
 
 Verified download and stopped-server restore are specified in
 `plans/minepanel-phase3-d8-slice2-design-20261219.md` (five increments A–E,
