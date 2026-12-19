@@ -21,6 +21,7 @@ import {
 } from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
+import type { RequestWithId } from 'src/common/request-id.middleware';
 import {
   BackupBusyError,
   BackupDockerUnavailableError,
@@ -172,7 +173,8 @@ export class BackupsController {
   }
 
   private requestId(req: Request): string | null {
-    const value = req.get('x-request-id') ?? null;
+    // SAFETY: requestIdMiddleware attaches requestId on the Express Request before this handler.
+    const value = (req as RequestWithId).requestId ?? req.get('x-request-id') ?? null;
     if (value === null || value.length === 0 || value.length > 128) return null;
     return value;
   }

@@ -32,6 +32,7 @@ import * as schema from '../src/db/schema';
 import { DOCKERODE } from '../src/docker/docker.constants';
 import { DockerModule } from '../src/docker/docker.module';
 import { DockerService } from '../src/docker/docker.service';
+import { BackupsService } from '../src/filesystem/backups.service';
 import { FilesystemModule } from '../src/filesystem/filesystem.module';
 import { GatewayModule } from '../src/gateway/gateway.module';
 import { ServersModule } from '../src/servers/servers.module';
@@ -421,6 +422,52 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     const actions = audits.map((row) => row.action);
     if (!actions.includes('server.fs.dispatch') || !actions.includes('server.backup.create')) {
       throw new Error(`missing backup audit rows: ${actions.join(',')}`);
+    }
+  });
+
+  it('recovers interrupted rows: PENDING fails without dispatch, RUNNING resolves from the helper', async () => {
+    const pendingId = crypto.randomUUID();
+    const runningId = crypto.randomUUID();
+    const base = {
+      serverId: privateServerId,
+      actorId: adminId,
+      requestId: null,
+      containerIdAtClaim: null,
+      minecraftVersionAtClaim: '1.21.1',
+      deadlineAt: new Date(Date.now() + 60_000),
+    };
+    await db.insert(schema.serverBackups).values({
+      ...base,
+      id: pendingId,
+      idempotencyKey: crypto.randomUUID(),
+      archiveBudgetBytes: 1000,
+      status: 'PENDING',
+    });
+    await app.get(BackupsService).onModuleInit();
+
+    const [pending] = await db
+      .select()
+      .from(schema.serverBackups)
+      .where(eq(schema.serverBackups.id, pendingId));
+    if (pending?.status !== 'FAILED' || pending.errorCode !== 'DISPATCH_ABORTED') {
+      throw new Error(`pending recovery: ${pending?.status}/${pending?.errorCode}`);
+    }
+
+    await db.insert(schema.serverBackups).values({
+      ...base,
+      id: runningId,
+      idempotencyKey: crypto.randomUUID(),
+      archiveBudgetBytes: 100_000,
+      status: 'RUNNING',
+    });
+    await app.get(BackupsService).onModuleInit();
+
+    const [running] = await db
+      .select()
+      .from(schema.serverBackups)
+      .where(eq(schema.serverBackups.id, runningId));
+    if (running?.status !== 'SUCCEEDED') {
+      throw new Error(`running recovery: ${running?.status}`);
     }
   });
 

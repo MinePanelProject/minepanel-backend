@@ -13,7 +13,7 @@ import {
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { serverBackups, servers, users } from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
-import { lockLifecycle } from 'src/servers/lifecycle-fence';
+import { type FenceTx, lockLifecycle } from 'src/servers/lifecycle-fence';
 import type { ServerPrincipal } from 'src/servers/server-access';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
@@ -40,6 +40,13 @@ export const BACKUP_FILE_MAX_BYTES = 2 * 1024 ** 3;
 export const BACKUP_DURATION_MS = 30 * 60 * 1000;
 
 const POLL_INTERVAL_MS = 2_000;
+
+type BackupFinalizeFrom = Array<'PENDING' | 'RUNNING' | 'AMBIGUOUS'>;
+
+const isFinalizable = (
+  status: typeof serverBackups.$inferSelect.status,
+): status is 'PENDING' | 'RUNNING' | 'AMBIGUOUS' =>
+  status === 'PENDING' || status === 'RUNNING' || status === 'AMBIGUOUS';
 
 type BackupRuntimeConfig = { quotaBytes: number };
 
@@ -93,28 +100,37 @@ export class BackupsService implements OnModuleInit {
   async onModuleInit(): Promise<void> {
     const config = readFilesystemConfig(this.configService);
     try {
-      const rows = await this.db.transaction(async (tx) => {
-        await lockLifecycle(tx);
-        return tx
-          .update(serverBackups)
-          .set({ status: 'AMBIGUOUS', updatedAt: sql`now()` })
-          .where(inArray(serverBackups.status, ['PENDING', 'RUNNING']))
-          .returning();
-      });
-
-      if (!config.enabled || config.helperUrl === null || config.tokenFile === null) return;
+      const rows = await this.db
+        .select()
+        .from(serverBackups)
+        .where(inArray(serverBackups.status, ['PENDING', 'RUNNING']));
 
       for (const row of rows) {
-        try {
-          const status = await this.helperClient.status(row.serverId, row.id);
-          if (status?.state === 'SUCCEEDED') {
-            await this.finalizeSuccess(row.id, status);
-          } else if (status?.state === 'FAILED') {
-            await this.finalizeFailure(row.id, status.error ?? 'IO_FAILED');
-          }
-        } catch {
-          Logger.warn('Backup recovery left an operation ambiguous', 'BackupsService');
+        if (row.status === 'PENDING') {
+          await this.finalizeFailure(row.id, 'DISPATCH_ABORTED', ['PENDING']);
+          continue;
         }
+
+        if (config.helperUrl !== null && config.tokenFile !== null) {
+          try {
+            const status = await this.helperClient.status(row.serverId, row.id);
+            if (status?.state === 'SUCCEEDED') {
+              await this.finalizeSuccess(row.id, status, ['AMBIGUOUS', 'RUNNING']);
+              continue;
+            }
+            if (status?.state === 'FAILED') {
+              await this.finalizeFailure(row.id, status.error ?? 'IO_FAILED', [
+                'AMBIGUOUS',
+                'RUNNING',
+              ]);
+              continue;
+            }
+          } catch {
+            Logger.warn('Backup recovery could not query the helper', 'BackupsService');
+          }
+        }
+
+        await this.finalizeAmbiguous(row.id);
       }
     } catch {
       Logger.warn('Backup recovery could not run', 'BackupsService');
@@ -335,7 +351,9 @@ export class BackupsService implements OnModuleInit {
 
     if (admitted.status === 'PENDING' && !this.inFlight.has(admitted.id)) {
       this.inFlight.add(admitted.id);
-      void this.run(admitted.id).finally(() => this.inFlight.delete(admitted.id));
+      void this.run(admitted.id)
+        .catch(() => undefined)
+        .finally(() => this.inFlight.delete(admitted.id));
     }
 
     return toSummary(admitted);
@@ -345,8 +363,8 @@ export class BackupsService implements OnModuleInit {
     const mcDataPath = this.configService.get<string>('MC_DATA_PATH');
     if (!mcDataPath) throw new BackupStateUnavailableError();
     try {
-      const stat = await fs.stat(mcDataPath);
-      if (String(stat.dev) !== sourceRoot.device || String(stat.ino) !== sourceRoot.inode) {
+      const stat = await fs.stat(mcDataPath, { bigint: true });
+      if (stat.dev.toString() !== sourceRoot.device || stat.ino.toString() !== sourceRoot.inode) {
         throw new BackupHelperUnavailableError();
       }
     } catch (error) {
@@ -444,6 +462,7 @@ export class BackupsService implements OnModuleInit {
       manifestSha256: string | null;
       error: string | null;
     },
+    from: BackupFinalizeFrom = ['RUNNING'],
   ): Promise<void> {
     if (status.manifest === null || status.manifestSha256 === null) {
       await this.finalizeAmbiguous(backupId);
@@ -453,6 +472,41 @@ export class BackupsService implements OnModuleInit {
 
     await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
+      const [current] = await tx
+        .select()
+        .from(serverBackups)
+        .where(eq(serverBackups.id, backupId))
+        .limit(1);
+      if (current === undefined || !isFinalizable(current.status)) return;
+      if (!from.includes(current.status)) return;
+
+      const invalid =
+        manifest.archiveBytes > current.archiveBudgetBytes ||
+        manifest.sourceBytes > BACKUP_SOURCE_MAX_BYTES ||
+        manifest.largestFileBytes > BACKUP_FILE_MAX_BYTES ||
+        manifest.entries > BACKUP_ENTRIES_MAX;
+      if (invalid) {
+        const [ambiguous] = await tx
+          .update(serverBackups)
+          .set({
+            status: 'AMBIGUOUS',
+            errorCode: 'MANIFEST_MISMATCH',
+            updatedAt: sql`now()`,
+          })
+          .where(and(eq(serverBackups.id, backupId), inArray(serverBackups.status, from)))
+          .returning();
+        if (ambiguous !== undefined) {
+          await this.recordTerminalAudit(
+            tx,
+            ambiguous,
+            'FAILURE',
+            'MANIFEST_MISMATCH',
+            current.status,
+          );
+        }
+        return;
+      }
+
       const [row] = await tx
         .update(serverBackups)
         .set({
@@ -467,76 +521,90 @@ export class BackupsService implements OnModuleInit {
           manifestSha256: status.manifestSha256,
           errorCode: null,
         })
-        .where(and(eq(serverBackups.id, backupId), eq(serverBackups.status, 'RUNNING')))
+        .where(and(eq(serverBackups.id, backupId), inArray(serverBackups.status, from)))
         .returning();
       if (row === undefined) return;
-      const actor = userActor(row.actorId);
-      await this.audit.record(
-        {
-          actor,
-          action: AUDIT_ACTIONS.serverBackupCreate,
-          targetType: AUDIT_TARGET_TYPES.server,
-          targetId: row.serverId,
-          outcome: 'SUCCESS',
-          metadata: { backupId: row.id, bytes: manifest.archiveBytes, entries: manifest.entries },
-        },
-        tx,
-      );
-      await this.systemEvents.emit(
-        {
-          type: SYSTEM_EVENT_TYPES.serverBackupStatusChanged,
-          actor,
-          targetType: AUDIT_TARGET_TYPES.server,
-          targetId: row.serverId,
-          payload: { backupId: row.id, from: 'RUNNING', to: 'SUCCEEDED' },
-        },
-        tx,
-      );
+      await this.recordTerminalAudit(tx, row, 'SUCCESS', null, current.status);
     });
   }
 
-  private async finalizeFailure(backupId: string, code: string): Promise<void> {
+  private async finalizeFailure(
+    backupId: string,
+    code: string,
+    from: BackupFinalizeFrom = ['RUNNING'],
+  ): Promise<void> {
     await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
+      const [current] = await tx
+        .select()
+        .from(serverBackups)
+        .where(eq(serverBackups.id, backupId))
+        .limit(1);
+      if (current === undefined || !isFinalizable(current.status)) return;
+      if (!from.includes(current.status)) return;
       const [row] = await tx
         .update(serverBackups)
         .set({ status: 'FAILED', errorCode: code, finishedAt: new Date(), updatedAt: sql`now()` })
-        .where(and(eq(serverBackups.id, backupId), eq(serverBackups.status, 'RUNNING')))
+        .where(and(eq(serverBackups.id, backupId), inArray(serverBackups.status, from)))
         .returning();
       if (row === undefined) return;
-      const actor = userActor(row.actorId);
-      await this.audit.record(
-        {
-          actor,
-          action: AUDIT_ACTIONS.serverBackupCreate,
-          targetType: AUDIT_TARGET_TYPES.server,
-          targetId: row.serverId,
-          outcome: 'FAILURE',
-          metadata: { backupId: row.id, error: code },
-        },
-        tx,
-      );
-      await this.systemEvents.emit(
-        {
-          type: SYSTEM_EVENT_TYPES.serverBackupStatusChanged,
-          actor,
-          targetType: AUDIT_TARGET_TYPES.server,
-          targetId: row.serverId,
-          payload: { backupId: row.id, from: 'RUNNING', to: 'FAILED' },
-        },
-        tx,
-      );
+      await this.recordTerminalAudit(tx, row, 'FAILURE', code, current.status);
     });
   }
 
   private async finalizeAmbiguous(backupId: string): Promise<void> {
     await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
-      await tx
+      const [current] = await tx
+        .select()
+        .from(serverBackups)
+        .where(eq(serverBackups.id, backupId))
+        .limit(1);
+      if (current === undefined || current.status !== 'RUNNING') return;
+      const [row] = await tx
         .update(serverBackups)
         .set({ status: 'AMBIGUOUS', errorCode: 'OUTCOME_UNKNOWN', updatedAt: sql`now()` })
-        .where(and(eq(serverBackups.id, backupId), eq(serverBackups.status, 'RUNNING')));
+        .where(and(eq(serverBackups.id, backupId), eq(serverBackups.status, 'RUNNING')))
+        .returning();
+      if (row === undefined) return;
+      await this.recordTerminalAudit(tx, row, 'FAILURE', 'OUTCOME_UNKNOWN', current.status);
     });
+  }
+
+  private async recordTerminalAudit(
+    tx: FenceTx,
+    row: typeof serverBackups.$inferSelect,
+    outcome: 'SUCCESS' | 'FAILURE',
+    errorCode: string | null,
+    fromState: string,
+  ): Promise<void> {
+    const actor = userActor(row.actorId);
+    await this.audit.record(
+      {
+        actor,
+        action: AUDIT_ACTIONS.serverBackupCreate,
+        targetType: AUDIT_TARGET_TYPES.server,
+        targetId: row.serverId,
+        outcome,
+        metadata: {
+          backupId: row.id,
+          ...(errorCode === null
+            ? { bytes: row.archiveBytes, entries: row.entryCount }
+            : { error: errorCode }),
+        },
+      },
+      tx,
+    );
+    await this.systemEvents.emit(
+      {
+        type: SYSTEM_EVENT_TYPES.serverBackupStatusChanged,
+        actor,
+        targetType: AUDIT_TARGET_TYPES.server,
+        targetId: row.serverId,
+        payload: { backupId: row.id, from: fromState, to: row.status },
+      },
+      tx,
+    );
   }
 
   onModuleDestroy(): void {
