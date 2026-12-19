@@ -132,8 +132,12 @@ bun run check:deployment
 bun run backup:smoke   # when Docker, PostgreSQL and the pinned MC image are available
 ```
 
-Record the published helper digest and the trusted job URL/digest. The trusted
-job tests the amd64 image built from the same commit/Dockerfile/lockfile; the
-multi-arch digest published afterwards is the artifact the overlay must pin. Keep the
+**Evidence (2026-12-19):** run `50490451820` at `e94a76e` finished with every
+job green, including the trusted backup smoke and `publish`; pin
+`ghcr.io/minepanelproject/minepanel-backend-fs-helper@sha256:30f9f0b56b7c939528c75478a34b926539573a73a2c79de5ec17f542090eb989`
+(revision `e94a76e`). The trusted job tests the amd64 image built from the same
+commit/Dockerfile/lockfile; the multi-arch digest published afterwards is the
+artifact the overlay must pin. The flag still defaults to `false`: enablement is
+the operator's explicit decision after its own probes. Keep the
 flag off after a failed smoke; rollback is `SERVER_FILESYSTEM_ENABLED=false`
 plus recreating only `nestjs`, preserving archives, audit rows and leases.

@@ -78,8 +78,10 @@ curl is present in the scratch image.
 
 CI builds the helper image in the image job and publishes a multi-arch
 (amd64/arm64) artifact from the same commit after `trusted-lifecycle`; the
-published digest is recorded in the workflow summary. Do not claim enablement
-until the trusted `backup-smoke` step and the operator-local probes in
+published digest is recorded in the workflow summary. The trusted `backup-smoke`
+step is green in run `50490451820` (`e94a76e`, helper digest
+`sha256:30f9f0b5…`); the flag still defaults to `false` and enablement remains an
+explicit operator decision after the operator-local probes in
 [`docs/backups.md`](./backups.md) pass. Rollback is setting
 `SERVER_FILESYSTEM_ENABLED=false` and recreating `nestjs`; archives, audit rows
 and leases are preserved.
