@@ -118,9 +118,10 @@ namespace is unavailable, `POST /api/realtime/ticket` returns 404, and `/api/inf
   green. The trusted smoke harness (`scripts/docker-lifecycle-smoke.mjs`) spawns the backend with
   `SERVER_CONSOLE_STREAM_ENABLED=true` in its harness child environment only (defaults stay `false`)
   and exercises ticket/namespace/started/chunks/ACK/revocation/slot-release/invariants in the CI
-  `trusted-lifecycle` job; the enable gate is **not yet claimed** until that CI run is green and
-  evidence is recorded.
-  Before enabling outside tests: (1) extended real-Docker trusted smoke (quiet-stream `started`,
+  `trusted-lifecycle` job. **Evidence (2026-12-19):** run `50415735885` at `b9ab5fb` logged
+  `trusted console stream Slice 1 smoke checks passed`, so the enable gate is **satisfied**; the flag
+  still defaults to `false`.
+  Recommended before enabling in production: (1) extended real-Docker trusted smoke (quiet-stream `started`,
   post-start sentinel, no pre-open backlog, revocation, no exec/port/network change, lifecycle
   regression); (2) PG e2e for rotation/ban/demotion/forced-recovery/target-change revocations, source
   throttle bucket, 8-global slot cap, and idle/expiry/open-timeout/`SLOW_CONSUMER`/ACK-stall timing.

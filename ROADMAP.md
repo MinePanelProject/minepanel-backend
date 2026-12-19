@@ -84,7 +84,7 @@ release; `edge` from `master` is the current channel (see [`docs/deployment.md`]
 | Mobile client / player portal | Exploratory | no repository and no `roadmap.json` phase exist |
 
 Phase `3` is `wip`: its console command broker has Slice 1 (ADMIN, flag-gated) and Slice 2 (MOD
-`SERVER_CONSOLE_EXECUTE`) implemented, and item 2's read-only log streaming Slice 1 is implemented behind `SERVER_CONSOLE_STREAM_ENABLED=false` with its real-Docker trusted-smoke gate pending; item 1 itself stays `done: false` (extended streaming smoke, MCP and TCP RCON pending). `roadmap.json` reports `completed` for `1`, `next`, `1.5` and `2a`, `wip` for
+`SERVER_CONSOLE_EXECUTE`) implemented, and item 2's read-only log streaming Slice 1 is implemented behind `SERVER_CONSOLE_STREAM_ENABLED=false` with its real-Docker trusted smoke green (2026-12-19); item 1 itself stays `done: false` (MCP and TCP RCON pending). `roadmap.json` reports `completed` for `1`, `next`, `1.5` and `2a`, `wip` for
 `3`, and `planned`/`future` for the rest.
 
 ---
@@ -158,7 +158,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | # | Item | Depends on / constraint |
 |---|------|-------------------------|
 | 1 | RCON / console command broker (Docker-exec default transport) | Chosen design is a broker with pluggable transport; the backend stays off the Minecraft container network. TCP RCON and credential ownership remain undecided |
-| 2 | Real-time server logs, stats and player events | Decision register **D-6** — adopted 2026-12-18: mandatory one-time server-bound ticket on a dedicated `console-stream` namespace for read-only log streaming, cookie-first unchanged for `/` (`system.stats`), separate `SERVER_CONSOLE_READ`, independent `SERVER_CONSOLE_STREAM_ENABLED=false` flag; Slice 1 design accepted (SPEC §17.2.2), Slice 1 implementation landed behind `SERVER_CONSOLE_STREAM_ENABLED=false` (ticket endpoint, `/console-stream` namespace, Docker log reader seam, unit + mocked-Docker PG e2e green); extended real-Docker trusted-smoke gate pending |
+| 2 | Real-time server logs, stats and player events | Decision register **D-6** — adopted 2026-12-18: mandatory one-time server-bound ticket on a dedicated `console-stream` namespace for read-only log streaming, cookie-first unchanged for `/` (`system.stats`), separate `SERVER_CONSOLE_READ`, independent `SERVER_CONSOLE_STREAM_ENABLED=false` flag; Slice 1 design accepted (SPEC §17.2.2), Slice 1 implementation landed behind `SERVER_CONSOLE_STREAM_ENABLED=false` (ticket endpoint, `/console-stream` namespace, Docker log reader seam, unit + mocked-Docker PG e2e green; extended real-Docker trusted smoke green 2026-12-19, run `50415735885`) |
 | 3 | Backup and restore | Decision register **D-8** — adopted 2026-12-18: backend `:ro` + filesystem-helper sidecar (openat2 confinement) + isolated extract workers; Slice 1 = stopped-server backups behind `SERVER_FILESYSTEM_ENABLED=false` (24–40 h, implementation pending), local backups with configurable quota, refuse at full, no auto-prune, ADMIN-only pilot; archive/restore safety in SPEC §18.3–§18.4 |
 | 4 | Scheduler foundation | Phase 2A scheduler item |
 | 5 | Scheduled tasks | Item 4 |
@@ -170,7 +170,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 11 | Plugin and mod management | Items 6, 7; archive safety SPEC §18.3 |
 | 12 | Notifications | Phase 2B consumers; no `servers.discordWebhook` column exists today |
 
-**Implementation note (2026-12-18):** Phase 3 item 1's console command broker has Slice 1 (flag-gated synchronous broker, ADMIN path; real-Docker trusted smoke green on 2026-12-18) and Slice 2 (`SERVER_CONSOLE_EXECUTE` enum migration `0009_first_tana_nile.sql`, existing ADMIN grant/revoke endpoints global or per-server, MOD access with DB-fresh PBAC after visibility and non-disclosure, refreshed principal/visibility/grant before start) implemented and covered by unit and PostgreSQL e2e tests. Item 1 stays `done: false` in `roadmap.json` (phase `3` is now `wip`): WebSocket console/log streaming (item 2) has an accepted Slice 1 design under the adopted D-6 (SPEC §17.2.2; `SERVER_CONSOLE_READ` in migration `0010_nappy_valeria_richards.sql`; Slice 1 code implemented behind `SERVER_CONSOLE_STREAM_ENABLED=false`, unit + mocked-Docker PostgreSQL e2e green, extended real-Docker trusted smoke pending), while MCP exposure and TCP RCON remain deferred. `SERVER_CONSOLE_ENABLED` stays `false` by default.
+**Implementation note (2026-12-18):** Phase 3 item 1's console command broker has Slice 1 (flag-gated synchronous broker, ADMIN path; real-Docker trusted smoke green on 2026-12-18) and Slice 2 (`SERVER_CONSOLE_EXECUTE` enum migration `0009_first_tana_nile.sql`, existing ADMIN grant/revoke endpoints global or per-server, MOD access with DB-fresh PBAC after visibility and non-disclosure, refreshed principal/visibility/grant before start) implemented and covered by unit and PostgreSQL e2e tests. Item 1 stays `done: false` in `roadmap.json` (phase `3` is now `wip`): WebSocket console/log streaming (item 2) has an accepted Slice 1 design under the adopted D-6 (SPEC §17.2.2; `SERVER_CONSOLE_READ` in migration `0010_nappy_valeria_richards.sql`; Slice 1 code implemented behind `SERVER_CONSOLE_STREAM_ENABLED=false`, unit + mocked-Docker PostgreSQL e2e green, extended real-Docker trusted smoke green 2026-12-19), while MCP exposure and TCP RCON remain deferred. `SERVER_CONSOLE_ENABLED` stays `false` by default.
 
 Open decisions and accepted engineering items that constrain this phase are listed in §8.
 
@@ -278,7 +278,7 @@ status markers for the implemented behaviour they touch live in SPEC §4, §8.9,
 | B-P3-4 | A MOD with a global `SERVER_LIFECYCLE` grant still gets 404 on a `PRIVATE` server without an approved access row | Open |
 | B-P3-5 | The 2FA failure lockout is in-process memory and is lost on restart (accepted: single-instance) | Accepted |
 | B-P3-10 | License reconciliation (D-11 adopted: MIT) across `package.json`, SPEC, README and PWA metadata | Adopted |
-| D-6 | Primary WebSocket auth path (cookie handshake vs one-time ticket) | Adopted (2026-12-18); Slice 1 implemented behind `SERVER_CONSOLE_STREAM_ENABLED=false`, unit + mocked-Docker PG e2e green, real-Docker trusted-smoke enable gate pending |
+| D-6 | Primary WebSocket auth path (cookie handshake vs one-time ticket) | Adopted (2026-12-18); Slice 1 implemented behind `SERVER_CONSOLE_STREAM_ENABLED=false`, unit + mocked-Docker PG e2e green, real-Docker trusted smoke green 2026-12-19 |
 | D-8 | Write architecture for data-tree mutations (sidecar vs read-write mount vs per-operation exec) | Adopted (2026-12-18); implementation pending (Slice 1 backups, 24–40 h); owner decisions 2026-12-18: local backups with configurable quota, refuse at full, no auto-prune unless enabled in a future release, off-host/encryption deferred (storage boundary stays extensible to S3-compatible targets), standard extensible protected-file set, ADMIN-only pilot, MOD `FILE_MANAGER` deferred |
 
 ---
