@@ -13,6 +13,7 @@ use tokio::sync::Mutex;
 
 use crate::config::Roots;
 use crate::paths::{open_beneath, rename_exchange, rename_no_replace, PathError, RelativePath};
+use crate::store::Store;
 
 const PROBE_DIR: &str = ".minepanel-ops/probe";
 static NEXT_PROBE_ID: AtomicU64 = AtomicU64::new(1);
@@ -23,6 +24,7 @@ pub struct AppState {
     pub token_digest: [u8; 32],
     pub probe_lock: Arc<Mutex<()>>,
     pub readiness: Arc<Mutex<Option<SourceRoot>>>,
+    pub store: Arc<Store>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,15 +183,19 @@ fn run_probe(roots: &Roots) -> Result<ProbeResponse, ProbeError> {
         return Err(ProbeError::IoFailed);
     }
     let source_root = source_root(roots)?;
-    let probe_root = roots.backup_root_path.join(PROBE_DIR);
-    fs::create_dir_all(&probe_root).map_err(|_| ProbeError::IoFailed)?;
-    let mut guard = TempArtifactGuard::new(probe_root.clone());
-
-    probe_openat2(roots, &probe_root, &mut guard)?;
-    probe_exchange(roots, &probe_root, &mut guard)?;
-    probe_no_replace(roots, &probe_root, &mut guard)?;
-
-    if !guard.created_ok {
+    let data_probe_root = roots.data_root_path.join(PROBE_DIR);
+    fs::create_dir_all(&data_probe_root).map_err(|_| ProbeError::IoFailed)?;
+    let mut data_guard = TempArtifactGuard::new(data_probe_root.clone());
+    probe_openat2_data(roots, &data_probe_root, &mut data_guard)?;
+    probe_exchange_data(roots, &data_probe_root, &mut data_guard)?;
+    if !data_guard.created_ok {
+        return Err(ProbeError::IoFailed);
+    }
+    let backup_probe_root = roots.backup_root_path.join(PROBE_DIR);
+    fs::create_dir_all(&backup_probe_root).map_err(|_| ProbeError::IoFailed)?;
+    let mut backup_guard = TempArtifactGuard::new(backup_probe_root.clone());
+    probe_no_replace(roots, &backup_probe_root, &mut backup_guard)?;
+    if !backup_guard.created_ok {
         return Err(ProbeError::IoFailed);
     }
 
@@ -203,7 +209,7 @@ fn run_probe(roots: &Roots) -> Result<ProbeResponse, ProbeError> {
     })
 }
 
-fn probe_openat2(
+fn probe_openat2_data(
     roots: &Roots,
     probe_root: &Path,
     guard: &mut TempArtifactGuard,
@@ -214,12 +220,12 @@ fn probe_openat2(
     sync_dir(&dir)?;
     let relative = RelativePath::parse(&format!("{PROBE_DIR}/{dir_name}/probe.txt"))
         .map_err(|_| ProbeError::IoFailed)?;
-    open_beneath(roots.backup_root.as_fd(), &relative, libc::O_RDONLY).map_err(map_path_error)?;
+    open_beneath(roots.data_root.as_fd(), &relative, libc::O_RDONLY, 0).map_err(map_path_error)?;
     sync_dir(probe_root)?;
     Ok(())
 }
 
-fn probe_exchange(
+fn probe_exchange_data(
     roots: &Roots,
     probe_root: &Path,
     guard: &mut TempArtifactGuard,
@@ -234,7 +240,7 @@ fn probe_exchange(
         .map_err(|_| ProbeError::IoFailed)?;
     let second_relative = RelativePath::parse(&format!("{PROBE_DIR}/{second_name}"))
         .map_err(|_| ProbeError::IoFailed)?;
-    rename_exchange(roots.backup_root.as_fd(), &first_relative, &second_relative)
+    rename_exchange(roots.data_root.as_fd(), &first_relative, &second_relative)
         .map_err(map_path_error)?;
     sync_dir(&first)?;
     sync_dir(&second)?;

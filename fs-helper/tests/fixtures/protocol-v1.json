@@ -1,0 +1,24 @@
+{
+  "request": {
+    "serverId": "11111111-1111-4111-8111-111111111111",
+    "backupId": "22222222-2222-4222-8222-222222222222",
+    "minecraftVersion": "1.21.1",
+    "deadlineAt": "2026-12-19T09:00:00Z",
+    "limits": {
+      "archiveBytes": 10000000000,
+      "sourceBytes": 30000000000,
+      "entries": 100000,
+      "fileBytes": 2147483648,
+      "durationMs": 1800000
+    }
+  },
+  "status": {
+    "version": 1,
+    "serverId": "11111111-1111-4111-8111-111111111111",
+    "backupId": "22222222-2222-4222-8222-222222222222",
+    "state": "RUNNING",
+    "manifest": null,
+    "manifestSha256": null,
+    "error": null
+  }
+}

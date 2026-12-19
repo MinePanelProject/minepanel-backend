@@ -9,11 +9,13 @@ use axum::Router;
 use tokio::net::TcpListener;
 
 use minepanel_fs_helper::auth::is_authorized;
+use minepanel_fs_helper::backup::{cancel, capacity, create, status as backup_status};
 use minepanel_fs_helper::config::Config;
 use minepanel_fs_helper::probe::{healthz, probe, startup_readiness, version, AppState};
+use minepanel_fs_helper::store::Store;
 use std::sync::Arc;
 
-const BODY_LIMIT_BYTES: usize = 64 * 1024;
+const BODY_LIMIT_BYTES: usize = 4 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[tokio::main]
@@ -26,6 +28,17 @@ async fn main() {
         }
     };
 
+    let store = match Store::open(
+        config.roots.clone(),
+        config.backup_quota_bytes,
+        config.min_free_disk_mb,
+    ) {
+        Ok(store) => Arc::new(store),
+        Err(_) => {
+            eprintln!("fs-helper backup store is not ready");
+            std::process::exit(1);
+        }
+    };
     let readiness = startup_readiness(&config.roots);
     if readiness.is_none() {
         eprintln!("fs-helper startup probe not ready");
@@ -35,6 +48,7 @@ async fn main() {
         token_digest: config.token_digest,
         probe_lock: Arc::new(tokio::sync::Mutex::new(())),
         readiness: Arc::new(tokio::sync::Mutex::new(readiness)),
+        store,
     };
     let version_route = Router::new()
         .route("/v1/version", get(version))
@@ -42,6 +56,10 @@ async fn main() {
     let protected = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/probe", post(probe))
+        .route("/v1/capacity", get(capacity))
+        .route("/v1/backups", post(create))
+        .route("/v1/backups/{serverId}/{backupId}", get(backup_status))
+        .route("/v1/backups/{serverId}/{backupId}/cancel", post(cancel))
         .merge(version_route)
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
     let app = Router::new()

@@ -1,7 +1,7 @@
 use std::ffi::CString;
 use std::fmt;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_COMPONENT_BYTES: usize = 255;
@@ -87,6 +87,21 @@ impl RelativePath {
     pub fn joined(&self) -> String {
         self.components.join("/")
     }
+
+    fn split_final(&self) -> (Option<Self>, String) {
+        let mut components = self.components.clone();
+        let final_component = components.pop().expect("non-empty relative path");
+        let parent = if components.is_empty() {
+            None
+        } else {
+            Some(Self { components })
+        };
+        (parent, final_component)
+    }
+
+    fn cstring_component(component: &str) -> Result<CString, PathError> {
+        CString::new(component).map_err(|_| PathError::Nul)
+    }
 }
 
 #[repr(C)]
@@ -103,11 +118,12 @@ pub fn open_beneath(
     root: BorrowedFd<'_>,
     relative: &RelativePath,
     flags: i32,
+    mode: u32,
 ) -> Result<OwnedFd, PathError> {
     let name = relative.as_cstring()?;
     let how = OpenHow {
         flags: (flags as u32 as u64) | libc::O_CLOEXEC as u64,
-        mode: 0,
+        mode: mode as u64,
         resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV,
     };
     // SAFETY: openat2 receives a valid root dirfd, a NUL-terminated relative
@@ -156,16 +172,45 @@ fn rename_with_flags(
     second: &RelativePath,
     flags: u32,
 ) -> Result<(), PathError> {
-    let first_name = first.as_cstring()?;
-    let second_name = second.as_cstring()?;
-    // SAFETY: renameat2 receives valid dirfd and NUL-terminated path pairs; the
-    // caller chooses only the atomic exchange/no-replace flags.
+    let (first_parent, first_final) = first.split_final();
+    let (second_parent, second_final) = second.split_final();
+    let first_parent_fd = match first_parent.as_ref() {
+        Some(parent) => Some(open_beneath(
+            root,
+            parent,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )?),
+        None => None,
+    };
+    let second_parent_fd = match second_parent.as_ref() {
+        Some(parent) => Some(open_beneath(
+            root,
+            parent,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )?),
+        None => None,
+    };
+    let first_fd = first_parent_fd
+        .as_ref()
+        .map(|fd| fd.as_fd())
+        .unwrap_or(root);
+    let second_fd = second_parent_fd
+        .as_ref()
+        .map(|fd| fd.as_fd())
+        .unwrap_or(root);
+    let first_name = RelativePath::cstring_component(&first_final)?;
+    let second_name = RelativePath::cstring_component(&second_final)?;
+    // SAFETY: both parent dirfds were opened under the same RESOLVE_* confinement
+    // and both final names are single components with no slash. Therefore
+    // renameat2 cannot follow intermediate symlinks outside the root.
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
-            root.as_raw_fd(),
+            first_fd.as_raw_fd(),
             first_name.as_ptr(),
-            root.as_raw_fd(),
+            second_fd.as_raw_fd(),
             second_name.as_ptr(),
             flags,
         )
@@ -228,7 +273,7 @@ mod tests {
         let root = Root::new();
         fs::write(root.path.join("file.txt"), b"inside").expect("fixture file");
         let path = RelativePath::parse("file.txt").expect("valid relative path");
-        let fd = open_beneath(root.file.as_fd(), &path, libc::O_RDONLY).expect("openat2");
+        let fd = open_beneath(root.file.as_fd(), &path, libc::O_RDONLY, 0).expect("openat2");
         let fd_stat = stat_fd(&fd);
         let root_stat = std::fs::metadata(root.path.join("file.txt")).expect("metadata");
         use std::os::unix::fs::MetadataExt;
@@ -269,14 +314,14 @@ mod tests {
         fs::write(outside.path.join("secret"), b"outside").expect("outside file");
         symlink(outside.path.join("secret"), root.path.join("escape")).expect("symlink");
         let path = RelativePath::parse("escape").expect("valid path");
-        assert!(open_beneath(root.file.as_fd(), &path, libc::O_RDONLY).is_err());
+        assert!(open_beneath(root.file.as_fd(), &path, libc::O_RDONLY, 0).is_err());
     }
 
     #[test]
     fn rejects_a_cross_mount_lookup_when_proc_is_a_separate_mount() {
         let root = File::open("/").expect("root /");
         let path = RelativePath::parse("proc/version").expect("valid path");
-        assert!(open_beneath(root.as_fd(), &path, libc::O_RDONLY).is_err());
+        assert!(open_beneath(root.as_fd(), &path, libc::O_RDONLY, 0).is_err());
     }
 
     #[test]
@@ -295,6 +340,21 @@ mod tests {
             fs::read(root.path.join("second")).expect("read second"),
             b"first"
         );
+    }
+
+    #[test]
+    fn rename_rejects_multi_component_paths_through_symlinked_parents() {
+        let root = Root::new();
+        let outside = Root::new();
+        fs::write(outside.path.join("one"), b"one").expect("one");
+        fs::write(outside.path.join("two"), b"two").expect("two");
+        symlink(&outside.path, root.path.join("escape")).expect("escape symlink");
+        let first = RelativePath::parse("escape/one").expect("first");
+        let second = RelativePath::parse("escape/two").expect("second");
+        assert!(rename_exchange(root.file.as_fd(), &first, &second).is_err());
+        assert!(rename_no_replace(root.file.as_fd(), &first, &second).is_err());
+        assert_eq!(fs::read(outside.path.join("one")).expect("one"), b"one");
+        assert_eq!(fs::read(outside.path.join("two")).expect("two"), b"two");
     }
 
     #[test]

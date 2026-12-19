@@ -1,4 +1,4 @@
-FROM rust:1.85-alpine AS builder
+FROM rust:1.85.0-alpine AS builder
 RUN set -e; for attempt in 1 2 3 4 5; do \
       if apk add --no-cache musl-dev; then break; fi; \
       if [ "$attempt" = 5 ]; then exit 1; fi; \

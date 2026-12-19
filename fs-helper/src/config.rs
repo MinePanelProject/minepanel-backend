@@ -21,7 +21,10 @@ pub enum ConfigError {
     RootMissing,
     RootNotDirectory,
     RootsSame,
+    RootsNested,
     RootOpenFailed,
+    QuotaInvalid,
+    MinFreeInvalid,
 }
 
 impl ConfigError {
@@ -34,7 +37,10 @@ impl ConfigError {
             Self::RootMissing => "filesystem helper root is missing",
             Self::RootNotDirectory => "filesystem helper root is not a directory",
             Self::RootsSame => "filesystem helper roots must differ",
+            Self::RootsNested => "filesystem helper roots must not be nested",
             Self::RootOpenFailed => "filesystem helper root cannot be opened",
+            Self::QuotaInvalid => "FS_BACKUP_QUOTA_BYTES is invalid",
+            Self::MinFreeInvalid => "MIN_FREE_DISK_MB is invalid",
         }
     }
 }
@@ -52,6 +58,8 @@ pub struct Config {
     pub bind: SocketAddr,
     pub token_digest: [u8; 32],
     pub roots: Roots,
+    pub backup_quota_bytes: u64,
+    pub min_free_disk_mb: u64,
 }
 
 impl Config {
@@ -61,6 +69,8 @@ impl Config {
             env::var("FS_DATA_ROOT").ok(),
             env::var("FS_BACKUP_ROOT").ok(),
             env::var("FS_HELPER_SECRET_FILE").ok(),
+            env::var("FS_BACKUP_QUOTA_BYTES").ok(),
+            env::var("MIN_FREE_DISK_MB").ok(),
         )
     }
 
@@ -69,6 +79,8 @@ impl Config {
         data_value: Option<String>,
         backup_value: Option<String>,
         secret_value: Option<String>,
+        quota_value: Option<String>,
+        min_free_value: Option<String>,
     ) -> Result<Self, ConfigError> {
         let bind = bind_value
             .as_deref()
@@ -82,8 +94,17 @@ impl Config {
 
         validate_root(&data_root_path)?;
         validate_root(&backup_root_path)?;
-        if canonical_identity(&data_root_path) == canonical_identity(&backup_root_path) {
+        let data_identity =
+            canonical_identity(&data_root_path).ok_or(ConfigError::RootOpenFailed)?;
+        let backup_identity =
+            canonical_identity(&backup_root_path).ok_or(ConfigError::RootOpenFailed)?;
+        if data_identity == backup_identity {
             return Err(ConfigError::RootsSame);
+        }
+        if data_identity.starts_with(&backup_identity)
+            || backup_identity.starts_with(&data_identity)
+        {
+            return Err(ConfigError::RootsNested);
         }
 
         let raw_secret = fs::read(&secret_file).map_err(|_| ConfigError::SecretMissing)?;
@@ -95,6 +116,11 @@ impl Config {
             return Err(ConfigError::SecretInvalid);
         }
         let token_digest: [u8; 32] = Sha256::digest(secret).into();
+        let backup_quota_bytes = parse_positive_canonical_u64(quota_value.as_deref())
+            .ok_or(ConfigError::QuotaInvalid)?;
+        let min_free_disk_mb =
+            parse_non_negative_canonical_u64(min_free_value.as_deref().unwrap_or("1024"))
+                .ok_or(ConfigError::MinFreeInvalid)?;
 
         let data_root = File::open(&data_root_path).map_err(|_| ConfigError::RootOpenFailed)?;
         let backup_root = File::open(&backup_root_path).map_err(|_| ConfigError::RootOpenFailed)?;
@@ -108,6 +134,8 @@ impl Config {
                 data_root_path,
                 backup_root_path,
             },
+            backup_quota_bytes,
+            min_free_disk_mb,
         })
     }
 }
@@ -117,6 +145,32 @@ fn trim_one_trailing_newline(mut bytes: Vec<u8>) -> Vec<u8> {
         bytes.pop();
     }
     bytes
+}
+
+fn parse_positive_canonical_u64(value: Option<&str>) -> Option<u64> {
+    let value = value?;
+    if value.is_empty() || (value != "0" && value.starts_with('0')) {
+        return None;
+    }
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let parsed = value.parse::<u64>().ok()?;
+    if parsed == 0 {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
+fn parse_non_negative_canonical_u64(value: &str) -> Option<u64> {
+    if value.is_empty() || (value != "0" && value.starts_with('0')) {
+        return None;
+    }
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u64>().ok()
 }
 
 fn validate_root(path: &Path) -> Result<(), ConfigError> {
@@ -197,8 +251,35 @@ mod tests {
             Some(fixture.data.to_string_lossy().into_owned()),
             Some(fixture.data.to_string_lossy().into_owned()),
             Some(fixture.secret.to_string_lossy().into_owned()),
+            Some("1000000".to_string()),
+            Some("0".to_string()),
         );
         assert!(matches!(result, Err(ConfigError::RootsSame)));
+    }
+
+    #[test]
+    fn rejects_nested_roots_in_both_directions() {
+        let fixture = Fixture::new();
+        let nested_data = fixture.root.join("data/nested");
+        fs::create_dir_all(&nested_data).expect("nested data");
+        let result = Config::from_values(
+            Some("127.0.0.1:8091".to_string()),
+            Some(nested_data.to_string_lossy().into_owned()),
+            Some(fixture.root.join("data").to_string_lossy().into_owned()),
+            Some(fixture.secret.to_string_lossy().into_owned()),
+            Some("1000000".to_string()),
+            Some("0".to_string()),
+        );
+        assert!(matches!(result, Err(ConfigError::RootsNested)));
+        let reverse = Config::from_values(
+            Some("127.0.0.1:8091".to_string()),
+            Some(fixture.root.join("data").to_string_lossy().into_owned()),
+            Some(nested_data.to_string_lossy().into_owned()),
+            Some(fixture.secret.to_string_lossy().into_owned()),
+            Some("1000000".to_string()),
+            Some("0".to_string()),
+        );
+        assert!(matches!(reverse, Err(ConfigError::RootsNested)));
     }
 
     #[test]
@@ -209,6 +290,8 @@ mod tests {
             Some(fixture.data.to_string_lossy().into_owned()),
             Some(fixture.backups.to_string_lossy().into_owned()),
             Some(fixture.secret.to_string_lossy().into_owned()),
+            Some("1000000".to_string()),
+            Some("0".to_string()),
         )
         .expect("valid config");
         assert_eq!(config.bind.port(), 8091);
