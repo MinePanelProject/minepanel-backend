@@ -142,35 +142,37 @@ MUST NOT gate the core Minecraft management path.
 ## 5. Committed — Core operations (phase `3`)
 
 Item order is the published order in `roadmap.json`; it expresses dependency order, not a schedule.
-Item 1 has a normative design (SPEC §17.2.1) and its Slice 1 (ADMIN, flag-gated) and Slice 2 (MOD
-`SERVER_CONSOLE_EXECUTE`) are implemented; streaming, MCP exposure and TCP RCON remain deferred.
-Every other item still requires its own product and architecture decision before implementation and
-none of them is implemented in the current revision. D-6 was adopted on 2026-12-18 (per-capability auth: one-time ticket on a dedicated `console-stream`
-namespace, cookie-first unchanged for `/`); the read-only log-streaming Slice 1 design is accepted in
-SPEC §17.2.2 and implementation is pending its own review cycle. D-8 was adopted the same day
-(hybrid: `:ro` backend + filesystem-helper sidecar + isolated extract workers, SPEC §10.4/§18.2);
-Slice 1 (stopped-server backups, flag off) is implemented; the trusted backup smoke and helper publish are green (run `50490451820`, `e94a76e`), so the enable gate is satisfied and the flag remains off by default. Slice 2 (verified download + stopped-server restore) design was adopted 2026-12-19 (`plans/minepanel-phase3-d8-slice2-design-20261219.md`, 5 increments A–E, 44–68 h): **increment A (artifact proof/recovery) landed on `master` `4452533` with CI `50504973185` green; increment B (download relay/audit) is in progress; restore increments C–E are not implemented.** Download can ship independently; restore requires a per-operation restore-agent and hard host quota, and stays off by default.
+Three features are implemented and trusted-smoke green, behind their default-off flags: the console
+command broker, read-only console log streaming, and stopped-server backups. Verified download
+(code behind the flag; real-Docker gate pending), restore, and the remaining features are pending.
 
 **Delivered prerequisite:** database role separation (break-glass superuser, migration/owner role,
 runtime DML role with append-only SELECT/INSERT-only privileges) is implemented and verified; it
 does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.1, §B.5).
 
-| # | Item | Depends on / constraint |
-|---|------|-------------------------|
-| 1 | RCON / console command broker (Docker-exec default transport) | Chosen design is a broker with pluggable transport; the backend stays off the Minecraft container network. TCP RCON and credential ownership remain undecided |
-| 2 | Real-time server logs, stats and player events | Decision register **D-6** — adopted 2026-12-18: mandatory one-time server-bound ticket on a dedicated `console-stream` namespace for read-only log streaming, cookie-first unchanged for `/` (`system.stats`), separate `SERVER_CONSOLE_READ`, independent `SERVER_CONSOLE_STREAM_ENABLED=false` flag; Slice 1 design accepted (SPEC §17.2.2), Slice 1 implementation landed behind `SERVER_CONSOLE_STREAM_ENABLED=false` (ticket endpoint, `/console-stream` namespace, Docker log reader seam, unit + mocked-Docker PG e2e green; extended real-Docker trusted smoke green 2026-12-19, run `50415735885`) |
-| 3 | Backup and restore | Decision register **D-8** — adopted 2026-12-18: backend `:ro` + filesystem-helper sidecar (openat2 confinement) + isolated extract workers; Slice 1 = stopped-server backups behind `SERVER_FILESYSTEM_ENABLED=false` (implementation present; trusted backup smoke green in run `50490451820`, helper digest `sha256:30f9f0b5…`; flag off by default), local backups with configurable quota, refuse at full, no auto-prune, ADMIN-only pilot; Slice 2 = verified download + stopped-server restore (A landed, `4452533`/CI `50504973185`; B in progress; C–E pending), archive/restore safety in SPEC §18.3–§18.4 |
-| 4 | Scheduler foundation | Phase 2A scheduler item |
-| 5 | Scheduled tasks | Item 4 |
-| 6 | Controlled filesystem-write architecture | Decision register **D-8** — adopted 2026-12-18 (hybrid helper + extract workers, §10.4, §18.2); this item completes only when the boundary and trusted backup smoke are verified (trusted smoke green 2026-12-19, run `50490451820`; Slice 2 A landed, B in progress, restore C–E and operator probes remain) |
-| 7 | File manager | Items 3, 6; path-safety algorithm in SPEC §18.2 |
-| 8 | Player management | Microsoft Minecraft linking / offline UUID rules (§7.2) |
-| 9 | Microsoft Minecraft account linking (player-management consumers) | Identity ownership rules (§7.2) |
-| 10 | Offline player UUID linking with explicit offline-mode identity rules | Item 9 |
-| 11 | Plugin and mod management | Items 6, 7; archive safety SPEC §18.3 |
-| 12 | Notifications | Phase 2B consumers; no `servers.discordWebhook` column exists today |
+| # | Feature | Status |
+|---|---------|--------|
+| 1 | Console command broker | Done — flag-gated |
+| 2 | Read-only console log streaming | Done — flag-gated |
+| 3 | Player stats and events | Pending |
+| 4 | Stopped-server backups | Done — flag-gated |
+| 5 | Verified backup download | In progress — code behind flag, real-Docker gate pending |
+| 6 | Stopped-server restore | Pending |
+| 7 | Controlled filesystem writes | Pending — helper boundary done, restore gate open |
+| 8 | Scheduler foundation | Pending |
+| 9 | Scheduled tasks | Pending |
+| 10 | File manager | Pending |
+| 11 | Player management | Pending |
+| 12 | Microsoft Minecraft account linking | Pending |
+| 13 | Offline player UUID linking | Pending |
+| 14 | Plugin and mod management | Pending |
+| 15 | Notifications | Pending |
 
-**Implementation note (2026-12-18):** Phase 3 item 1's console command broker has Slice 1 (flag-gated synchronous broker, ADMIN path; real-Docker trusted smoke green on 2026-12-18) and Slice 2 (`SERVER_CONSOLE_EXECUTE` enum migration `0009_first_tana_nile.sql`, existing ADMIN grant/revoke endpoints global or per-server, MOD access with DB-fresh PBAC after visibility and non-disclosure, refreshed principal/visibility/grant before start) implemented and covered by unit and PostgreSQL e2e tests. Item 1 stays `done: false` in `roadmap.json` (phase `3` is now `wip`): WebSocket console/log streaming (item 2) has an accepted Slice 1 design under the adopted D-6 (SPEC §17.2.2; `SERVER_CONSOLE_READ` in migration `0010_nappy_valeria_richards.sql`; Slice 1 code implemented behind `SERVER_CONSOLE_STREAM_ENABLED=false`, unit + mocked-Docker PostgreSQL e2e green, extended real-Docker trusted smoke green 2026-12-19), while MCP exposure and TCP RCON remain deferred. `SERVER_CONSOLE_ENABLED` stays `false` by default.
+**Implementation note (2026-12-19):** Console broker, read-only log streaming and stopped-server
+backups are implemented, covered by unit/e2e and trusted real-Docker smokes, and remain off by
+default. Verified download has code behind the flag but still needs its real-Docker smoke before
+enablement; restore is not implemented. The long design details stay in SPEC §10.4/§17.2/§18 and
+the D-6/D-8 decision register.
 
 Open decisions and accepted engineering items that constrain this phase are listed in §8.
 
@@ -279,7 +281,7 @@ status markers for the implemented behaviour they touch live in SPEC §4, §8.9,
 | B-P3-5 | The 2FA failure lockout is in-process memory and is lost on restart (accepted: single-instance) | Accepted |
 | B-P3-10 | License reconciliation (D-11 adopted: MIT) across `package.json`, SPEC, README and PWA metadata | Adopted |
 | D-6 | Primary WebSocket auth path (cookie handshake vs one-time ticket) | Adopted (2026-12-18); Slice 1 implemented behind `SERVER_CONSOLE_STREAM_ENABLED=false`, unit + mocked-Docker PG e2e green, real-Docker trusted smoke green 2026-12-19 |
-| D-8 | Write architecture for data-tree mutations (sidecar vs read-write mount vs per-operation exec) | Adopted (2026-12-18); Slice 1 backups implemented behind the flag, trusted backup smoke green (run `50490451820`, helper digest `sha256:30f9f0b5…`); Slice 2 increment A landed (`4452533`, CI `50504973185`), B in progress, restore C–E pending; operator probes pending; owner decisions 2026-12-18: local backups with configurable quota, refuse at full, no auto-prune unless enabled in a future release, off-host/encryption deferred (storage boundary stays extensible to S3-compatible targets), standard extensible protected-file set, ADMIN-only pilot, MOD `FILE_MANAGER` deferred |
+| D-8 | Write architecture for data-tree mutations (sidecar vs read-write mount vs per-operation exec) | Adopted (2026-12-18); Slice 1 backups implemented behind the flag, trusted backup smoke green (run `50490451820`, helper digest `sha256:30f9f0b5…`); Slice 2 increment A landed (`4452533`, CI `50504973185`), B code landed (`e8a7408`, real-Docker download smoke pending), restore C–E pending; operator probes pending; owner decisions 2026-12-18: local backups with configurable quota, refuse at full, no auto-prune unless enabled in a future release, off-host/encryption deferred (storage boundary stays extensible to S3-compatible targets), standard extensible protected-file set, ADMIN-only pilot, MOD `FILE_MANAGER` deferred |
 
 ---
 
