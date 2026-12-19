@@ -115,7 +115,11 @@ namespace is unavailable, `POST /api/realtime/ticket` returns 404, and `/api/inf
   (`streamId`, `durationMs`, `reason`, `sentBytes`, `omittedLines`). Log content, tickets, digests,
   Docker IDs and raw errors are never in audit, events or logs; no `system_events` row is emitted.
 - **Enable gate:** flag stays `false` by default; unit + PostgreSQL e2e (mocked Docker log seam) are
-  green, while the extended real-Docker trusted smoke is still pending before enabling outside tests.
+  green. The trusted smoke harness (`scripts/docker-lifecycle-smoke.mjs`) spawns the backend with
+  `SERVER_CONSOLE_STREAM_ENABLED=true` in its harness child environment only (defaults stay `false`)
+  and exercises ticket/namespace/started/chunks/ACK/revocation/slot-release/invariants in the CI
+  `trusted-lifecycle` job; the enable gate is **not yet claimed** until that CI run is green and
+  evidence is recorded.
   Before enabling outside tests: (1) extended real-Docker trusted smoke (quiet-stream `started`,
   post-start sentinel, no pre-open backlog, revocation, no exec/port/network change, lifecycle
   regression); (2) PG e2e for rotation/ban/demotion/forced-recovery/target-change revocations, source

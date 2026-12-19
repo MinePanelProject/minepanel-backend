@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import Dockerode from 'dockerode';
 import postgres from 'postgres';
+import { io } from 'socket.io-client';
 
 const image =
   process.env.MINECRAFT_IMAGE ??
@@ -19,6 +20,7 @@ const minecraftPort = 25575;
 const networkName = `minepanel-lifecycle-${process.pid}`;
 const databaseUrl =
   process.env.DATABASE_URL ?? 'postgresql://minepanel:minepanel@127.0.0.1:5432/minepanel';
+const corsOrigin = process.env.CORS_ORIGIN ?? 'http://127.0.0.1:3000';
 const dataRoot = await mkdtemp(path.join(os.tmpdir(), 'minepanel-lifecycle-'));
 
 if (!path.isAbsolute(dataRoot) || !path.basename(dataRoot).startsWith('minepanel-lifecycle-')) {
@@ -35,15 +37,19 @@ let containerId;
 let serverId;
 let sql;
 let backendLogs = '';
+const streamSockets = new Set();
+const fixtureUserIds = new Set();
+let execEventStream = null;
 
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-const requestJson = async (method, route, body, cookie, setupToken, requestId) => {
+const requestJson = async (method, route, body, cookie, setupToken, requestId, origin) => {
   const headers = new Headers();
   if (body !== undefined) headers.set('content-type', 'application/json');
   if (cookie !== undefined) headers.set('cookie', cookie);
   if (setupToken !== undefined) headers.set('x-setup-token', setupToken);
   if (requestId !== undefined) headers.set('x-request-id', requestId);
+  if (origin !== undefined) headers.set('origin', origin);
   const request = { method, headers };
   if (body !== undefined) request.body = JSON.stringify(body);
   const response = await fetch(`http://127.0.0.1:${port}${route}`, request);
@@ -59,8 +65,8 @@ const requestJson = async (method, route, body, cookie, setupToken, requestId) =
   return { status: response.status, body: parsed, response, text };
 };
 
-const fetchJson = async (method, route, body, cookie, setupToken, requestId) => {
-  const result = await requestJson(method, route, body, cookie, setupToken, requestId);
+const fetchJson = async (method, route, body, cookie, setupToken, requestId, origin) => {
+  const result = await requestJson(method, route, body, cookie, setupToken, requestId, origin);
   if (result.status < 200 || result.status >= 300) {
     throw new Error(`${method} ${route} failed: ${result.status} ${result.text}`);
   }
@@ -412,6 +418,9 @@ const assertConsolePersistence = async ({
   return { audits, events };
 };
 
+// bumped only by sayViaBroker; any added console command in this block must bump it too
+let expectedBrokerExecCreates = 0;
+
 const assertNoSentinelLeak = (entries, persisted, logs) => {
   for (const [label, text] of entries) {
     if (!text || text.length < 8) continue;
@@ -422,6 +431,332 @@ const assertNoSentinelLeak = (entries, persisted, logs) => {
     if (logs.includes(text)) {
       throw new Error(`Console sentinel leak in backend logs: ${label}`);
     }
+  }
+};
+
+const streamUuidPattern =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const streamTicketPattern = /^[A-Za-z0-9_-]{43}$/u;
+const ansiPattern = /\[[0-9;]*m/u;
+
+const waitUntil = async (check, timeoutMs, description, intervalMs = 100) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await sleep(intervalMs);
+  }
+  throw new Error(`Timed out waiting for ${description}`);
+};
+
+const waitForDockerLogText = async (container, text, description) => {
+  await waitUntil(
+    async () => {
+      const logs = await container.logs({ stdout: true, stderr: true, tail: 1000 });
+      return logs.toString('utf8').includes(text);
+    },
+    20_000,
+    description,
+    400,
+  );
+};
+
+const parseTicketResponse = (result, label) => {
+  if (result.status !== 200) {
+    throw new Error(`${label} ticket expected 200, got ${result.status}`);
+  }
+  assertNoStore(result.response, `${label} ticket`);
+  const body = result.body;
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new Error(`${label} ticket response is not an object`);
+  }
+  if (Object.keys(body).sort().join(',') !== 'expiresAt,ticket') {
+    throw new Error(`${label} ticket response keys are unexpected`);
+  }
+  if (typeof body.ticket !== 'string' || !streamTicketPattern.test(body.ticket)) {
+    throw new Error(`${label} ticket is not a canonical 43-char base64url value`);
+  }
+  const expiresAt = Date.parse(body.expiresAt);
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now() - 1000 || expiresAt > Date.now() + 65_000) {
+    throw new Error(`${label} ticket expiresAt is out of bounds`);
+  }
+  return { ticket: body.ticket, expiresAt: body.expiresAt };
+};
+
+const mintStreamTicket = async (sessionCookie, label) => {
+  const requestId = `trusted-stream-ticket-${label}-${Date.now()}`;
+  const result = await requestJson(
+    'POST',
+    '/api/realtime/ticket',
+    { serverId },
+    sessionCookie,
+    undefined,
+    requestId,
+    corsOrigin,
+  );
+  const parsed = parseTicketResponse(result, label);
+  return { ...parsed, requestId };
+};
+
+const validateStartedPayload = (payload, label) => {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error(`${label} started payload is not an object`);
+  }
+  if (Object.keys(payload).sort().join(',') !== 'expiresAt,serverId,streamId') {
+    throw new Error(`${label} started payload keys are unexpected`);
+  }
+  if (typeof payload.streamId !== 'string' || !streamUuidPattern.test(payload.streamId)) {
+    throw new Error(`${label} started streamId is not a UUID`);
+  }
+  if (payload.serverId !== serverId) {
+    throw new Error(`${label} started serverId mismatch`);
+  }
+  const expiresAt = Date.parse(payload.expiresAt);
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now() - 1000) {
+    throw new Error(`${label} started expiresAt is invalid`);
+  }
+  return payload;
+};
+
+const validateStreamChunk = (chunk, expectedStreamId, label) => {
+  if (chunk === null || typeof chunk !== 'object' || Array.isArray(chunk)) {
+    throw new Error(`${label} chunk payload is not an object`);
+  }
+  if (Object.keys(chunk).sort().join(',') !== 'lines,omittedLines,seq,streamId') {
+    throw new Error(`${label} chunk payload keys are unexpected`);
+  }
+  if (chunk.streamId !== expectedStreamId) throw new Error(`${label} chunk streamId mismatch`);
+  if (!Number.isInteger(chunk.seq) || chunk.seq < 1) throw new Error(`${label} chunk seq is invalid`);
+  if (!Number.isInteger(chunk.omittedLines) || chunk.omittedLines < 0) {
+    throw new Error(`${label} chunk omittedLines is invalid`);
+  }
+  if (!Array.isArray(chunk.lines)) throw new Error(`${label} chunk lines is not an array`);
+  for (const line of chunk.lines) {
+    if (line === null || typeof line !== 'object' || Array.isArray(line)) {
+      throw new Error(`${label} chunk line is not an object`);
+    }
+    if (Object.keys(line).sort().join(',') !== 'channel,text') {
+      throw new Error(`${label} chunk line keys are unexpected`);
+    }
+    if (line.channel !== 'stdout' && line.channel !== 'stderr') {
+      throw new Error(`${label} chunk line channel is invalid`);
+    }
+    if (typeof line.text !== 'string') throw new Error(`${label} chunk line text is not a string`);
+    if (line.text.includes(String.fromCharCode(0x1b)) || ansiPattern.test(line.text)) {
+      throw new Error(`${label} chunk line contains ANSI/ESC residue`);
+    }
+  }
+  return chunk.lines;
+};
+
+const assertStreamChunks = (state, label) => {
+  let previousSeq = 0;
+  const lines = [];
+  for (const chunk of state.chunks) {
+    const chunkLines = validateStreamChunk(chunk, state.started.streamId, label);
+    if (chunk.seq <= previousSeq) throw new Error(`${label} chunk seq is not strictly increasing`);
+    previousSeq = chunk.seq;
+    lines.push(...chunkLines);
+  }
+  if (state.chunkBeforeStarted) throw new Error(`${label} received a chunk before started`);
+  return lines;
+};
+
+const openConsoleStream = async (ticket, label) => {
+  const socket = io(`http://127.0.0.1:${port}/console-stream`, {
+    path: '/socket.io',
+    transports: ['websocket'],
+    forceNew: true,
+    reconnection: false,
+    auth: { ticket },
+    extraHeaders: { Origin: corsOrigin },
+  });
+  streamSockets.add(socket);
+  const state = {
+    socket,
+    label,
+    started: null,
+    stopped: null,
+    chunks: [],
+    ackCount: 0,
+    chunkBeforeStarted: false,
+    error: null,
+  };
+  socket.on('connect_error', (error) => {
+    if (state.error === null) {
+      state.error = error instanceof Error ? error : new Error(String(error));
+    }
+  });
+  socket.on('disconnect', () => {
+    if (state.started === null && state.error === null) {
+      state.error = new Error(`${label} disconnected before started`);
+    }
+  });
+  socket.on('server.console.stream.started', (payload) => {
+    if (state.started === null) state.started = payload;
+  });
+  socket.on('server.console.stream.chunk', (payload, ack) => {
+    if (state.started === null) state.chunkBeforeStarted = true;
+    state.chunks.push(payload);
+    if (typeof ack === 'function') {
+      ack();
+      state.ackCount += 1;
+    }
+  });
+  socket.on('server.console.stream.stopped', (payload) => {
+    if (state.stopped === null) state.stopped = payload;
+  });
+  await waitUntil(
+    () => state.started !== null || state.error !== null,
+    20_000,
+    `${label} started`,
+  );
+  if (state.error !== null) throw state.error;
+  validateStartedPayload(state.started, label);
+  if (state.chunkBeforeStarted) throw new Error(`${label} chunk arrived before started`);
+  return state;
+};
+
+const disconnectStream = async (state) => {
+  if (!state.socket.connected) return;
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, 1000);
+    state.socket.once('disconnect', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    state.socket.close();
+  });
+  streamSockets.delete(state.socket);
+};
+
+const sayViaBroker = async (consoleRoute, text, requestId, sessionCookie) => {
+  const response = await fetchJson(
+    'POST',
+    consoleRoute,
+    { command: `say ${text}` },
+    sessionCookie,
+    undefined,
+    requestId,
+  );
+  assertNoStore(response.response, 'stream live say');
+  expectedBrokerExecCreates += 1;
+  return parseConsoleResponse(response.body, 'stream live say', false);
+};
+
+const assertStreamAuditPersistence = async ({
+  requestId,
+  actorId,
+  targetServerId,
+  streamId,
+  expectedReason,
+  expectedStopOutcome,
+  label,
+}) => {
+  let persisted = null;
+  await waitUntil(
+    async () => {
+      persisted = await queryConsolePersistence(requestId);
+      return persisted.audits.length >= 2;
+    },
+    10_000,
+    `${label} stream audit rows`,
+    200,
+  );
+  if (persisted === null || persisted.audits.length !== 2) {
+    throw new Error(
+      `${label} expected 2 stream audit rows, got ${persisted?.audits?.length ?? 0}`,
+    );
+  }
+  const [startedRow, stoppedRow] = persisted.audits;
+  const sameIdentity = (row) =>
+    row.actor_type === 'USER' &&
+    row.actor_id === actorId &&
+    row.target_type === 'server' &&
+    row.target_id === targetServerId &&
+    row.request_id === requestId;
+  if (!sameIdentity(startedRow) || !sameIdentity(stoppedRow)) {
+    throw new Error(`${label} stream audit actor/target/requestId mismatch`);
+  }
+  if (
+    startedRow.action !== 'server.console.stream.started' ||
+    startedRow.outcome !== 'SUCCESS'
+  ) {
+    throw new Error(`${label} started audit row is invalid`);
+  }
+  const startedMeta = startedRow.metadata;
+  if (
+    !startedMeta ||
+    Array.isArray(startedMeta) ||
+    Object.keys(startedMeta).sort().join(',') !== 'source,streamId' ||
+    startedMeta.streamId !== streamId ||
+    startedMeta.source !== 'docker_logs'
+  ) {
+    throw new Error(`${label} started audit metadata is invalid`);
+  }
+  if (
+    stoppedRow.action !== 'server.console.stream.stopped' ||
+    stoppedRow.outcome !== expectedStopOutcome
+  ) {
+    throw new Error(`${label} stopped audit row is invalid`);
+  }
+  const stoppedMeta = stoppedRow.metadata;
+  if (
+    !stoppedMeta ||
+    Array.isArray(stoppedMeta) ||
+    Object.keys(stoppedMeta).sort().join(',') !==
+      'durationMs,omittedLines,reason,sentBytes,streamId' ||
+    stoppedMeta.streamId !== streamId ||
+    stoppedMeta.reason !== expectedReason ||
+    !Number.isInteger(stoppedMeta.durationMs) ||
+    stoppedMeta.durationMs < 0 ||
+    !Number.isInteger(stoppedMeta.sentBytes) ||
+    stoppedMeta.sentBytes < 0 ||
+    !Number.isInteger(stoppedMeta.omittedLines) ||
+    stoppedMeta.omittedLines < 0
+  ) {
+    throw new Error(`${label} stopped audit metadata is invalid`);
+  }
+  if (!(Number(startedRow.seq) < Number(stoppedRow.seq))) {
+    throw new Error(`${label} stream start audit must precede stop audit`);
+  }
+  if (persisted.events.length !== 0) {
+    throw new Error(`${label} must not emit system_events rows`);
+  }
+  return persisted;
+};
+
+const startExecEventWatcher = async (targetContainerId) => {
+  const actions = [];
+  let buffer = '';
+  execEventStream = await docker.getEvents({
+    filters: { type: ['container'] },
+  });
+  execEventStream.on('data', (chunk) => {
+    buffer += chunk.toString('utf8');
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const event = JSON.parse(line);
+        const action = String(event.Action ?? event.status ?? '');
+        const containerRef = event.Actor?.Attributes?.container ?? event.Actor?.ID ?? null;
+        if (action.startsWith('exec_create') && containerRef === targetContainerId) {
+          actions.push(action);
+        }
+      } catch {}
+    }
+  });
+  execEventStream.on('error', () => {});
+  return actions;
+};
+
+const stopExecEventWatcher = () => {
+  if (execEventStream !== null) {
+    try {
+      execEventStream.destroy();
+    } catch {}
+    execEventStream = null;
   }
 };
 
@@ -457,7 +792,9 @@ try {
     STOP_WARN_SECONDS: '0',
     REQUIRE_ADMIN_APPROVAL: 'false',
     PORT: String(port),
+    CORS_ORIGIN: corsOrigin,
     SERVER_CONSOLE_ENABLED: 'true',
+    SERVER_CONSOLE_STREAM_ENABLED: 'true',
   };
 
   backendLogs = '';
@@ -487,6 +824,15 @@ try {
   const info = await fetchJson('GET', '/api/info');
   if (info.body?.capabilities?.servers?.consoleCommands !== true) {
     throw new Error('Trusted harness expected capabilities.servers.consoleCommands=true');
+  }
+  if (info.body?.capabilities?.realtime?.consoleStream !== true) {
+    throw new Error('Trusted harness expected capabilities.realtime.consoleStream=true');
+  }
+  if (info.body?.capabilities?.realtime?.websocketTicket !== false) {
+    throw new Error('Trusted harness expected capabilities.realtime.websocketTicket=false');
+  }
+  if (info.body?.api?.protocolVersion !== 1) {
+    throw new Error('Trusted harness expected protocolVersion=1');
   }
 
   await fetchJson('POST', '/api/setup/init', {
@@ -571,6 +917,7 @@ try {
   });
   const nonAdminCookie = cookieHeader(nonAdminLogin.response);
   if (!nonAdminCookie) throw new Error('Non-admin fixture login did not issue session cookies');
+  if (typeof nonAdminLogin.body?.id === 'string') fixtureUserIds.add(nonAdminLogin.body.id);
   const forbidden = await requestJson(
     'POST',
     consoleRoute,
@@ -640,6 +987,224 @@ try {
   );
   console.log('trusted console broker list/say audit, event and sentinel checks passed');
 
+  await waitForDockerLogText(container, sayText, 'pre-open console marker in Docker logs');
+  const streamContainerBefore = await container.inspect();
+  const execCreateActions = await startExecEventWatcher(containerId);
+  await sleep(300);
+
+  const modUsername = `streammod${String(stamp).slice(-8)}`;
+  await fetchJson('POST', '/api/auth/register', {
+    email: `${modUsername}@example.com`,
+    username: modUsername,
+    password: 'TrustedMod123!',
+  });
+  const modLoginInitial = await fetchJson('POST', '/api/auth/login', {
+    identifier: modUsername,
+    password: 'TrustedMod123!',
+  });
+  const modId = modLoginInitial.body?.id;
+  if (!modId) throw new Error('MOD fixture login response did not include the user id');
+  fixtureUserIds.add(modId);
+  await fetchJson('PATCH', `/api/admin/users/${modId}/role`, { role: 'MOD' }, cookie);
+  const modLogin = await fetchJson('POST', '/api/auth/login', {
+    identifier: modUsername,
+    password: 'TrustedMod123!',
+  });
+  const modCookie = cookieHeader(modLogin.response);
+  if (!modCookie) throw new Error('MOD fixture login did not issue session cookies');
+  const modGrant = await fetchJson(
+    'POST',
+    `/api/admin/users/${modId}/permissions`,
+    { permission: 'SERVER_CONSOLE_READ', serverId },
+    cookie,
+  );
+  const modGrantId = modGrant.body?.id;
+  if (!modGrantId) throw new Error('MOD grant response did not include the grant id');
+
+  const adminStreamTicket = await mintStreamTicket(cookie, 'admin');
+  const adminStream = await openConsoleStream(adminStreamTicket.ticket, 'admin stream');
+  const firstLiveText = `TrustedStreamLive ${stamp} ✅ café 中文`;
+  const firstLiveRequestId = `trusted-stream-live-${stamp}`;
+  await sayViaBroker(consoleRoute, firstLiveText, firstLiveRequestId, cookie);
+  await waitForDockerLogText(container, firstLiveText, 'first live stream sentinel in Docker logs');
+  await waitUntil(
+    () =>
+      adminStream.chunks.some((chunk) =>
+        Array.isArray(chunk?.lines) &&
+        chunk.lines.some((line) => typeof line?.text === 'string' && line.text.includes(firstLiveText)),
+      ) || adminStream.error !== null,
+    20_000,
+    'first stream sentinel chunk',
+  );
+  if (adminStream.error !== null) throw adminStream.error;
+  const firstAdminLines = assertStreamChunks(adminStream, 'admin stream');
+  if (!firstAdminLines.some((line) => line.text.includes(firstLiveText))) {
+    throw new Error('First stream chunk did not include the live sentinel');
+  }
+  if (firstAdminLines.map((line) => line.text).join('\n').includes(sayText)) {
+    throw new Error('Pre-open marker appeared in streamed chunks (tail=0 backlog leak)');
+  }
+  if (adminStream.ackCount < 1) throw new Error('First stream chunk was not acknowledged');
+  await sleep(150);
+  await disconnectStream(adminStream);
+  const adminAudit = await assertStreamAuditPersistence({
+    requestId: adminStreamTicket.requestId,
+    actorId: adminId,
+    targetServerId: serverId,
+    streamId: adminStream.started.streamId,
+    expectedReason: 'client_disconnect',
+    expectedStopOutcome: 'SUCCESS',
+    label: 'admin stream',
+  });
+  assertNoSentinelLeak(
+    [
+      ['first stream sentinel', firstLiveText],
+      ['pre-open marker', sayText],
+      ['admin stream ticket', adminStreamTicket.ticket],
+    ],
+    JSON.stringify(adminAudit),
+    backendLogs,
+  );
+
+  const beforeResumeInfo = await container.inspect();
+  const resumeTicket = await mintStreamTicket(cookie, 'admin-resume');
+  const resumeStream = await openConsoleStream(resumeTicket.ticket, 'admin resume stream');
+  const secondLiveText = `TrustedStreamResume ${stamp} ✅ café 中文`;
+  const secondLiveRequestId = `trusted-stream-resume-live-${stamp}`;
+  await sayViaBroker(consoleRoute, secondLiveText, secondLiveRequestId, cookie);
+  await waitForDockerLogText(container, secondLiveText, 'resume live stream sentinel in Docker logs');
+  await waitUntil(
+    () =>
+      resumeStream.chunks.some((chunk) =>
+        Array.isArray(chunk?.lines) &&
+        chunk.lines.some((line) => typeof line?.text === 'string' && line.text.includes(secondLiveText)),
+      ) || resumeStream.error !== null,
+    20_000,
+    'resume stream sentinel chunk',
+  );
+  if (resumeStream.error !== null) throw resumeStream.error;
+  const resumeLines = assertStreamChunks(resumeStream, 'admin resume stream');
+  const resumeJoined = resumeLines.map((line) => line.text).join('\n');
+  if (!resumeJoined.includes(secondLiveText)) {
+    throw new Error('Second reader chunk did not include the new live sentinel');
+  }
+  if (resumeJoined.includes(firstLiveText) || resumeJoined.includes(sayText)) {
+    throw new Error('Second reader received backlog from an earlier stream/console marker');
+  }
+  if (resumeStream.ackCount < 1) throw new Error('Resume stream chunk was not acknowledged');
+  await sleep(150);
+  const afterResumeInfo = await container.inspect();
+  if (
+    afterResumeInfo.Id !== beforeResumeInfo.Id ||
+    afterResumeInfo.State?.StartedAt !== beforeResumeInfo.State?.StartedAt ||
+    afterResumeInfo.RestartCount !== beforeResumeInfo.RestartCount ||
+    afterResumeInfo.State?.Running !== true
+  ) {
+    throw new Error('Releasing the stream slot must not restart or replace the Minecraft container');
+  }
+  await disconnectStream(resumeStream);
+  const resumeAudit = await assertStreamAuditPersistence({
+    requestId: resumeTicket.requestId,
+    actorId: adminId,
+    targetServerId: serverId,
+    streamId: resumeStream.started.streamId,
+    expectedReason: 'client_disconnect',
+    expectedStopOutcome: 'SUCCESS',
+    label: 'admin resume stream',
+  });
+  assertNoSentinelLeak(
+    [
+      ['resume stream sentinel', secondLiveText],
+      ['first stream sentinel', firstLiveText],
+      ['pre-open marker', sayText],
+      ['resume stream ticket', resumeTicket.ticket],
+    ],
+    JSON.stringify(resumeAudit),
+    backendLogs,
+  );
+
+  const modTicket = await mintStreamTicket(modCookie, 'mod-revoke');
+  const modStream = await openConsoleStream(modTicket.ticket, 'mod revoke stream');
+  await sleep(400);
+  const modChunksBeforeRevoke = modStream.chunks.length;
+  const revokeResult = await fetchJson(
+    'DELETE',
+    `/api/admin/users/${modId}/permissions/${modGrantId}`,
+    undefined,
+    cookie,
+  );
+  if (revokeResult.response.status !== 204) {
+    throw new Error(`MOD grant revoke expected 204, got ${revokeResult.response.status}`);
+  }
+  const revokeStartedAt = Date.now();
+  // test tolerance on a shared runner; the contract bound is 3 s + scheduling
+  await waitUntil(
+    () => modStream.stopped !== null || modStream.error !== null,
+    8_000,
+    'MOD revoked stream stopped',
+  );
+  if (Date.now() - revokeStartedAt > 8_000) {
+    throw new Error('MOD revoked stream did not stop within the quiet-stream bound');
+  }
+  if (modStream.error !== null) throw modStream.error;
+  if (
+    modStream.stopped === null ||
+    Object.keys(modStream.stopped).sort().join(',') !== 'code,streamId' ||
+    modStream.stopped.streamId !== modStream.started.streamId ||
+    modStream.stopped.code !== 'STREAM_REVOKED'
+  ) {
+    throw new Error('MOD revoked stream did not stop with STREAM_REVOKED');
+  }
+  await sleep(300);
+  if (modStream.chunks.length !== modChunksBeforeRevoke) {
+    throw new Error('Chunk delivered after stream grant revocation');
+  }
+  await disconnectStream(modStream);
+  const modAudit = await assertStreamAuditPersistence({
+    requestId: modTicket.requestId,
+    actorId: modId,
+    targetServerId: serverId,
+    streamId: modStream.started.streamId,
+    expectedReason: 'STREAM_REVOKED',
+    expectedStopOutcome: 'FAILURE',
+    label: 'mod revoked stream',
+  });
+  assertNoSentinelLeak(
+    [['mod stream ticket', modTicket.ticket]],
+    JSON.stringify(modAudit),
+    backendLogs,
+  );
+
+  await waitUntil(
+    () => execCreateActions.length >= expectedBrokerExecCreates,
+    5_000,
+    'broker say Docker exec_create events',
+  );
+  await sleep(300);
+  stopExecEventWatcher();
+  if (execCreateActions.length !== expectedBrokerExecCreates) {
+    throw new Error(
+      `Unexpected exec_create events during streaming: ${execCreateActions.length} vs ${expectedBrokerExecCreates} intentional broker say calls`,
+    );
+  }
+
+  await assertDockerConfig(container, expectedDataDir);
+  const streamInfoAfter = await container.inspect();
+  if (
+    streamInfoAfter.Id !== streamContainerBefore.Id ||
+    streamInfoAfter.State?.StartedAt !== streamContainerBefore.State?.StartedAt ||
+    streamInfoAfter.RestartCount !== streamContainerBefore.RestartCount ||
+    streamInfoAfter.State?.Running !== true
+  ) {
+    throw new Error('Streaming steps changed the Minecraft container lifecycle state');
+  }
+  const streamNetworkInfo = await network.inspect();
+  const streamAttached = Object.keys(streamNetworkInfo.Containers ?? {});
+  if (streamAttached.length !== 1 || streamAttached[0] !== containerId) {
+    throw new Error('Streaming steps changed Minecraft network attachments');
+  }
+  console.log('trusted console stream Slice 1 smoke checks passed');
+
   const restartBoundary = Math.floor(Date.now() / 1000);
   const restart = await fetchJson('POST', `/api/servers/${serverId}/restart`, undefined, cookie);
   if (restart.body?.status !== 'RUNNING') {
@@ -680,7 +1245,19 @@ try {
   await access(expectedDataDir);
   console.log(`trusted Docker lifecycle passed for ${serverId}`);
 } finally {
+  for (const socket of streamSockets) {
+    try {
+      socket.close();
+    } catch {}
+  }
+  streamSockets.clear();
+  stopExecEventWatcher();
   if (sql) {
+    for (const userIdToDelete of fixtureUserIds) {
+      try {
+        await sql`DELETE FROM users WHERE id = ${userIdToDelete}`;
+      } catch {}
+    }
     try {
       await sql.end({ timeout: 5 });
     } catch {}
