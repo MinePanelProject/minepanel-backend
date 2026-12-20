@@ -141,6 +141,13 @@
       "when": 1797800327768,
       "tag": "0019_scheduler_foundation",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1797803155769,
+      "tag": "0020_scheduler_historical_refs",
+      "breakpoints": true
     }
   ]
 }

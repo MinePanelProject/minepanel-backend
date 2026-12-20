@@ -646,9 +646,7 @@ export const schedulerDefinitions = pgTable(
   'scheduler_definitions',
   {
     id: uuid('id').defaultRandom().primaryKey(),
-    serverId: text('server_id')
-      .notNull()
-      .references(() => servers.id, { onDelete: 'cascade' }),
+    serverId: text('server_id').notNull(),
     taskType: text('task_type').notNull(),
     handlerVersion: integer('handler_version').default(1).notNull(),
     input: jsonb('input').default({}).notNull(),
@@ -692,9 +690,7 @@ export const schedulerRuns = pgTable(
   'scheduler_runs',
   {
     id: uuid('id').defaultRandom().primaryKey(),
-    scheduleId: uuid('schedule_id')
-      .notNull()
-      .references(() => schedulerDefinitions.id, { onDelete: 'cascade' }),
+    scheduleId: uuid('schedule_id').notNull(),
     serverId: text('server_id').notNull(),
     origin: text('origin').notNull(),
     definitionRevision: integer('definition_revision').notNull(),

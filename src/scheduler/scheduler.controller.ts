@@ -10,6 +10,7 @@ import {
   Param,
   Patch,
   Post,
+  Query,
   Req,
   Res,
 } from '@nestjs/common';
@@ -170,11 +171,12 @@ export class SchedulerController {
   async runs(
     @Param('serverId') serverId: string,
     @Param('scheduleId') scheduleId: string,
+    @Query() query: { limit?: unknown; cursor?: unknown },
     @Req() req: Request,
     @Res({ passthrough: true }) res: Pick<Response, 'setHeader'>,
   ) {
     noStore(res);
-    return this.service.runs(principal(req), serverId, scheduleId);
+    return this.service.runs(principal(req), serverId, scheduleId, query);
   }
 
   @Get(':scheduleId/runs/:runId')

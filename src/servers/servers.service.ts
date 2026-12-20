@@ -1282,11 +1282,21 @@ export class ServersService implements OnModuleInit {
       .limit(1);
     if (server === undefined) return { kind: 'ABSENT' };
     const [actor] = await this.db
-      .select({ id: users.id, role: users.role, status: users.status })
+      .select({
+        id: users.id,
+        role: users.role,
+        status: users.status,
+        mustChangePassword: users.mustChangePassword,
+      })
       .from(users)
       .where(eq(users.id, authorityUserId))
       .limit(1);
-    if (actor === undefined || actor.status !== 'ACTIVE' || actor.role !== 'ADMIN') {
+    if (
+      actor === undefined ||
+      actor.status !== 'ACTIVE' ||
+      actor.mustChangePassword ||
+      actor.role !== 'ADMIN'
+    ) {
       return { kind: 'AUTHORITY_LOST' };
     }
     if (server.status === 'CREATING') return { kind: 'NOT_ELIGIBLE', reason: 'CREATING' };

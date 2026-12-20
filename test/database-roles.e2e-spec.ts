@@ -553,7 +553,8 @@ describe('Database role separation (PostgreSQL e2e)', () => {
         entry.tag !== '0016_player_telemetry_cleanup' &&
         entry.tag !== '0017_player_sessions' &&
         entry.tag !== '0018_player_sessions_constraints' &&
-        entry.tag !== '0019_scheduler_foundation',
+        entry.tag !== '0019_scheduler_foundation' &&
+        entry.tag !== '0020_scheduler_historical_refs',
     );
     await fs.mkdir(path.join(folder, 'meta'), { recursive: true });
     await fs.writeFile(path.join(folder, 'meta', '_journal.json'), JSON.stringify(journal));

@@ -6,7 +6,7 @@ import { JwtService } from '@nestjs/jwt';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import cookieParser from 'cookie-parser';
-import { sql as drizzleSql, eq } from 'drizzle-orm';
+import { sql as drizzleSql, eq, inArray } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import request from 'supertest';
@@ -59,7 +59,12 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
   let sql: postgres.Sql;
   let db: PostgresJsDatabase<typeof schema>;
   let adminId: string;
+  let forcedAdminId: string;
+  let userId: string;
   let serverId: string;
+  let privateServerId: string;
+  let forcedCookie: string;
+  let userCookie: string;
   let cookie: string;
   let scheduleId: string;
   let revision = 1;
@@ -75,7 +80,10 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
     sql = postgres(url, { max: 2 });
     db = drizzle(sql, { schema });
     adminId = crypto.randomUUID();
+    forcedAdminId = crypto.randomUUID();
+    userId = crypto.randomUUID();
     serverId = crypto.randomUUID();
+    privateServerId = crypto.randomUUID();
     const suffix = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
     await db.insert(schema.users).values({
       id: adminId,
@@ -84,6 +92,23 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       role: 'ADMIN',
       status: 'ACTIVE',
     });
+    await db.insert(schema.users).values([
+      {
+        id: forcedAdminId,
+        email: `scheduler-forced-${suffix}@example.com`,
+        username: `scheduler-forced-${suffix}`,
+        role: 'ADMIN',
+        status: 'ACTIVE',
+        mustChangePassword: true,
+      },
+      {
+        id: userId,
+        email: `scheduler-user-${suffix}@example.com`,
+        username: `scheduler-user-${suffix}`,
+        role: 'USER',
+        status: 'ACTIVE',
+      },
+    ]);
     await db.insert(schema.servers).values({
       id: serverId,
       name: 'scheduler-server',
@@ -95,6 +120,17 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       ownerId: adminId,
       accessType: 'OPEN',
     });
+    await db.insert(schema.servers).values({
+      id: privateServerId,
+      name: 'scheduler-private',
+      provider: 'VANILLA',
+      version: '1.21.1',
+      port: 42000 + Math.floor(Math.random() * 1000),
+      status: 'RUNNING',
+      containerId: 'scheduler-private-container',
+      ownerId: adminId,
+      accessType: 'PRIVATE',
+    });
     app = await buildApp(true);
     offApp = await buildApp(false);
     await offApp.listen(0);
@@ -105,12 +141,21 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       type: 'access',
     });
     cookie = `access_token=${token}`;
+    forcedCookie = `access_token=${await jwt.signAsync({ sub: forcedAdminId, username: `scheduler-forced-${suffix}`, type: 'access' })}`;
+    userCookie = `access_token=${await jwt.signAsync({ sub: userId, username: `scheduler-user-${suffix}`, type: 'access' })}`;
   }, 60_000);
 
   afterAll(async () => {
     if (db !== undefined) {
       await db.delete(schema.servers).where(eq(schema.servers.id, serverId));
-      await db.delete(schema.users).where(eq(schema.users.id, adminId));
+      await db.delete(schema.servers).where(eq(schema.servers.id, privateServerId));
+      await db
+        .delete(schema.users)
+        .where(inArray(schema.users.id, [adminId, forcedAdminId, userId]));
+      await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.serverId, serverId));
+      await db
+        .delete(schema.schedulerDefinitions)
+        .where(eq(schema.schedulerDefinitions.serverId, serverId));
       await db.execute(drizzleSql`DELETE FROM scheduler_control WHERE id = 'singleton'`);
     }
     await sql.end({ timeout: 5 });
@@ -253,6 +298,117 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       finished.some((run) => run.resultCode === 'SERVER_ELIGIBLE' && run.state === 'SUCCEEDED'),
     ).toBe(true);
   }, 30_000);
+
+  it('records claim and completion audit/events for the planned run', async () => {
+    const audits = await db
+      .select()
+      .from(schema.auditLog)
+      .where(inArray(schema.auditLog.action, ['scheduler.run.claim', 'scheduler.run.finish']));
+    const events = await db
+      .select()
+      .from(schema.systemEvents)
+      .where(eq(schema.systemEvents.type, 'scheduler.run.finished'));
+    expect(audits.length).toBeGreaterThanOrEqual(2);
+    expect(events.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('rejects forced recovery and orders visibility before role', async () => {
+    await request(app.getHttpServer())
+      .get(`/api/servers/${serverId}/schedules`)
+      .set('Cookie', forcedCookie)
+      .set('X-Forwarded-For', '10.20.0.2')
+      .expect(401);
+    await request(app.getHttpServer())
+      .get(`/api/servers/${privateServerId}/schedules`)
+      .set('Cookie', forcedCookie)
+      .set('X-Forwarded-For', '10.20.0.3')
+      .expect(401);
+    await request(app.getHttpServer())
+      .get(`/api/servers/${serverId}/schedules`)
+      .set('Cookie', userCookie)
+      .set('X-Forwarded-For', '10.20.0.4')
+      .expect(403);
+    await request(app.getHttpServer())
+      .get(`/api/servers/${privateServerId}/schedules`)
+      .set('Cookie', userCookie)
+      .set('X-Forwarded-For', '10.20.0.5')
+      .expect(404);
+    await request(app.getHttpServer())
+      .post(`/api/servers/${serverId}/schedules`)
+      .set('Cookie', forcedCookie)
+      .set('Idempotency-Key', crypto.randomUUID())
+      .set('X-Forwarded-For', '10.20.0.6')
+      .send({ type: 'SERVER_CHECK', input: {}, cadence: { kind: 'INTERVAL', minutes: 60 } })
+      .expect(401);
+    const [count] = await db
+      .select({ value: drizzleSql<number>`count(*)` })
+      .from(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.createdBy, forcedAdminId));
+    expect(Number(count?.value ?? 0)).toBe(0);
+  });
+
+  it('keeps runs and definitions after server deletion', async () => {
+    const cascadeServerId = crypto.randomUUID();
+    await db.insert(schema.servers).values({
+      id: cascadeServerId,
+      name: 'scheduler-cascade',
+      provider: 'VANILLA',
+      version: '1.21.1',
+      port: 43000 + Math.floor(Math.random() * 1000),
+      status: 'RUNNING',
+      containerId: 'scheduler-cascade-container',
+      ownerId: adminId,
+      accessType: 'PRIVATE',
+    });
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId: cascadeServerId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(),
+        nextNominalAt: new Date(Date.now() + 3600_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    await db.insert(schema.schedulerRuns).values({
+      scheduleId: definition.id,
+      serverId: cascadeServerId,
+      origin: 'MANUAL',
+      definitionRevision: 1,
+      taskType: 'SERVER_CHECK',
+      handlerVersion: 1,
+      inputSnapshot: {},
+      authorityUserId: adminId,
+      nominalAt: new Date(),
+      readyAt: new Date(),
+      startBy: new Date(Date.now() + 300_000),
+      state: 'QUEUED',
+    });
+    await db.delete(schema.servers).where(eq(schema.servers.id, cascadeServerId));
+    const definitions = await db
+      .select()
+      .from(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+    const runs = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    expect(definitions).toHaveLength(1);
+    expect(runs).toHaveLength(1);
+    await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+  });
 
   it('returns a uniform no-store 404 for the whole subtree when disabled', async () => {
     for (const pending of [

@@ -10,7 +10,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { and, asc, desc, eq, gte, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, lt, or, sql } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
 import {
   AUDIT_ACTIONS,
@@ -20,9 +20,11 @@ import {
 } from 'src/audit/audit-actions';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import {
+  schedulerControl,
   schedulerDefinitions,
   schedulerRequests,
   schedulerRuns,
+  serverAccess,
   servers,
   users,
 } from 'src/db/schema';
@@ -185,6 +187,11 @@ export class SchedulerService {
     });
     const hash = createHash('sha256').update(canonical).digest('hex');
     return this.db.transaction(async (tx) => {
+      await tx
+        .select({ id: schedulerControl.id })
+        .from(schedulerControl)
+        .where(eq(schedulerControl.id, 'singleton'))
+        .for('update');
       const existing = await tx
         .select()
         .from(schedulerRequests)
@@ -197,9 +204,12 @@ export class SchedulerService {
           ),
         )
         .limit(1);
-      if (existing[0] !== undefined) {
+      if (existing[0] !== undefined && existing[0].expiresAt.getTime() > now.getTime()) {
         if (existing[0].inputHash !== hash) return idempotencyConflict();
         return existing[0].resultBody;
+      }
+      if (existing[0] !== undefined) {
+        await tx.delete(schedulerRequests).where(eq(schedulerRequests.id, existing[0].id));
       }
       const [existingCount] = await tx
         .select({ value: sql<number>`count(*)` })
@@ -219,7 +229,15 @@ export class SchedulerService {
             eq(schedulerDefinitions.state, 'ACTIVE'),
           ),
         );
-      if (Number(existingCount?.value ?? 0) >= 8 || Number(activeCount?.value ?? 0) >= 2) {
+      const [globalCount] = await tx
+        .select({ value: sql<number>`count(*)` })
+        .from(schedulerDefinitions)
+        .where(inArray(schedulerDefinitions.state, ['ACTIVE', 'PAUSED', 'SUSPENDED']));
+      if (
+        Number(globalCount?.value ?? 0) >= 8 ||
+        Number(existingCount?.value ?? 0) >= 4 ||
+        Number(activeCount?.value ?? 0) >= 2
+      ) {
         throw new ConflictException({
           error: 'SchedulerCapacity',
           message: 'Scheduler capacity reached',
@@ -287,20 +305,13 @@ export class SchedulerService {
       .select()
       .from(schedulerDefinitions)
       .where(
-        and(eq(schedulerDefinitions.serverId, serverId), eq(schedulerDefinitions.state, 'ACTIVE')),
-      )
-      .orderBy(asc(schedulerDefinitions.createdAt), asc(schedulerDefinitions.id));
-    const paused = await this.db
-      .select()
-      .from(schedulerDefinitions)
-      .where(
         and(
           eq(schedulerDefinitions.serverId, serverId),
-          inArray(schedulerDefinitions.state, ['PAUSED', 'SUSPENDED']),
+          inArray(schedulerDefinitions.state, ['ACTIVE', 'PAUSED', 'SUSPENDED']),
         ),
       )
       .orderBy(asc(schedulerDefinitions.createdAt), asc(schedulerDefinitions.id));
-    return [...rows, ...paused].map(view);
+    return rows.map(view);
   }
 
   async detail(principal: SchedulerPrincipal, serverId: string, scheduleId: string) {
@@ -342,10 +353,13 @@ export class SchedulerService {
       const now = new Date();
       const changedCadence =
         cadence.minutes !== row.intervalMinutes ||
-        (patch.timeZone !== undefined && patch.timeZone !== row.timeZone);
-      const nextNominalAt = changedCadence
-        ? firstNominalAfter(cadence.anchorAt ?? row.anchorAt, cadence.minutes, now)
-        : row.nextNominalAt;
+        (cadence.anchorAt !== null && cadence.anchorAt.getTime() !== row.anchorAt.getTime());
+      const nextNominalAt =
+        row.state !== 'ACTIVE'
+          ? null
+          : changedCadence
+            ? firstNominalAfter(cadence.anchorAt ?? row.anchorAt, cadence.minutes, now)
+            : row.nextNominalAt;
       const [updated] = await tx
         .update(schedulerDefinitions)
         .set({
@@ -358,7 +372,9 @@ export class SchedulerService {
         })
         .where(eq(schedulerDefinitions.id, row.id))
         .returning();
-      await this.cancelUnstarted(tx, row.id, principal.id, 'REVISION_CHANGED');
+      if (changedCadence) {
+        await this.cancelUnstarted(tx, row.id, principal.id, 'REVISION_CHANGED');
+      }
       await this.audit.record(
         {
           actor: userActor(principal.id),
@@ -403,6 +419,7 @@ export class SchedulerService {
     return this.db.transaction(async (tx) => {
       const row = await this.getScheduleTx(tx, serverId, scheduleId, false);
       if (row.revision !== expected) return revisionMismatch();
+      if (row.state === 'ACTIVE') return view(row);
       const eligibility = await this.serversService.schedulerEligibility(
         serverId,
         row.authorityUserId,
@@ -431,6 +448,16 @@ export class SchedulerService {
           targetType: AUDIT_TARGET_TYPES.schedulerSchedule,
           targetId: row.id,
           metadata: { from: row.revision, to: row.revision + 1, state: 'ACTIVE' },
+        },
+        tx,
+      );
+      await this.events.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.schedulerDefinitionChanged,
+          targetType: AUDIT_TARGET_TYPES.schedulerSchedule,
+          targetId: row.id,
+          actor: userActor(principal.id),
+          payload: { from: row.revision, to: row.revision + 1, state: 'ACTIVE' },
         },
         tx,
       );
@@ -471,6 +498,16 @@ export class SchedulerService {
         },
         tx,
       );
+      await this.events.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.schedulerDefinitionChanged,
+          targetType: AUDIT_TARGET_TYPES.schedulerSchedule,
+          targetId: row.id,
+          actor: userActor(principal.id),
+          payload: { from: row.revision, to: row.revision + 1, state: 'DELETED' },
+        },
+        tx,
+      );
     });
   }
 
@@ -504,6 +541,11 @@ export class SchedulerService {
       .digest('hex');
     const now = new Date();
     return this.db.transaction(async (tx) => {
+      await tx
+        .select({ id: schedulerControl.id })
+        .from(schedulerControl)
+        .where(eq(schedulerControl.id, 'singleton'))
+        .for('update');
       const existing = await tx
         .select()
         .from(schedulerRequests)
@@ -516,9 +558,12 @@ export class SchedulerService {
           ),
         )
         .limit(1);
-      if (existing[0] !== undefined) {
+      if (existing[0] !== undefined && existing[0].expiresAt.getTime() > now.getTime()) {
         if (existing[0].inputHash !== hash) return idempotencyConflict();
         return existing[0].resultBody;
+      }
+      if (existing[0] !== undefined) {
+        await tx.delete(schedulerRequests).where(eq(schedulerRequests.id, existing[0].id));
       }
       const schedule = await this.getScheduleTx(tx, serverId, scheduleId, false);
       if (schedule.revision !== expected) return revisionMismatch();
@@ -598,20 +643,81 @@ export class SchedulerService {
         },
         tx,
       );
+      await this.events.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+          targetType: AUDIT_TARGET_TYPES.schedulerRun,
+          targetId: run?.id,
+          actor: userActor(principal.id),
+          payload: { scheduleId, state: 'QUEUED', origin: 'MANUAL' },
+        },
+        tx,
+      );
       return result;
     });
   }
 
-  async runs(principal: SchedulerPrincipal, serverId: string, scheduleId: string) {
+  async runs(
+    principal: SchedulerPrincipal,
+    serverId: string,
+    scheduleId: string,
+    query: { limit?: unknown; cursor?: unknown } = {},
+  ) {
     await this.requireAdmin(principal.id, serverId);
     await this.getSchedule(serverId, scheduleId, true);
+    const rawLimit = query.limit === undefined ? 20 : Number(query.limit);
+    if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 50) return validation();
+    let after: { createdAt: Date; id: string } | null = null;
+    if (query.cursor !== undefined) {
+      if (typeof query.cursor !== 'string' || query.cursor.length === 0) return validation();
+      try {
+        const parsed = JSON.parse(Buffer.from(query.cursor, 'base64url').toString('utf8')) as {
+          serverId: string;
+          scheduleId: string;
+          createdAt: string;
+          id: string;
+        };
+        if (
+          parsed.serverId !== serverId ||
+          parsed.scheduleId !== scheduleId ||
+          !UUID.test(parsed.id) ||
+          !Number.isFinite(Date.parse(parsed.createdAt))
+        ) {
+          return validation();
+        }
+        after = { createdAt: new Date(parsed.createdAt), id: parsed.id };
+      } catch {
+        return validation();
+      }
+    }
+    const conditions = [eq(schedulerRuns.scheduleId, scheduleId)];
+    if (after !== null) {
+      const keyset = or(
+        lt(schedulerRuns.createdAt, after.createdAt),
+        and(eq(schedulerRuns.createdAt, after.createdAt), lt(schedulerRuns.id, after.id)),
+      );
+      if (keyset !== undefined) conditions.push(keyset);
+    }
     const rows = await this.db
       .select()
       .from(schedulerRuns)
-      .where(eq(schedulerRuns.scheduleId, scheduleId))
+      .where(and(...conditions))
       .orderBy(desc(schedulerRuns.createdAt), desc(schedulerRuns.id))
-      .limit(50);
-    return { items: rows.map(runView), nextCursor: null };
+      .limit(rawLimit + 1);
+    const page = rows.slice(0, rawLimit);
+    const last = page.at(-1);
+    const nextCursor =
+      rows.length > rawLimit && last !== undefined
+        ? Buffer.from(
+            JSON.stringify({
+              serverId,
+              scheduleId,
+              createdAt: last.createdAt.toISOString(),
+              id: last.id,
+            }),
+          ).toString('base64url')
+        : null;
+    return { items: page.map(runView), nextCursor };
   }
 
   async runDetail(
@@ -620,6 +726,8 @@ export class SchedulerService {
     scheduleId: string,
     runId: string,
   ) {
+    if (!UUID.test(runId))
+      throw new BadRequestException({ error: 'ValidationError', message: 'Validation failed' });
     await this.requireAdmin(principal.id, serverId);
     const row = await this.db
       .select()
@@ -648,6 +756,8 @@ export class SchedulerService {
     runId: string,
     ifMatch: string | undefined,
   ) {
+    if (!UUID.test(runId))
+      throw new BadRequestException({ error: 'ValidationError', message: 'Validation failed' });
     await this.requireAdmin(principal.id, serverId);
     parseRevision(ifMatch);
     return this.db.transaction(async (tx) => {
@@ -689,6 +799,16 @@ export class SchedulerService {
             targetType: AUDIT_TARGET_TYPES.schedulerRun,
             targetId: run.id,
             metadata: { scheduleId, state: 'CANCELLED' },
+          },
+          tx,
+        );
+        await this.events.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            actor: userActor(principal.id),
+            payload: { scheduleId, state: 'CANCELLED' },
           },
           tx,
         );
@@ -736,6 +856,16 @@ export class SchedulerService {
         },
         tx,
       );
+      await this.events.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.schedulerDefinitionChanged,
+          targetType: AUDIT_TARGET_TYPES.schedulerSchedule,
+          targetId: row.id,
+          actor: userActor(principal.id),
+          payload: { from: row.state, to: state, revision: row.revision + 1 },
+        },
+        tx,
+      );
       return view(updated as ScheduleRow);
     });
   }
@@ -775,6 +905,16 @@ export class SchedulerService {
           targetType: AUDIT_TARGET_TYPES.schedulerRun,
           targetId: row.id,
           metadata: { scheduleId, reason },
+        },
+        tx,
+      );
+      await this.events.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+          targetType: AUDIT_TARGET_TYPES.schedulerRun,
+          targetId: row.id,
+          actor: userActor(actorId),
+          payload: { scheduleId, state: 'CANCELLED', reason },
         },
         tx,
       );
@@ -826,20 +966,46 @@ export class SchedulerService {
 
   private async requireAdmin(userId: string, serverId: string) {
     if (!UUID.test(serverId)) throw new NotFoundException();
-    const [principal] = await this.db
-      .select({ id: users.id, role: users.role, status: users.status })
-      .from(users)
-      .where(eq(users.id, userId))
-      .limit(1);
-    if (principal === undefined || principal.status !== 'ACTIVE' || principal.role !== 'ADMIN') {
-      throw new ForbiddenException();
-    }
     const [server] = await this.db
-      .select({ id: servers.id, status: servers.status })
+      .select({
+        id: servers.id,
+        status: servers.status,
+        ownerId: servers.ownerId,
+        accessType: servers.accessType,
+      })
       .from(servers)
       .where(eq(servers.id, serverId))
       .limit(1);
     if (server === undefined || server.status === 'CREATING') throw new NotFoundException();
+    const [principal] = await this.db
+      .select({
+        id: users.id,
+        role: users.role,
+        status: users.status,
+        mustChangePassword: users.mustChangePassword,
+      })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    if (principal === undefined) throw new ForbiddenException();
+    let visible = principal.role === 'ADMIN';
+    if (!visible) {
+      const [access] = await this.db
+        .select({ status: serverAccess.status })
+        .from(serverAccess)
+        .where(and(eq(serverAccess.serverId, serverId), eq(serverAccess.userId, userId)))
+        .limit(1);
+      visible =
+        server.ownerId === userId || server.accessType === 'OPEN' || access?.status === 'APPROVED';
+    }
+    if (!visible) throw new NotFoundException();
+    if (
+      principal.status !== 'ACTIVE' ||
+      principal.mustChangePassword ||
+      principal.role !== 'ADMIN'
+    ) {
+      throw new ForbiddenException();
+    }
     return server;
   }
 }

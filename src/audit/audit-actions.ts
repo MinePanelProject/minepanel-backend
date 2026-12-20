@@ -60,6 +60,7 @@ export const AUDIT_ACTIONS = {
   schedulerRunCancel: 'scheduler.run.cancel',
   schedulerRunFinish: 'scheduler.run.finish',
   schedulerRunReconcile: 'scheduler.run.reconcile',
+  schedulerRetentionExpired: 'scheduler.retention.expired',
 } as const;
 
 export const AUDIT_TARGET_TYPES = {

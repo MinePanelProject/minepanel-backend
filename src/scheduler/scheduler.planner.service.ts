@@ -79,9 +79,9 @@ export class SchedulerPlannerService
     if (this.stopping || this.planning) return;
     this.planning = true;
     try {
+      await this.plan();
       await this.reap();
       await this.cleanup();
-      await this.plan();
       await this.work();
     } catch {
       this.logger.warn('scheduler tick failed');
@@ -92,7 +92,29 @@ export class SchedulerPlannerService
 
   private async cleanup(): Promise<void> {
     await this.db.transaction(async (tx) => {
+      const [control] = await tx
+        .select()
+        .from(schedulerControl)
+        .where(eq(schedulerControl.id, 'singleton'))
+        .for('update');
+      const now = await dbNow(tx);
+      if (
+        control?.plannerOwnerId !== this.bootId ||
+        control.plannerLeaseExpiresAt === null ||
+        control.plannerLeaseExpiresAt.getTime() <= now.getTime()
+      ) {
+        return;
+      }
       await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
+      const expiring = await tx.execute(sql`
+        SELECT schedule_id, count(*)::int AS count
+        FROM scheduler_runs
+        WHERE state IN ('SUCCEEDED','FAILED','SKIPPED','CANCELLED','AMBIGUOUS','EXPIRED')
+          AND finished_at IS NOT NULL
+          AND finished_at < clock_timestamp() - interval '30 days'
+        GROUP BY schedule_id
+        LIMIT 100
+      `);
       await tx.execute(sql`
         DELETE FROM scheduler_runs
         WHERE id IN (
@@ -104,6 +126,18 @@ export class SchedulerPlannerService
           LIMIT 100
         )
       `);
+      for (const row of expiring) {
+        await this.audit.record(
+          {
+            actor: SYSTEM_ACTOR,
+            action: AUDIT_ACTIONS.schedulerRetentionExpired,
+            targetType: AUDIT_TARGET_TYPES.schedulerSchedule,
+            targetId: String(row.schedule_id),
+            metadata: { expiredRuns: Number(row.count ?? 0) },
+          },
+          tx,
+        );
+      }
       await tx.execute(sql`
         DELETE FROM scheduler_requests
         WHERE id IN (
@@ -271,6 +305,30 @@ export class SchedulerPlannerService
           updatedAt: now,
         })
         .where(eq(schedulerDefinitions.id, definition.id));
+      await this.audit.record(
+        {
+          actor: SYSTEM_ACTOR,
+          action: AUDIT_ACTIONS.schedulerRunEnqueue,
+          targetType: AUDIT_TARGET_TYPES.schedulerRun,
+          targetId: definition.id,
+          metadata: {
+            scheduleId: definition.id,
+            origin: 'SCHEDULED',
+            nominalAt: latest.toISOString(),
+          },
+        },
+        tx,
+      );
+      await this.events.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+          targetType: AUDIT_TARGET_TYPES.schedulerRun,
+          targetId: definition.id,
+          actor: SYSTEM_ACTOR,
+          payload: { scheduleId: definition.id, state: 'QUEUED', origin: 'SCHEDULED' },
+        },
+        tx,
+      );
     }
   }
 
@@ -318,6 +376,30 @@ export class SchedulerPlannerService
           .update(schedulerRuns)
           .set({ state: 'CANCELLED', reason: 'STALE_DEFINITION', finishedAt: now })
           .where(eq(schedulerRuns.id, candidate.id));
+        await this.audit.record(
+          {
+            actor: SYSTEM_ACTOR,
+            action: AUDIT_ACTIONS.schedulerRunCancel,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: candidate.id,
+            metadata: { scheduleId: candidate.scheduleId, reason: 'STALE_DEFINITION' },
+          },
+          tx,
+        );
+        await this.events.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: candidate.id,
+            actor: SYSTEM_ACTOR,
+            payload: {
+              scheduleId: candidate.scheduleId,
+              state: 'CANCELLED',
+              reason: 'STALE_DEFINITION',
+            },
+          },
+          tx,
+        );
         return null;
       }
       const [claimed] = await tx
@@ -334,6 +416,32 @@ export class SchedulerPlannerService
         })
         .where(and(eq(schedulerRuns.id, candidate.id), eq(schedulerRuns.state, candidate.state)))
         .returning();
+      if (claimed !== null) {
+        await this.audit.record(
+          {
+            actor: SYSTEM_ACTOR,
+            action: AUDIT_ACTIONS.schedulerRunClaim,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: claimed.id,
+            metadata: { scheduleId: claimed.scheduleId, attempt: claimed.attempts },
+          },
+          tx,
+        );
+        await this.events.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: claimed.id,
+            actor: SYSTEM_ACTOR,
+            payload: {
+              scheduleId: claimed.scheduleId,
+              state: 'RUNNING',
+              attempt: claimed.attempts,
+            },
+          },
+          tx,
+        );
+      }
       return claimed ?? null;
     });
     if (run === null) return;
@@ -355,8 +463,8 @@ export class SchedulerPlannerService
     } catch {
       result = { code: 'SERVER_NOT_ELIGIBLE', reason: 'STATUS' };
     }
-    const now = new Date();
     await this.db.transaction(async (tx) => {
+      const now = await dbNow(tx);
       const [current] = await tx
         .select()
         .from(schedulerRuns)
@@ -366,6 +474,7 @@ export class SchedulerPlannerService
             eq(schedulerRuns.state, 'RUNNING'),
             eq(schedulerRuns.workerId, run.workerId ?? ''),
             eq(schedulerRuns.generation, run.generation),
+            sql`${schedulerRuns.leaseExpiresAt} > clock_timestamp()`,
           ),
         )
         .for('update');
@@ -392,6 +501,30 @@ export class SchedulerPlannerService
             deadlineAt: null,
           })
           .where(eq(schedulerRuns.id, run.id));
+        await this.audit.record(
+          {
+            actor: SYSTEM_ACTOR,
+            action: AUDIT_ACTIONS.schedulerRunRetry,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            metadata: {
+              scheduleId: run.scheduleId,
+              attempt: current.attempts,
+              result: result.code,
+            },
+          },
+          tx,
+        );
+        await this.events.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            actor: SYSTEM_ACTOR,
+            payload: { scheduleId: run.scheduleId, state: 'RETRY_WAIT', result: result.code },
+          },
+          tx,
+        );
       } else {
         await tx
           .update(schedulerRuns)
@@ -432,7 +565,19 @@ export class SchedulerPlannerService
 
   private async reap(): Promise<void> {
     await this.db.transaction(async (tx) => {
+      const [control] = await tx
+        .select()
+        .from(schedulerControl)
+        .where(eq(schedulerControl.id, 'singleton'))
+        .for('update');
       const now = await dbNow(tx);
+      if (
+        control?.plannerOwnerId !== this.bootId ||
+        control.plannerLeaseExpiresAt === null ||
+        control.plannerLeaseExpiresAt.getTime() <= now.getTime()
+      ) {
+        return;
+      }
       const expired = await tx
         .select()
         .from(schedulerRuns)
@@ -452,6 +597,32 @@ export class SchedulerPlannerService
             workerId: null,
           })
           .where(eq(schedulerRuns.id, run.id));
+        await this.audit.record(
+          {
+            actor: SYSTEM_ACTOR,
+            action: canRetry
+              ? AUDIT_ACTIONS.schedulerRunRetry
+              : AUDIT_ACTIONS.schedulerRunReconcile,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            metadata: { scheduleId: run.scheduleId, reason: 'LEASE_EXPIRED' },
+          },
+          tx,
+        );
+        await this.events.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            actor: SYSTEM_ACTOR,
+            payload: {
+              scheduleId: run.scheduleId,
+              state: canRetry ? 'RETRY_WAIT' : 'FAILED',
+              reason: 'LEASE_EXPIRED',
+            },
+          },
+          tx,
+        );
       }
       const expiredQueued = await tx
         .select()
@@ -469,6 +640,26 @@ export class SchedulerPlannerService
           .update(schedulerRuns)
           .set({ state: 'SKIPPED', reason: 'START_BY_EXPIRED', finishedAt: now })
           .where(eq(schedulerRuns.id, run.id));
+        await this.audit.record(
+          {
+            actor: SYSTEM_ACTOR,
+            action: AUDIT_ACTIONS.schedulerRunSkip,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            metadata: { scheduleId: run.scheduleId, reason: 'START_BY_EXPIRED' },
+          },
+          tx,
+        );
+        await this.events.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            actor: SYSTEM_ACTOR,
+            payload: { scheduleId: run.scheduleId, state: 'SKIPPED', reason: 'START_BY_EXPIRED' },
+          },
+          tx,
+        );
       }
     });
   }
