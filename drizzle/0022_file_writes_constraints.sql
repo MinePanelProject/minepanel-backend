@@ -1,0 +1,8 @@
+ALTER TABLE "server_file_enrollment" DROP CONSTRAINT "server_file_enrollment_workspace_check";--> statement-breakpoint
+ALTER TABLE "server_file_enrollment" ADD CONSTRAINT "server_file_enrollment_workspace_check" CHECK ("server_file_enrollment"."workspace_identity" ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' AND "server_file_enrollment"."profile" = 'files-v1' AND ((state = 'ACTIVE' AND retired_at IS NULL) OR (state = 'RETIRED' AND retired_at IS NOT NULL)));--> statement-breakpoint
+ALTER TABLE "server_file_operations" DROP CONSTRAINT "server_file_operations_name_check";--> statement-breakpoint
+ALTER TABLE "server_file_operations" ADD CONSTRAINT "server_file_operations_name_check" CHECK ("server_file_operations"."name" ~ '^[a-z0-9][a-z0-9_-]{0,62}\.(txt|json)$');--> statement-breakpoint
+ALTER TABLE "server_file_operations" DROP CONSTRAINT "server_file_operations_kind_check";--> statement-breakpoint
+ALTER TABLE "server_file_operations" ADD CONSTRAINT "server_file_operations_precondition_check" CHECK (("server_file_operations"."kind" = 'CREATE' AND "server_file_operations"."expected_absent" AND "server_file_operations"."expected_etag" IS NULL) OR ("server_file_operations"."kind" IN ('REPLACE','DELETE') AND NOT "server_file_operations"."expected_absent" AND "server_file_operations"."expected_etag" IS NOT NULL));--> statement-breakpoint
+ALTER TABLE "server_file_operations" ADD CONSTRAINT "server_file_operations_kind_check" CHECK ("server_file_operations"."kind" IN ('CREATE','REPLACE','DELETE'));--> statement-breakpoint
+ALTER TABLE "server_file_operations" ADD CONSTRAINT "server_file_operations_stage_count_check" CHECK ("server_file_operations"."stage_count" IS NULL OR "server_file_operations"."stage_count" >= 0);

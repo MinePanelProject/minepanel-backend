@@ -45,39 +45,44 @@ export class FileEnrollmentService {
     }
     return this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
-      const [operator] = await tx
-        .select({
-          role: users.role,
-          status: users.status,
-          mustChangePassword: users.mustChangePassword,
-        })
-        .from(users)
-        .where(eq(users.id, operatorId))
-        .limit(1);
-      if (
-        operator === undefined ||
-        operator.role !== 'ADMIN' ||
-        operator.status !== 'ACTIVE' ||
-        operator.mustChangePassword
-      ) {
-        throw new ForbiddenException();
-      }
+      await this.requireOperator(tx, operatorId);
       const [server] = await tx
         .select({ id: servers.id, status: servers.status })
         .from(servers)
         .where(eq(servers.id, serverId))
         .limit(1);
-      if (server === undefined || server.status === 'CREATING') throw new NotFoundException();
+      if (server === undefined) throw new NotFoundException();
+      if (server.status !== 'STOPPED') {
+        throw new ConflictException({ error: 'FileEnrollmentServerNotStopped' });
+      }
       if ((await hasActiveBackup(tx, serverId)) || (await hasActiveRestore(tx, serverId))) {
         throw new ConflictException({ error: 'FileEnrollmentBusy' });
+      }
+      const [activeOperation] = await tx
+        .select({ id: serverFileOperations.id })
+        .from(serverFileOperations)
+        .where(
+          and(
+            eq(serverFileOperations.serverId, serverId),
+            inArray(serverFileOperations.state, [...ACTIVE_OPERATION_STATES]),
+          ),
+        )
+        .limit(1);
+      if (activeOperation !== undefined) {
+        throw new ConflictException({ error: 'FileOperationsActive' });
       }
       const [existing] = await tx
         .select()
         .from(serverFileEnrollment)
         .where(eq(serverFileEnrollment.id, 'singleton'))
         .for('update');
-      if (existing !== undefined && existing.state === 'ACTIVE' && existing.serverId !== serverId) {
-        throw new ConflictException({ error: 'FileEnrollmentCapacity' });
+      if (existing !== undefined && existing.state === 'ACTIVE') {
+        throw new ConflictException({
+          error:
+            existing.serverId === serverId
+              ? 'FileEnrollmentAlreadyActive'
+              : 'FileEnrollmentCapacity',
+        });
       }
       const [row] = await tx
         .insert(serverFileEnrollment)
@@ -119,7 +124,7 @@ export class FileEnrollmentService {
           targetType: AUDIT_TARGET_TYPES.serverFileEnrollment,
           targetId: serverId,
           actor: userActor(operatorId),
-          payload: { from: 'RETIRED', to: 'ACTIVE', epoch: row?.epoch ?? 1 },
+          payload: { from: existing?.state ?? 'NONE', to: 'ACTIVE', epoch: row?.epoch ?? 1 },
         },
         tx,
       );
@@ -131,6 +136,7 @@ export class FileEnrollmentService {
   async retire(operatorId: string, serverId: string): Promise<void> {
     await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
+      await this.requireOperator(tx, operatorId);
       const [row] = await tx
         .select()
         .from(serverFileEnrollment)
@@ -175,5 +181,28 @@ export class FileEnrollmentService {
         tx,
       );
     });
+  }
+
+  private async requireOperator(
+    tx: Parameters<Parameters<DrizzleDB['transaction']>[0]>[0],
+    operatorId: string,
+  ): Promise<void> {
+    const [operator] = await tx
+      .select({
+        role: users.role,
+        status: users.status,
+        mustChangePassword: users.mustChangePassword,
+      })
+      .from(users)
+      .where(eq(users.id, operatorId))
+      .limit(1);
+    if (
+      operator === undefined ||
+      operator.role !== 'ADMIN' ||
+      operator.status !== 'ACTIVE' ||
+      operator.mustChangePassword
+    ) {
+      throw new ForbiddenException();
+    }
   }
 }

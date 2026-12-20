@@ -39,6 +39,7 @@ import { ListServersQueryDto } from './dto/list-servers-query.dto';
 import {
   assertNoActiveLifecycle,
   assertNoActiveRestore,
+  assertNoFileEnrollment,
   hasActiveLifecycle,
   LIFECYCLE_LOCK_KEY,
   lockLifecycle,
@@ -945,6 +946,7 @@ export class ServersService implements OnModuleInit {
     const deleting = await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
       await assertNoActiveLifecycle(tx, id);
+      await assertNoFileEnrollment(tx, id);
       return this.transitionInTx(
         tx,
         id,
@@ -978,6 +980,7 @@ export class ServersService implements OnModuleInit {
     await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
       await assertNoActiveLifecycle(tx, id);
+      await assertNoFileEnrollment(tx, id);
       const [deleted] = await tx
         .delete(servers)
         .where(and(eq(servers.id, id), eq(servers.status, 'STOPPING')))

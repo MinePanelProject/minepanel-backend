@@ -7,6 +7,7 @@ import * as schema from '../src/db/schema';
 import { FileEnrollmentService } from '../src/filesystem/file-enrollment.service';
 import {
   assertNoActiveLifecycle,
+  assertNoFileEnrollment,
   hasActiveFileLease,
   hasActiveLifecycle,
   lockLifecycle,
@@ -60,22 +61,44 @@ describe('Filesystem writes increment A (PostgreSQL e2e)', () => {
     await sql.end({ timeout: 5 });
   });
 
-  const fence = async (): Promise<{ lease: boolean; lifecycle: boolean; blocked: boolean }> =>
+  const fence = async (): Promise<{
+    lease: boolean;
+    lifecycle: boolean;
+    lifecycleBlocked: boolean;
+    enrollmentBlocked: boolean;
+  }> =>
     db.transaction(async (tx) => {
       await lockLifecycle(tx);
       const lease = await hasActiveFileLease(tx, serverId);
       const lifecycle = await hasActiveLifecycle(tx, serverId);
-      let blocked = false;
+      let lifecycleBlocked = false;
+      let enrollmentBlocked = false;
       try {
-        await tx.execute(drizzleSql`SELECT 1`);
         await assertNoActiveLifecycle(tx, serverId);
       } catch {
-        blocked = true;
+        lifecycleBlocked = true;
       }
-      return { lease, lifecycle, blocked };
+      try {
+        await assertNoFileEnrollment(tx, serverId);
+      } catch {
+        enrollmentBlocked = true;
+      }
+      return { lease, lifecycle, lifecycleBlocked, enrollmentBlocked };
     });
 
   it('enrolls under the lifecycle lock with audit/event and blocks lifecycle', async () => {
+    await db
+      .update(schema.servers)
+      .set({ status: 'RUNNING' })
+      .where(eq(schema.servers.id, serverId));
+    await expect(service.enroll(adminId, serverId, crypto.randomUUID())).rejects.toThrow();
+    await db
+      .update(schema.servers)
+      .set({ status: 'STOPPED' })
+      .where(eq(schema.servers.id, serverId));
+    await expect(
+      service.enroll(adminId, serverId, '00000000-0000-1000-8000-000000000000'),
+    ).rejects.toThrow();
     const workspaceIdentity = crypto.randomUUID();
     const row = await service.enroll(adminId, serverId, workspaceIdentity);
     expect(row.state).toBe('ACTIVE');
@@ -90,7 +113,49 @@ describe('Filesystem writes increment A (PostgreSQL e2e)', () => {
       .where(eq(schema.systemEvents.type, 'server.fs.enrollment.changed'));
     expect(audits.length).toBeGreaterThanOrEqual(1);
     expect(events.length).toBeGreaterThanOrEqual(1);
-    expect(await fence()).toEqual({ lease: true, lifecycle: true, blocked: true });
+    expect(await fence()).toEqual({
+      lease: false,
+      lifecycle: false,
+      lifecycleBlocked: false,
+      enrollmentBlocked: true,
+    });
+    await expect(service.enroll(adminId, serverId, crypto.randomUUID())).rejects.toThrow();
+  });
+
+  it('enforces canonical name, preconditions and enrollment state constraints', async () => {
+    await expect(
+      db.insert(schema.serverFileOperations).values({
+        serverId,
+        actorId: adminId,
+        idempotencyKey: crypto.randomUUID(),
+        name: 'Bad.TXT',
+        kind: 'CREATE',
+        expectedAbsent: true,
+        capturedServerId: serverId,
+        capturedWorkspace: crypto.randomUUID(),
+        epoch: 1,
+      }),
+    ).rejects.toThrow();
+    await expect(
+      db.insert(schema.serverFileOperations).values({
+        serverId,
+        actorId: adminId,
+        idempotencyKey: crypto.randomUUID(),
+        name: 'note.txt',
+        kind: 'CREATE',
+        expectedAbsent: false,
+        expectedEtag: '"v1"',
+        capturedServerId: serverId,
+        capturedWorkspace: crypto.randomUUID(),
+        epoch: 1,
+      }),
+    ).rejects.toThrow();
+    await expect(
+      db
+        .update(schema.serverFileEnrollment)
+        .set({ retiredAt: new Date() })
+        .where(eq(schema.serverFileEnrollment.id, 'singleton')),
+    ).rejects.toThrow();
   });
 
   it('refuses retirement while an active operation exists, then retires and clears the fence', async () => {
@@ -107,16 +172,30 @@ describe('Filesystem writes increment A (PostgreSQL e2e)', () => {
       state: 'ADMITTED',
     });
     await expect(service.retire(adminId, serverId)).rejects.toThrow();
+    expect(await fence()).toEqual({
+      lease: true,
+      lifecycle: true,
+      lifecycleBlocked: true,
+      enrollmentBlocked: true,
+    });
     await db
       .update(schema.serverFileOperations)
       .set({ state: 'SUCCEEDED', finishedAt: new Date() })
       .where(eq(schema.serverFileOperations.serverId, serverId));
     await service.retire(adminId, serverId);
-    expect((await fence()).lease).toBe(false);
+    expect(await fence()).toEqual({
+      lease: false,
+      lifecycle: false,
+      lifecycleBlocked: false,
+      enrollmentBlocked: false,
+    });
     const retirement = await db
       .select()
       .from(schema.auditLog)
       .where(eq(schema.auditLog.action, 'server.fs.retirement'));
     expect(retirement.length).toBeGreaterThanOrEqual(1);
+    const reenrolled = await service.enroll(adminId, serverId, crypto.randomUUID());
+    expect(reenrolled.epoch).toBe(2);
+    await service.retire(adminId, serverId);
   });
 });

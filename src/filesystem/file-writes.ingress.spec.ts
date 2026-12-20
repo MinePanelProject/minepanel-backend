@@ -29,7 +29,9 @@ describe('filesystem writes ingress', () => {
 
   it('exposes only item-7 writes while the manager is off', async () => {
     const app = appFor(true, false);
-    await request(app).put('/api/servers/abc/files/content').expect(200);
+    await request(app).put('/api/servers/abc/files/content').set('If-None-Match', '*').expect(200);
+    await request(app).put('/api/servers/abc/files/content').expect(404);
+    await request(app).put('/api/servers/abc/files/content').set('If-Match', '"v1"').expect(404);
     await request(app).get('/api/servers/abc/files/operations/op').expect(200);
     await request(app).get('/api/servers/abc/files/entries').expect(404);
     await request(app).delete('/api/servers/abc/files/content').expect(404);

@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { ConflictException, Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, eq } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
@@ -16,6 +16,7 @@ import {
   type FenceTx,
   hasAnyActiveBackup,
   hasAnyActiveRestore,
+  hasFileEnrollment,
   lockLifecycle,
 } from 'src/servers/lifecycle-fence';
 import type { ServerPrincipal } from 'src/servers/server-access';
@@ -85,6 +86,32 @@ export class RestoresService {
     idempotencyKey: string,
   ): Promise<{ restoreId: string; status: string }> {
     const config = readFilesystemConfig(this.configService);
+    if (isCanonicalUuidV4(serverId)) {
+      const enrolled = await this.db.transaction(async (tx) => {
+        await lockLifecycle(tx);
+        const present = await hasFileEnrollment(tx, serverId);
+        if (present) {
+          await this.audit.record(
+            {
+              actor: userActor(principal.id),
+              action: AUDIT_ACTIONS.serverFsDispatch,
+              targetType: AUDIT_TARGET_TYPES.server,
+              targetId: serverId,
+              outcome: 'FAILURE',
+              metadata: { reason: 'FILE_ENROLLMENT_ACTIVE' },
+            },
+            tx,
+          );
+        }
+        return present;
+      });
+      if (enrolled) {
+        throw new ConflictException({
+          error: 'FileEnrollmentActive',
+          message: 'The server is enrolled for filesystem writes',
+        });
+      }
+    }
     if (!config.enabled || !config.restoreEnabled) throw new RestoreNotFoundError();
     if (
       !isCanonicalUuidV4(serverId) ||
@@ -110,6 +137,23 @@ export class RestoresService {
     const created = await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
       await assertNoActiveFileLease(tx, serverId);
+      if (await hasFileEnrollment(tx, serverId)) {
+        await this.audit.record(
+          {
+            actor: userActor(principal.id),
+            action: AUDIT_ACTIONS.serverFsDispatch,
+            targetType: AUDIT_TARGET_TYPES.server,
+            targetId: serverId,
+            outcome: 'FAILURE',
+            metadata: { reason: 'FILE_ENROLLMENT_ACTIVE' },
+          },
+          tx,
+        );
+        throw new ConflictException({
+          error: 'FileEnrollmentActive',
+          message: 'The server is enrolled for filesystem writes',
+        });
+      }
       await this.assertFreshAdminInTx(tx, principal.id);
       const currentServer = await this.loadServerInTx(tx, serverId);
       const currentBackup = await this.loadBackupInTx(tx, serverId, backupId);

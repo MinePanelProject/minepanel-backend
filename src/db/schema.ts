@@ -804,7 +804,7 @@ export const serverFileEnrollment = pgTable(
     ),
     check(
       'server_file_enrollment_workspace_check',
-      sql`${table.workspaceIdentity} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' AND ${table.profile} = 'files-v1'`,
+      sql`${table.workspaceIdentity} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' AND ${table.profile} = 'files-v1' AND ((state = 'ACTIVE' AND retired_at IS NULL) OR (state = 'RETIRED' AND retired_at IS NOT NULL))`,
     ),
   ],
 );

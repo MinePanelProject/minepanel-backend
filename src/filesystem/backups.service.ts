@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import { Inject, Injectable, Logger, type OnModuleInit } from '@nestjs/common';
+import { ConflictException, Inject, Injectable, Logger, type OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, count, desc, eq, inArray, sql } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
@@ -17,6 +17,7 @@ import {
   assertNoActiveFileLease,
   type FenceTx,
   hasAnyActiveRestore,
+  hasFileEnrollment,
   lockLifecycle,
 } from 'src/servers/lifecycle-fence';
 import type { ServerPrincipal } from 'src/servers/server-access';
@@ -262,6 +263,23 @@ export class BackupsService implements OnModuleInit {
     const admitted = await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
       await assertNoActiveFileLease(tx, serverId);
+      if (await hasFileEnrollment(tx, serverId)) {
+        await this.audit.record(
+          {
+            actor: userActor(principal.id),
+            action: AUDIT_ACTIONS.serverFsDispatch,
+            targetType: AUDIT_TARGET_TYPES.server,
+            targetId: serverId,
+            outcome: 'FAILURE',
+            metadata: { reason: 'FILE_ENROLLMENT_ACTIVE' },
+          },
+          tx,
+        );
+        throw new ConflictException({
+          error: 'FileEnrollmentActive',
+          message: 'The server is enrolled for filesystem writes',
+        });
+      }
 
       const [freshUser] = await tx
         .select({

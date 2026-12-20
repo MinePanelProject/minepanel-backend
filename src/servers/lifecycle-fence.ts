@@ -67,12 +67,12 @@ export const hasActiveFileOperation = async (tx: FenceTx, serverId: string): Pro
 };
 
 export const hasActiveFileLease = async (tx: FenceTx, serverId: string): Promise<boolean> =>
-  (await hasFileEnrollment(tx, serverId)) || (await hasActiveFileOperation(tx, serverId));
+  hasActiveFileOperation(tx, serverId);
 
 export const hasActiveLifecycle = async (tx: FenceTx, serverId: string): Promise<boolean> =>
   (await hasActiveBackup(tx, serverId)) ||
   (await hasActiveRestore(tx, serverId)) ||
-  (await hasActiveFileLease(tx, serverId));
+  (await hasActiveFileOperation(tx, serverId));
 
 export const hasAnyActiveBackup = async (tx: FenceTx): Promise<boolean> => {
   const rows = await tx.execute<{ present: number }>(sql`
@@ -113,10 +113,19 @@ export const assertNoActiveRestore = async (tx: FenceTx, serverId: string): Prom
 
 /** Same-server backup and restore admission, and public lifecycle claims, share this fence. */
 export const assertNoActiveFileLease = async (tx: FenceTx, serverId: string): Promise<void> => {
-  if (await hasActiveFileLease(tx, serverId)) {
+  if (await hasActiveFileOperation(tx, serverId)) {
     throw new ConflictException({
-      error: 'FileLeaseActive',
-      message: 'A file manager lease is active for this server',
+      error: 'FileOperationActive',
+      message: 'A file operation is active for this server',
+    });
+  }
+};
+
+export const assertNoFileEnrollment = async (tx: FenceTx, serverId: string): Promise<void> => {
+  if (await hasFileEnrollment(tx, serverId)) {
+    throw new ConflictException({
+      error: 'FileEnrollmentActive',
+      message: 'The server is enrolled for filesystem writes',
     });
   }
 };
