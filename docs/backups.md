@@ -104,7 +104,8 @@ Verified download and stopped-server restore are specified in
 `4452533` with CI `50504973185` green; increment B (download relay and audit)
 landed on `e8a7408` behind the flag; its real-Docker download smoke is green in
 CI `50531624038`, and pinned-image release evidence remains release-only; restore
-increments D–E are not implemented; C is admission/preflight only. Download is
+increment C is admission/preflight only; D is isolated extraction; E (worker/agent,
+exchange and boot proof) is not implemented. Download is
 independently shippable after its own trusted gate and needs no host-quota
 proof. Restore adds a per-operation networkless
 `restore-agent`, a `server_restores` table (`0012`), hard ext4 project quota (or
@@ -185,11 +186,13 @@ The stage profile is fail-closed. It requires an empty pre-provisioned slot,
 the same stage-root filesystem/device and inode, a non-zero ext4 project ID
 read with `FS_IOC_FSGETXATTR`, byte/inode headroom for the receipt budget, and
 the actual project quota to return `EDQUOT` on byte or inode exhaustion. The
-current Pi root filesystem is plain `ext4` without `prjquota`; the code and
-unit test therefore return `QUOTA_PROFILE_UNAVAILABLE` before parsing and no
-real byte/inode `EDQUOT` claim is made. A loop-backed ext4 `prjquota` volume
-with `setquota`/project inheritance is the missing host prerequisite for an
-integration gate.
+On 2026-12-20 the Pi was provisioned with a disposable 2 GiB loop-backed ext4
+`project,quota` volume at `/srv/minepanel-quota`, mounted `prjquota`. A real
+1 MB extraction reached `STAGED`; a 20k-file archive hit byte `EDQUOT`
+(`QUOTA_EXCEEDED`) and a 20k-directory archive hit inode `EDQUOT`, both with
+identity-checked slot cleanup. Opening the stage slot as `O_RDONLY` is required
+for `FS_IOC_FSGETXATTR`; `O_PATH` made the ioctl fail and was fixed in `a40c2d7`.
+The loop volume is test-only, not production storage.
 
 ## Known Slice 1 limits
 
