@@ -784,6 +784,88 @@ export const schedulerRequests = pgTable(
   ],
 );
 
+export const serverFileEnrollment = pgTable(
+  'server_file_enrollment',
+  {
+    id: text('id').primaryKey(),
+    serverId: text('server_id').notNull().unique(),
+    workspaceIdentity: text('workspace_identity').notNull(),
+    profile: text('profile').default('files-v1').notNull(),
+    state: text('state').default('ACTIVE').notNull(),
+    epoch: integer('epoch').default(1).notNull(),
+    enrolledBy: text('enrolled_by').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    retiredAt: timestamp('retired_at', { withTimezone: true }),
+  },
+  (table) => [
+    check(
+      'server_file_enrollment_singleton_check',
+      sql`${table.id} = 'singleton' AND ${table.epoch} >= 1 AND ${table.state} IN ('ACTIVE','RETIRED')`,
+    ),
+    check(
+      'server_file_enrollment_workspace_check',
+      sql`${table.workspaceIdentity} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' AND ${table.profile} = 'files-v1'`,
+    ),
+  ],
+);
+
+export const serverFileOperations = pgTable(
+  'server_file_operations',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    serverId: text('server_id').notNull(),
+    actorId: text('actor_id').notNull(),
+    requestId: text('request_id'),
+    idempotencyKey: uuid('idempotency_key').notNull(),
+    name: varchar('name', { length: 67 }).notNull(),
+    kind: text('kind').notNull(),
+    expectedEtag: text('expected_etag'),
+    expectedAbsent: boolean('expected_absent').default(false).notNull(),
+    capturedServerId: text('captured_server_id').notNull(),
+    capturedContainerId: text('captured_container_id'),
+    capturedWorkspace: text('captured_workspace').notNull(),
+    capturedProof: text('captured_proof'),
+    epoch: integer('epoch').notNull(),
+    stageDigest: text('stage_digest'),
+    stageCount: bigint('stage_count', { mode: 'number' }),
+    state: text('state').default('ADMITTED').notNull(),
+    reason: text('reason'),
+    generation: bigint('generation', { mode: 'number' }).default(0).notNull(),
+    deadlineAt: timestamp('deadline_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+  },
+  (table) => [
+    uniqueIndex('server_file_operations_idempotency_unique').on(
+      table.serverId,
+      table.actorId,
+      table.idempotencyKey,
+    ),
+    uniqueIndex('server_file_operations_one_active')
+      .on(table.serverId)
+      .where(sql`${table.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')`),
+    index('server_file_operations_history_idx').on(table.serverId, table.createdAt, table.id),
+    index('server_file_operations_expiry_idx').on(table.finishedAt),
+    check('server_file_operations_kind_check', sql`${table.kind} IN ('CREATE','REPLACE','DELETE')`),
+    check(
+      'server_file_operations_state_check',
+      sql`${table.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','SUCCEEDED','FAILED','SKIPPED','CANCELLED','AMBIGUOUS')`,
+    ),
+    check(
+      'server_file_operations_name_check',
+      sql`${table.name} ~ '^[a-z0-9][a-z0-9_-]{0,62}\.(txt|json)$'`,
+    ),
+    check(
+      'server_file_operations_epoch_check',
+      sql`${table.epoch} >= 1 AND ${table.generation} >= 0`,
+    ),
+  ],
+);
+
 export const auditLog = pgTable(
   'audit_log',
   {

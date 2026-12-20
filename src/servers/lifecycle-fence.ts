@@ -1,7 +1,12 @@
 import { ConflictException } from '@nestjs/common';
 import { sql } from 'drizzle-orm';
 import type { DrizzleDB } from 'src/db/db.module';
-import { serverBackups, serverRestores } from 'src/db/schema';
+import {
+  serverBackups,
+  serverFileEnrollment,
+  serverFileOperations,
+  serverRestores,
+} from 'src/db/schema';
 
 export const LIFECYCLE_LOCK_KEY = 7332;
 
@@ -41,8 +46,33 @@ export const hasActiveRestore = async (tx: FenceTx, serverId: string): Promise<b
   return (rows?.length ?? 0) > 0;
 };
 
+export const hasFileEnrollment = async (tx: FenceTx, serverId: string): Promise<boolean> => {
+  const rows = await tx.execute<{ present: number }>(sql`
+    SELECT 1 AS present FROM ${serverFileEnrollment}
+    WHERE ${serverFileEnrollment.serverId} = ${serverId}
+      AND ${serverFileEnrollment.state} = 'ACTIVE'
+    LIMIT 1
+  `);
+  return (rows?.length ?? 0) > 0;
+};
+
+export const hasActiveFileOperation = async (tx: FenceTx, serverId: string): Promise<boolean> => {
+  const rows = await tx.execute<{ present: number }>(sql`
+    SELECT 1 AS present FROM ${serverFileOperations}
+    WHERE ${serverFileOperations.serverId} = ${serverId}
+      AND ${serverFileOperations.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')
+    LIMIT 1
+  `);
+  return (rows?.length ?? 0) > 0;
+};
+
+export const hasActiveFileLease = async (tx: FenceTx, serverId: string): Promise<boolean> =>
+  (await hasFileEnrollment(tx, serverId)) || (await hasActiveFileOperation(tx, serverId));
+
 export const hasActiveLifecycle = async (tx: FenceTx, serverId: string): Promise<boolean> =>
-  (await hasActiveBackup(tx, serverId)) || (await hasActiveRestore(tx, serverId));
+  (await hasActiveBackup(tx, serverId)) ||
+  (await hasActiveRestore(tx, serverId)) ||
+  (await hasActiveFileLease(tx, serverId));
 
 export const hasAnyActiveBackup = async (tx: FenceTx): Promise<boolean> => {
   const rows = await tx.execute<{ present: number }>(sql`
@@ -78,9 +108,19 @@ export const assertNoActiveRestore = async (tx: FenceTx, serverId: string): Prom
       message: 'A restore operation is in progress for this server',
     });
   }
+  await assertNoActiveFileLease(tx, serverId);
 };
 
 /** Same-server backup and restore admission, and public lifecycle claims, share this fence. */
+export const assertNoActiveFileLease = async (tx: FenceTx, serverId: string): Promise<void> => {
+  if (await hasActiveFileLease(tx, serverId)) {
+    throw new ConflictException({
+      error: 'FileLeaseActive',
+      message: 'A file manager lease is active for this server',
+    });
+  }
+};
+
 export const assertNoActiveLifecycle = async (tx: FenceTx, serverId: string): Promise<void> => {
   if (await hasActiveBackup(tx, serverId)) {
     throw new ConflictException({
@@ -94,4 +134,5 @@ export const assertNoActiveLifecycle = async (tx: FenceTx, serverId: string): Pr
       message: 'A restore operation is in progress for this server',
     });
   }
+  await assertNoActiveFileLease(tx, serverId);
 };

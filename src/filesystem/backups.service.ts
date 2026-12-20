@@ -13,7 +13,12 @@ import {
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { serverBackups, servers, users } from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
-import { type FenceTx, hasAnyActiveRestore, lockLifecycle } from 'src/servers/lifecycle-fence';
+import {
+  assertNoActiveFileLease,
+  type FenceTx,
+  hasAnyActiveRestore,
+  lockLifecycle,
+} from 'src/servers/lifecycle-fence';
 import type { ServerPrincipal } from 'src/servers/server-access';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
@@ -256,6 +261,7 @@ export class BackupsService implements OnModuleInit {
 
     const admitted = await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
+      await assertNoActiveFileLease(tx, serverId);
 
       const [freshUser] = await tx
         .select({

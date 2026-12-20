@@ -62,6 +62,8 @@ describe('AppController', () => {
           playerTelemetry: false,
           playerStatsHistory: false,
           scheduler: false,
+          filesystemWrites: false,
+          fileManager: false,
         },
       },
     });

@@ -12,6 +12,7 @@ import { currentRequestId } from 'src/common/request-context';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { serverBackups, serverRestores, servers, users } from 'src/db/schema';
 import {
+  assertNoActiveFileLease,
   type FenceTx,
   hasAnyActiveBackup,
   hasAnyActiveRestore,
@@ -108,6 +109,7 @@ export class RestoresService {
 
     const created = await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
+      await assertNoActiveFileLease(tx, serverId);
       await this.assertFreshAdminInTx(tx, principal.id);
       const currentServer = await this.loadServerInTx(tx, serverId);
       const currentBackup = await this.loadBackupInTx(tx, serverId, backupId);

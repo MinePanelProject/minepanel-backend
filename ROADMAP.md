@@ -159,10 +159,10 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 4 | Stopped-server backups | Done — flag-gated |
 | 5 | Verified backup download | Done — flag-gated |
 | 6 | Stopped-server restore | Implemented behind flag — full backend real-Docker boot/rollback enable gate pending |
-| 7 | Controlled filesystem writes | Pending — helper boundary done, restore gate open |
+| 7 | Controlled filesystem writes | Pending — increment A PG boundary behind flags; writer/routes/host quota pending |
 | 8 | Scheduler foundation | Implemented behind flag — enable gate pending (design: `plans/minepanel-phase3-scheduler-foundation-design-20261220.md`) |
 | 9 | Scheduled tasks | Pending |
-| 10 | File manager | Pending |
+| 10 | File manager | Pending — increment A boundary behind flags; UI/routes pending |
 | 11 | Player management | Pending |
 | 12 | Microsoft Minecraft account linking | Pending |
 | 13 | Offline player UUID linking | Pending |

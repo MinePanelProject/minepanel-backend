@@ -1076,7 +1076,7 @@ describe('ServersService', () => {
   });
   describe('graceful RCON shutdown', () => {
     const flush = async () => {
-      for (let index = 0; index < 20; index += 1) {
+      for (let index = 0; index < 80; index += 1) {
         await Promise.resolve();
       }
     };

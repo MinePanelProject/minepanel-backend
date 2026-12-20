@@ -13,6 +13,8 @@ import { validateProductionEnv } from './config/env-schema';
 import { parseConsoleFlag } from './console/console-config';
 import { runProductionMigrations } from './db/migrate';
 import { applyRuntimeGrants, parseRoleFromUrl } from './db/roles';
+import { fileWritesIngress } from './filesystem/file-writes.ingress';
+import { readFilesystemConfig } from './filesystem/filesystem-config';
 import { SocketIoAdapter } from './gateway/socket-io.adapter';
 import { SocketReservationService } from './gateway/socket-reservation.service';
 import { playerTelemetryIngress } from './player-telemetry/player-telemetry-ingress';
@@ -47,6 +49,38 @@ async function bootstrap() {
   if (streamFlag.invalid) {
     Logger.warn(
       'SERVER_CONSOLE_STREAM_ENABLED must be exactly "true" or "false"; console streaming disabled',
+      'Bootstrap',
+    );
+  }
+
+  const filesystemFlags = readFilesystemConfig(configService);
+  if (filesystemFlags.writesInvalidFlag) {
+    Logger.warn(
+      'SERVER_FILESYSTEM_WRITES_ENABLED must be exactly "true" or "false"; writes disabled',
+      'Bootstrap',
+    );
+  }
+  if (filesystemFlags.fileManagerInvalidFlag) {
+    Logger.warn(
+      'SERVER_FILE_MANAGER_ENABLED must be exactly "true" or "false"; file manager disabled',
+      'Bootstrap',
+    );
+  }
+  if (
+    configService.get<string>('SERVER_FILESYSTEM_WRITES_ENABLED') === 'true' &&
+    !filesystemFlags.enabled
+  ) {
+    Logger.warn(
+      'SERVER_FILESYSTEM_WRITES_ENABLED requires SERVER_FILESYSTEM_ENABLED=true; writes disabled',
+      'Bootstrap',
+    );
+  }
+  if (
+    configService.get<string>('SERVER_FILE_MANAGER_ENABLED') === 'true' &&
+    !filesystemFlags.writesEnabled
+  ) {
+    Logger.warn(
+      'SERVER_FILE_MANAGER_ENABLED requires effective filesystem writes; file manager disabled',
       'Bootstrap',
     );
   }
@@ -86,6 +120,13 @@ async function bootstrap() {
     schedulerIngress(
       parseSchedulerFlag(configService.get<string>('SERVER_SCHEDULER_ENABLED')).enabled,
     ),
+  );
+  const filesystemConfig = readFilesystemConfig(configService);
+  app.use(
+    fileWritesIngress({
+      writesEnabled: filesystemConfig.writesEnabled,
+      fileManagerEnabled: filesystemConfig.fileManagerEnabled,
+    }),
   );
   app.use(helmet());
 

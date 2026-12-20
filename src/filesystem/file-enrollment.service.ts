@@ -1,0 +1,179 @@
+import {
+  ConflictException,
+  ForbiddenException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { and, eq, inArray } from 'drizzle-orm';
+import { AuditService } from 'src/audit/audit.service';
+import {
+  AUDIT_ACTIONS,
+  AUDIT_TARGET_TYPES,
+  SYSTEM_EVENT_TYPES,
+  userActor,
+} from 'src/audit/audit-actions';
+import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
+import { serverFileEnrollment, serverFileOperations, servers, users } from 'src/db/schema';
+import { hasActiveBackup, hasActiveRestore, lockLifecycle } from 'src/servers/lifecycle-fence';
+import { SystemEventsService } from 'src/system-events/system-events.service';
+import { isCanonicalUuidV4 } from './filesystem-config';
+
+const ACTIVE_OPERATION_STATES = [
+  'ADMITTED',
+  'STAGED',
+  'PUBLISH_INTENT',
+  'RUNNING',
+  'AMBIGUOUS',
+] as const;
+
+@Injectable()
+export class FileEnrollmentService {
+  constructor(
+    @Inject(DRIZZLE) private readonly db: DrizzleDB,
+    private readonly audit: AuditService,
+    private readonly events: SystemEventsService,
+  ) {}
+
+  async enroll(
+    operatorId: string,
+    serverId: string,
+    workspaceIdentity: string,
+  ): Promise<typeof serverFileEnrollment.$inferSelect> {
+    if (!isCanonicalUuidV4(serverId) || !isCanonicalUuidV4(workspaceIdentity)) {
+      throw new ConflictException({ error: 'FileEnrollmentInvalid' });
+    }
+    return this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      const [operator] = await tx
+        .select({
+          role: users.role,
+          status: users.status,
+          mustChangePassword: users.mustChangePassword,
+        })
+        .from(users)
+        .where(eq(users.id, operatorId))
+        .limit(1);
+      if (
+        operator === undefined ||
+        operator.role !== 'ADMIN' ||
+        operator.status !== 'ACTIVE' ||
+        operator.mustChangePassword
+      ) {
+        throw new ForbiddenException();
+      }
+      const [server] = await tx
+        .select({ id: servers.id, status: servers.status })
+        .from(servers)
+        .where(eq(servers.id, serverId))
+        .limit(1);
+      if (server === undefined || server.status === 'CREATING') throw new NotFoundException();
+      if ((await hasActiveBackup(tx, serverId)) || (await hasActiveRestore(tx, serverId))) {
+        throw new ConflictException({ error: 'FileEnrollmentBusy' });
+      }
+      const [existing] = await tx
+        .select()
+        .from(serverFileEnrollment)
+        .where(eq(serverFileEnrollment.id, 'singleton'))
+        .for('update');
+      if (existing !== undefined && existing.state === 'ACTIVE' && existing.serverId !== serverId) {
+        throw new ConflictException({ error: 'FileEnrollmentCapacity' });
+      }
+      const [row] = await tx
+        .insert(serverFileEnrollment)
+        .values({
+          id: 'singleton',
+          serverId,
+          workspaceIdentity,
+          profile: 'files-v1',
+          state: 'ACTIVE',
+          epoch: (existing?.epoch ?? 0) + 1,
+          enrolledBy: operatorId,
+          retiredAt: null,
+        })
+        .onConflictDoUpdate({
+          target: serverFileEnrollment.id,
+          set: {
+            serverId,
+            workspaceIdentity,
+            state: 'ACTIVE',
+            epoch: (existing?.epoch ?? 0) + 1,
+            enrolledBy: operatorId,
+            retiredAt: null,
+          },
+        })
+        .returning();
+      await this.audit.record(
+        {
+          actor: userActor(operatorId),
+          action: AUDIT_ACTIONS.serverFsEnrollment,
+          targetType: AUDIT_TARGET_TYPES.serverFileEnrollment,
+          targetId: serverId,
+          metadata: { epoch: row?.epoch ?? 1 },
+        },
+        tx,
+      );
+      await this.events.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.serverFileEnrollmentChanged,
+          targetType: AUDIT_TARGET_TYPES.serverFileEnrollment,
+          targetId: serverId,
+          actor: userActor(operatorId),
+          payload: { from: 'RETIRED', to: 'ACTIVE', epoch: row?.epoch ?? 1 },
+        },
+        tx,
+      );
+      if (row === undefined) throw new ConflictException({ error: 'FileEnrollmentInvalid' });
+      return row;
+    });
+  }
+
+  async retire(operatorId: string, serverId: string): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      const [row] = await tx
+        .select()
+        .from(serverFileEnrollment)
+        .where(eq(serverFileEnrollment.id, 'singleton'))
+        .for('update');
+      if (row === undefined || row.state !== 'ACTIVE' || row.serverId !== serverId) {
+        throw new NotFoundException();
+      }
+      const [active] = await tx
+        .select({ id: serverFileOperations.id })
+        .from(serverFileOperations)
+        .where(
+          and(
+            eq(serverFileOperations.serverId, serverId),
+            inArray(serverFileOperations.state, [...ACTIVE_OPERATION_STATES]),
+          ),
+        )
+        .limit(1);
+      if (active !== undefined) throw new ConflictException({ error: 'FileOperationsActive' });
+      await tx
+        .update(serverFileEnrollment)
+        .set({ state: 'RETIRED', retiredAt: new Date() })
+        .where(eq(serverFileEnrollment.id, 'singleton'));
+      await this.audit.record(
+        {
+          actor: userActor(operatorId),
+          action: AUDIT_ACTIONS.serverFsRetirement,
+          targetType: AUDIT_TARGET_TYPES.serverFileEnrollment,
+          targetId: serverId,
+          metadata: { epoch: row.epoch },
+        },
+        tx,
+      );
+      await this.events.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.serverFileEnrollmentChanged,
+          targetType: AUDIT_TARGET_TYPES.serverFileEnrollment,
+          targetId: serverId,
+          actor: userActor(operatorId),
+          payload: { from: 'ACTIVE', to: 'RETIRED', epoch: row.epoch },
+        },
+        tx,
+      );
+    });
+  }
+}

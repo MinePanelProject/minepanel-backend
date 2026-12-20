@@ -35,6 +35,8 @@ export const AUDIT_ACTIONS = {
   serverConsoleStreamStarted: 'server.console.stream.started',
   serverConsoleStreamStopped: 'server.console.stream.stopped',
   serverFsDispatch: 'server.fs.dispatch',
+  serverFsEnrollment: 'server.fs.enrollment',
+  serverFsRetirement: 'server.fs.retirement',
   serverBackupCreate: 'server.backup.create',
   serverBackupDownloadStarted: 'server.backup.download.started',
   serverBackupDownloadFinished: 'server.backup.download.finished',
@@ -72,6 +74,7 @@ export const AUDIT_TARGET_TYPES = {
   serverAccess: 'server_access',
   schedulerSchedule: 'scheduler_schedule',
   schedulerRun: 'scheduler_run',
+  serverFileEnrollment: 'server_file_enrollment',
 } as const;
 
 export const SYSTEM_EVENT_TYPES = {
@@ -92,6 +95,7 @@ export const SYSTEM_EVENT_TYPES = {
   schedulerDefinitionChanged: 'scheduler.definition.changed',
   schedulerRunChanged: 'scheduler.run.changed',
   schedulerRunFinished: 'scheduler.run.finished',
+  serverFileEnrollmentChanged: 'server.fs.enrollment.changed',
   authSessionRevoked: 'auth.session.revoked',
   serverBackupStatusChanged: 'server.backup.status.changed',
   serverBackupRestoreStatusChanged: 'server.backup.restore.status.changed',

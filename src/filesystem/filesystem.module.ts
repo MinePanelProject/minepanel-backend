@@ -10,6 +10,7 @@ import { BackupNoStoreMiddleware } from './backup-no-store.middleware';
 import { BackupsController } from './backups.controller';
 import { BackupsService } from './backups.service';
 import { BackupsDownloadService } from './download.service';
+import { FileEnrollmentService } from './file-enrollment.service';
 import { FilesystemsEnabledGuard } from './filesystems-enabled.guard';
 import { HelperClient } from './helper-client';
 import { RestoreExecutionService } from './restore-execution.service';
@@ -27,8 +28,10 @@ import { RestoresService } from './restores.service';
     RefreshSessionVerifier,
     HelperClient,
     FilesystemsEnabledGuard,
+    FileEnrollmentService,
     BackupNoStoreMiddleware,
   ],
+  exports: [FileEnrollmentService],
 })
 export class FilesystemModule implements NestModule {
   configure(consumer: MiddlewareConsumer): void {

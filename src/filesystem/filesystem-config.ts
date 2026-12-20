@@ -6,6 +6,10 @@ export type FilesystemConfig = {
   invalidFlag: boolean;
   restoreEnabled: boolean;
   restoreInvalidFlag: boolean;
+  writesEnabled: boolean;
+  writesInvalidFlag: boolean;
+  fileManagerEnabled: boolean;
+  fileManagerInvalidFlag: boolean;
   helperUrl: string | null;
   tokenFile: string | null;
   quotaBytes: number | null;
@@ -76,12 +80,19 @@ const parseQuota = (value: string | undefined): number | null => {
 export const readFilesystemConfig = (configService: ConfigService): FilesystemConfig => {
   const flag = parseFlag(configService.get<string>('SERVER_FILESYSTEM_ENABLED'));
   const restoreFlag = parseFlag(configService.get<string>('SERVER_FILESYSTEM_RESTORE_ENABLED'));
+  const writesFlag = parseFlag(configService.get<string>('SERVER_FILESYSTEM_WRITES_ENABLED'));
+  const managerFlag = parseFlag(configService.get<string>('SERVER_FILE_MANAGER_ENABLED'));
+  const writesEnabled = flag.enabled && writesFlag.enabled;
 
   return {
     enabled: flag.enabled,
     invalidFlag: flag.invalid,
     restoreEnabled: restoreFlag.enabled,
     restoreInvalidFlag: restoreFlag.invalid,
+    writesEnabled,
+    writesInvalidFlag: writesFlag.invalid,
+    fileManagerEnabled: writesEnabled && managerFlag.enabled,
+    fileManagerInvalidFlag: managerFlag.invalid,
     helperUrl: parseHelperUrl(configService.get<string>('FS_HELPER_URL')),
     tokenFile: parseTokenFile(configService.get<string>('FS_HELPER_TOKEN_FILE')),
     quotaBytes: parseQuota(configService.get<string>('FS_BACKUP_QUOTA_BYTES')),

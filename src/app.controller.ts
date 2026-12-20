@@ -33,6 +33,8 @@ export interface PanelCapabilities {
     playerTelemetry: boolean;
     playerStatsHistory: boolean;
     scheduler: boolean;
+    filesystemWrites: boolean;
+    fileManager: boolean;
   };
 }
 
@@ -95,6 +97,8 @@ export class AppController {
           ).enabled,
           scheduler: parseSchedulerFlag(this.configService.get<string>('SERVER_SCHEDULER_ENABLED'))
             .enabled,
+          filesystemWrites: filesystem.writesEnabled,
+          fileManager: filesystem.fileManagerEnabled,
         },
       },
     };
