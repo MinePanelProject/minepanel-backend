@@ -197,7 +197,7 @@ pub fn run(request: &AgentRequest) -> Result<AgentReceipt, AgentError> {
 
 fn prepare(
     request: &AgentRequest,
-    data_root: &File,
+    _data_root: &File,
     server: &Path,
     journal_dir: &Path,
     journal_path: &Path,
@@ -866,9 +866,9 @@ mod tests {
         let fixture = Fixture::new();
         seed(&fixture);
         run(&fixture.request(AgentVerb::Prepare)).expect("prepare");
-        let journal_path = fixture.root.join(format!(
-            "journal/restore/22222222-2222-4222-8222-222222222222/journal.json"
-        ));
+        let journal_path = fixture
+            .root
+            .join("journal/restore/22222222-2222-4222-8222-222222222222/journal.json");
         let mut journal: serde_json::Value =
             serde_json::from_slice(&fs::read(&journal_path).expect("journal")).expect("json");
         journal["candidate_inode"] = serde_json::Value::from(1_u64);
