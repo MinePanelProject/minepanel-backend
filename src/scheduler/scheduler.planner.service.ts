@@ -137,6 +137,16 @@ export class SchedulerPlannerService
           },
           tx,
         );
+        await this.events.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+            targetType: AUDIT_TARGET_TYPES.schedulerSchedule,
+            targetId: String(row.schedule_id),
+            actor: SYSTEM_ACTOR,
+            payload: { expiredRuns: Number(row.count ?? 0) },
+          },
+          tx,
+        );
       }
       await tx.execute(sql`
         DELETE FROM scheduler_requests
