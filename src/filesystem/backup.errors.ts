@@ -24,3 +24,5 @@ export class RestoreIdempotencyConflictError extends Error {}
 export class RestoreRecoveryUnavailableError extends Error {}
 export class RestoreNotRollbackReadyError extends Error {}
 export class RestoreValidationError extends Error {}
+export class RestoreAuthorizationLostError extends Error {}
+export class RestoreOrientationUnknownError extends Error {}

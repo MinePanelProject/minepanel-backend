@@ -83,7 +83,9 @@ try {
   await fs.mkdir(stageWorld, { recursive: true });
   await fs.writeFile(path.join(stageWorld, 'level.dat'), 'new-world');
   await fs.mkdir(journalRoot, { recursive: true });
+  await fs.rm(path.join(journalRoot, 'restore'), { recursive: true, force: true });
   const prepared = await runAgent('prepare');
+  await fs.access(path.join(journalRoot, 'restore', restoreId, 'journal.json'));
   const candidate = path.join(dataRoot, '.minepanel-ops/restore', restoreId, 'candidate');
   if ((await fs.readFile(path.join(candidate, 'world/level.dat'), 'utf8')) !== 'new-world') throw new Error('prepare did not stage candidate');
   if ((await fs.readFile(path.join(server, prepared.live_sentinel), 'utf8')).length === 0) throw new Error('live sentinel missing');

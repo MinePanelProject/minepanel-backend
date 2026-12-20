@@ -16,6 +16,8 @@ export type FilesystemConfig = {
   hostProofDir: string | null;
   restoreStageRoot: string;
   workerImage: string | null;
+  deploymentId: string | null;
+  bootId: string | null;
 };
 
 const HELPER_URL = /^https?:\/\/[^/?#@\s]+$/u;
@@ -94,5 +96,7 @@ export const readFilesystemConfig = (configService: ConfigService): FilesystemCo
       parseCanonicalAbsolute(configService.get<string>('FS_RESTORE_STAGE_ROOT')) ??
       '/restore-stage',
     workerImage: parseWorkerImage(configService.get<string>('FS_RESTORE_WORKER_IMAGE')),
+    deploymentId: parseWorkerImage(configService.get<string>('FS_DEPLOYMENT_ID')),
+    bootId: parseWorkerImage(configService.get<string>('FS_BOOT_ID')),
   };
 };

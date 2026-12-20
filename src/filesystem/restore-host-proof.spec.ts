@@ -21,6 +21,8 @@ const config: FilesystemConfig = {
   hostProofDir: '/srv/proof',
   restoreStageRoot: '/restore-stage',
   workerImage: null,
+  deploymentId: null,
+  bootId: null,
 };
 
 const proof = () => ({

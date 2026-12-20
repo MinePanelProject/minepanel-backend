@@ -213,8 +213,9 @@ Each operation runs the pinned image as `extract` (worker), then as
 `network=none`, UID/GID `1000:1000`, `cap_drop: ALL`, `no-new-privileges`, a
 read-only rootfs, bounded memory/CPU/PIDs and no bearer, DB, Docker socket or
 helper network. The worker binds only the verified pair `:ro` and its exact
-quota stage `:rw`; the agent binds only the data root `:rw`, the exact journal
-slice `:rw`, and the exact stage `:ro` for `prepare`. Labels are
+quota stage `:rw`; the agent binds only the data root `:rw`, the helper-owned `.ops/v1/<serverId>`
+parent `:rw` (the agent creates and validates `restore/<restoreId>` at 0700), and
+the exact stage `:ro` for `prepare`. Labels are
 `minepanel.ops=restore:<restoreId>`, server, attempt and verb; backend recovery
 checks labels, exact binds, staged exit and receipt before advancing.
 
@@ -239,10 +240,35 @@ host-owned one-shot boot receipt. The host verifier is
 `FS_HOST_VERIFY_DATA_ROOT`, `FS_DEPLOYMENT_ID`, `FS_BOOT_ID`,
 `FS_HOST_VERIFY_STARTED_AT` and `FS_HOST_PROOF_DIR`. It pins the process with `pidfd_open`, inspects
 `/proc/<pid>/root`, checks the process start time before and after, and writes
-`boot-<restoreId>-<attempt>.json` into the root-owned proof projection. A
+`boot-<restoreId>-<attempt>.json` atomically (temp file, fsync, rename, parent
+fsync) into the root-owned proof projection. The backend requires the strict
+receipt shape, exact `.minepanel-restore-sentinel-<restoreId>`, pid, device,
+inode and sentinel inode, deployment/boot IDs, a bounded `checked_at` window,
+the captured `StartedAt`, and recomputes the documented receipt digest. A
 missing, stale, mismatched or old-generation proof leaves the operation in
 `NEEDS_ROLLBACK`/`AMBIGUOUS` and retains the lease. `BOOT_PROVED` is not
 committed on log proof alone.
+
+Failure handling is phase-classified before the error leaves the service:
+`ADMITTED|EXTRACTING|STAGED|EXCHANGE_INTENT` terminalizes to `FAILED` when the
+pre-exchange orientation is still proven; `SWAPPED|START_INTENT|VERIFYING`
+moves phase and status to `NEEDS_ROLLBACK`; only unknown journal/on-disk
+orientation becomes `AMBIGUOUS`. `approveStart` uses the same catch. Worker,
+prepare, exchange, start, boot, host-proof and cleanup failures keep the lease
+when the result is uncertain, and no speculative retry or reverse exchange is
+performed. Actor and both flags are re-read immediately before the worker, the
+exchange and restore-owned start; loss leaves the durable phase untouched.
+
+Every agent receipt is checked for its verb, status allowlist, attempt and
+server/restore echo plus live/candidate inode and sentinel fields. `VERIFYING`
+is entered only after `inspect` proves `EXCHANGED`; a mismatch is `AMBIGUOUS`.
+Phase transitions, system events and terminal audits share one PostgreSQL
+transaction; approve-start audit is written in the restore-owned start
+transaction. The journal parent `.ops/v1/<serverId>` is the only agent bind and
+the agent creates `restore/<restoreId>` at 0700 after validating it with
+dirfd checks; Docker auto-creation is not relied on. Worker/agent containers
+are stopped on deadline and removed in `finally` after their receipt is read,
+and the inspected image must equal the pinned worker image.
 
 `POST /api/servers/:serverId/restores/:restoreId/rollback` and
 `.../approve-start` both require exact `{}`, a UUID idempotency key and a

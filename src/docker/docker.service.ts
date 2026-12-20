@@ -818,6 +818,14 @@ export class DockerService {
       }
       return { exitCode: statusCode };
     } catch (error) {
+      if (controller.signal.aborted) {
+        try {
+          await this.docker.getContainer(containerId).stop({ t: 0 });
+        } catch {
+          // The timeout proof is authoritative; removal is attempted by the caller.
+        }
+        throw new ServiceUnavailableException('Container operation exceeded its deadline');
+      }
       if (error instanceof ServiceUnavailableException) throw error;
       this.handleDockerError(error, 'container');
     } finally {

@@ -29,8 +29,10 @@ import {
   serverAccess,
   serverRestores,
   servers,
+  users,
 } from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
+import { readFilesystemConfig } from 'src/filesystem/filesystem-config';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { CreateServerDto } from './dto/create-server.dto';
 import { ListServersQueryDto } from './dto/list-servers-query.dto';
@@ -259,7 +261,18 @@ export class ServersService implements OnModuleInit {
     serverId: string,
     restoreId: string,
     attempt: number,
+    approveActorId?: string,
   ): Promise<PublicServer> {
+    const resourceConfig = this.parseResourceConfig();
+    const [hostInfo, diskInfo] = await Promise.all([
+      this.dockerService.getHostInfo(),
+      this.dockerService.getHostDiskInfo(),
+    ]);
+    this.checkDisk(
+      diskInfo,
+      resourceConfig.minFreeDiskMb,
+      'Insufficient disk space to start restore',
+    );
     const prepared = await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
       const [restore] = await tx
@@ -276,6 +289,26 @@ export class ServersService implements OnModuleInit {
       ) {
         throw new ConflictException({ error: 'RestoreTargetMismatch' });
       }
+      const [actor] = await tx
+        .select({
+          role: users.role,
+          status: users.status,
+          mustChangePassword: users.mustChangePassword,
+        })
+        .from(users)
+        .where(eq(users.id, restore.actorId))
+        .limit(1);
+      const filesystem = readFilesystemConfig(this.configService);
+      if (
+        !filesystem.enabled ||
+        !filesystem.restoreEnabled ||
+        actor === undefined ||
+        actor.role !== 'ADMIN' ||
+        actor.status !== 'ACTIVE' ||
+        actor.mustChangePassword
+      ) {
+        throw new ConflictException({ error: 'RestoreAuthorizationLost' });
+      }
       const [server] = await tx.select().from(servers).where(eq(servers.id, serverId)).limit(1);
       if (
         server === undefined ||
@@ -284,6 +317,17 @@ export class ServersService implements OnModuleInit {
       ) {
         throw new ConflictException({ error: 'RestoreTargetMismatch' });
       }
+      const currentAllocationMb = await this.getCurrentAllocationMb(tx, {
+        excludeServerId: serverId,
+        includeStopped: false,
+      });
+      this.checkMemoryAdmission(
+        hostInfo,
+        resourceConfig.maxMemoryRatio,
+        server.memoryLimitMb,
+        currentAllocationMb,
+        'Insufficient memory to start restored server',
+      );
       const row = await this.transitionInTx(
         tx,
         serverId,
@@ -294,9 +338,22 @@ export class ServersService implements OnModuleInit {
         restore.actorId,
       );
       if (row === null) throw new ConflictException({ error: 'RestoreTargetMismatch' });
-      return row;
+      if (approveActorId !== undefined) {
+        await this.audit.record(
+          {
+            actor: userActor(approveActorId),
+            action: AUDIT_ACTIONS.serverBackupRestoreApproveStart,
+            targetType: AUDIT_TARGET_TYPES.server,
+            targetId: serverId,
+            outcome: 'SUCCESS',
+            metadata: { restoreId, attempt, originalActorId: restore.actorId },
+          },
+          tx,
+        );
+      }
+      return { row, actorId: restore.actorId };
     });
-    const containerId = prepared.containerId;
+    const containerId = prepared.row.containerId;
     if (containerId === null) throw new InternalServerErrorException('Restore container missing');
     try {
       await this.dockerService.startContainer(containerId);
@@ -305,9 +362,9 @@ export class ServersService implements OnModuleInit {
         serverId,
         'STARTING',
         'ERROR',
-        prepared.containerId,
+        containerId,
         undefined,
-        prepared.ownerId,
+        prepared.actorId,
       );
       throw error;
     }
@@ -315,12 +372,20 @@ export class ServersService implements OnModuleInit {
       serverId,
       'STARTING',
       'RUNNING',
-      prepared.containerId,
+      containerId,
       undefined,
-      prepared.ownerId,
+      prepared.actorId,
     );
     if (running === null)
       throw new InternalServerErrorException('Failed to finalize restore start');
+    await this.audit.record({
+      actor: userActor(prepared.actorId),
+      action: AUDIT_ACTIONS.serverStart,
+      targetType: AUDIT_TARGET_TYPES.server,
+      targetId: serverId,
+      outcome: 'SUCCESS',
+      metadata: { status: running.status, restoreId, attempt, actor: `restore:${restoreId}` },
+    });
     return toPublicServer(running);
   }
 
@@ -365,18 +430,30 @@ export class ServersService implements OnModuleInit {
         restore.actorId,
       );
       if (row === null) throw new ConflictException({ error: 'RestoreTargetMismatch' });
-      return row;
+      return { row, actorId: restore.actorId };
     });
-    const containerId = prepared.containerId;
+    const containerId = prepared.row.containerId;
     if (containerId === null) throw new InternalServerErrorException('Restore container missing');
-    await this.gracefulStopContainer(containerId, this.parseStopWarnSeconds());
+    try {
+      await this.gracefulStopContainer(containerId, this.parseStopWarnSeconds());
+    } catch (error) {
+      await this.transition(
+        serverId,
+        'STOPPING',
+        'RUNNING',
+        containerId,
+        undefined,
+        prepared.actorId,
+      );
+      throw error;
+    }
     const stopped = await this.transition(
       serverId,
       'STOPPING',
       'STOPPED',
-      prepared.containerId,
+      containerId,
       undefined,
-      prepared.ownerId,
+      prepared.actorId,
     );
     if (stopped === null) throw new InternalServerErrorException('Failed to finalize restore stop');
     return toPublicServer(stopped);

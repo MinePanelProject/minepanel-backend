@@ -11,6 +11,8 @@ services:
       FS_RESTORE_STAGE_PATH_HOST: ${FS_RESTORE_STAGE_PATH_HOST:?Set the canonical host quota stage root}
       FS_RESTORE_STAGE_ROOT: /restore-stage
       FS_RESTORE_HOST_PROOF_DIR: /run/minepanel-restore-proof
+      FS_DEPLOYMENT_ID: ${FS_DEPLOYMENT_ID:?Set the deployment identity}
+      FS_BOOT_ID: ${FS_BOOT_ID:?Set the host boot identity}
     volumes:
       - ${FS_RESTORE_HOST_PROOF_PATH_HOST:?Set the host proof projection root}:/run/minepanel-restore-proof:ro
 

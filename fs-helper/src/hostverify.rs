@@ -1,7 +1,8 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -83,7 +84,7 @@ pub fn verify(request: &HostVerifyRequest) -> Result<HostBootProof, HostError> {
         || request.deployment_id.is_empty()
         || request.boot_id.is_empty()
         || request.started_at.is_empty()
-        || !request.sentinel.starts_with(crate::agent::SENTINEL_PREFIX)
+        || request.sentinel != format!("{}{}", crate::agent::SENTINEL_PREFIX, request.restore_id)
     {
         return Err(HostError::IdsInvalid);
     }
@@ -139,12 +140,23 @@ pub fn write_receipt(directory: &Path, proof: &HostBootProof) -> Result<PathBuf,
         return Err(HostError::ProofWriteFailed);
     }
     let name = format!("boot-{}-{}.json", proof.restore_id, proof.attempt);
-    let path = directory.join(name);
+    let path = directory.join(&name);
+    let temp = directory.join(format!(".{name}.tmp-{}", std::process::id()));
     let bytes = serde_json::to_vec(proof).map_err(|_| HostError::ProofWriteFailed)?;
-    let mut file = File::create(&path).map_err(|_| HostError::ProofWriteFailed)?;
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(|_| HostError::ProofWriteFailed)?;
     file.write_all(&bytes)
         .map_err(|_| HostError::ProofWriteFailed)?;
     file.sync_all().map_err(|_| HostError::ProofWriteFailed)?;
+    drop(file);
+    fs::rename(&temp, &path).map_err(|_| HostError::ProofWriteFailed)?;
+    File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| HostError::ProofWriteFailed)?;
     Ok(path)
 }
 
@@ -229,7 +241,7 @@ mod tests {
     #[test]
     fn verifies_the_pinned_pid_root_and_sentinel_identity() {
         let fixture = Fixture::new();
-        let sentinel = ".minepanel-restore-sentinel-22222222-2222-4222-8222-222222222222";
+        let sentinel = ".minepanel-restore-sentinel-33333333-3333-4333-8333-333333333333";
         let server = fixture.root.join("11111111-1111-4111-8111-111111111111");
         fs::write(server.join(sentinel), b"sentinel").expect("sentinel");
         let meta = fs::symlink_metadata(&server).expect("server meta");
@@ -256,7 +268,7 @@ mod tests {
     #[test]
     fn refuses_a_changed_sentinel_inode() {
         let fixture = Fixture::new();
-        let sentinel = ".minepanel-restore-sentinel-22222222-2222-4222-8222-222222222222";
+        let sentinel = ".minepanel-restore-sentinel-33333333-3333-4333-8333-333333333333";
         let server = fixture.root.join("11111111-1111-4111-8111-111111111111");
         fs::write(server.join(sentinel), b"sentinel").expect("sentinel");
         let meta = fs::symlink_metadata(&server).expect("server meta");

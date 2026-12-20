@@ -239,6 +239,8 @@ const envFields = {
   FS_RESTORE_STAGE_PATH_HOST: z.string().optional(),
   FS_RESTORE_STAGE_ROOT: z.string().default('/restore-stage'),
   FS_RESTORE_HOST_PROOF_DIR: z.string().optional(),
+  FS_DEPLOYMENT_ID: z.string().optional(),
+  FS_BOOT_ID: z.string().optional(),
   FS_RESTORE_WORKER_IMAGE: z.string().optional(),
   MC_DATA_PATH_HOST: z
     .string()

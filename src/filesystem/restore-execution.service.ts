@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, eq } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
@@ -11,13 +12,15 @@ import {
   userActor,
 } from 'src/audit/audit-actions';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
-import { serverBackups, serverRestores } from 'src/db/schema';
+import { serverBackups, serverRestores, servers, users } from 'src/db/schema';
 import { DockerService, type RestoreContainerInspect } from 'src/docker/docker.service';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { z } from 'zod';
 import {
+  RestoreAuthorizationLostError,
   RestoreNotRollbackReadyError,
+  RestoreOrientationUnknownError,
   RestoreRecoveryUnavailableError,
   RestoreStateUnavailableError,
 } from './backup.errors';
@@ -31,6 +34,7 @@ const AGENT_MEMORY_BYTES = 256 * 1024 * 1024;
 const AGENT_NANO_CPUS = 500_000_000;
 const AGENT_PIDS = 32;
 const AGENT_TIMEOUT_MS = 14 * 60 * 1000;
+const HOST_PROOF_MAX_AGE_MS = 15 * 60 * 1000;
 const WORKER_TIMEOUT_MS = 31 * 60 * 1000;
 const BOOT_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -48,6 +52,8 @@ type WorkerReceipt = {
 type AgentReceipt = {
   version?: number;
   verb?: string;
+  server_id?: string;
+  restore_id?: string;
   status?: string;
   phase?: string;
   attempt?: number;
@@ -106,16 +112,25 @@ export class RestoreExecutionService {
       }
     }
     await this.updatePhase(row, row.phase, 'EXCHANGE_INTENT', 'RUNNING', null);
-    await this.runAgent(row, config, 'rollback');
-    await this.updatePhase(row, 'EXCHANGE_INTENT', 'ROLLED_BACK', 'ROLLED_BACK', null);
-    await this.audit.record({
-      actor: userActor(actorId),
-      action: AUDIT_ACTIONS.serverBackupRestoreRollback,
-      targetType: AUDIT_TARGET_TYPES.server,
-      targetId: row.serverId,
-      outcome: 'SUCCESS',
-      metadata: { restoreId: row.id, attempt: row.attempts },
-    });
+    const rollbackReceipt = await this.runAgent(row, config, 'rollback');
+    this.assertAgentReceipt(rollbackReceipt, 'rollback', ['ROLLED_BACK'], row);
+    await this.updatePhase(
+      row,
+      'EXCHANGE_INTENT',
+      'ROLLED_BACK',
+      'ROLLED_BACK',
+      null,
+      row.attempts,
+      AUDIT_ACTIONS.serverBackupRestoreRollback,
+      {
+        restoreId: row.id,
+        attempt: row.attempts,
+        originalActorId: row.actorId,
+        rollbackActorId: actorId,
+        liveInode: rollbackReceipt.live_inode ?? 0,
+        candidateInode: rollbackReceipt.candidate_inode ?? 0,
+      },
+    );
     return { restoreId: row.id, status: 'ROLLED_BACK' };
   }
 
@@ -130,54 +145,88 @@ export class RestoreExecutionService {
     const config = readFilesystemConfig(this.configService);
     if (!config.enabled || !config.restoreEnabled) throw new RestoreStateUnavailableError();
     const started = await this.updatePhase(row, 'SWAPPED', 'START_INTENT', 'RUNNING', null);
-    await this.audit.record({
-      actor: userActor(actorId),
-      action: AUDIT_ACTIONS.serverBackupRestoreApproveStart,
-      targetType: AUDIT_TARGET_TYPES.server,
-      targetId: row.serverId,
-      outcome: 'SUCCESS',
-      metadata: { restoreId: row.id, attempt: row.attempts },
-    });
-    await this.startAndFinish(started, config);
-    return { restoreId: row.id, status: 'RUNNING' };
+    try {
+      await this.startAndFinish(started, config, actorId);
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error('restore start failed');
+      if (this.isAuthorizationLost(failure)) return { restoreId: row.id, status: 'RUNNING' };
+      await this.classifyFailure(row.id, 'START_INTENT', config, failure);
+      throw failure;
+    }
+    const current = await this.load(row.id);
+    return { restoreId: row.id, status: current.status };
   }
 
   private async run(restoreId: string, config: FilesystemConfig): Promise<void> {
     let row = await this.load(restoreId);
     if (row.phase !== 'ADMITTED' || row.status !== 'PENDING') return;
+    let durablePhase: Phase = 'ADMITTED';
     const attempt = row.attempts + 1;
-    row = await this.updatePhase(row, 'ADMITTED', 'EXTRACTING', 'RUNNING', null, attempt);
-    const workerId = await this.runWorker(row, config);
-    const workerReceipt = await this.readContainerJson<WorkerReceipt>(workerId, 64 * 1024);
-    await this.dockerService.removeContainer(workerId);
-    if (workerReceipt.status !== 'STAGED') throw new RestoreStateUnavailableError();
-    row = await this.updatePhase(row, 'EXTRACTING', 'STAGED', 'RUNNING', null);
     try {
-      await this.runAgent(row, config, 'prepare');
+      await this.assertExecutionAllowed(row.actorId, row.serverId);
+      row = await this.updatePhase(row, 'ADMITTED', 'EXTRACTING', 'RUNNING', null, attempt);
+      durablePhase = 'EXTRACTING';
+      await this.assertExecutionAllowed(row.actorId, row.serverId);
+      const workerReceipt = await this.runWorker(row, config);
+      if (workerReceipt.status !== 'STAGED') throw new RestoreStateUnavailableError();
+      row = await this.updatePhase(row, 'EXTRACTING', 'STAGED', 'RUNNING', null);
+      durablePhase = 'STAGED';
+      await this.assertExecutionAllowed(row.actorId, row.serverId);
+      const prepared = await this.runAgent(row, config, 'prepare');
+      this.assertAgentReceipt(prepared, 'prepare', ['PREPARED'], row);
       row = await this.updatePhase(row, 'STAGED', 'EXCHANGE_INTENT', 'RUNNING', null);
-      await this.runAgent(row, config, 'exchange');
+      durablePhase = 'EXCHANGE_INTENT';
+      await this.assertExecutionAllowed(row.actorId, row.serverId);
+      const exchanged = await this.runAgent(row, config, 'exchange');
+      this.assertAgentReceipt(exchanged, 'exchange', ['SWAPPED', 'EXCHANGED'], row);
       row = await this.updatePhase(row, 'EXCHANGE_INTENT', 'SWAPPED', 'RUNNING', null);
+      durablePhase = 'SWAPPED';
+      await this.assertExecutionAllowed(row.actorId, row.serverId);
       row = await this.updatePhase(row, 'SWAPPED', 'START_INTENT', 'RUNNING', null);
+      durablePhase = 'START_INTENT';
       await this.startAndFinish(row, config);
     } catch (error) {
-      await this.markFailure(
-        restoreId,
-        error instanceof Error ? error : new Error('RESTORE_EXECUTION_FAILED'),
-      );
+      if (error instanceof RestoreAuthorizationLostError) {
+        Logger.warn(
+          `restore ${restoreId} authorization/flags changed at ${durablePhase}`,
+          'RestoreExecution',
+        );
+        return;
+      }
+      await this.classifyFailure(restoreId, durablePhase, config, error);
       throw error;
     }
   }
 
-  private async startAndFinish(row: RestoreRow, config: FilesystemConfig): Promise<void> {
-    await this.serversService.startRestoreOwned(row.serverId, row.id, Math.max(1, row.attempts));
-    const started = await this.dockerService.inspectContainer(row.capturedContainerId ?? '');
+  private async startAndFinish(
+    row: RestoreRow,
+    config: FilesystemConfig,
+    approveActorId?: string,
+  ): Promise<void> {
+    await this.serversService.startRestoreOwned(
+      row.serverId,
+      row.id,
+      Math.max(1, row.attempts),
+      approveActorId,
+    );
+    const started = await this.dockerService.inspectRestoreContainer(row.capturedContainerId ?? '');
     const booted = await this.waitForBootProof(row.capturedContainerId ?? '', started.startedAt);
-    if (!booted || !(await this.waitForHostBootProof(row, config, started.startedAt))) {
+    if (
+      !booted ||
+      !(await this.waitForHostBootProof(row, config, started.startedAt, started.pid))
+    ) {
       throw new RestoreStateUnavailableError();
+    }
+    const inspected = await this.runAgent(row, config, 'inspect');
+    try {
+      this.assertAgentReceipt(inspected, 'inspect', ['EXCHANGED'], row);
+    } catch {
+      throw new RestoreOrientationUnknownError();
     }
     const verifying = await this.updatePhase(row, 'START_INTENT', 'VERIFYING', 'RUNNING', null);
     const proved = await this.updatePhase(verifying, 'VERIFYING', 'BOOT_PROVED', 'RUNNING', null);
-    await this.runAgent(proved, config, 'cleanup-sentinel');
+    const cleaned = await this.runAgent(proved, config, 'cleanup-sentinel');
+    this.assertAgentReceipt(cleaned, 'cleanup-sentinel', ['CLEANED'], proved);
     await this.updatePhase(proved, 'BOOT_PROVED', 'SUCCEEDED', 'SUCCEEDED', null);
   }
 
@@ -185,10 +234,11 @@ export class RestoreExecutionService {
     row: RestoreRow,
     config: FilesystemConfig,
     startedAt: string,
+    pid: number,
   ): Promise<boolean> {
     const deadline = Date.now() + BOOT_TIMEOUT_MS;
     while (Date.now() < deadline) {
-      if (await this.hasHostBootProof(row, config, startedAt)) return true;
+      if (await this.hasHostBootProof(row, config, startedAt, pid)) return true;
       await new Promise((resolve) => setTimeout(resolve, 2_000));
     }
     return false;
@@ -198,8 +248,11 @@ export class RestoreExecutionService {
     row: RestoreRow,
     config: FilesystemConfig,
     startedAt: string,
+    pid: number,
   ): Promise<boolean> {
-    if (config.hostProofDir === null) return false;
+    if (config.hostProofDir === null || config.deploymentId === null || config.bootId === null) {
+      return false;
+    }
     const name = `boot-${row.id}-${Math.max(1, row.attempts)}.json`;
     try {
       const bytes = await fs.readFile(path.join(config.hostProofDir, name), 'utf8');
@@ -207,25 +260,49 @@ export class RestoreExecutionService {
       const parsed = z
         .object({
           version: z.literal(1),
+          deployment_id: z.string().min(1),
+          boot_id: z.string().min(1),
           restore_id: z.string().uuid(),
+          server_id: z.string().uuid(),
           attempt: z.number().int().positive(),
-          sentinel: z.string().startsWith('.minepanel-restore-sentinel-'),
+          pid: z.number().int().positive(),
           started_at: z.string().min(1),
+          pid_start_time: z.number().int().positive(),
+          device: z.number().int().positive(),
+          inode: z.number().int().positive(),
+          sentinel: z.string().min(1),
+          sentinel_inode: z.number().int().positive(),
+          checked_at: z.string().regex(/^\d+$/u),
+          receipt_sha256: z.string().regex(/^[0-9a-f]{64}$/u),
         })
-        .passthrough()
+        .strict()
         .safeParse(JSON.parse(bytes));
+      if (!parsed.success) return false;
+      const proof = parsed.data;
+      const digest = createHash('sha256')
+        .update(JSON.stringify({ ...proof, receipt_sha256: '' }))
+        .digest('hex');
+      const checkedAt = Number(proof.checked_at);
       return (
-        parsed.success &&
-        parsed.data.restore_id === row.id &&
-        parsed.data.attempt === Math.max(1, row.attempts) &&
-        parsed.data.started_at === startedAt
+        proof.restore_id === row.id &&
+        proof.server_id === row.serverId &&
+        proof.attempt === Math.max(1, row.attempts) &&
+        proof.pid === pid &&
+        proof.started_at === startedAt &&
+        proof.sentinel === `.minepanel-restore-sentinel-${row.id}` &&
+        proof.deployment_id === config.deploymentId &&
+        proof.boot_id === config.bootId &&
+        proof.receipt_sha256 === digest &&
+        checkedAt * 1000 >= Date.parse(startedAt) &&
+        checkedAt * 1000 <= Date.now() + 60_000 &&
+        Date.now() - checkedAt * 1000 <= HOST_PROOF_MAX_AGE_MS
       );
     } catch {
       return false;
     }
   }
 
-  private async runWorker(row: RestoreRow, config: FilesystemConfig): Promise<string> {
+  private async runWorker(row: RestoreRow, config: FilesystemConfig): Promise<WorkerReceipt> {
     if (
       config.workerImage === null ||
       config.backupPathHost === null ||
@@ -278,23 +355,28 @@ export class RestoreExecutionService {
       nanoCpus: WORKER_NANO_CPUS,
       pidsLimit: WORKER_PIDS,
     });
-    await this.dockerService.startContainer(id);
-    await this.waitAndVerify(
-      id,
-      labels,
-      [
-        `${pair}:/backups/v1/${row.serverId}/${row.backupId}:ro`,
-        `${stage}:/restore-stage/${row.serverId}/${row.id}:rw`,
-      ],
-      WORKER_TIMEOUT_MS,
-    );
-    return id;
+    try {
+      await this.dockerService.startContainer(id);
+      await this.waitAndVerify(
+        id,
+        labels,
+        [
+          `${pair}:/backups/v1/${row.serverId}/${row.backupId}:ro`,
+          `${stage}:/restore-stage/${row.serverId}/${row.id}:rw`,
+        ],
+        WORKER_TIMEOUT_MS,
+        config.workerImage,
+      );
+      return await this.readContainerJson<WorkerReceipt>(id, 64 * 1024);
+    } finally {
+      await this.dockerService.removeContainer(id);
+    }
   }
 
   private async runAgent(
     row: RestoreRow,
     config: FilesystemConfig,
-    verb: 'prepare' | 'exchange' | 'rollback' | 'cleanup-sentinel',
+    verb: 'prepare' | 'exchange' | 'inspect' | 'rollback' | 'cleanup-sentinel',
   ): Promise<AgentReceipt> {
     if (
       config.workerImage === null ||
@@ -304,7 +386,7 @@ export class RestoreExecutionService {
     ) {
       throw new RestoreStateUnavailableError();
     }
-    const journal = `${config.backupPathHost}/.ops/v1/${row.serverId}/restore/${row.id}`;
+    const journal = `${config.backupPathHost}/.ops/v1/${row.serverId}`;
     const stage = `${config.restoreStagePathHost}/${row.serverId}/${row.id}`;
     const labels = {
       'minepanel.ops': `restore:${row.id}`,
@@ -328,14 +410,19 @@ export class RestoreExecutionService {
       nanoCpus: AGENT_NANO_CPUS,
       pidsLimit: AGENT_PIDS,
     });
-    await this.dockerService.startContainer(id);
-    await this.waitAndVerify(
-      id,
-      labels,
-      [`${config.dataPathHost}:/data:rw`, `${journal}:/journal:rw`, `${stage}:/stage:ro`],
-      AGENT_TIMEOUT_MS,
-    );
-    return this.readContainerJson<AgentReceipt>(id, 16 * 1024);
+    try {
+      await this.dockerService.startContainer(id);
+      await this.waitAndVerify(
+        id,
+        labels,
+        [`${config.dataPathHost}:/data:rw`, `${journal}:/journal:rw`, `${stage}:/stage:ro`],
+        AGENT_TIMEOUT_MS,
+        config.workerImage,
+      );
+      return await this.readContainerJson<AgentReceipt>(id, 16 * 1024);
+    } finally {
+      await this.dockerService.removeContainer(id);
+    }
   }
 
   private async waitAndVerify(
@@ -343,10 +430,11 @@ export class RestoreExecutionService {
     labels: Readonly<Record<string, string>>,
     binds: readonly string[],
     timeoutMs: number,
+    expectedImage?: string,
   ): Promise<void> {
     const wait = await this.dockerService.waitRestoreContainer(id, timeoutMs);
     const inspect = await this.dockerService.inspectRestoreContainer(id);
-    this.verifyContainer(inspect, labels, binds);
+    this.verifyContainer(inspect, labels, binds, expectedImage);
     if (wait.exitCode !== 0) throw new RestoreStateUnavailableError();
   }
 
@@ -354,8 +442,12 @@ export class RestoreExecutionService {
     inspect: RestoreContainerInspect,
     labels: Readonly<Record<string, string>>,
     binds: readonly string[],
+    expectedImage?: string,
   ): void {
     if (inspect.running) throw new RestoreStateUnavailableError();
+    if (expectedImage !== undefined && inspect.image !== expectedImage) {
+      throw new RestoreStateUnavailableError();
+    }
     for (const [key, value] of Object.entries(labels)) {
       if (inspect.labels[key] !== value) throw new RestoreStateUnavailableError();
     }
@@ -406,6 +498,7 @@ export class RestoreExecutionService {
     if (containerId === '' || startedAt === '') return false;
     const deadline = Date.now() + BOOT_TIMEOUT_MS;
     let cumulative = 0;
+    const seen = new Set<string>();
     while (Date.now() < deadline) {
       const inspect = await this.dockerService.inspectContainer(containerId);
       if (!inspect.running || inspect.startedAt !== startedAt) return false;
@@ -414,7 +507,11 @@ export class RestoreExecutionService {
         startedAt,
         64 * 1024,
       );
-      cumulative += logs.length;
+      for (const line of logs.split('\n')) {
+        if (seen.has(line)) continue;
+        seen.add(line);
+        cumulative += Buffer.byteLength(line, 'utf8');
+      }
       if (cumulative > 1024 * 1024) return false;
       const startedMs = Date.parse(startedAt);
       const fresh = logs.split('\n').some((line) => {
@@ -424,7 +521,7 @@ export class RestoreExecutionService {
         return (
           Number.isFinite(timestamp) &&
           timestamp >= startedMs &&
-          /Done \(.+\)! For help, type "help"/u.test(match[2])
+          /\[Server thread\/INFO\]: Done \(\d+(?:\.\d+)?s\)! For help, type "help"/u.test(match[2])
         );
       });
       if (fresh) {
@@ -436,19 +533,109 @@ export class RestoreExecutionService {
     return false;
   }
 
-  private async markFailure(restoreId: string, error: Error): Promise<void> {
+  private isAuthorizationLost(error: Error): boolean {
+    if (error instanceof RestoreAuthorizationLostError) return true;
+    if (!(error instanceof HttpException)) return false;
+    const response = z.object({ error: z.string() }).safeParse(error.getResponse());
+    return response.success && response.data.error === 'RestoreAuthorizationLost';
+  }
+
+  private async assertExecutionAllowed(userId: string, serverId: string): Promise<void> {
+    const config = readFilesystemConfig(this.configService);
+    if (!config.enabled || !config.restoreEnabled) {
+      throw new RestoreAuthorizationLostError();
+    }
+    const [row] = await this.db
+      .select({
+        role: users.role,
+        status: users.status,
+        mustChangePassword: users.mustChangePassword,
+      })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    if (
+      row === undefined ||
+      row.role !== 'ADMIN' ||
+      row.status !== 'ACTIVE' ||
+      row.mustChangePassword
+    ) {
+      throw new RestoreAuthorizationLostError();
+    }
+    const [target] = await this.db
+      .select({ status: servers.status })
+      .from(servers)
+      .where(eq(servers.id, serverId))
+      .limit(1);
+    if (target === undefined || target.status !== 'STOPPED') {
+      throw new RestoreAuthorizationLostError();
+    }
+  }
+
+  private assertAgentReceipt(
+    receipt: AgentReceipt,
+    verb: string,
+    statuses: readonly string[],
+    row: RestoreRow,
+  ): void {
+    if (
+      receipt.version !== 1 ||
+      receipt.verb !== verb ||
+      receipt.server_id !== row.serverId ||
+      receipt.restore_id !== row.id ||
+      receipt.attempt !== Math.max(1, row.attempts) ||
+      receipt.status === undefined ||
+      !statuses.includes(receipt.status) ||
+      receipt.live_inode === undefined ||
+      receipt.candidate_inode === undefined ||
+      receipt.live_inode <= 0 ||
+      receipt.candidate_inode <= 0 ||
+      receipt.live_sentinel === undefined ||
+      receipt.candidate_sentinel === undefined ||
+      !receipt.live_sentinel.startsWith('.minepanel-restore-sentinel-') ||
+      !receipt.candidate_sentinel.startsWith('.minepanel-restore-sentinel-')
+    ) {
+      throw new RestoreStateUnavailableError();
+    }
+  }
+
+  private async classifyFailure(
+    restoreId: string,
+    phase: Phase,
+    config: FilesystemConfig,
+    error: Error,
+  ): Promise<void> {
     const row = await this.load(restoreId);
-    const phase =
-      row.phase === 'SWAPPED' || row.phase === 'START_INTENT' || row.phase === 'VERIFYING'
-        ? 'NEEDS_ROLLBACK'
-        : 'AMBIGUOUS';
-    await this.updatePhase(
-      row,
-      row.phase,
-      phase,
-      phase === 'NEEDS_ROLLBACK' ? 'RUNNING' : 'AMBIGUOUS',
-      this.errorCode(error),
-    );
+    if (row.status === 'FAILED' || row.status === 'SUCCEEDED' || row.status === 'ROLLED_BACK')
+      return;
+    const code = this.errorCode(error);
+    if (error instanceof RestoreOrientationUnknownError) {
+      await this.updatePhase(row, row.phase, 'AMBIGUOUS', 'AMBIGUOUS', code);
+      return;
+    }
+    if (phase === 'SWAPPED' || phase === 'START_INTENT' || phase === 'VERIFYING') {
+      await this.updatePhase(row, row.phase, 'NEEDS_ROLLBACK', 'NEEDS_ROLLBACK', code);
+      return;
+    }
+    if (phase === 'EXCHANGE_INTENT') {
+      try {
+        const inspected = await this.runAgent(row, config, 'inspect');
+        this.assertAgentReceipt(inspected, 'inspect', ['EXCHANGED', 'PREPARED'], row);
+        if (inspected.status === 'EXCHANGED') {
+          await this.updatePhase(row, row.phase, 'NEEDS_ROLLBACK', 'NEEDS_ROLLBACK', code);
+        } else {
+          await this.updatePhase(row, row.phase, 'FAILED', 'FAILED', code);
+        }
+      } catch {
+        await this.updatePhase(row, row.phase, 'AMBIGUOUS', 'AMBIGUOUS', code);
+      }
+      return;
+    }
+    if (phase === 'BOOT_PROVED') {
+      await this.updatePhase(row, row.phase, 'BOOT_PROVED', 'RUNNING', code);
+      return;
+    }
+    await this.updatePhase(row, row.phase, 'FAILED', 'FAILED', code);
   }
 
   private async updatePhase(
@@ -458,49 +645,61 @@ export class RestoreExecutionService {
     status: RestoreRow['status'],
     error: string | null,
     attempt = row.attempts,
+    auditAction: string = AUDIT_ACTIONS.serverBackupRestore,
+    auditMetadata?: Record<string, string | number | boolean | null>,
   ): Promise<RestoreRow> {
-    const [updated] = await this.db
-      .update(serverRestores)
-      .set(
-        (() => {
-          const values: Partial<typeof serverRestores.$inferInsert> = {
-            phase: to,
-            status,
-            attempts: attempt,
-            errorCode: error,
-            updatedAt: new Date(),
-          };
-          if (to === 'SUCCEEDED' || to === 'ROLLED_BACK') values.finishedAt = new Date();
-          return values;
-        })(),
-      )
-      .where(
-        and(
-          eq(serverRestores.id, row.id),
-          eq(serverRestores.phase, from),
-          eq(serverRestores.attempts, row.attempts),
-        ),
-      )
-      .returning();
-    if (updated === undefined) throw new RestoreStateUnavailableError();
-    await this.systemEvents.emit({
-      type: SYSTEM_EVENT_TYPES.serverBackupRestoreStatusChanged,
-      actor: userActor(row.actorId),
-      targetType: AUDIT_TARGET_TYPES.server,
-      targetId: row.serverId,
-      payload: { restoreId: row.id, backupId: row.backupId, from, to },
+    return this.db.transaction(async (tx) => {
+      const [updated] = await tx
+        .update(serverRestores)
+        .set(
+          (() => {
+            const values: Partial<typeof serverRestores.$inferInsert> = {
+              phase: to,
+              status,
+              attempts: attempt,
+              errorCode: error,
+              updatedAt: new Date(),
+            };
+            if (to === 'SUCCEEDED' || to === 'ROLLED_BACK' || to === 'FAILED') {
+              values.finishedAt = new Date();
+            }
+            return values;
+          })(),
+        )
+        .where(
+          and(
+            eq(serverRestores.id, row.id),
+            eq(serverRestores.phase, from),
+            eq(serverRestores.attempts, row.attempts),
+          ),
+        )
+        .returning();
+      if (updated === undefined) throw new RestoreStateUnavailableError();
+      await this.systemEvents.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.serverBackupRestoreStatusChanged,
+          actor: userActor(row.actorId),
+          targetType: AUDIT_TARGET_TYPES.server,
+          targetId: row.serverId,
+          payload: { restoreId: row.id, backupId: row.backupId, from, to },
+        },
+        tx,
+      );
+      if (to === 'SUCCEEDED' || to === 'ROLLED_BACK' || to === 'FAILED') {
+        await this.audit.record(
+          {
+            actor: userActor(row.actorId),
+            action: auditAction,
+            targetType: AUDIT_TARGET_TYPES.server,
+            targetId: row.serverId,
+            outcome: to === 'FAILED' ? 'FAILURE' : 'SUCCESS',
+            metadata: auditMetadata ?? { restoreId: row.id, status, attempt },
+          },
+          tx,
+        );
+      }
+      return updated;
     });
-    if (to === 'SUCCEEDED' || to === 'ROLLED_BACK') {
-      await this.audit.record({
-        actor: userActor(row.actorId),
-        action: AUDIT_ACTIONS.serverBackupRestore,
-        targetType: AUDIT_TARGET_TYPES.server,
-        targetId: row.serverId,
-        outcome: 'SUCCESS',
-        metadata: { restoreId: row.id, status, attempt },
-      });
-    }
-    return updated;
   }
 
   private async load(restoreId: string): Promise<RestoreRow> {
