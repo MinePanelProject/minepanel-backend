@@ -173,7 +173,15 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
         .where(inArray(schema.servers.id, [openServerId, privateServerId]));
       await db
         .delete(schema.users)
-        .where(inArray(schema.users.id, [adminId, modId, userId, cursorAdminId]));
+        .where(
+          inArray(schema.users.id, [
+            adminId,
+            modId,
+            userId,
+            cursorAdminId,
+            eventsAdminId,
+          ]),
+        );
     }
     if (app !== undefined) await app.close();
     if (offApp !== undefined) await offApp.close();
