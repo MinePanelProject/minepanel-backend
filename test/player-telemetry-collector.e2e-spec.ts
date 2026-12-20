@@ -432,6 +432,10 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
       .update(schema.servers)
       .set({ provider: 'VANILLA', status: 'RUNNING' })
       .where(inArray(schema.servers.id, [serverId, secondServerId, ...extraServerIds]));
+    await db
+      .update(schema.servers)
+      .set({ status: 'STOPPED' })
+      .where(eq(schema.servers.id, extraServerIds[2]));
     await collector.collectOnce(Date.now() + 80_000);
     expect(source.sampledServerIds).not.toContain(serverId);
     const [unsupported] = await db
