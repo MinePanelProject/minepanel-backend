@@ -158,7 +158,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 3 | Player stats and events | Pending |
 | 4 | Stopped-server backups | Done — flag-gated |
 | 5 | Verified backup download | Done — flag-gated |
-| 6 | Stopped-server restore | Pending |
+| 6 | Stopped-server restore | Implemented behind flag — full backend real-Docker boot/rollback enable gate pending |
 | 7 | Controlled filesystem writes | Pending — helper boundary done, restore gate open |
 | 8 | Scheduler foundation | Pending |
 | 9 | Scheduled tasks | Pending |
@@ -169,11 +169,12 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 14 | Plugin and mod management | Pending |
 | 15 | Notifications | Pending |
 
-**Implementation note (2026-12-19):** Console broker, read-only log streaming and stopped-server
+**Implementation note (2026-12-20):** Console broker, read-only log streaming and stopped-server
 backups are implemented, covered by unit/e2e and trusted real-Docker smokes, and remain off by
-default. Verified download is implemented behind the flag with a green real-Docker smoke; restore
-is not implemented. The long design details stay in SPEC §10.4/§17.2/§18 and
-the D-6/D-8 decision register.
+default. Verified download is implemented behind the flag with a green real-Docker smoke. Restore
+E is implemented and merged (`a475326`, CI `50639832723` green) but its full backend real-Docker
+boot/rollback fixture remains the enable gate. The long design details stay in SPEC
+§10.4/§17.2/§18 and the D-6/D-8 decision register.
 
 Open decisions and accepted engineering items that constrain this phase are listed in §8.
 
