@@ -160,7 +160,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 5 | Verified backup download | Done — flag-gated |
 | 6 | Stopped-server restore | Implemented behind flag — full backend real-Docker boot/rollback enable gate pending |
 | 7 | Controlled filesystem writes | Pending — helper boundary done, restore gate open |
-| 8 | Scheduler foundation | Pending |
+| 8 | Scheduler foundation | Design adopted — implementation pending (design: `plans/minepanel-phase3-scheduler-foundation-design-20261220.md`) |
 | 9 | Scheduled tasks | Pending |
 | 10 | File manager | Pending |
 | 11 | Player management | Pending |
