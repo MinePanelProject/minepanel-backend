@@ -1,10 +1,13 @@
 import crypto from 'node:crypto';
+import { ConfigService } from '@nestjs/config';
 import { sql as drizzleSql, eq } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import { AuditService } from '../src/audit/audit.service';
 import * as schema from '../src/db/schema';
+import { RestoreNotFoundError, RestoreValidationError } from '../src/filesystem/backup.errors';
 import { FileEnrollmentService } from '../src/filesystem/file-enrollment.service';
+import { RestoresService } from '../src/filesystem/restores.service';
 import {
   assertNoActiveLifecycle,
   assertNoFileEnrollment,
@@ -12,6 +15,8 @@ import {
   hasActiveLifecycle,
   lockLifecycle,
 } from '../src/servers/lifecycle-fence';
+import type { ServerPrincipal } from '../src/servers/server-access';
+import type { ServersService } from '../src/servers/servers.service';
 import { SystemEventsService } from '../src/system-events/system-events.service';
 
 describe('Filesystem writes increment A (PostgreSQL e2e)', () => {
@@ -120,6 +125,42 @@ describe('Filesystem writes increment A (PostgreSQL e2e)', () => {
       enrollmentBlocked: true,
     });
     await expect(service.enroll(adminId, serverId, crypto.randomUUID())).rejects.toThrow();
+  });
+
+  it('keeps restore flag-off 404s uniform for an enrolled server without auth', async () => {
+    const service = new RestoresService(
+      db,
+      new ConfigService({
+        SERVER_FILESYSTEM_ENABLED: 'false',
+        SERVER_FILESYSTEM_RESTORE_ENABLED: 'false',
+      }),
+      // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion
+      {} as ServersService,
+      new AuditService(db),
+      new SystemEventsService(db),
+      // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion
+      {} as never,
+    );
+    for (const role of ['USER', 'MOD', 'ADMIN'] as const) {
+      await expect(
+        service.create(
+          // SAFETY: ServerPrincipal is a plain { id, role } identity descriptor.
+          { id: adminId, role } as ServerPrincipal,
+          serverId,
+          crypto.randomUUID(),
+          crypto.randomUUID(),
+        ),
+      ).rejects.toBeInstanceOf(RestoreNotFoundError);
+    }
+    await expect(
+      service.create(
+        // SAFETY: ServerPrincipal is a plain { id, role } identity descriptor.
+        { id: adminId, role: 'ADMIN' } as ServerPrincipal,
+        serverId,
+        'not-a-uuid',
+        crypto.randomUUID(),
+      ),
+    ).rejects.toBeInstanceOf(RestoreValidationError);
   });
 
   it('enforces canonical name, preconditions and enrollment state constraints', async () => {

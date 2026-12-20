@@ -14,7 +14,7 @@ import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { serverBackups, servers, users } from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
 import {
-  assertNoActiveFileLease,
+  assertNoActiveFileOperation,
   type FenceTx,
   hasAnyActiveRestore,
   hasFileEnrollment,
@@ -242,6 +242,30 @@ export class BackupsService implements OnModuleInit {
     }
     const server = await this.loadVisible(serverId, principal);
     await this.assertFreshAdmin(principal.id);
+    const enrolled = await this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      const present = await hasFileEnrollment(tx, serverId);
+      if (present) {
+        await this.audit.record(
+          {
+            actor: userActor(principal.id),
+            action: AUDIT_ACTIONS.serverFsDispatch,
+            targetType: AUDIT_TARGET_TYPES.server,
+            targetId: serverId,
+            outcome: 'FAILURE',
+            metadata: { reason: 'FILE_ENROLLMENT_ACTIVE' },
+          },
+          tx,
+        );
+      }
+      return present;
+    });
+    if (enrolled) {
+      throw new ConflictException({
+        error: 'FileEnrollmentActive',
+        message: 'The server is enrolled for filesystem writes',
+      });
+    }
     if (server.status !== 'STOPPED') throw new BackupNotStoppedError();
 
     const quiescence = await this.dockerService.checkBackupQuiescence(serverId, server.containerId);
@@ -262,7 +286,7 @@ export class BackupsService implements OnModuleInit {
 
     const admitted = await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
-      await assertNoActiveFileLease(tx, serverId);
+      await assertNoActiveFileOperation(tx, serverId);
       if (await hasFileEnrollment(tx, serverId)) {
         await this.audit.record(
           {
@@ -275,10 +299,7 @@ export class BackupsService implements OnModuleInit {
           },
           tx,
         );
-        throw new ConflictException({
-          error: 'FileEnrollmentActive',
-          message: 'The server is enrolled for filesystem writes',
-        });
+        return { refusal: true as const };
       }
 
       const [freshUser] = await tx
@@ -322,7 +343,7 @@ export class BackupsService implements OnModuleInit {
           ),
         )
         .limit(1);
-      if (existing !== undefined) return existing;
+      if (existing !== undefined) return { refusal: false as const, backup: existing };
 
       const [active] = await tx
         .select({ id: serverBackups.id })
@@ -372,17 +393,24 @@ export class BackupsService implements OnModuleInit {
         tx,
       );
 
-      return row;
+      return { refusal: false as const, backup: row };
     });
 
-    if (admitted.status === 'PENDING' && !this.inFlight.has(admitted.id)) {
-      this.inFlight.add(admitted.id);
-      void this.run(admitted.id)
+    if (admitted.refusal) {
+      throw new ConflictException({
+        error: 'FileEnrollmentActive',
+        message: 'The server is enrolled for filesystem writes',
+      });
+    }
+    const admittedBackup = admitted.backup;
+    if (admittedBackup.status === 'PENDING' && !this.inFlight.has(admittedBackup.id)) {
+      this.inFlight.add(admittedBackup.id);
+      void this.run(admittedBackup.id)
         .catch(() => undefined)
-        .finally(() => this.inFlight.delete(admitted.id));
+        .finally(() => this.inFlight.delete(admittedBackup.id));
     }
 
-    return toSummary(admitted);
+    return toSummary(admittedBackup);
   }
 
   private async assertSourceRoot(sourceRoot: { device: string; inode: string }): Promise<void> {

@@ -39,13 +39,24 @@ export const fileWritesIngress =
       return;
     }
     res.setHeader('Cache-Control', 'no-store');
+    const ifMatch = req.headers['if-match'];
+    const ifNoneMatch = req.headers['if-none-match'];
+    const malformed = (value: string | string[] | undefined): boolean =>
+      Array.isArray(value) || (value?.includes(',') ?? false);
+    if (
+      malformed(ifMatch) ||
+      malformed(ifNoneMatch) ||
+      (ifMatch !== undefined && ifNoneMatch !== undefined)
+    ) {
+      res.status(400);
+      res.json({ statusCode: 400, error: 'ValidationError', message: 'Validation failed' });
+      return;
+    }
     if (options.fileManagerEnabled) {
       next();
       return;
     }
     const method = req.method.toUpperCase();
-    const ifMatch = req.headers['if-match'];
-    const ifNoneMatch = req.headers['if-none-match'];
     const operationCreate =
       isContentWrite(path, method) && ifNoneMatch === '*' && ifMatch === undefined;
     if (operationCreate || (method === 'GET' && isOperationRead(path))) {

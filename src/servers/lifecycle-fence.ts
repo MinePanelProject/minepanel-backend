@@ -108,11 +108,11 @@ export const assertNoActiveRestore = async (tx: FenceTx, serverId: string): Prom
       message: 'A restore operation is in progress for this server',
     });
   }
-  await assertNoActiveFileLease(tx, serverId);
+  await assertNoActiveFileOperation(tx, serverId);
 };
 
 /** Same-server backup and restore admission, and public lifecycle claims, share this fence. */
-export const assertNoActiveFileLease = async (tx: FenceTx, serverId: string): Promise<void> => {
+export const assertNoActiveFileOperation = async (tx: FenceTx, serverId: string): Promise<void> => {
   if (await hasActiveFileOperation(tx, serverId)) {
     throw new ConflictException({
       error: 'FileOperationActive',
@@ -143,5 +143,5 @@ export const assertNoActiveLifecycle = async (tx: FenceTx, serverId: string): Pr
       message: 'A restore operation is in progress for this server',
     });
   }
-  await assertNoActiveFileLease(tx, serverId);
+  await assertNoActiveFileOperation(tx, serverId);
 };

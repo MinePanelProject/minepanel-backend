@@ -43,6 +43,19 @@ describe('filesystem writes ingress', () => {
     await request(app).delete('/api/servers/abc/files/content').expect(200);
   });
 
+  it('rejects duplicate and combined conditional headers', async () => {
+    const app = appFor(true, true);
+    await request(app)
+      .put('/api/servers/abc/files/content')
+      .set('If-None-Match', '*')
+      .set('If-Match', '"v1"')
+      .expect(400);
+    await request(app)
+      .put('/api/servers/abc/files/content')
+      .set('If-None-Match', '*, *')
+      .expect(400);
+  });
+
   it('rejects method override headers before routing', async () => {
     const app = appFor(true, true);
     await request(app)

@@ -12,7 +12,7 @@ import { currentRequestId } from 'src/common/request-context';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { serverBackups, serverRestores, servers, users } from 'src/db/schema';
 import {
-  assertNoActiveFileLease,
+  assertNoActiveFileOperation,
   type FenceTx,
   hasAnyActiveBackup,
   hasAnyActiveRestore,
@@ -85,34 +85,6 @@ export class RestoresService {
     backupId: string,
     idempotencyKey: string,
   ): Promise<{ restoreId: string; status: string }> {
-    const config = readFilesystemConfig(this.configService);
-    if (isCanonicalUuidV4(serverId)) {
-      const enrolled = await this.db.transaction(async (tx) => {
-        await lockLifecycle(tx);
-        const present = await hasFileEnrollment(tx, serverId);
-        if (present) {
-          await this.audit.record(
-            {
-              actor: userActor(principal.id),
-              action: AUDIT_ACTIONS.serverFsDispatch,
-              targetType: AUDIT_TARGET_TYPES.server,
-              targetId: serverId,
-              outcome: 'FAILURE',
-              metadata: { reason: 'FILE_ENROLLMENT_ACTIVE' },
-            },
-            tx,
-          );
-        }
-        return present;
-      });
-      if (enrolled) {
-        throw new ConflictException({
-          error: 'FileEnrollmentActive',
-          message: 'The server is enrolled for filesystem writes',
-        });
-      }
-    }
-    if (!config.enabled || !config.restoreEnabled) throw new RestoreNotFoundError();
     if (
       !isCanonicalUuidV4(serverId) ||
       !isCanonicalUuidV4(backupId) ||
@@ -120,7 +92,33 @@ export class RestoresService {
     ) {
       throw new RestoreValidationError();
     }
+    const config = readFilesystemConfig(this.configService);
+    if (!config.enabled || !config.restoreEnabled) throw new RestoreNotFoundError();
     await this.assertVisibleAdmin(principal, serverId);
+    const enrolled = await this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      const present = await hasFileEnrollment(tx, serverId);
+      if (present) {
+        await this.audit.record(
+          {
+            actor: userActor(principal.id),
+            action: AUDIT_ACTIONS.serverFsDispatch,
+            targetType: AUDIT_TARGET_TYPES.server,
+            targetId: serverId,
+            outcome: 'FAILURE',
+            metadata: { reason: 'FILE_ENROLLMENT_ACTIVE' },
+          },
+          tx,
+        );
+      }
+      return present;
+    });
+    if (enrolled) {
+      throw new ConflictException({
+        error: 'FileEnrollmentActive',
+        message: 'The server is enrolled for filesystem writes',
+      });
+    }
     const server = await this.loadServer(serverId);
     // Idempotent replay must not depend on a fresh host proof or a still-eligible
     // target: once a key was admitted, the same actor/server/backup/key returns
@@ -136,7 +134,7 @@ export class RestoresService {
 
     const created = await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
-      await assertNoActiveFileLease(tx, serverId);
+      await assertNoActiveFileOperation(tx, serverId);
       if (await hasFileEnrollment(tx, serverId)) {
         await this.audit.record(
           {
@@ -149,10 +147,7 @@ export class RestoresService {
           },
           tx,
         );
-        throw new ConflictException({
-          error: 'FileEnrollmentActive',
-          message: 'The server is enrolled for filesystem writes',
-        });
+        return { refusal: true as const };
       }
       await this.assertFreshAdminInTx(tx, principal.id);
       const currentServer = await this.loadServerInTx(tx, serverId);
@@ -169,7 +164,7 @@ export class RestoresService {
       const existing = await this.findIdempotent(tx, serverId, principal.id, idempotencyKey);
       if (existing !== undefined) {
         if (existing.backupId !== backupId) throw new RestoreIdempotencyConflictError();
-        return { restoreId: existing.id, status: existing.status };
+        return { refusal: false as const, restoreId: existing.id, status: existing.status };
       }
       const [claimed] = await tx
         .select({ id: serverRestores.id })
@@ -223,8 +218,14 @@ export class RestoresService {
         },
         tx,
       );
-      return { restoreId: row.id, status: row.status };
+      return { refusal: false as const, restoreId: row.id, status: row.status };
     });
+    if (created.refusal) {
+      throw new ConflictException({
+        error: 'FileEnrollmentActive',
+        message: 'The server is enrolled for filesystem writes',
+      });
+    }
     if (config.workerImage !== null) {
       void this.execution.dispatch(created.restoreId);
     }
