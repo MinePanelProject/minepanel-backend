@@ -144,7 +144,8 @@ MUST NOT gate the core Minecraft management path.
 Item order is the published order in `roadmap.json`; it expresses dependency order, not a schedule.
 Four features are implemented and trusted-smoke green, behind their default-off flags: the console
 command broker, read-only console log streaming, stopped-server backups, and verified download.
-Restore and the remaining features are pending.
+Restore E is implemented and merged behind the restore flag, but its full backend real-Docker
+boot/rollback fixture remains the enable gate; the remaining Phase 3 features are pending.
 
 **Delivered prerequisite:** database role separation (break-glass superuser, migration/owner role,
 runtime DML role with append-only SELECT/INSERT-only privileges) is implemented and verified; it
@@ -281,7 +282,7 @@ status markers for the implemented behaviour they touch live in SPEC §4, §8.9,
 | B-P3-5 | The 2FA failure lockout is in-process memory and is lost on restart (accepted: single-instance) | Accepted |
 | B-P3-10 | License reconciliation (D-11 adopted: MIT) across `package.json`, SPEC, README and PWA metadata | Adopted |
 | D-6 | Primary WebSocket auth path (cookie handshake vs one-time ticket) | Adopted (2026-12-18); Slice 1 implemented behind `SERVER_CONSOLE_STREAM_ENABLED=false`, unit + mocked-Docker PG e2e green, real-Docker trusted smoke green 2026-12-19 |
-| D-8 | Write architecture for data-tree mutations (sidecar vs read-write mount vs per-operation exec) | Adopted (2026-12-18); Slice 1 backups implemented behind the flag, trusted backup smoke green (run `50490451820`, helper digest `sha256:30f9f0b5…`); Slice 2 increment A landed (`4452533`, CI `50504973185`), B landed (`e8a7408`, real-Docker download smoke green in `50531624038`), C landed (`7bb2a5d`, CI `50546936408`), D landed (`a40c2d7`, CI `50555276972`), restore E pending; operator probes pending; owner decisions 2026-12-18: local backups with configurable quota, refuse at full, no auto-prune unless enabled in a future release, off-host/encryption deferred (storage boundary stays extensible to S3-compatible targets), standard extensible protected-file set, ADMIN-only pilot, MOD `FILE_MANAGER` deferred |
+| D-8 | Write architecture for data-tree mutations (sidecar vs read-write mount vs per-operation exec) | Adopted (2026-12-18); Slice 1 backups implemented behind the flag, trusted backup smoke green (run `50490451820`, helper digest `sha256:30f9f0b5…`); Slice 2 increment A landed (`4452533`, CI `50504973185`), B landed (`e8a7408`, real-Docker download smoke green in `50531624038`), C landed (`7bb2a5d`, CI `50546936408`), D landed (`a40c2d7`, CI `50555276972`), E landed (`a475326`, CI `50639832723`; full backend real-Docker boot/rollback fixture remains the restore enable gate); operator probes pending; owner decisions 2026-12-18: local backups with configurable quota, refuse at full, no auto-prune unless enabled in a future release, off-host/encryption deferred (storage boundary stays extensible to S3-compatible targets), standard extensible protected-file set, ADMIN-only pilot, MOD `FILE_MANAGER` deferred |
 
 ---
 
