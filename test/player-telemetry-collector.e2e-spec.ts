@@ -22,6 +22,9 @@ class FakeSource implements PlayerTelemetrySource {
   listCalls = 0;
   openCalls = 0;
   openFail = false;
+  sampleDelayMs = 0;
+  activeSamples = 0;
+  maxActiveSamples = 0;
   readonly streams: Array<{ closed: boolean }> = [];
 
   async inspectRun(): Promise<{ ok: true; runIdentity: string }> {
@@ -30,10 +33,19 @@ class FakeSource implements PlayerTelemetrySource {
 
   async sampleList(): Promise<PlayerTelemetryListResult> {
     this.listCalls += 1;
+    this.activeSamples += 1;
+    this.maxActiveSamples = Math.max(this.maxActiveSamples, this.activeSamples);
+    if (this.sampleDelayMs > 0)
+      await new Promise((resolve) => setTimeout(resolve, this.sampleDelayMs));
+    this.activeSamples -= 1;
     return this.listResults.shift() ?? { ok: true, count: 0, observedAt: new Date() };
   }
 
-  async openLog(): Promise<PlayerTelemetryLogOpen> {
+  async openLog(
+    _serverId: string,
+    _containerId: string,
+    signal: AbortSignal,
+  ): Promise<PlayerTelemetryLogOpen> {
     this.openCalls += 1;
     if (this.openFail) return { ok: false, reason: 'source_unavailable' };
     const lines = this.lineBatches.shift() ?? [];
@@ -41,7 +53,9 @@ class FakeSource implements PlayerTelemetrySource {
     this.streams.push(holder);
     async function* stream(): AsyncGenerator<string> {
       for (const line of lines) yield line;
-      while (!holder.closed) await new Promise((resolve) => setTimeout(resolve, 10));
+      while (!holder.closed && !signal.aborted) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
     }
     return { ok: true, runIdentity: 'run-1', lines: stream() };
   }
@@ -65,6 +79,7 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
   let ownerId: string;
   let serverId: string;
   let secondServerId: string;
+  let extraServerIds: string[] = [];
   let config: ConfigService;
 
   const collectorFor = (
@@ -84,6 +99,7 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
     ownerId = crypto.randomUUID();
     serverId = crypto.randomUUID();
     secondServerId = crypto.randomUUID();
+    extraServerIds = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
     const suffix = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
     await db.execute(drizzleSql`DELETE FROM player_collector_lease WHERE id = 'singleton'`);
     await db.insert(schema.users).values({
@@ -116,12 +132,25 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
         ownerId,
         accessType: 'OPEN',
       },
+      ...extraServerIds.map((id, index) => ({
+        id,
+        name: `collector-extra-${index}`,
+        provider: 'VANILLA' as const,
+        version: '1.21.1',
+        port: 32000 + Math.floor(Math.random() * 1000),
+        status: 'RUNNING' as const,
+        containerId: `container-extra-${index}`,
+        ownerId,
+        accessType: 'OPEN' as const,
+      })),
     ]);
   }, 60_000);
 
   afterAll(async () => {
     if (db !== undefined) {
-      await db.delete(schema.servers).where(inArray(schema.servers.id, [serverId, secondServerId]));
+      await db
+        .delete(schema.servers)
+        .where(inArray(schema.servers.id, [serverId, secondServerId, ...extraServerIds]));
       await db.delete(schema.users).where(eq(schema.users.id, ownerId));
       await db.execute(drizzleSql`DELETE FROM player_collector_lease WHERE id = 'singleton'`);
     }
@@ -131,15 +160,24 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
   it('samples, opens one segment, writes only parsed events and dedupes a retry', async () => {
     const source = new FakeSource();
     source.listResults.push({ ok: true, count: 2, observedAt: new Date() });
+    source.listResults.push({ ok: true, count: 2, observedAt: new Date() });
     source.lineBatches.push([
       '[12:00:00] [Server thread/INFO]: Alice joined the game',
       '[12:00:01] [Server thread/INFO]: <Alice> hello',
       '[12:00:02] [Server thread/INFO]: Bob left the game',
       '[12:00:03] [Server thread/INFO]: Alice joined the game extra',
     ]);
+    source.lineBatches.push([
+      '[12:00:00] [Server thread/INFO]: Alice joined the game',
+      '[12:00:02] [Server thread/INFO]: Bob left the game',
+    ]);
     const leaseService = new PlayerCollectorLeaseService(db);
     const writer = new PlayerTelemetryWriter(db);
     const collector = collectorFor(source, leaseService, writer);
+    await db
+      .update(schema.servers)
+      .set({ status: 'STOPPED' })
+      .where(inArray(schema.servers.id, extraServerIds));
 
     await collector.collectOnce(Date.now());
     await waitFor(async () => {
@@ -185,7 +223,13 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
     };
     const retried = await writer.recordEvents(
       serverId,
-      { id: segment.id, sequence: segment.sequence, runIdentity: segment.runIdentity ?? 'run-1' },
+      {
+        id: segment.id,
+        sequence: segment.sequence,
+        runIdentity: segment.runIdentity ?? 'run-1',
+        collectorSessionId: segment.collectorSessionId ?? '',
+        containerId: segment.containerId ?? 'container-one',
+      },
       lease,
       [
         { kind: 'join', playerName: 'Alice', normalizedName: 'alice' },
@@ -227,6 +271,111 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
     await second.release(leaseB);
   });
 
+  it('starts a new segment for a new collector session and fences the old session', async () => {
+    let now = 1_797_900_000_000;
+    const first = new PlayerCollectorLeaseService(db, () => now);
+    const second = new PlayerCollectorLeaseService(db, () => now);
+    const leaseA = await first.acquire(15_000);
+    if (leaseA === null) throw new Error('lease missing');
+    const writer = new PlayerTelemetryWriter(db);
+    const oldSegment = await writer.ensureSegment(serverId, leaseA, 'run-1', 'container-one');
+    if (oldSegment === null) throw new Error('segment missing');
+    const coverageBefore = (
+      await db
+        .select({ since: schema.playerCollectionState.eventsCoverageSince })
+        .from(schema.playerCollectionState)
+        .where(eq(schema.playerCollectionState.serverId, serverId))
+    )[0]?.since;
+    now += 16_000;
+    const leaseB = await second.acquire(15_000);
+    if (leaseB === null) throw new Error('takeover missing');
+    const newSegment = await writer.ensureSegment(serverId, leaseB, 'run-1', 'container-one');
+    if (newSegment === null) throw new Error('new segment missing');
+    expect(newSegment.id).not.toBe(oldSegment.id);
+    const [closed] = await db
+      .select()
+      .from(schema.playerObservationSegments)
+      .where(eq(schema.playerObservationSegments.id, oldSegment.id));
+    expect(closed?.endedAt).not.toBeNull();
+    expect(closed?.endReason).toBe('collector_restart');
+    const [state] = await db
+      .select()
+      .from(schema.playerCollectionState)
+      .where(eq(schema.playerCollectionState.serverId, serverId));
+    expect(state.eventsCoverageSince?.toISOString()).toBe(coverageBefore?.toISOString());
+    const staleWrite = await writer.recordEvents(
+      serverId,
+      oldSegment,
+      leaseB,
+      [{ kind: 'join', playerName: 'Stale', normalizedName: 'stale' }],
+      new Date(),
+    );
+    expect(staleWrite).toBe(-1);
+    await writer.closeSegment(serverId, oldSegment, leaseB, 'stale');
+    const [stillCurrent] = await db
+      .select({ id: schema.playerCollectionState.currentSegmentId })
+      .from(schema.playerCollectionState)
+      .where(eq(schema.playerCollectionState.serverId, serverId));
+    expect(stillCurrent?.id).toBe(newSegment.id);
+    const wrongContainer = await writer.recordEvents(
+      serverId,
+      { ...newSegment, containerId: 'other-container' },
+      leaseB,
+      [{ kind: 'join', playerName: 'Wrong', normalizedName: 'wrong' }],
+      new Date(),
+    );
+    expect(wrongContainer).toBe(-1);
+    await second.release(leaseB);
+    await db.execute(drizzleSql`DELETE FROM player_collector_lease WHERE id = 'singleton'`);
+  }, 20_000);
+
+  it('serializes overlapping collectOnce calls and starts one sample', async () => {
+    const source = new FakeSource();
+    source.sampleDelayMs = 150;
+    const lease = new PlayerCollectorLeaseService(db);
+    const writer = new PlayerTelemetryWriter(db);
+    const collector = collectorFor(source, lease, writer);
+    const first = collector.collectOnce(Date.now());
+    await sleep(20);
+    const second = collector.collectOnce(Date.now());
+    await Promise.all([first, second]);
+    expect(source.maxActiveSamples).toBe(1);
+    for (const stream of source.streams) stream.closed = true;
+    await collector.onModuleDestroy();
+  }, 20_000);
+
+  it('classifies stopped and unsupported visible rows without touching eligible history', async () => {
+    const source = new FakeSource();
+    const lease = new PlayerCollectorLeaseService(db);
+    const writer = new PlayerTelemetryWriter(db);
+    const collector = collectorFor(source, lease, writer);
+    await collector.collectOnce(Date.now());
+    await db
+      .update(schema.servers)
+      .set({ status: 'STOPPED' })
+      .where(eq(schema.servers.id, secondServerId));
+    await collector.collectOnce(Date.now() + 20_000);
+    const [stopped] = await db
+      .select()
+      .from(schema.playerCollectionState)
+      .where(eq(schema.playerCollectionState.serverId, secondServerId));
+    expect(stopped.onlineState).toBe('notRunning');
+    expect(stopped.eventsState).toBe('notRunning');
+    await db
+      .update(schema.servers)
+      .set({ status: 'RUNNING', provider: 'PAPER' })
+      .where(eq(schema.servers.id, secondServerId));
+    await collector.collectOnce(Date.now() + 40_000);
+    const [unsupported] = await db
+      .select()
+      .from(schema.playerCollectionState)
+      .where(eq(schema.playerCollectionState.serverId, secondServerId));
+    expect(unsupported.onlineState).toBe('unsupported');
+    expect(source.listCalls).toBeGreaterThan(0);
+    for (const stream of source.streams) stream.closed = true;
+    await collector.onModuleDestroy();
+  }, 20_000);
+
   it('does not start the collector or touch the lease when the flag is off', async () => {
     const offConfig = new ConfigService({ SERVER_PLAYER_TELEMETRY_ENABLED: 'false' });
     const source = new FakeSource();
@@ -238,10 +387,112 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
     expect(source.openCalls).toBe(0);
   });
 
+  it('marks excess eligible servers capacityLimited', async () => {
+    const source = new FakeSource();
+    const lease = new PlayerCollectorLeaseService(db);
+    const writer = new PlayerTelemetryWriter(db);
+    const collector = collectorFor(source, lease, writer);
+    await db
+      .update(schema.servers)
+      .set({ provider: 'VANILLA', status: 'RUNNING' })
+      .where(inArray(schema.servers.id, [serverId, secondServerId, ...extraServerIds]));
+    await collector.collectOnce(Date.now() + 60_000);
+    const states = await db
+      .select()
+      .from(schema.playerCollectionState)
+      .where(inArray(schema.playerCollectionState.serverId, extraServerIds));
+    expect(states.some((row) => row.onlineState === 'capacityLimited')).toBe(true);
+    for (const stream of source.streams) stream.closed = true;
+    await collector.onModuleDestroy();
+  }, 20_000);
+
+  it('does not let a sample failure alter active event coverage', async () => {
+    const source = new FakeSource();
+    source.listResults.push({ ok: true, count: 1, observedAt: new Date() });
+    source.lineBatches.push(['[12:00:00] [Server thread/INFO]: Alice joined the game']);
+    await db
+      .update(schema.servers)
+      .set({ status: 'STOPPED' })
+      .where(inArray(schema.servers.id, [secondServerId, ...extraServerIds]));
+    await db
+      .update(schema.servers)
+      .set({ status: 'RUNNING' })
+      .where(eq(schema.servers.id, serverId));
+    const lease = new PlayerCollectorLeaseService(db);
+    const writer = new PlayerTelemetryWriter(db);
+    const collector = collectorFor(source, lease, writer);
+    const firstNow = Date.now();
+    await collector.collectOnce(firstNow);
+    await waitFor(async () => {
+      const [row] = await db
+        .select({ state: schema.playerCollectionState.eventsState })
+        .from(schema.playerCollectionState)
+        .where(eq(schema.playerCollectionState.serverId, serverId));
+      return row?.state === 'observing';
+    });
+    source.listResults.push({ ok: false, reason: 'unavailable' });
+    await collector.collectOnce(firstNow + 31_000);
+    const [state] = await db
+      .select()
+      .from(schema.playerCollectionState)
+      .where(eq(schema.playerCollectionState.serverId, serverId));
+    expect(state.onlineState).toBe('unavailable');
+    expect(state.onlineCount).toBeNull();
+    expect(state.eventsState).toBe('observing');
+    for (const stream of source.streams) stream.closed = true;
+    await collector.onModuleDestroy();
+  }, 20_000);
+
+  it('records a first sample failure as unavailable without a prior state row', async () => {
+    const source = new FakeSource();
+    source.listResults.push({ ok: false, reason: 'unavailable' });
+    source.listResults.push({ ok: false, reason: 'unavailable' });
+    source.openFail = true;
+    await db
+      .update(schema.servers)
+      .set({ status: 'STOPPED' })
+      .where(inArray(schema.servers.id, [secondServerId, ...extraServerIds]));
+    await db
+      .update(schema.servers)
+      .set({ status: 'RUNNING', provider: 'VANILLA' })
+      .where(eq(schema.servers.id, serverId));
+    const lease = new PlayerCollectorLeaseService(db);
+    const writer = new PlayerTelemetryWriter(db);
+    const collector = collectorFor(source, lease, writer);
+    await db
+      .update(schema.servers)
+      .set({ status: 'STOPPED' })
+      .where(inArray(schema.servers.id, [serverId, ...extraServerIds]));
+    await db
+      .update(schema.servers)
+      .set({ status: 'RUNNING', provider: 'VANILLA' })
+      .where(eq(schema.servers.id, secondServerId));
+    await db
+      .delete(schema.playerCollectionState)
+      .where(eq(schema.playerCollectionState.serverId, secondServerId));
+    await collector.collectOnce(Date.now());
+    const [state] = await db
+      .select()
+      .from(schema.playerCollectionState)
+      .where(eq(schema.playerCollectionState.serverId, secondServerId));
+    expect(state.onlineState).toBe('unavailable');
+    expect(state.onlineCount).toBeNull();
+    expect(state.eventsState).toBe('unavailable');
+    await collector.onModuleDestroy();
+  }, 20_000);
+
   it('marks a gap when the count source fails and keeps the server visible', async () => {
     const source = new FakeSource();
     source.listResults.push({ ok: false, reason: 'unavailable' });
     source.openFail = true;
+    await db
+      .update(schema.servers)
+      .set({ status: 'STOPPED' })
+      .where(inArray(schema.servers.id, [secondServerId, ...extraServerIds]));
+    await db
+      .update(schema.servers)
+      .set({ status: 'RUNNING', provider: 'VANILLA' })
+      .where(eq(schema.servers.id, serverId));
     const lease = new PlayerCollectorLeaseService(db);
     const writer = new PlayerTelemetryWriter(db);
     const collector = collectorFor(source, lease, writer);

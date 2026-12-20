@@ -412,6 +412,7 @@ export const playerCollectionState = pgTable(
     eventsLastVerifiedAt: timestamp('events_last_verified_at', { withTimezone: true }),
     currentSegmentId: uuid('current_segment_id'),
     currentRunIdentity: text('current_run_identity'),
+    collectorSessionId: text('collector_session_id'),
     lastEventSequence: bigint('last_event_sequence', { mode: 'number' }).default(0).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true })
@@ -443,6 +444,8 @@ export const playerObservationSegments = pgTable(
     endReason: text('end_reason'),
     parserProfile: text('parser_profile').notNull(),
     runIdentity: text('run_identity'),
+    collectorSessionId: text('collector_session_id'),
+    containerId: text('container_id'),
     lastVerifiedAt: timestamp('last_verified_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },

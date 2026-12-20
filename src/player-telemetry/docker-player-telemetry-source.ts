@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { DockerService } from 'src/docker/docker.service';
+import { APPROVED_MINECRAFT_IMAGE, DockerService } from 'src/docker/docker.service';
 import { DockerLogFrameDecoder } from 'src/realtime/stream-output';
 
 export type PlayerTelemetrySourceFailure =
@@ -7,7 +7,8 @@ export type PlayerTelemetrySourceFailure =
   | 'source_unavailable'
   | 'unavailable'
   | 'timeout'
-  | 'malformed';
+  | 'malformed'
+  | 'unsupported';
 
 export type PlayerTelemetryListResult =
   | Readonly<{ ok: true; count: number; observedAt: Date }>
@@ -32,17 +33,14 @@ export interface PlayerTelemetrySource {
 
 const MAX_FRAME_BYTES = 128 * 1024;
 const MAX_LINE_BYTES = 1024;
-const MAX_PENDING_BYTES = 64 * 1024;
-
-const decodeLines = async function* (stream: AsyncIterable<Buffer>): AsyncGenerator<string> {
+export const decodePlayerLogLines = async function* (
+  stream: AsyncIterable<Buffer>,
+): AsyncGenerator<string> {
   const frames = new DockerLogFrameDecoder(MAX_FRAME_BYTES);
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let pending = '';
   const emit = (text: string): string[] => {
     pending += text;
-    if (Buffer.byteLength(pending, 'utf8') > MAX_PENDING_BYTES) {
-      throw new Error('player log line overflow');
-    }
     const lines: string[] = [];
     let index = pending.indexOf('\n');
     while (index >= 0) {
@@ -53,6 +51,9 @@ const decodeLines = async function* (stream: AsyncIterable<Buffer>): AsyncGenera
       lines.push(line);
       pending = pending.slice(index + 1);
       index = pending.indexOf('\n');
+    }
+    if (Buffer.byteLength(pending, 'utf8') > MAX_LINE_BYTES) {
+      throw new Error('player log line overflow');
     }
     return lines;
   };
@@ -83,9 +84,14 @@ const decodeLines = async function* (stream: AsyncIterable<Buffer>): AsyncGenera
   }
 };
 
+export type PlayerTelemetryDockerSeam = Pick<
+  DockerService,
+  'inspectContainer' | 'samplePlayerList' | 'openManagedLogStream'
+>;
+
 @Injectable()
 export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
-  constructor(private readonly docker: DockerService) {}
+  constructor(private readonly docker: PlayerTelemetryDockerSeam) {}
 
   async sampleList(
     serverId: string,
@@ -108,6 +114,8 @@ export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
       if (!info.running || info.id !== containerId) {
         return { ok: false, reason: 'target_changed' };
       }
+      if (info.status === 'paused') return { ok: false, reason: 'target_changed' };
+      if (info.image !== APPROVED_MINECRAFT_IMAGE) return { ok: false, reason: 'unsupported' };
       return { ok: true, runIdentity: info.startedAt };
     } catch {
       return { ok: false, reason: 'source_unavailable' };
@@ -122,9 +130,10 @@ export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
     let runIdentity: string;
     try {
       const info = await this.docker.inspectContainer(containerId);
-      if (!info.running || info.id !== containerId) {
+      if (!info.running || info.id !== containerId || info.status === 'paused') {
         return { ok: false, reason: 'target_changed' };
       }
+      if (info.image !== APPROVED_MINECRAFT_IMAGE) return { ok: false, reason: 'unsupported' };
       runIdentity = info.startedAt;
     } catch {
       return { ok: false, reason: 'source_unavailable' };
@@ -136,7 +145,7 @@ export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
     if (!opened.ok) return { ok: false, reason: opened.reason };
     // SAFETY: Dockerode log handles expose Readable; the bounded multiplex
     // decoder above validates every frame before any line is emitted.
-    const lines = decodeLines(opened.handle.stream as AsyncIterable<Buffer>);
+    const lines = decodePlayerLogLines(opened.handle.stream as AsyncIterable<Buffer>);
     return { ok: true, runIdentity, lines };
   }
 }

@@ -22,7 +22,7 @@ import { PlayerTelemetryWriter } from './player-telemetry-writer';
 
 @Module({})
 export class PlayerTelemetryModule implements NestModule {
-  static register(enabled?: boolean): DynamicModule {
+  static register(enabled?: boolean, collector = enabled): DynamicModule {
     const flag = parsePlayerTelemetryFlag(process.env[PLAYER_TELEMETRY_ENABLED_ENV]);
     if (flag.invalid) {
       Logger.warn(
@@ -31,6 +31,7 @@ export class PlayerTelemetryModule implements NestModule {
       );
     }
     const active = enabled ?? flag.enabled;
+    const withCollector = collector ?? active;
     return {
       module: PlayerTelemetryModule,
       imports: [DbModule, ServersModule, DockerModule],
@@ -39,7 +40,7 @@ export class PlayerTelemetryModule implements NestModule {
         PlayerTelemetryService,
         PlayerTelemetryRateLimiter,
         PlayerTelemetryHeadersMiddleware,
-        ...(active
+        ...(active && withCollector
           ? [
               PlayerCollectorLeaseService,
               PlayerTelemetryWriter,

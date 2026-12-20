@@ -44,7 +44,9 @@ only whole vanilla lines `[HH:MM:SS] [Server thread/INFO]: <name> joined the gam
 and `... left the game`. Chat, login-address, disconnect, malformed, control or
 forged lines are ignored or rejected; no raw line or roster is retained. A
 follower opens a new observation segment; EOF, errors, stop/restart and lease
-loss close it with an explicit reason. RCON failure does not stop the log
+loss close it with an explicit reason. A segment carries the collector session
+identity (`owner:boot:generation`) and container ID; a new session or takeover
+never reuses an open segment, closing it as `collector_restart` first. RCON failure does not stop the log
 follower. Segment rows store an internal `run_identity`/`StartedAt` marker for
 fenced restart detection; container-only identity is not treated as proof of a
 continuous JVM across a JVM restart.
@@ -117,7 +119,8 @@ and errors set `Cache-Control: no-store`.
 
 ## Storage and privileges
 
-Migration `0014_player_telemetry_collector.sql` adds the singleton lease and
+Migrations `0015_player_telemetry_session_fence.sql` add the collector session
+identity/container fence columns additively; `0014_player_telemetry_collector.sql` adds the singleton lease and
 internal run-identity columns additively. Migration `0013_sticky_whizzer.sql` adds the `SERVER_PLAYER_TELEMETRY_READ`
 enum value and the `player_collection_state`, `player_observation_segments`
 and `player_events` tables. Rows are server-owned and cascade on server

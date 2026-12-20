@@ -42,8 +42,9 @@ import {
 } from './docker.constants';
 import type { ManagedLogStreamHandle, ManagedLogStreamOpenResult } from './docker-log-stream.types';
 
-const DEFAULT_MINECRAFT_IMAGE =
+export const APPROVED_MINECRAFT_IMAGE =
   'itzg/minecraft-server:2026.8.2@sha256:efa878ddb49cf5251b2e5f2ad71b08fd2f7236c1f7907433f6697258b31d2ce4';
+const DEFAULT_MINECRAFT_IMAGE = APPROVED_MINECRAFT_IMAGE;
 const DEFAULT_MC_CPU_NANO_CPUS = 2_000_000_000;
 const DEFAULT_MC_PIDS_LIMIT = 512;
 const CONTAINER_PORT = '25565/tcp';

@@ -34,7 +34,7 @@ const buildApp = async (enabled: boolean): Promise<INestApplication> => {
       DockerModule,
       AuthModule,
       ServersModule,
-      PlayerTelemetryModule.register(enabled),
+      PlayerTelemetryModule.register(enabled, false),
     ],
     controllers: [AppController],
     providers: [

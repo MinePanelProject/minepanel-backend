@@ -10,6 +10,7 @@ import {
 } from 'src/db/schema';
 import type { CollectorLease } from './player-collector-lease.service';
 import type { ParsedPlayerLogEvent } from './player-log-parser';
+import type { PlayerEventsState, PlayerOnlineState } from './player-telemetry.config';
 
 export const PLAYER_TELEMETRY_PROFILE = 'vanilla-java-1.21.1-list-logs';
 
@@ -17,7 +18,12 @@ export type PlayerSegment = Readonly<{
   id: string;
   sequence: number;
   runIdentity: string;
+  collectorSessionId: string;
+  containerId: string;
 }>;
+
+const sessionId = (lease: CollectorLease): string =>
+  `${lease.ownerId}:${lease.bootId}:${lease.generation}`;
 
 @Injectable()
 export class PlayerTelemetryWriter {
@@ -28,9 +34,10 @@ export class PlayerTelemetryWriter {
     lease: CollectorLease,
     count: number,
     observedAt: Date,
+    containerId: string,
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
-      if (!(await this.lockEligibleServer(tx, serverId, lease))) return false;
+      if (!(await this.lockServer(tx, serverId, lease, true, containerId))) return false;
       await tx
         .insert(playerCollectionState)
         .values({
@@ -56,26 +63,143 @@ export class PlayerTelemetryWriter {
     });
   }
 
+  async recordSampleUnavailable(
+    serverId: string,
+    lease: CollectorLease,
+    containerId: string,
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      if (!(await this.lockServer(tx, serverId, lease, false, containerId))) return false;
+      await tx
+        .insert(playerCollectionState)
+        .values({
+          serverId,
+          onlineState: 'unavailable',
+          eventsState: 'starting',
+          lastEventSequence: 0,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: playerCollectionState.serverId,
+          set: {
+            onlineState: 'unavailable',
+            onlineCount: null,
+            onlineObservedAt: null,
+            generation: sql`${playerCollectionState.generation} + 1`,
+            updatedAt: new Date(),
+          },
+        });
+      return true;
+    });
+  }
+
+  async markEventsUnavailable(
+    serverId: string,
+    lease: CollectorLease,
+    containerId: string,
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      if (!(await this.lockServer(tx, serverId, lease, false, containerId))) return false;
+      await tx
+        .insert(playerCollectionState)
+        .values({
+          serverId,
+          onlineState: 'starting',
+          eventsState: 'unavailable',
+          lastEventSequence: 0,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: playerCollectionState.serverId,
+          set: {
+            eventsState: 'unavailable',
+            generation: sql`${playerCollectionState.generation} + 1`,
+            updatedAt: new Date(),
+          },
+        });
+      return true;
+    });
+  }
+
+  async recordEligibility(
+    serverId: string,
+    lease: CollectorLease,
+    onlineState: PlayerOnlineState,
+    eventsState: PlayerEventsState,
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      if (!(await this.lockServer(tx, serverId, lease, false))) return false;
+      await tx
+        .insert(playerCollectionState)
+        .values({
+          serverId,
+          onlineState,
+          onlineCount: null,
+          onlineObservedAt: null,
+          eventsState,
+          lastEventSequence: 0,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: playerCollectionState.serverId,
+          set: {
+            onlineState,
+            onlineCount: null,
+            onlineObservedAt: null,
+            eventsState,
+            generation: sql`${playerCollectionState.generation} + 1`,
+            updatedAt: new Date(),
+          },
+        });
+      return true;
+    });
+  }
+
   async ensureSegment(
     serverId: string,
     lease: CollectorLease,
     runIdentity: string,
+    containerId: string,
   ): Promise<PlayerSegment | null> {
     return this.db.transaction(async (tx) => {
-      if (!(await this.lockEligibleServer(tx, serverId, lease))) return null;
+      if (!(await this.lockServer(tx, serverId, lease, true, containerId))) return null;
       const [state] = await tx
         .select()
         .from(playerCollectionState)
         .where(eq(playerCollectionState.serverId, serverId))
         .for('update');
-      if (state?.currentSegmentId && state.currentRunIdentity === runIdentity) {
+      const currentSession = sessionId(lease);
+      if (state?.currentSegmentId) {
         const [existing] = await tx
           .select()
           .from(playerObservationSegments)
           .where(eq(playerObservationSegments.id, state.currentSegmentId))
           .limit(1);
+        if (
+          existing !== undefined &&
+          existing.endedAt === null &&
+          existing.runIdentity === runIdentity &&
+          existing.collectorSessionId === currentSession &&
+          existing.containerId === containerId &&
+          state.currentRunIdentity === runIdentity &&
+          state.collectorSessionId === currentSession
+        ) {
+          return this.toSegment(existing);
+        }
         if (existing !== undefined && existing.endedAt === null) {
-          return { id: existing.id, sequence: existing.sequence, runIdentity };
+          await tx
+            .update(playerObservationSegments)
+            .set({
+              endedAt: new Date(),
+              endReason:
+                state.collectorSessionId === currentSession ? 'run_changed' : 'collector_restart',
+            })
+            .where(
+              and(
+                eq(playerObservationSegments.id, existing.id),
+                isNull(playerObservationSegments.endedAt),
+              ),
+            );
         }
       }
       const now = new Date();
@@ -92,6 +216,8 @@ export class PlayerTelemetryWriter {
           startedAt: now,
           parserProfile: PLAYER_TELEMETRY_PROFILE,
           runIdentity,
+          collectorSessionId: currentSession,
+          containerId,
           lastVerifiedAt: now,
         })
         .returning();
@@ -105,6 +231,7 @@ export class PlayerTelemetryWriter {
           eventsLastVerifiedAt: now,
           currentSegmentId: segment.id,
           currentRunIdentity: runIdentity,
+          collectorSessionId: currentSession,
           lastEventSequence: 0,
           updatedAt: now,
         })
@@ -113,14 +240,15 @@ export class PlayerTelemetryWriter {
           set: {
             generation: sql`${playerCollectionState.generation} + 1`,
             eventsState: 'observing',
-            eventsCoverageSince: now,
+            eventsCoverageSince: sql`coalesce(${playerCollectionState.eventsCoverageSince}, now())`,
             eventsLastVerifiedAt: now,
             currentSegmentId: segment.id,
             currentRunIdentity: runIdentity,
+            collectorSessionId: currentSession,
             updatedAt: now,
           },
         });
-      return { id: segment.id, sequence: segment.sequence, runIdentity };
+      return this.toSegment(segment);
     });
   }
 
@@ -134,7 +262,7 @@ export class PlayerTelemetryWriter {
   ): Promise<number> {
     if (events.length === 0) return 0;
     return this.db.transaction(async (tx) => {
-      if (!(await this.lockEligibleServer(tx, serverId, lease))) return -1;
+      if (!(await this.lockServer(tx, serverId, lease, true, segment.containerId))) return -1;
       const [state] = await tx
         .select()
         .from(playerCollectionState)
@@ -143,7 +271,9 @@ export class PlayerTelemetryWriter {
       if (
         state === undefined ||
         state.currentSegmentId !== segment.id ||
-        state.currentRunIdentity !== segment.runIdentity
+        state.currentRunIdentity !== segment.runIdentity ||
+        state.collectorSessionId !== segment.collectorSessionId ||
+        state.collectorSessionId !== sessionId(lease)
       ) {
         return -1;
       }
@@ -192,7 +322,7 @@ export class PlayerTelemetryWriter {
     reason: string,
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
-      if (!(await this.lockEligibleServer(tx, serverId, lease, false))) return false;
+      if (!(await this.lockServer(tx, serverId, lease, false))) return false;
       const now = new Date();
       await tx
         .update(playerObservationSegments)
@@ -209,38 +339,39 @@ export class PlayerTelemetryWriter {
         .set({
           currentSegmentId: null,
           currentRunIdentity: null,
+          collectorSessionId: null,
           eventsState: 'unavailable',
           eventsLastVerifiedAt: now,
           generation: sql`${playerCollectionState.generation} + 1`,
           updatedAt: now,
         })
-        .where(eq(playerCollectionState.serverId, serverId));
+        .where(
+          and(
+            eq(playerCollectionState.serverId, serverId),
+            eq(playerCollectionState.currentSegmentId, segment.id),
+            eq(playerCollectionState.collectorSessionId, segment.collectorSessionId),
+          ),
+        );
       return true;
     });
   }
 
-  async markGap(serverId: string, lease: CollectorLease, _reason: string): Promise<boolean> {
-    return this.db.transaction(async (tx) => {
-      if (!(await this.lockEligibleServer(tx, serverId, lease, false))) return false;
-      const now = new Date();
-      await tx
-        .update(playerCollectionState)
-        .set({
-          eventsState: 'unavailable',
-          eventsLastVerifiedAt: now,
-          generation: sql`${playerCollectionState.generation} + 1`,
-          updatedAt: now,
-        })
-        .where(eq(playerCollectionState.serverId, serverId));
-      return true;
-    });
+  private toSegment(row: typeof playerObservationSegments.$inferSelect): PlayerSegment {
+    return {
+      id: row.id,
+      sequence: row.sequence,
+      runIdentity: row.runIdentity ?? '',
+      collectorSessionId: row.collectorSessionId ?? '',
+      containerId: row.containerId ?? '',
+    };
   }
 
-  private async lockEligibleServer(
+  private async lockServer(
     tx: Pick<DrizzleDB, 'select'>,
     serverId: string,
     lease: CollectorLease,
-    requireRunning = true,
+    requireRunning: boolean,
+    expectedContainerId?: string,
   ): Promise<boolean> {
     const [server] = await tx
       .select({ id: servers.id, status: servers.status, containerId: servers.containerId })
@@ -249,6 +380,8 @@ export class PlayerTelemetryWriter {
       .for('update');
     if (server === undefined || (requireRunning && server.status !== 'RUNNING')) return false;
     if (requireRunning && server.containerId === null) return false;
+    if (expectedContainerId !== undefined && server.containerId !== expectedContainerId)
+      return false;
     const [current] = await tx
       .select({
         ownerId: playerCollectorLease.ownerId,
