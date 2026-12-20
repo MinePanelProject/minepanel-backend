@@ -155,7 +155,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 |---|---------|--------|
 | 1 | Console command broker | Done — flag-gated |
 | 2 | Read-only console log streaming | Done — flag-gated |
-| 3 | Player stats and events | Pending |
+| 3 | Player stats and events | Design adopted — implementation pending (design: `plans/minepanel-phase3-player-stats-events-design-20261220.md`) |
 | 4 | Stopped-server backups | Done — flag-gated |
 | 5 | Verified backup download | Done — flag-gated |
 | 6 | Stopped-server restore | Implemented behind flag — full backend real-Docker boot/rollback enable gate pending |
@@ -173,8 +173,10 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 backups are implemented, covered by unit/e2e and trusted real-Docker smokes, and remain off by
 default. Verified download is implemented behind the flag with a green real-Docker smoke. Restore
 E is implemented and merged (`a475326`, CI `50639832723` green) but its full backend real-Docker
-boot/rollback fixture remains the enable gate. The long design details stay in SPEC
-§10.4/§17.2/§18 and the D-6/D-8 decision register.
+boot/rollback fixture remains the enable gate. Player stats/events design is adopted
+(`plans/minepanel-phase3-player-stats-events-design-20261220.md`) with owner enable decisions open;
+implementation is flag-off. The long design details stay in SPEC §10.4/§17.2/§18 and the
+D-6/D-8 decision register.
 
 Open decisions and accepted engineering items that constrain this phase are listed in §8.
 
