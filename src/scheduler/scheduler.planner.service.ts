@@ -80,6 +80,7 @@ export class SchedulerPlannerService
     this.planning = true;
     try {
       await this.reap();
+      await this.cleanup();
       await this.plan();
       await this.work();
     } catch {
@@ -87,6 +88,32 @@ export class SchedulerPlannerService
     } finally {
       this.planning = false;
     }
+  }
+
+  private async cleanup(): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
+      await tx.execute(sql`
+        DELETE FROM scheduler_runs
+        WHERE id IN (
+          SELECT id FROM scheduler_runs
+          WHERE state IN ('SUCCEEDED','FAILED','SKIPPED','CANCELLED','AMBIGUOUS','EXPIRED')
+            AND finished_at IS NOT NULL
+            AND finished_at < clock_timestamp() - interval '30 days'
+          ORDER BY finished_at, id
+          LIMIT 100
+        )
+      `);
+      await tx.execute(sql`
+        DELETE FROM scheduler_requests
+        WHERE id IN (
+          SELECT id FROM scheduler_requests
+          WHERE expires_at < clock_timestamp()
+          ORDER BY expires_at, id
+          LIMIT 100
+        )
+      `);
+    });
   }
 
   private async plan(): Promise<void> {
