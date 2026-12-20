@@ -1,15 +1,17 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import {
   playerCollectionState,
   playerCollectorLease,
   playerEvents,
   playerObservationSegments,
+  playerSessions,
   servers,
 } from 'src/db/schema';
 import type { CollectorLease } from './player-collector-lease.service';
 import type { ParsedPlayerLogEvent } from './player-log-parser';
+import { decideSessionEvent, type OpenSession } from './player-session-state';
 import type { PlayerEventsState, PlayerOnlineState } from './player-telemetry.config';
 
 export const PLAYER_TELEMETRY_PROFILE = 'vanilla-java-1.21.1-list-logs';
@@ -21,6 +23,8 @@ export type PlayerSegment = Readonly<{
   collectorSessionId: string;
   containerId: string;
 }>;
+
+type WriterTx = Pick<DrizzleDB, 'insert' | 'select' | 'update'>;
 
 const sessionId = (lease: CollectorLease): string =>
   `${lease.ownerId}:${lease.bootId}:${lease.generation}`;
@@ -192,6 +196,7 @@ export class PlayerTelemetryWriter {
           const endedAt = new Date(
             Math.max(existing.startedAt.getTime(), Math.min(lastVerified.getTime(), now.getTime())),
           );
+          await this.closeOpenSessionsForSegment(tx, serverId, existing.id, endedAt);
           await tx
             .update(playerObservationSegments)
             .set({
@@ -232,6 +237,7 @@ export class PlayerTelemetryWriter {
           generation: 1,
           eventsState: 'observing',
           eventsCoverageSince: now,
+          statsCoverageSince: now,
           eventsLastVerifiedAt: now,
           currentSegmentId: segment.id,
           currentRunIdentity: runIdentity,
@@ -245,6 +251,7 @@ export class PlayerTelemetryWriter {
             generation: sql`${playerCollectionState.generation} + 1`,
             eventsState: 'observing',
             eventsCoverageSince: sql`coalesce(${playerCollectionState.eventsCoverageSince}, now())`,
+            statsCoverageSince: sql`coalesce(${playerCollectionState.statsCoverageSince}, now())`,
             eventsLastVerifiedAt: now,
             currentSegmentId: segment.id,
             currentRunIdentity: runIdentity,
@@ -303,6 +310,7 @@ export class PlayerTelemetryWriter {
         if (rows.length > 0) {
           inserted += 1;
           lastSequence = Math.max(lastSequence, seq);
+          await this.projectSessionEvent(tx, serverId, segment, event, observedAt, seq);
         }
       }
       await tx
@@ -328,6 +336,7 @@ export class PlayerTelemetryWriter {
     return this.db.transaction(async (tx) => {
       if (!(await this.lockServer(tx, serverId, lease, false))) return false;
       const now = new Date();
+      await this.closeOpenSessionsForSegment(tx, serverId, segment.id, now);
       await tx
         .update(playerObservationSegments)
         .set({ endedAt: now, endReason: reason })
@@ -358,6 +367,162 @@ export class PlayerTelemetryWriter {
         );
       return true;
     });
+  }
+
+  private async projectSessionEvent(
+    tx: WriterTx,
+    serverId: string,
+    segment: PlayerSegment,
+    event: ParsedPlayerLogEvent,
+    observedAt: Date,
+    seq: number,
+  ): Promise<void> {
+    const [row] = await tx
+      .select({
+        id: playerSessions.id,
+        startedAt: playerSessions.startedAt,
+        startSegmentId: playerSessions.startSegmentId,
+      })
+      .from(playerSessions)
+      .where(
+        and(
+          eq(playerSessions.serverId, serverId),
+          eq(playerSessions.nameKey, event.normalizedName),
+          isNull(playerSessions.endedAt),
+        ),
+      )
+      .limit(1)
+      .for('update');
+    const open: OpenSession | null =
+      row !== undefined && row.startedAt !== null
+        ? { startedAt: row.startedAt, segmentId: row.startSegmentId ?? '' }
+        : null;
+    let decision = decideSessionEvent(event.kind, open, segment.id, observedAt);
+    if (
+      decision.action === 'right_censor_then_open' ||
+      decision.action === 'right_censor_then_left_censored'
+    ) {
+      await tx
+        .update(playerSessions)
+        .set({
+          endedAt: observedAt,
+          quality: 'partial',
+          closureCode: 'right_censored',
+          endSegmentId: segment.id,
+          endSeq: seq,
+          durationMs: null,
+        })
+        .where(eq(playerSessions.id, row?.id ?? ''));
+      decision =
+        decision.action === 'right_censor_then_open'
+          ? { action: 'open' }
+          : { action: 'left_censored' };
+    }
+    if (decision.action === 'supersede' && row !== undefined) {
+      await tx
+        .update(playerSessions)
+        .set({
+          endedAt: observedAt,
+          quality: 'partial',
+          closureCode: 'superseded',
+          endSegmentId: segment.id,
+          endSeq: seq,
+          durationMs: null,
+        })
+        .where(eq(playerSessions.id, row.id));
+    }
+    if (decision.action === 'complete' && row !== undefined) {
+      await tx
+        .update(playerSessions)
+        .set({
+          endedAt: observedAt,
+          quality: 'complete',
+          closureCode: 'complete',
+          endSegmentId: segment.id,
+          endSeq: seq,
+          durationMs: decision.durationMs,
+        })
+        .where(eq(playerSessions.id, row.id));
+      return;
+    }
+    if (decision.action === 'open' || decision.action === 'supersede') {
+      await tx.insert(playerSessions).values({
+        serverId,
+        nameKey: event.normalizedName,
+        playerName: event.playerName,
+        startedAt: observedAt,
+        quality: 'open',
+        startSegmentId: segment.id,
+        startSeq: seq,
+      });
+      await this.enforceSessionCap(tx, serverId, observedAt);
+      return;
+    }
+    if (decision.action === 'left_censored') {
+      await tx.insert(playerSessions).values({
+        serverId,
+        nameKey: event.normalizedName,
+        playerName: event.playerName,
+        startedAt: null,
+        endedAt: observedAt,
+        quality: 'partial',
+        closureCode: 'left_censored',
+        endSegmentId: segment.id,
+        endSeq: seq,
+        durationMs: null,
+      });
+    }
+  }
+
+  private async enforceSessionCap(tx: WriterTx, serverId: string, observedAt: Date): Promise<void> {
+    const [row] = await tx
+      .select({ value: sql<number>`count(*)` })
+      .from(playerSessions)
+      .where(and(eq(playerSessions.serverId, serverId), isNull(playerSessions.endedAt)));
+    const excess = Number(row?.value ?? 0) - 200;
+    if (excess <= 0) return;
+    const oldest = await tx
+      .select({ id: playerSessions.id, startedAt: playerSessions.startedAt })
+      .from(playerSessions)
+      .where(and(eq(playerSessions.serverId, serverId), isNull(playerSessions.endedAt)))
+      .orderBy(asc(playerSessions.startedAt))
+      .limit(excess);
+    for (const session of oldest) {
+      if (session.startedAt === null) continue;
+      await tx
+        .update(playerSessions)
+        .set({
+          endedAt: new Date(Math.max(session.startedAt.getTime(), observedAt.getTime())),
+          quality: 'partial',
+          closureCode: 'capacity',
+          durationMs: null,
+        })
+        .where(eq(playerSessions.id, session.id));
+    }
+  }
+
+  private async closeOpenSessionsForSegment(
+    tx: WriterTx,
+    serverId: string,
+    segmentId: string,
+    endedAt: Date,
+  ): Promise<void> {
+    await tx
+      .update(playerSessions)
+      .set({
+        endedAt,
+        quality: 'partial',
+        closureCode: 'right_censored',
+        endSegmentId: segmentId,
+        durationMs: null,
+      })
+      .where(
+        and(
+          eq(playerSessions.serverId, serverId),
+          eq(playerSessions.startSegmentId, segmentId),
+          isNull(playerSessions.endedAt),
+        ),
+      );
   }
 
   private toSegment(row: typeof playerObservationSegments.$inferSelect): PlayerSegment {

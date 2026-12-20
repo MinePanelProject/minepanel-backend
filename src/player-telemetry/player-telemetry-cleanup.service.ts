@@ -25,6 +25,7 @@ export type CleanupResult = Readonly<{
   ran: boolean;
   deletedEvents: number;
   deletedSegments: number;
+  deletedSessions: number;
   oldestExpiredAt: Date | null;
   lagging: boolean;
 }>;
@@ -76,6 +77,8 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
         SELECT 1 FROM player_events LIMIT 1
       ) OR EXISTS (
         SELECT 1 FROM player_observation_segments LIMIT 1
+      ) OR EXISTS (
+        SELECT 1 FROM player_sessions LIMIT 1
       ) AS present
     `);
     // SAFETY: the query returns exactly one row with a boolean `present` column.
@@ -89,6 +92,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
         ran: false,
         deletedEvents: 0,
         deletedSegments: 0,
+        deletedSessions: 0,
         oldestExpiredAt: null,
         lagging: false,
       };
@@ -101,6 +105,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
         ran: false,
         deletedEvents: 0,
         deletedSegments: 0,
+        deletedSessions: 0,
         oldestExpiredAt: null,
         lagging: false,
       };
@@ -109,17 +114,21 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
     const cutoff = playerTelemetryRetentionCutoff(now);
     let deletedEvents = 0;
     let deletedSegments = 0;
+    let deletedSessions = 0;
     try {
       await this.closeStaleOpenSegments(cutoff, now);
+      await this.censorStaleOpenSessions(cutoff, now);
       for (let batch = 0; batch < PLAYER_TELEMETRY_CLEANUP_MAX_BATCHES; batch += 1) {
         if (this.stopping) break;
         if (!(await this.isCurrent(lease))) break;
         const events = await this.deleteEventsBatch(cutoff);
         const segments = await this.deleteSegmentsBatch(cutoff);
+        const sessions = await this.deleteSessionsBatch(cutoff);
         deletedEvents += events.count;
         deletedSegments += segments.count;
+        deletedSessions += sessions.count;
         if (events.count > 0) await this.advanceRetainedFrom(events.serverIds, cutoff);
-        if (events.count === 0 && segments.count === 0) break;
+        if (events.count === 0 && segments.count === 0 && sessions.count === 0) break;
         if (!(await this.renew(lease))) break;
       }
       const oldestExpiredAt = await this.oldestExpired(cutoff);
@@ -130,10 +139,24 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
         this.logger.warn('player telemetry cleanup lag exceeds 24h');
       }
       await this.finish(lease, oldestExpiredAt, deletedEvents, deletedSegments, now);
-      return { ran: true, deletedEvents, deletedSegments, oldestExpiredAt, lagging };
+      return {
+        ran: true,
+        deletedEvents,
+        deletedSegments,
+        deletedSessions,
+        oldestExpiredAt,
+        lagging,
+      };
     } catch {
       this.logger.warn('player telemetry cleanup pass failed');
-      return { ran: false, deletedEvents, deletedSegments, oldestExpiredAt: null, lagging: false };
+      return {
+        ran: false,
+        deletedEvents,
+        deletedSegments,
+        deletedSessions,
+        oldestExpiredAt: null,
+        lagging: false,
+      };
     } finally {
       await this.release(lease).catch(() => undefined);
       this.lease = null;
@@ -259,11 +282,72 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
             collector_session_id = NULL,
             events_state = 'unavailable',
             updated_at = now()
-        WHERE current_segment_id IN (${sql.join(
+        WHERE current_segment_id::text IN (${sql.join(
           ids.map((id) => sql`${id}`),
           sql`, `,
         )})
       `);
+      await tx.execute(sql`
+        UPDATE player_sessions session
+        SET ended_at = COALESCE(state.events_last_verified_at, segment.ended_at, ${new Date(now).toISOString()}),
+            quality = 'partial',
+            closure_code = 'right_censored',
+            end_segment_id = session.start_segment_id,
+            duration_ms = NULL
+        FROM player_observation_segments segment
+        LEFT JOIN player_collection_state state
+          ON state.current_segment_id::text = segment.id::text
+        WHERE session.start_segment_id = segment.id::text
+          AND session.ended_at IS NULL
+          AND segment.id::text IN (${sql.join(
+            ids.map((id) => sql`${id}`),
+            sql`, `,
+          )})
+      `);
+    });
+  }
+
+  private async censorStaleOpenSessions(cutoff: Date, now: number): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL statement_timeout = '500ms'`);
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`
+        UPDATE player_sessions session
+        SET ended_at = COALESCE(state.events_last_verified_at, session.started_at, ${new Date(now).toISOString()}),
+            quality = 'partial',
+            closure_code = 'right_censored',
+            end_segment_id = session.start_segment_id,
+            duration_ms = NULL
+        FROM player_sessions target
+        LEFT JOIN player_collection_state state
+          ON state.current_segment_id::text = target.start_segment_id
+        LEFT JOIN player_collector_lease lease ON lease.id = 'singleton'
+        WHERE target.id = session.id
+          AND session.ended_at IS NULL
+          AND session.started_at < ${cutoff.toISOString()}
+          AND NOT (
+            lease.expires_at > ${new Date(now).toISOString()}
+            AND state.current_segment_id IS NOT NULL
+          )
+      `);
+    });
+  }
+
+  private async deleteSessionsBatch(cutoff: Date): Promise<{ count: number }> {
+    return this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL statement_timeout = '500ms'`);
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      const rows = await tx.execute(sql`
+        DELETE FROM player_sessions
+        WHERE id IN (
+          SELECT id FROM player_sessions
+          WHERE ended_at IS NOT NULL AND ended_at < ${cutoff.toISOString()}
+          ORDER BY ended_at, id
+          LIMIT ${PLAYER_TELEMETRY_CLEANUP_BATCH}
+        )
+        RETURNING id
+      `);
+      return { count: rows.length };
     });
   }
 
@@ -328,6 +412,9 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
         SELECT min(observed_at) AS value FROM player_events WHERE observed_at < ${cutoff.toISOString()}
         UNION ALL
         SELECT min(ended_at) AS value FROM player_observation_segments
+          WHERE ended_at IS NOT NULL AND ended_at < ${cutoff.toISOString()}
+        UNION ALL
+        SELECT min(ended_at) AS value FROM player_sessions
           WHERE ended_at IS NOT NULL AND ended_at < ${cutoff.toISOString()}
       ) expired
     `);

@@ -30,6 +30,7 @@ export interface PanelCapabilities {
     backupDownload: boolean;
     backupRestore: boolean;
     playerTelemetry: boolean;
+    playerStatsHistory: boolean;
   };
 }
 
@@ -85,6 +86,9 @@ export class AppController {
           backupDownload: filesystem.enabled,
           backupRestore: filesystem.enabled && filesystem.restoreEnabled,
           playerTelemetry: parsePlayerTelemetryFlag(
+            this.configService.get<string>('SERVER_PLAYER_TELEMETRY_ENABLED'),
+          ).enabled,
+          playerStatsHistory: parsePlayerTelemetryFlag(
             this.configService.get<string>('SERVER_PLAYER_TELEMETRY_ENABLED'),
           ).enabled,
         },

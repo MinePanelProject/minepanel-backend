@@ -291,6 +291,41 @@ describe('Player telemetry retention (PostgreSQL e2e)', () => {
     expect(after[0]?.retainedFrom?.toISOString()).toBe(before[0]?.retainedFrom?.toISOString());
   }, 20_000);
 
+  it('deletes closed sessions after retention and censors stale open sessions', async () => {
+    const oldClosed = crypto.randomUUID();
+    const oldOpen = crypto.randomUUID();
+    await db.insert(schema.playerSessions).values([
+      {
+        id: oldClosed,
+        serverId,
+        nameKey: 'old-closed',
+        playerName: 'OldClosed',
+        startedAt: new Date(cutoff.getTime() - 3600_000),
+        endedAt: new Date(cutoff.getTime() - 1),
+        quality: 'complete',
+        closureCode: 'complete',
+        durationMs: 3600_000,
+      },
+      {
+        id: oldOpen,
+        serverId,
+        nameKey: 'old-open',
+        playerName: 'OldOpen',
+        startedAt: new Date(cutoff.getTime() - 3600_000),
+        quality: 'open',
+        startSegmentId: crypto.randomUUID(),
+      },
+    ]);
+    const result = await service(false).runOnce(now);
+    expect(result.ran).toBe(true);
+    expect(result.deletedSessions).toBeGreaterThanOrEqual(1);
+    const rows = await db
+      .select()
+      .from(schema.playerSessions)
+      .where(inArray(schema.playerSessions.id, [oldClosed, oldOpen]));
+    expect(rows).toHaveLength(0);
+  }, 20_000);
+
   it('serializes concurrent cleanup attempts without double-deleting', async () => {
     const [first, second] = await Promise.all([
       service(false).runOnce(now),

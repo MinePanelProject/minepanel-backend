@@ -49,6 +49,25 @@ export type PlayerTelemetryEventItem = {
   playerName: string;
   observedAt: string;
 };
+
+export type PlayerTelemetryStatisticsQuery = Readonly<{ from?: unknown; to?: unknown }>;
+export type PlayerTelemetryStatisticsCoverage = PlayerTelemetryCoverage & {
+  statisticsSince: string | null;
+};
+export type PlayerTelemetryStatistics = {
+  window: { from: string; to: string };
+  clamped: boolean;
+  incomplete: boolean;
+  observed: {
+    joins: number;
+    leaves: number;
+    distinctJoiningNames: number;
+    completeSessions: number;
+    partialSessions: number;
+    completeDurationMs: number;
+  };
+  coverage: PlayerTelemetryStatisticsCoverage;
+};
 export type PlayerTelemetryEvents = {
   items: PlayerTelemetryEventItem[];
   nextCursor: string | null;
@@ -236,6 +255,111 @@ export class PlayerTelemetryService {
           window: { from: queryFrom.toISOString(), to: window.to.toISOString() },
           clamped: queryFrom.getTime() !== window.from.getTime(),
           coverage: this.toCoverage(state, now),
+        };
+      });
+    } catch (error) {
+      throw this.toStateError(
+        error instanceof Error ? error : new Error('telemetry transaction failed'),
+      );
+    }
+  }
+
+  async statistics(
+    principal: PlayerTelemetryPrincipal,
+    serverId: string,
+    query: PlayerTelemetryStatisticsQuery,
+  ): Promise<PlayerTelemetryStatistics> {
+    if (!SERVER_ID.test(serverId)) throw new PlayerTelemetryNotFoundError();
+    const now = Date.now();
+    const explicitFrom = parseDate(query.from, 'from');
+    const explicitTo = parseDate(query.to, 'to');
+    const from = explicitFrom ?? new Date(now - DEFAULT_WINDOW_MS);
+    const to = explicitTo ?? new Date(now);
+    if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime()) || from >= to) {
+      throw new PlayerTelemetryValidationError();
+    }
+    if (to.getTime() - from.getTime() > MAX_WINDOW_MS) {
+      throw new PlayerTelemetryValidationError();
+    }
+    try {
+      return await this.db.transaction(async (tx) => {
+        await this.beginReadOnly(tx);
+        const server = await this.authorize(principal, serverId, tx);
+        this.rateLimiter.consume(principal.id);
+        const state = await this.loadState(server.id, tx);
+        const retainedFrom = playerTelemetryRetainedFrom(state?.retainedFrom, now);
+        const statisticsSince = state?.statsCoverageSince ?? null;
+        const coverage: PlayerTelemetryStatisticsCoverage = {
+          ...this.toCoverage(state, now),
+          statisticsSince: iso(statisticsSince),
+        };
+        const zero = {
+          joins: 0,
+          leaves: 0,
+          distinctJoiningNames: 0,
+          completeSessions: 0,
+          partialSessions: 0,
+          completeDurationMs: 0,
+        };
+        if (statisticsSince === null) {
+          return {
+            window: { from: from.toISOString(), to: to.toISOString() },
+            clamped: false,
+            incomplete: true,
+            observed: zero,
+            coverage,
+          };
+        }
+        const queryFrom = new Date(
+          Math.max(from.getTime(), retainedFrom.getTime(), statisticsSince.getTime()),
+        );
+        if (queryFrom >= to) {
+          return {
+            window: { from: queryFrom.toISOString(), to: to.toISOString() },
+            clamped: queryFrom.getTime() !== from.getTime(),
+            incomplete: true,
+            observed: zero,
+            coverage,
+          };
+        }
+        const fromIso = queryFrom.toISOString();
+        const toIso = to.toISOString();
+        const [eventRow] = await tx.execute(sql`
+          SELECT
+            count(*) FILTER (WHERE kind = 'join') AS joins,
+            count(*) FILTER (WHERE kind = 'leave') AS leaves,
+            count(DISTINCT normalized_name) FILTER (WHERE kind = 'join') AS distinct_joining_names
+          FROM player_events
+          WHERE server_id = ${server.id}
+            AND observed_at >= ${fromIso}
+            AND observed_at < ${toIso}
+        `);
+        const [sessionRow] = await tx.execute(sql`
+          SELECT
+            count(*) FILTER (WHERE quality = 'complete') AS complete_sessions,
+            count(*) FILTER (WHERE quality = 'partial') AS partial_sessions,
+            COALESCE(sum(duration_ms) FILTER (WHERE quality = 'complete'), 0) AS complete_duration_ms
+          FROM player_sessions
+          WHERE server_id = ${server.id}
+            AND ended_at IS NOT NULL
+            AND ended_at >= ${fromIso}
+            AND ended_at < ${toIso}
+        `);
+        const observed = {
+          joins: Number(eventRow?.joins ?? 0),
+          leaves: Number(eventRow?.leaves ?? 0),
+          distinctJoiningNames: Number(eventRow?.distinct_joining_names ?? 0),
+          completeSessions: Number(sessionRow?.complete_sessions ?? 0),
+          partialSessions: Number(sessionRow?.partial_sessions ?? 0),
+          completeDurationMs: Number(sessionRow?.complete_duration_ms ?? 0),
+        };
+        return {
+          window: { from: fromIso, to: toIso },
+          clamped: queryFrom.getTime() !== from.getTime(),
+          incomplete:
+            from.getTime() < statisticsSince.getTime() || from.getTime() < retainedFrom.getTime(),
+          observed,
+          coverage,
         };
       });
     } catch (error) {

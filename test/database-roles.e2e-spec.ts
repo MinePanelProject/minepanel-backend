@@ -498,6 +498,21 @@ describe('Database role separation (PostgreSQL e2e)', () => {
       await expect(
         hasTablePrivilege(appSql, appRole, 'public.player_telemetry_cleanup', 'TRUNCATE'),
       ).resolves.toBe(false);
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_sessions', 'SELECT'),
+      ).resolves.toBe(true);
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_sessions', 'INSERT'),
+      ).resolves.toBe(true);
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_sessions', 'UPDATE'),
+      ).resolves.toBe(true);
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_sessions', 'DELETE'),
+      ).resolves.toBe(true);
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_sessions', 'TRUNCATE'),
+      ).resolves.toBe(false);
     });
   });
 
@@ -522,7 +537,8 @@ describe('Database role separation (PostgreSQL e2e)', () => {
         entry.tag !== '0013_sticky_whizzer' &&
         entry.tag !== '0014_player_telemetry_collector' &&
         entry.tag !== '0015_player_telemetry_session_fence' &&
-        entry.tag !== '0016_player_telemetry_cleanup',
+        entry.tag !== '0016_player_telemetry_cleanup' &&
+        entry.tag !== '0017_player_sessions',
     );
     await fs.mkdir(path.join(folder, 'meta'), { recursive: true });
     await fs.writeFile(path.join(folder, 'meta', '_journal.json'), JSON.stringify(journal));

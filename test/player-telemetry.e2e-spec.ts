@@ -66,6 +66,7 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
   let userId: string;
   let cursorAdminId: string;
   let eventsAdminId: string;
+  let statsAdminId: string;
   let openServerId: string;
   let privateServerId: string;
   let adminCookie: string;
@@ -73,6 +74,7 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
   let userCookie: string;
   let cursorAdminCookie: string;
   let eventsAdminCookie: string;
+  let statsAdminCookie: string;
 
   const cookieFor = async (id: string, username: string): Promise<string> => {
     const jwt = app.get(JwtService);
@@ -93,6 +95,7 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
     userId = crypto.randomUUID();
     cursorAdminId = crypto.randomUUID();
     eventsAdminId = crypto.randomUUID();
+    statsAdminId = crypto.randomUUID();
     openServerId = crypto.randomUUID();
     privateServerId = crypto.randomUUID();
     const suffix = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
@@ -132,6 +135,13 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
         role: 'ADMIN',
         status: 'ACTIVE',
       },
+      {
+        id: statsAdminId,
+        email: `pt-stats-admin-${suffix}@example.com`,
+        username: `pt-stats-admin-${suffix}`,
+        role: 'ADMIN',
+        status: 'ACTIVE',
+      },
     ]);
     await db.insert(schema.servers).values([
       {
@@ -164,6 +174,7 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
     userCookie = await cookieFor(userId, `pt-user-${suffix}`);
     cursorAdminCookie = await cookieFor(cursorAdminId, `pt-cursor-admin-${suffix}`);
     eventsAdminCookie = await cookieFor(eventsAdminId, `pt-events-admin-${suffix}`);
+    statsAdminCookie = await cookieFor(statsAdminId, `pt-stats-admin-${suffix}`);
   }, 60_000);
 
   afterAll(async () => {
@@ -173,7 +184,16 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
         .where(inArray(schema.servers.id, [openServerId, privateServerId]));
       await db
         .delete(schema.users)
-        .where(inArray(schema.users.id, [adminId, modId, userId, cursorAdminId, eventsAdminId]));
+        .where(
+          inArray(schema.users.id, [
+            adminId,
+            modId,
+            userId,
+            cursorAdminId,
+            eventsAdminId,
+            statsAdminId,
+          ]),
+        );
     }
     if (app !== undefined) await app.close();
     if (offApp !== undefined) await offApp.close();
@@ -312,6 +332,149 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
     expect(Date.parse(response.body.window.from)).toBeGreaterThan(old.getTime());
   });
 
+  it('returns partial-aware windowed statistics with a statistics coverage floor', async () => {
+    const now = Date.now();
+    const statsServerId = crypto.randomUUID();
+    const noFloorServerId = crypto.randomUUID();
+    await db.insert(schema.servers).values([
+      {
+        id: statsServerId,
+        name: 'stats-server',
+        provider: 'VANILLA',
+        version: '1.21.1',
+        port: 37000 + Math.floor(Math.random() * 1000),
+        status: 'STOPPED',
+        ownerId: adminId,
+        accessType: 'OPEN',
+      },
+      {
+        id: noFloorServerId,
+        name: 'stats-no-floor',
+        provider: 'VANILLA',
+        version: '1.21.1',
+        port: 38000 + Math.floor(Math.random() * 1000),
+        status: 'STOPPED',
+        ownerId: adminId,
+        accessType: 'OPEN',
+      },
+    ]);
+    await db.insert(schema.playerCollectionState).values([
+      {
+        serverId: statsServerId,
+        eventsState: 'observing',
+        eventsCoverageSince: new Date(now - 3 * 3600_000),
+        statsCoverageSince: new Date(now - 2 * 3600_000),
+        lastEventSequence: 3,
+      },
+      {
+        serverId: noFloorServerId,
+        eventsState: 'observing',
+        eventsCoverageSince: new Date(now - 3 * 3600_000),
+        lastEventSequence: 0,
+      },
+    ]);
+    await db.insert(schema.playerEvents).values([
+      {
+        serverId: statsServerId,
+        seq: 1,
+        segmentId: crypto.randomUUID(),
+        inputOrdinal: 0,
+        kind: 'join',
+        playerName: 'Alice',
+        normalizedName: 'alice',
+        observedAt: new Date(now - 3600_000),
+      },
+      {
+        serverId: statsServerId,
+        seq: 2,
+        segmentId: crypto.randomUUID(),
+        inputOrdinal: 0,
+        kind: 'leave',
+        playerName: 'Alice',
+        normalizedName: 'alice',
+        observedAt: new Date(now - 3000_000),
+      },
+      {
+        serverId: statsServerId,
+        seq: 3,
+        segmentId: crypto.randomUUID(),
+        inputOrdinal: 0,
+        kind: 'leave',
+        playerName: 'Bob',
+        normalizedName: 'bob',
+        observedAt: new Date(now - 2400_000),
+      },
+    ]);
+    await db.insert(schema.playerSessions).values([
+      {
+        serverId: statsServerId,
+        nameKey: 'alice',
+        playerName: 'Alice',
+        startedAt: new Date(now - 3600_000),
+        endedAt: new Date(now - 3000_000),
+        quality: 'complete',
+        closureCode: 'complete',
+        durationMs: 600_000,
+      },
+      {
+        serverId: statsServerId,
+        nameKey: 'bob',
+        playerName: 'Bob',
+        startedAt: null,
+        endedAt: new Date(now - 2400_000),
+        quality: 'partial',
+        closureCode: 'left_censored',
+        durationMs: null,
+      },
+      {
+        serverId: statsServerId,
+        nameKey: 'old',
+        playerName: 'Old',
+        startedAt: new Date(now - 4 * 3600_000),
+        endedAt: new Date(now - 3 * 3600_000),
+        quality: 'complete',
+        closureCode: 'complete',
+        durationMs: 3600_000,
+      },
+    ]);
+    const response = await request(app.getHttpServer())
+      .get(
+        `/api/servers/${statsServerId}/players/statistics?from=${encodeURIComponent(
+          new Date(now - 2 * 3600_000).toISOString(),
+        )}&to=${encodeURIComponent(new Date(now).toISOString())}`,
+      )
+      .set('Cookie', adminCookie)
+      .set('X-Forwarded-For', '10.0.0.43')
+      .expect(200);
+    expect(response.body.observed).toEqual({
+      joins: 1,
+      leaves: 2,
+      distinctJoiningNames: 1,
+      completeSessions: 1,
+      partialSessions: 1,
+      completeDurationMs: 600_000,
+    });
+    expect(response.body.incomplete).toBe(false);
+    expect(response.body.coverage.statisticsSince).toEqual(expect.any(String));
+    const noFloor = await request(app.getHttpServer())
+      .get(`/api/servers/${noFloorServerId}/players/statistics`)
+      .set('Cookie', adminCookie)
+      .set('X-Forwarded-For', '10.0.0.44')
+      .expect(200);
+    expect(noFloor.body.observed).toEqual({
+      joins: 0,
+      leaves: 0,
+      distinctJoiningNames: 0,
+      completeSessions: 0,
+      partialSessions: 0,
+      completeDurationMs: 0,
+    });
+    expect(noFloor.body.incomplete).toBe(true);
+    await db
+      .delete(schema.servers)
+      .where(inArray(schema.servers.id, [statsServerId, noFloorServerId]));
+  });
+
   it('returns stale/null rather than an old count and bounds the event window', async () => {
     await db
       .update(schema.playerCollectionState)
@@ -436,6 +599,22 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
       .expect(400);
   });
 
+  it('enforces the statistics 30/min boundary', async () => {
+    for (let index = 0; index < 30; index += 1) {
+      await request(app.getHttpServer())
+        .get(`/api/servers/${openServerId}/players/statistics`)
+        .set('Cookie', statsAdminCookie)
+        .set('X-Forwarded-For', '10.0.0.55')
+        .expect(200);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    }
+    await request(app.getHttpServer())
+      .get(`/api/servers/${openServerId}/players/statistics`)
+      .set('Cookie', statsAdminCookie)
+      .set('X-Forwarded-For', '10.0.0.55')
+      .expect(429);
+  }, 20_000);
+
   it('enforces the events 30/min boundary', async () => {
     for (let index = 0; index < 30; index += 1) {
       await request(app.getHttpServer())
@@ -465,6 +644,9 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
         .get(`/api/servers/${openServerId}/players/summary?from=2026-01-01T00:00:00Z`)
         .set('Cookie', adminCookie),
       request(offApp.getHttpServer()).get('/api/servers/not-a-uuid/players/events'),
+      request(offApp.getHttpServer())
+        .get(`/api/servers/${openServerId}/players/statistics?from=2026-01-01T00:00:00Z`)
+        .set('Cookie', adminCookie),
       request(offApp.getHttpServer())
         .post('/api/servers/not-a-uuid/players/summary')
         .set('Content-Type', 'application/json')

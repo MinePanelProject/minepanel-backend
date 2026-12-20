@@ -508,6 +508,17 @@ export async function applyRuntimeGrants(
         `GRANT SELECT, INSERT, UPDATE ON public.player_telemetry_cleanup TO ${appIdent}`,
       );
     }
+    const sessions = await sql<{ relation: string | null }[]>`
+      SELECT to_regclass('public.player_sessions')::text AS relation
+    `;
+    if (sessions[0]?.relation !== null && sessions[0]?.relation !== undefined) {
+      await sql.unsafe(
+        `REVOKE TRUNCATE, REFERENCES, TRIGGER ON public.player_sessions FROM ${appIdent}`,
+      );
+      await sql.unsafe(
+        `GRANT SELECT, INSERT, UPDATE, DELETE ON public.player_sessions TO ${appIdent}`,
+      );
+    }
     await sql.unsafe(
       `ALTER DEFAULT PRIVILEGES FOR ROLE ${ownerIdent} IN SCHEMA public ` +
         `GRANT USAGE, SELECT ON SEQUENCES TO ${appIdent}`,
@@ -526,6 +537,12 @@ export async function applyRuntimeGrants(
         `has_table_privilege(${appLiteral}, 'public.player_telemetry_cleanup', 'DELETE') ` +
         `OR has_table_privilege(${appLiteral}, 'public.player_telemetry_cleanup', 'TRUNCATE')) ` +
         `THEN RAISE EXCEPTION 'runtime role retains delete privileges on player_telemetry_cleanup'; ` +
+        `END IF; END $do$;`,
+    );
+    await sql.unsafe(
+      `DO $do$ BEGIN IF to_regclass('public.player_sessions') IS NOT NULL AND ` +
+        `has_table_privilege(${appLiteral}, 'public.player_sessions', 'TRUNCATE') ` +
+        `THEN RAISE EXCEPTION 'runtime role retains truncate on player_sessions'; ` +
         `END IF; END $do$;`,
     );
     await sql.unsafe(

@@ -1,10 +1,10 @@
-# Player telemetry (Slice 1 increment C)
+# Player telemetry (Slice 1 + Slice 2 statistics)
 
-Status: storage, flag/capability and read API foundation, the flag-gated
-collector source, and bounded retention/expiry. The flag remains default-off;
-there is **no statistics, WebSocket, PWA or enablement claim** in this
-increment. Empty responses do not mean that no
-player was active.
+Status: storage/flag/read API, the flag-gated collector, bounded retention and
+partial-aware sessions plus windowed statistics. The flag remains default-off;
+there is **no WebSocket, PWA or enablement claim**. Statistics cover only the
+period from the first Slice-2 segment; Slice-1 events are never projected into
+sessions or durations. Empty responses do not mean that no player was active.
 
 ## Scope and source
 
@@ -67,8 +67,8 @@ summary/events routes. No collector is enabled by the read e2e alone.
 warning. When off, the module does not register the feature controller: the
 routes do not exist, return the uniform 404 with `Cache-Control: no-store`,
 and perform no telemetry DB/collector/exec work. `GET /api/info` exposes
-`capabilities.servers.playerTelemetry`; protocol remains 1. `playerStatsHistory`
-is not exposed until Slice 2 exists. Enabling is an operator change record and
+`capabilities.servers.playerTelemetry` and `capabilities.servers.playerStatsHistory`
+when the code is shipped and the same boot flag is exactly true; protocol remains 1. Enabling is an operator change record and
 requires the pin/real-fixture enable gate; do not enable on the basis of these
 API tests.
 
@@ -96,7 +96,13 @@ Both routes are under `/api/servers/:serverId`:
   is descending `(observedAt, seq)`. The opaque cursor is encrypted and authenticated (AES-256-GCM),
   bound to server, filters, window, sequence ceiling and limit, expires in ten
   minutes, and rejects tampering, wrong-server use and expiry.
-- `GET /players/statistics` is not implemented in increment C and has no stub.
+- `GET /players/statistics` returns observed `joins`, `leaves`, distinct joining
+  names, complete/partial sessions ending in the window and the sum of complete
+  observed durations. It uses the same window/auth/throttle rules, exposes the
+effective window, `clamped`, `incomplete` and coverage including
+  `statisticsSince` (the first Slice-2 segment), and returns zeros with
+  `incomplete: true` before that floor. No grouping, total, export or session
+  detail.
 
 Both reads enforce the 30-day observation horizon even when cleanup has not
 run: an explicit `from` before the horizon is clamped and the response exposes
@@ -117,7 +123,7 @@ the same 404. USER is 403. MOD requires `SERVER_PLAYER_TELEMETRY_READ`
 accept the new enum value through `modPermissionEnum.enumValues`.
 
 The global 10 requests/60 s per-IP default remains intact for other routes.
-This controller overrides `summary` to 12/min/IP and `events` to 30/min/IP and
+This controller overrides `summary` to 12/min/IP and `events`/`statistics` to 30/min/IP and
 applies an in-process per-principal limit of 60 reads/min with a 10/s burst and
 stable 429 + `Retry-After`. The in-memory limiter is acceptable only for the
 single-instance pilot; it is not shared across replicas. All feature responses
@@ -184,3 +190,23 @@ lag over 24 h emits a warning. The runbook is: keep the flag off, inspect the
 singleton row and application logs, restore DB budget if cleanup is lagging,
 then use the bounded operator purge/rollback procedure if the binary is rolled
 back; no partition DDL is issued.
+
+
+## Sessions and statistics (Slice 2)
+
+Join/leave events are projected atomically with the event, segment and
+checkpoint. A join opens one `(server_id, name_key)` session; a matching leave
+closes it as `complete` with observed duration; a repeated join supersedes the
+old session; an unmatched leave is `left_censored` with no start/duration. EOF,
+stop, restart, lease loss, segment replacement and cleanup close open sessions
+as `right_censored` at the last verified coverage, never at an invented leave.
+At most 200 sessions per server are open; excess oldest sessions are censored as
+`capacity`. Sessions store normalized/display name, segments and sequence refs
+(no FK to events/segments) and no IP/UUID/chat/raw lines.
+
+Statistics aggregate only sessions/events at or after the first Slice-2
+`statsCoverageSince` segment; windows before it report `incomplete`. A bounded
+250 ms statement/lock transaction refuses with the normal telemetry error rather
+than returning partial counts labelled exact. Completed/closed sessions are
+deleted with the 30-day cleanup; stale open sessions are censored while a live
+current segment with an unexpired collector lease is preserved.

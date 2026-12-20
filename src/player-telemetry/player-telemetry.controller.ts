@@ -26,6 +26,8 @@ import {
   type PlayerTelemetryEvents,
   type PlayerTelemetryEventsQuery,
   PlayerTelemetryService,
+  type PlayerTelemetryStatistics,
+  type PlayerTelemetryStatisticsQuery,
   type PlayerTelemetrySummary,
 } from './player-telemetry.service';
 
@@ -75,6 +77,27 @@ export class PlayerTelemetryController {
     res.setHeader('Cache-Control', 'no-store');
     try {
       return await this.service.summary(requestUser(req), serverId);
+    } catch (error) {
+      if (error instanceof PlayerTelemetryRateLimitError) {
+        res.setHeader('Retry-After', String(error.retryAfterSeconds));
+      }
+      throw mapError(error instanceof Error ? error : new Error('Player telemetry failed'));
+    }
+  }
+
+  @ApiOperation({ summary: 'Observed sessions and windowed statistics (Slice 2)' })
+  @ApiResponse({ status: 200 })
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  @Get('statistics')
+  async statistics(
+    @Param('serverId') serverId: string,
+    @Query() query: PlayerTelemetryStatisticsQuery,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Pick<Response, 'setHeader'>,
+  ): Promise<PlayerTelemetryStatistics> {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      return await this.service.statistics(requestUser(req), serverId, query);
     } catch (error) {
       if (error instanceof PlayerTelemetryRateLimitError) {
         res.setHeader('Retry-After', String(error.retryAfterSeconds));

@@ -411,6 +411,7 @@ export const playerCollectionState = pgTable(
     eventsCoverageSince: timestamp('events_coverage_since', { withTimezone: true }),
     eventsLastVerifiedAt: timestamp('events_last_verified_at', { withTimezone: true }),
     retainedFrom: timestamp('retained_from', { withTimezone: true }),
+    statsCoverageSince: timestamp('stats_coverage_since', { withTimezone: true }),
     currentSegmentId: uuid('current_segment_id'),
     currentRunIdentity: text('current_run_identity'),
     collectorSessionId: text('collector_session_id'),
@@ -487,6 +488,51 @@ export const playerCollectorLease = pgTable(
     check(
       'player_collector_lease_singleton_check',
       sql`${table.id} = 'singleton' AND ${table.generation} >= 0 AND ${table.expiresAt} > ${table.heartbeatAt}`,
+    ),
+  ],
+);
+
+export const playerSessions = pgTable(
+  'player_sessions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    serverId: text('server_id')
+      .notNull()
+      .references(() => servers.id, { onDelete: 'cascade' }),
+    nameKey: text('name_key').notNull(),
+    playerName: text('player_name').notNull(),
+    startedAt: timestamp('started_at', { withTimezone: true }),
+    endedAt: timestamp('ended_at', { withTimezone: true }),
+    quality: text('quality').notNull(),
+    closureCode: text('closure_code'),
+    startSegmentId: text('start_segment_id'),
+    endSegmentId: text('end_segment_id'),
+    startSeq: bigint('start_seq', { mode: 'number' }),
+    endSeq: bigint('end_seq', { mode: 'number' }),
+    durationMs: integer('duration_ms'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    uniqueIndex('player_sessions_open_server_name_unique')
+      .on(table.serverId, table.nameKey)
+      .where(sql`${table.endedAt} is null`),
+    index('player_sessions_server_ended_at_idx').on(table.serverId, table.endedAt),
+    index('player_sessions_server_name_ended_at_idx').on(
+      table.serverId,
+      table.nameKey,
+      table.endedAt,
+    ),
+    check(
+      'player_sessions_quality_check',
+      sql`(${table.endedAt} is null AND ${table.quality} = 'open' AND ${table.closureCode} IS NULL) OR (${table.endedAt} IS NOT NULL AND ${table.quality} IN ('complete','partial') AND ${table.closureCode} IN ('complete','left_censored','right_censored','superseded','capacity'))`,
+    ),
+    check(
+      'player_sessions_duration_check',
+      sql`(${table.quality} = 'complete' AND ${table.durationMs} IS NOT NULL AND ${table.durationMs} >= 0) OR (${table.quality} <> 'complete' AND ${table.durationMs} IS NULL)`,
     ),
   ],
 );

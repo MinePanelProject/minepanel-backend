@@ -60,6 +60,7 @@ describe('AppController', () => {
           backupDownload: false,
           backupRestore: false,
           playerTelemetry: false,
+          playerStatsHistory: false,
         },
       },
     });
@@ -74,6 +75,7 @@ describe('AppController', () => {
     // SAFETY: The fixture is constructed from the concrete framework contract exercised by this test.
     const res = { setHeader: jest.fn() };
     expect(controller.getInfo(res).capabilities.servers.playerTelemetry).toBe(true);
+    expect(controller.getInfo(res).capabilities.servers.playerStatsHistory).toBe(true);
   });
 
   it('falls back to display defaults when panel name and version are unset', () => {
