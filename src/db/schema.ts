@@ -455,7 +455,7 @@ export const playerObservationSegments = pgTable(
     check('player_observation_segments_sequence_nonnegative_check', sql`${table.sequence} >= 0`),
     check(
       'player_observation_segments_end_check',
-      sql`(${table.endedAt} IS NULL AND ${table.endReason} IS NULL) OR (${table.endedAt} IS NOT NULL AND ${table.endReason} IS NOT NULL)`,
+      sql`((${table.endedAt} IS NULL AND ${table.endReason} IS NULL) OR (${table.endedAt} IS NOT NULL AND ${table.endReason} IS NOT NULL)) AND (${table.endedAt} IS NULL OR ${table.endedAt} >= ${table.startedAt})`,
     ),
   ],
 );

@@ -47,7 +47,7 @@ CREATE TABLE "player_observation_segments" (
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "player_observation_segments_server_sequence_unique" UNIQUE("server_id","sequence"),
 	CONSTRAINT "player_observation_segments_sequence_nonnegative_check" CHECK ("player_observation_segments"."sequence" >= 0),
-	CONSTRAINT "player_observation_segments_end_check" CHECK (("player_observation_segments"."ended_at" IS NULL AND "player_observation_segments"."end_reason" IS NULL) OR ("player_observation_segments"."ended_at" IS NOT NULL AND "player_observation_segments"."end_reason" IS NOT NULL))
+	CONSTRAINT "player_observation_segments_end_check" CHECK ((("player_observation_segments"."ended_at" IS NULL AND "player_observation_segments"."end_reason" IS NULL) OR ("player_observation_segments"."ended_at" IS NOT NULL AND "player_observation_segments"."end_reason" IS NOT NULL)) AND ("player_observation_segments"."ended_at" IS NULL OR "player_observation_segments"."ended_at" >= "player_observation_segments"."started_at"))
 );
 --> statement-breakpoint
 ALTER TABLE "player_collection_state" ADD CONSTRAINT "player_collection_state_server_id_servers_id_fk" FOREIGN KEY ("server_id") REFERENCES "public"."servers"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint

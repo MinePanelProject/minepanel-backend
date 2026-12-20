@@ -1264,11 +1264,12 @@ export class ServersService implements OnModuleInit {
   async findVisibleServerForConsole(
     id: string,
     principal: ServerPrincipal,
+    executor: Pick<DrizzleDB, 'select'> = this.db,
   ): Promise<Server | null> {
-    const [row] = await this.db
+    const [row] = await executor
       .select()
       .from(servers)
-      .where(and(eq(servers.id, id), this.buildVisibilityPredicate(principal)))
+      .where(and(eq(servers.id, id), this.buildVisibilityPredicate(principal, executor)))
       .limit(1);
 
     return row ?? null;
@@ -1284,14 +1285,17 @@ export class ServersService implements OnModuleInit {
     return row;
   }
 
-  private buildVisibilityPredicate(principal: ServerPrincipal): SQL {
+  private buildVisibilityPredicate(
+    principal: ServerPrincipal,
+    executor: Pick<DrizzleDB, 'select'> = this.db,
+  ): SQL {
     const notCreating = ne(servers.status, 'CREATING');
 
     if (principal.role === 'ADMIN') {
       return notCreating;
     }
 
-    const approvedAccess = this.db
+    const approvedAccess = executor
       .select()
       .from(serverAccess)
       .where(

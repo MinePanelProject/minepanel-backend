@@ -504,8 +504,9 @@ export async function applyRuntimeGrants(
 
     const appLiteral = quotePgLiteral(appRole);
     await sql.unsafe(
-      `DO $do$ BEGIN IF has_table_privilege(${appLiteral}, 'public.player_events', 'UPDATE') ` +
-        `OR has_table_privilege(${appLiteral}, 'public.player_events', 'TRUNCATE') ` +
+      `DO $do$ BEGIN IF to_regclass('public.player_events') IS NOT NULL AND (` +
+        `has_table_privilege(${appLiteral}, 'public.player_events', 'UPDATE') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.player_events', 'TRUNCATE')) ` +
         `THEN RAISE EXCEPTION 'runtime role retains write privileges on player_events'; ` +
         `END IF; END $do$;`,
     );

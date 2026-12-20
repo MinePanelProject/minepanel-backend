@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import postgres from 'postgres';
 import { runProductionMigrations } from 'src/db/migrate';
@@ -464,6 +466,52 @@ describe('Database role separation (PostgreSQL e2e)', () => {
       await appSql.unsafe(`DELETE FROM public."${probe}" WHERE id = ${inserted[0]?.id}`);
     } finally {
       await ownerSql.unsafe(`DROP TABLE IF EXISTS public."${probe}"`);
+    }
+  });
+
+  it('applies grants before 0013 without failing on the absent telemetry table', async () => {
+    const created = await createBlankDatabase('pre0013');
+    const preOwnerRole = `minepanel_owner_pre_${suffix}`;
+    const preAppRole = `minepanel_app_pre_${suffix}`;
+    createdRoles.push(preOwnerRole, preAppRole);
+    const preOwnerUrl = makeRoleUrl(preOwnerRole, `owner_pre_${suffix}`, created.name);
+    const preAppUrl = makeRoleUrl(preAppRole, `app_pre_${suffix}`, created.name);
+    const sourceFolder = path.resolve(process.cwd(), 'drizzle');
+    const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'minepanel-pre0013-'));
+    // SAFETY: this reads the repository migration journal fixture; the test only
+    // removes the known 0013 entry and passes the trimmed folder to the migrator.
+    const journal = JSON.parse(
+      await fs.readFile(path.join(sourceFolder, 'meta', '_journal.json'), 'utf8'),
+    ) as {
+      entries: Array<{ tag: string }>;
+    };
+    journal.entries = journal.entries.filter((entry) => entry.tag !== '0013_sticky_whizzer');
+    await fs.mkdir(path.join(folder, 'meta'), { recursive: true });
+    await fs.writeFile(path.join(folder, 'meta', '_journal.json'), JSON.stringify(journal));
+    for (const entry of journal.entries) {
+      await fs.copyFile(
+        path.join(sourceFolder, `${entry.tag}.sql`),
+        path.join(folder, `${entry.tag}.sql`),
+      );
+    }
+    try {
+      await provisionDatabaseRoles({
+        adminUrl: created.adminUrl,
+        ownerUrl: preOwnerUrl,
+        appUrl: preAppUrl,
+      });
+      await runProductionMigrations(preOwnerUrl, folder);
+      await expect(
+        applyRuntimeGrants(preOwnerUrl, { appRole: preAppRole }),
+      ).resolves.toBeUndefined();
+      await withConnection(preAppUrl, async (sql) => {
+        const rows = await sql<{ relation: string | null }[]>`
+          SELECT to_regclass('public.player_events')::text AS relation
+        `;
+        expect(rows[0]?.relation).toBeNull();
+      });
+    } finally {
+      await fs.rm(folder, { recursive: true, force: true });
     }
   });
 

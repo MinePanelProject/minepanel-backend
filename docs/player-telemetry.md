@@ -39,7 +39,10 @@ Both routes are under `/api/servers/:serverId`:
   `events.state` is exactly
   `observing|starting|unavailable|unsupported|notRunning|capacityLimited`.
   Count and times are nullable. A fresh count is only served from a sample less
-  than 75 seconds old; stale returns null, never the old value as current.
+  than 75 seconds old; stale returns `count: null`, never the old value as
+  current. A stale response may still expose the timestamp of the last
+  observation, so clients must use `state`, not a non-null `observedAt`, to
+  decide freshness.
 - `GET /players/events` returns
   `{items: [{id, kind, playerName, observedAt}], nextCursor, coverage}`.
   `id` is a random UUID, never the per-server sequence. `kind` is optional

@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { PlayerTelemetryValidationError } from './player-telemetry.errors';
 
@@ -20,15 +20,21 @@ const cursorSchema = z
 export type PlayerTelemetryCursor = z.infer<typeof cursorSchema>;
 const CURSOR_TTL_MS = 10 * 60 * 1000;
 const MAX_CURSOR_LENGTH = 2048;
-const base64url = (value: Buffer): string => value.toString('base64url');
+const LABEL = 'player-telemetry-cursor-v1';
+const SUBKEY = (key: string): Buffer => createHmac('sha256', key).update(LABEL).digest();
 
 export const encodePlayerTelemetryCursor = (
   payload: PlayerTelemetryCursor,
   key: string,
 ): string => {
-  const body = base64url(Buffer.from(JSON.stringify(payload), 'utf8'));
-  const signature = createHmac('sha256', key).update(body).digest('base64url');
-  return `${body}.${signature}`;
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', SUBKEY(key), iv);
+  cipher.setAAD(Buffer.from(LABEL, 'utf8'));
+  const ciphertext = Buffer.concat([
+    cipher.update(Buffer.from(JSON.stringify(payload), 'utf8')),
+    cipher.final(),
+  ]);
+  return [iv, cipher.getAuthTag(), ciphertext].map((part) => part.toString('base64url')).join('.');
 };
 
 export const decodePlayerTelemetryCursor = (
@@ -39,23 +45,26 @@ export const decodePlayerTelemetryCursor = (
   if (raw.length === 0 || raw.length > MAX_CURSOR_LENGTH) {
     throw new PlayerTelemetryValidationError();
   }
-  const [body, signature, extra] = raw.split('.');
-  if (body === undefined || signature === undefined || extra !== undefined) {
-    throw new PlayerTelemetryValidationError();
-  }
-  const expected = createHmac('sha256', key).update(body).digest();
-  let provided: Buffer;
-  try {
-    provided = Buffer.from(signature, 'base64url');
-  } catch {
-    throw new PlayerTelemetryValidationError();
-  }
-  if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+  const [ivPart, tagPart, cipherPart, extra] = raw.split('.');
+  if (
+    ivPart === undefined ||
+    tagPart === undefined ||
+    cipherPart === undefined ||
+    extra !== undefined
+  ) {
     throw new PlayerTelemetryValidationError();
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    const decipher = createDecipheriv('aes-256-gcm', SUBKEY(key), Buffer.from(ivPart, 'base64url'));
+    decipher.setAAD(Buffer.from(LABEL, 'utf8'));
+    decipher.setAuthTag(Buffer.from(tagPart, 'base64url'));
+    parsed = JSON.parse(
+      Buffer.concat([
+        decipher.update(Buffer.from(cipherPart, 'base64url')),
+        decipher.final(),
+      ]).toString('utf8'),
+    );
   } catch {
     throw new PlayerTelemetryValidationError();
   }

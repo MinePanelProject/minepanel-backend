@@ -1,6 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { and, desc, eq, gte, lt, lte, or } from 'drizzle-orm';
+import { and, desc, eq, gte, lt, lte, or, sql } from 'drizzle-orm';
 import { hasModPermission } from 'src/auth/mod-permission-policy';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { playerCollectionState, playerEvents, type Server, users } from 'src/db/schema';
@@ -15,6 +15,7 @@ import {
 import {
   PlayerTelemetryForbiddenError,
   PlayerTelemetryNotFoundError,
+  PlayerTelemetryRateLimitError,
   PlayerTelemetryStateUnavailableError,
   PlayerTelemetryValidationError,
 } from './player-telemetry.errors';
@@ -25,7 +26,7 @@ import {
 } from './player-telemetry-cursor';
 import { PlayerTelemetryRateLimiter } from './player-telemetry-rate-limiter';
 
-const SERVER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const SERVER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const SAMPLE_FRESH_MS = 75_000;
 const DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -64,11 +65,16 @@ const iso = (value: Date | null | undefined): string | null =>
 
 const parseDate = (value: unknown, field: string): Date | undefined => {
   if (value === undefined || value === '') return undefined;
-  if (typeof value !== 'string' || Number.isNaN(Date.parse(value))) {
+  if (
+    typeof value !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u.test(value)
+  ) {
     throw new PlayerTelemetryValidationError();
   }
   const date = new Date(value);
-  if (field === 'from' && date.getTime() < 0) throw new PlayerTelemetryValidationError();
+  if (Number.isNaN(date.getTime()) || (field === 'from' && date.getTime() < 0)) {
+    throw new PlayerTelemetryValidationError();
+  }
   return date;
 };
 
@@ -103,24 +109,19 @@ export class PlayerTelemetryService {
     principal: PlayerTelemetryPrincipal,
     serverId: string,
   ): Promise<PlayerTelemetrySummary> {
-    const server = await this.authorize(principal, serverId);
-    this.rateLimiter.consume(principal.id);
-    const state = await this.loadState(server.id);
-    const now = Date.now();
-    const onlineState = this.deriveOnlineState(state, now);
-    const eventsState = state?.eventsState ?? 'starting';
-    return {
-      online: {
-        count: onlineState === 'fresh' && state?.onlineCount !== null ? state.onlineCount : null,
-        observedAt: iso(state?.onlineObservedAt),
-        state: onlineState,
-      },
-      events: {
-        state: eventsState,
-        coverageSince: iso(state?.eventsCoverageSince),
-        lastVerifiedAt: iso(state?.eventsLastVerifiedAt),
-      },
-    };
+    try {
+      return await this.db.transaction(async (tx) => {
+        await this.beginReadOnly(tx);
+        const server = await this.authorize(principal, serverId, tx);
+        this.rateLimiter.consume(principal.id);
+        const state = await this.loadState(server.id, tx);
+        return this.toSummary(state);
+      });
+    } catch (error) {
+      throw this.toStateError(
+        error instanceof Error ? error : new Error('telemetry transaction failed'),
+      );
+    }
   }
 
   async events(
@@ -128,42 +129,35 @@ export class PlayerTelemetryService {
     serverId: string,
     query: PlayerTelemetryEventsQuery,
   ): Promise<PlayerTelemetryEvents> {
-    const server = await this.authorize(principal, serverId);
-    this.rateLimiter.consume(principal.id);
     const kind = parseKind(query.kind);
     const limit = parseLimit(query.limit);
-    const now = Date.now();
     const explicitFrom = parseDate(query.from, 'from');
     const explicitTo = parseDate(query.to, 'to');
+    const now = Date.now();
     let from = explicitFrom ?? new Date(now - DEFAULT_WINDOW_MS);
     let to = explicitTo ?? new Date(now);
     let ceiling = 0;
     let afterObservedAt: Date | null = null;
     let afterSeq = 0;
-
-    const state = await this.loadState(server.id);
-    ceiling = state?.lastEventSequence ?? 0;
-
+    let decoded: PlayerTelemetryCursor | null = null;
     if (query.cursor !== undefined && query.cursor !== '') {
       const parsedCursor = z.string().min(1).max(2048).safeParse(query.cursor);
       if (!parsedCursor.success) throw new PlayerTelemetryValidationError();
-      const cursor = this.decodeCursor(parsedCursor.data);
+      decoded = this.decodeCursor(parsedCursor.data);
       if (
-        cursor.serverId !== server.id ||
-        cursor.kind !== kind ||
-        cursor.limit !== limit ||
-        (explicitFrom !== undefined && Date.parse(cursor.from) !== explicitFrom.getTime()) ||
-        (explicitTo !== undefined && Date.parse(cursor.to) !== explicitTo.getTime())
+        decoded.kind !== kind ||
+        decoded.limit !== limit ||
+        (explicitFrom !== undefined && Date.parse(decoded.from) !== explicitFrom.getTime()) ||
+        (explicitTo !== undefined && Date.parse(decoded.to) !== explicitTo.getTime())
       ) {
         throw new PlayerTelemetryValidationError();
       }
-      from = new Date(cursor.from);
-      to = new Date(cursor.to);
-      ceiling = cursor.ceiling;
-      afterObservedAt = new Date(cursor.afterObservedAt);
-      afterSeq = cursor.afterSeq;
+      from = new Date(decoded.from);
+      to = new Date(decoded.to);
+      ceiling = decoded.ceiling;
+      afterObservedAt = new Date(decoded.afterObservedAt);
+      afterSeq = decoded.afterSeq;
     }
-
     if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime()) || from >= to) {
       throw new PlayerTelemetryValidationError();
     }
@@ -171,69 +165,83 @@ export class PlayerTelemetryService {
       throw new PlayerTelemetryValidationError();
     }
 
-    const conditions = [
-      eq(playerEvents.serverId, server.id),
-      gte(playerEvents.observedAt, from),
-      lt(playerEvents.observedAt, to),
-      lte(playerEvents.seq, ceiling),
-    ];
-    if (kind !== null) conditions.push(eq(playerEvents.kind, kind));
-    if (afterObservedAt !== null) {
-      const keyset = or(
-        lt(playerEvents.observedAt, afterObservedAt),
-        and(eq(playerEvents.observedAt, afterObservedAt), lt(playerEvents.seq, afterSeq)),
-      );
-      if (keyset !== undefined) conditions.push(keyset);
-    }
-
-    const rows = await this.db
-      .select({
-        id: playerEvents.id,
-        seq: playerEvents.seq,
-        kind: playerEvents.kind,
-        playerName: playerEvents.playerName,
-        observedAt: playerEvents.observedAt,
-      })
-      .from(playerEvents)
-      .where(and(...conditions))
-      .orderBy(desc(playerEvents.observedAt), desc(playerEvents.seq))
-      .limit(limit + 1);
-
-    const page = rows.slice(0, limit);
-    const last = page.at(-1);
-    const nextCursor =
-      rows.length > limit && last !== undefined
-        ? this.encodeCursor({
+    const window = { from, to, kind, limit };
+    try {
+      return await this.db.transaction(async (tx) => {
+        await this.beginReadOnly(tx);
+        const server = await this.authorize(principal, serverId, tx);
+        if (decoded !== null && decoded.serverId !== server.id) {
+          throw new PlayerTelemetryValidationError();
+        }
+        this.rateLimiter.consume(principal.id);
+        const state = await this.loadState(server.id, tx);
+        ceiling = decoded?.ceiling ?? state?.lastEventSequence ?? 0;
+        const conditions = [
+          eq(playerEvents.serverId, server.id),
+          gte(playerEvents.observedAt, window.from),
+          lt(playerEvents.observedAt, window.to),
+          lte(playerEvents.seq, ceiling),
+        ];
+        if (window.kind !== null) conditions.push(eq(playerEvents.kind, window.kind));
+        if (afterObservedAt !== null) {
+          const keyset = or(
+            lt(playerEvents.observedAt, afterObservedAt),
+            and(eq(playerEvents.observedAt, afterObservedAt), lt(playerEvents.seq, afterSeq)),
+          );
+          if (keyset !== undefined) conditions.push(keyset);
+        }
+        const rows = await tx
+          .select({
+            id: playerEvents.id,
+            seq: playerEvents.seq,
+            kind: playerEvents.kind,
+            playerName: playerEvents.playerName,
+            observedAt: playerEvents.observedAt,
+          })
+          .from(playerEvents)
+          .where(and(...conditions))
+          .orderBy(desc(playerEvents.observedAt), desc(playerEvents.seq))
+          .limit(window.limit + 1);
+        const page = rows.slice(0, window.limit);
+        const last = page.at(-1);
+        let nextCursor: string | null = null;
+        if (rows.length > window.limit && last !== undefined) {
+          nextCursor = this.encodeCursor({
             v: 1,
             serverId: server.id,
-            kind,
-            from: from.toISOString(),
-            to: to.toISOString(),
-            limit,
+            kind: window.kind,
+            from: window.from.toISOString(),
+            to: window.to.toISOString(),
+            limit: window.limit,
             ceiling,
             afterObservedAt: last.observedAt.toISOString(),
             afterSeq: last.seq,
             issuedAt: now,
-          })
-        : null;
-
-    return {
-      items: page.map((row) => ({
-        id: row.id,
-        kind: row.kind,
-        playerName: row.playerName,
-        observedAt: row.observedAt.toISOString(),
-      })),
-      nextCursor,
-      coverage: {
-        state: state?.eventsState ?? 'starting',
-        coverageSince: iso(state?.eventsCoverageSince),
-        lastVerifiedAt: iso(state?.eventsLastVerifiedAt),
-      },
-    };
+          });
+        }
+        return {
+          items: page.map((row) => ({
+            id: row.id,
+            kind: row.kind,
+            playerName: row.playerName,
+            observedAt: row.observedAt.toISOString(),
+          })),
+          nextCursor,
+          coverage: this.toCoverage(state),
+        };
+      });
+    } catch (error) {
+      throw this.toStateError(
+        error instanceof Error ? error : new Error('telemetry transaction failed'),
+      );
+    }
   }
 
-  private async authorize(principal: PlayerTelemetryPrincipal, serverId: string): Promise<Server> {
+  private async authorize(
+    principal: PlayerTelemetryPrincipal,
+    serverId: string,
+    executor: Pick<DrizzleDB, 'select'>,
+  ): Promise<Server> {
     if (
       !parsePlayerTelemetryFlag(this.configService.get<string>('SERVER_PLAYER_TELEMETRY_ENABLED'))
         .enabled
@@ -242,7 +250,7 @@ export class PlayerTelemetryService {
     }
     if (!SERVER_ID.test(serverId)) throw new PlayerTelemetryNotFoundError();
     try {
-      const [user] = await this.db
+      const [user] = await executor
         .select({
           role: users.role,
           status: users.status,
@@ -259,14 +267,15 @@ export class PlayerTelemetryService {
       ) {
         throw new PlayerTelemetryForbiddenError();
       }
-      const server = await this.serversService.findVisibleServerForConsole(serverId, {
-        id: principal.id,
-        role: user.role,
-      });
+      const server = await this.serversService.findVisibleServerForConsole(
+        serverId,
+        { id: principal.id, role: user.role },
+        executor,
+      );
       if (server === null) throw new PlayerTelemetryNotFoundError();
       if (user.role === 'USER') throw new PlayerTelemetryForbiddenError();
       if (user.role === 'MOD') {
-        const granted = await hasModPermission(this.db, {
+        const granted = await hasModPermission(executor, {
           userId: principal.id,
           permission: 'SERVER_PLAYER_TELEMETRY_READ',
           serverId: server.id,
@@ -286,9 +295,52 @@ export class PlayerTelemetryService {
     }
   }
 
-  private async loadState(serverId: string) {
+  private async beginReadOnly(tx: Pick<DrizzleDB, 'execute'>): Promise<void> {
+    await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
+    await tx.execute(sql`SET LOCAL statement_timeout = '250ms'`);
+    await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+  }
+
+  private toStateError(error: Error): Error {
+    if (
+      error instanceof PlayerTelemetryNotFoundError ||
+      error instanceof PlayerTelemetryForbiddenError ||
+      error instanceof PlayerTelemetryValidationError ||
+      error instanceof PlayerTelemetryRateLimitError ||
+      error instanceof PlayerTelemetryStateUnavailableError
+    ) {
+      return error;
+    }
+    return new PlayerTelemetryStateUnavailableError();
+  }
+
+  private toSummary(
+    state: Awaited<ReturnType<PlayerTelemetryService['loadState']>>,
+  ): PlayerTelemetrySummary {
+    const onlineState = this.deriveOnlineState(state, Date.now());
+    return {
+      online: {
+        count: onlineState === 'fresh' && state?.onlineCount !== null ? state.onlineCount : null,
+        observedAt: iso(state?.onlineObservedAt),
+        state: onlineState,
+      },
+      events: this.toCoverage(state),
+    };
+  }
+
+  private toCoverage(
+    state: Awaited<ReturnType<PlayerTelemetryService['loadState']>>,
+  ): PlayerTelemetryCoverage {
+    return {
+      state: state?.eventsState ?? 'starting',
+      coverageSince: iso(state?.eventsCoverageSince),
+      lastVerifiedAt: iso(state?.eventsLastVerifiedAt),
+    };
+  }
+
+  private async loadState(serverId: string, executor: Pick<DrizzleDB, 'select'>) {
     try {
-      const [row] = await this.db
+      const [row] = await executor
         .select()
         .from(playerCollectionState)
         .where(eq(playerCollectionState.serverId, serverId))

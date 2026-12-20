@@ -868,7 +868,7 @@
         },
         "player_observation_segments_end_check": {
           "name": "player_observation_segments_end_check",
-          "value": "(\"player_observation_segments\".\"ended_at\" IS NULL AND \"player_observation_segments\".\"end_reason\" IS NULL) OR (\"player_observation_segments\".\"ended_at\" IS NOT NULL AND \"player_observation_segments\".\"end_reason\" IS NOT NULL)"
+          "value": "((\"player_observation_segments\".\"ended_at\" IS NULL AND \"player_observation_segments\".\"end_reason\" IS NULL) OR (\"player_observation_segments\".\"ended_at\" IS NOT NULL AND \"player_observation_segments\".\"end_reason\" IS NOT NULL)) AND (\"player_observation_segments\".\"ended_at\" IS NULL OR \"player_observation_segments\".\"ended_at\" >= \"player_observation_segments\".\"started_at\")"
         }
       },
       "isRLSEnabled": false

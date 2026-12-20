@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { type INestApplication } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
-import { APP_GUARD } from '@nestjs/core';
+import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
@@ -15,11 +15,14 @@ import { AuthModule } from '../src/auth/auth.module';
 import { JwtAuthGuard } from '../src/auth/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../src/auth/guards/permissions.guard';
 import { RolesGuard } from '../src/auth/guards/roles.guard';
+import { ThrottlerExceptionFilter } from '../src/common/filters/throttler-exception.filter';
 import { CsrfOriginGuard } from '../src/common/guards/csrf-origin.guard';
 import { DbModule } from '../src/db/db.module';
 import * as schema from '../src/db/schema';
 import { DockerModule } from '../src/docker/docker.module';
 import { PlayerTelemetryModule } from '../src/player-telemetry/player-telemetry.module';
+import { PlayerTelemetryService } from '../src/player-telemetry/player-telemetry.service';
+import { playerTelemetryIngress } from '../src/player-telemetry/player-telemetry-ingress';
 import { ServersModule } from '../src/servers/servers.module';
 
 const buildApp = async (enabled: boolean): Promise<INestApplication> => {
@@ -35,6 +38,7 @@ const buildApp = async (enabled: boolean): Promise<INestApplication> => {
     ],
     controllers: [AppController],
     providers: [
+      { provide: APP_FILTER, useClass: ThrottlerExceptionFilter },
       { provide: APP_GUARD, useClass: CsrfOriginGuard },
       { provide: APP_GUARD, useClass: JwtAuthGuard },
       { provide: APP_GUARD, useClass: RolesGuard },
@@ -43,6 +47,7 @@ const buildApp = async (enabled: boolean): Promise<INestApplication> => {
     ],
   }).compile();
   const app = moduleFixture.createNestApplication();
+  app.use(playerTelemetryIngress(enabled));
   app.use(cookieParser());
   app.getHttpAdapter().getInstance().set('trust proxy', true);
   app.setGlobalPrefix('api');
@@ -60,12 +65,14 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
   let modId: string;
   let userId: string;
   let cursorAdminId: string;
+  let eventsAdminId: string;
   let openServerId: string;
   let privateServerId: string;
   let adminCookie: string;
   let modCookie: string;
   let userCookie: string;
   let cursorAdminCookie: string;
+  let eventsAdminCookie: string;
 
   const cookieFor = async (id: string, username: string): Promise<string> => {
     const jwt = app.get(JwtService);
@@ -85,6 +92,7 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
     modId = crypto.randomUUID();
     userId = crypto.randomUUID();
     cursorAdminId = crypto.randomUUID();
+    eventsAdminId = crypto.randomUUID();
     openServerId = crypto.randomUUID();
     privateServerId = crypto.randomUUID();
     const suffix = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
@@ -117,6 +125,13 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
         role: 'ADMIN',
         status: 'ACTIVE',
       },
+      {
+        id: eventsAdminId,
+        email: `pt-events-admin-${suffix}@example.com`,
+        username: `pt-events-admin-${suffix}`,
+        role: 'ADMIN',
+        status: 'ACTIVE',
+      },
     ]);
     await db.insert(schema.servers).values([
       {
@@ -142,11 +157,13 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
     ]);
     app = await buildApp(true);
     offApp = await buildApp(false);
+    await offApp.listen(0);
     throttleApp = await buildApp(true);
     adminCookie = await cookieFor(adminId, `pt-admin-${suffix}`);
     modCookie = await cookieFor(modId, `pt-mod-${suffix}`);
     userCookie = await cookieFor(userId, `pt-user-${suffix}`);
     cursorAdminCookie = await cookieFor(cursorAdminId, `pt-cursor-admin-${suffix}`);
+    eventsAdminCookie = await cookieFor(eventsAdminId, `pt-events-admin-${suffix}`);
   }, 60_000);
 
   afterAll(async () => {
@@ -288,6 +305,44 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
       .expect(400);
   });
 
+  it('bounds lock waits to a 503 telemetry state error', async () => {
+    const lockSql = postgres(process.env.TEST_DATABASE_URL ?? '', { max: 1 });
+    await lockSql.unsafe('BEGIN');
+    await lockSql.unsafe('LOCK TABLE player_collection_state IN ACCESS EXCLUSIVE MODE');
+    try {
+      const started = Date.now();
+      const response = await request(app.getHttpServer())
+        .get(`/api/servers/${openServerId}/players/summary`)
+        .set('Cookie', adminCookie)
+        .set('X-Forwarded-For', '10.0.0.19')
+        .expect(503);
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(response.body).toEqual({
+        error: 'PlayerTelemetryStateUnavailable',
+        message: 'Player telemetry state unavailable',
+      });
+    } finally {
+      await lockSql.unsafe('ROLLBACK');
+      await lockSql.end({ timeout: 5 });
+    }
+  });
+
+  it('maps an events query failure to 503 telemetry state', async () => {
+    const lockSql = postgres(process.env.TEST_DATABASE_URL ?? '', { max: 1 });
+    await lockSql.unsafe('BEGIN');
+    await lockSql.unsafe('LOCK TABLE player_events IN ACCESS EXCLUSIVE MODE');
+    try {
+      await request(app.getHttpServer())
+        .get(`/api/servers/${openServerId}/players/events?limit=1`)
+        .set('Cookie', adminCookie)
+        .set('X-Forwarded-For', '10.0.0.21')
+        .expect(503);
+    } finally {
+      await lockSql.unsafe('ROLLBACK');
+      await lockSql.end({ timeout: 5 });
+    }
+  });
+
   it('enforces visibility, role and MOD grant ordering', async () => {
     await request(app.getHttpServer())
       .get(`/api/servers/${privateServerId}/players/summary`)
@@ -324,7 +379,7 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
       .expect(200);
     await request(app.getHttpServer())
       .get(
-        `/api/servers/${openServerId}/players/events?limit=1&cursor=${encodeURIComponent(`${first.body.nextCursor}x`)}`,
+        `/api/servers/${openServerId}/players/events?limit=1&cursor=${encodeURIComponent(`${first.body.nextCursor.slice(0, -1)}A`)}`,
       )
       .set('Cookie', cursorAdminCookie)
       .set('X-Forwarded-For', '10.0.0.10')
@@ -343,12 +398,50 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
       .expect(400);
   });
 
-  it('keeps the disabled route absent and no-store', async () => {
-    const response = await request(offApp.getHttpServer())
-      .get(`/api/servers/${openServerId}/players/summary`)
-      .set('Cookie', adminCookie)
-      .expect(404);
-    expect(response.headers['cache-control']).toBe('no-store');
+  it('enforces the events 30/min boundary', async () => {
+    for (let index = 0; index < 30; index += 1) {
+      await request(app.getHttpServer())
+        .get(`/api/servers/${openServerId}/players/events?limit=1`)
+        .set('Cookie', eventsAdminCookie)
+        .set('X-Forwarded-For', '10.0.0.30')
+        .expect(200);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    }
+    const limited = await request(app.getHttpServer())
+      .get(`/api/servers/${openServerId}/players/events?limit=1`)
+      .set('Cookie', eventsAdminCookie)
+      .set('X-Forwarded-For', '10.0.0.30')
+      .expect(429);
+    expect(limited.body).toEqual({
+      statusCode: 429,
+      error: 'RATE_LIMITED',
+      message: 'Too many requests',
+    });
+  }, 30_000);
+
+  it('keeps the disabled subtree uniformly 404/no-store before body parsing or auth', async () => {
+    const service = offApp.get(PlayerTelemetryService);
+    const summaryProbe = jest.spyOn(service, 'summary');
+    const cases = [
+      request(offApp.getHttpServer())
+        .get(`/api/servers/${openServerId}/players/summary?from=2026-01-01T00:00:00Z`)
+        .set('Cookie', adminCookie),
+      request(offApp.getHttpServer()).get('/api/servers/not-a-uuid/players/events'),
+      request(offApp.getHttpServer())
+        .post('/api/servers/not-a-uuid/players/summary')
+        .set('Content-Type', 'application/json')
+        .send('{malformed'),
+    ];
+    for (const pending of cases) {
+      const response = await pending.expect(404);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.body).toEqual({
+        statusCode: 404,
+        error: 'NOT_FOUND',
+        message: 'Not Found',
+      });
+    }
+    expect(summaryProbe).not.toHaveBeenCalled();
   });
 
   it('enforces summary throttle boundary and leaves unrelated default at ten', async () => {
@@ -366,6 +459,11 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
       .set('X-Forwarded-For', '10.0.0.13')
       .expect(429);
     expect(limited.headers['retry-after']).toBeDefined();
+    expect(limited.body).toEqual({
+      statusCode: 429,
+      error: 'RATE_LIMITED',
+      message: 'Too many requests',
+    });
     for (let index = 0; index < 10; index += 1) {
       await request(throttleApp.getHttpServer())
         .get('/api/info')
