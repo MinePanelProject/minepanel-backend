@@ -276,7 +276,17 @@ fresh ADMIN; rollback accepts `NEEDS_ROLLBACK` or reconciled post-swap
 `AMBIGUOUS`, while approve-start accepts only a proved not-yet-started
 `SWAPPED` operation. Neither endpoint performs an automatic reverse exchange on
 uncertainty; the original tree remains for offline disposition and terminal
-rollback leaves the server stopped.
+rollback leaves the server stopped. These two routes are deliberately
+non-replayable: the idempotency key is validated but not stored as a replay
+record, and a completed operation returns its existing terminal/current state
+(`RestoreNotRollbackReady`/`RestoreStateUnavailable`) rather than replaying a
+side effect. Restore execution also requires the complete profile (pinned
+worker image, host proof dir, deployment/boot identities, backup, stage and
+data roots); start and recovery fail closed with `RestoreStateUnavailable`
+when it is incomplete. `FS_BOOT_ID` is the operator-supplied identity compared
+with the host verifier's `/proc/sys/kernel/random/boot_id`; the proof digest is
+an integrity self-hash, not a MAC, with the root-owned proof directory as the
+trust boundary.
 
 ## Known Slice 1 limits
 

@@ -22,6 +22,7 @@ pub enum HostError {
     IdentityMismatch,
     SentinelMismatch,
     ProcessChanged,
+    BootIdMismatch,
     ProofWriteFailed,
 }
 
@@ -37,6 +38,7 @@ impl HostError {
             Self::IdentityMismatch => "IDENTITY_MISMATCH",
             Self::SentinelMismatch => "SENTINEL_MISMATCH",
             Self::ProcessChanged => "PROCESS_CHANGED",
+            Self::BootIdMismatch => "BOOT_ID_MISMATCH",
             Self::ProofWriteFailed => "PROOF_WRITE_FAILED",
         }
     }
@@ -87,6 +89,11 @@ pub fn verify(request: &HostVerifyRequest) -> Result<HostBootProof, HostError> {
         || request.sentinel != format!("{}{}", crate::agent::SENTINEL_PREFIX, request.restore_id)
     {
         return Err(HostError::IdsInvalid);
+    }
+    if let Some(current) = current_boot_id() {
+        if current != request.boot_id {
+            return Err(HostError::BootIdMismatch);
+        }
     }
     let pidfd = open_pidfd(request.pid).ok_or(HostError::PidfdUnavailable)?;
     let start_time = read_start_time(request.pid).ok_or(HostError::PidInvalid)?;
@@ -198,6 +205,13 @@ fn read_start_time(pid: u32) -> Option<u64> {
     rest.get(19)?.parse().ok()
 }
 
+fn current_boot_id() -> Option<String> {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 fn iso_now() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -257,7 +271,7 @@ mod tests {
             sentinel: sentinel.into(),
             sentinel_inode: sentinel_meta.ino(),
             deployment_id: "deployment".into(),
-            boot_id: "boot".into(),
+            boot_id: current_boot_id().unwrap_or_else(|| "boot".into()),
             started_at: "2026-12-20T00:00:00Z".into(),
         };
         let proof = verify(&request).expect("verify");
@@ -283,7 +297,7 @@ mod tests {
             sentinel: sentinel.into(),
             sentinel_inode: 1,
             deployment_id: "deployment".into(),
-            boot_id: "boot".into(),
+            boot_id: current_boot_id().unwrap_or_else(|| "boot".into()),
             started_at: "2026-12-20T00:00:00Z".into(),
         };
         assert_eq!(verify(&request), Err(HostError::SentinelMismatch));

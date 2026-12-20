@@ -65,6 +65,62 @@ type AgentReceipt = {
   candidate_sentinel?: string;
 };
 
+type HostProofRow = Pick<RestoreRow, 'id' | 'serverId' | 'attempts'>;
+type HostProofConfig = Pick<FilesystemConfig, 'deploymentId' | 'bootId'>;
+
+export function verifyHostBootProof(
+  bytes: string,
+  row: HostProofRow,
+  config: HostProofConfig,
+  startedAt: string,
+  pid: number,
+  nowMs: number = Date.now(),
+): boolean {
+  if (bytes.length > 16 * 1024 || config.deploymentId === null || config.bootId === null) {
+    return false;
+  }
+  const parsed = z
+    .object({
+      version: z.literal(1),
+      deployment_id: z.string().min(1),
+      boot_id: z.string().min(1),
+      restore_id: z.string().uuid(),
+      server_id: z.string().uuid(),
+      attempt: z.number().int().positive(),
+      pid: z.number().int().positive(),
+      started_at: z.string().min(1),
+      pid_start_time: z.number().int().positive(),
+      device: z.number().int().positive(),
+      inode: z.number().int().positive(),
+      sentinel: z.string().min(1),
+      sentinel_inode: z.number().int().positive(),
+      checked_at: z.string().regex(/^\d+$/u),
+      receipt_sha256: z.string().regex(/^[0-9a-f]{64}$/u),
+    })
+    .strict()
+    .safeParse(JSON.parse(bytes));
+  if (!parsed.success) return false;
+  const proof = parsed.data;
+  const digest = createHash('sha256')
+    .update(JSON.stringify({ ...proof, receipt_sha256: '' }))
+    .digest('hex');
+  const checkedAt = Number(proof.checked_at);
+  return (
+    proof.restore_id === row.id &&
+    proof.server_id === row.serverId &&
+    proof.attempt === Math.max(1, row.attempts) &&
+    proof.pid === pid &&
+    proof.started_at === startedAt &&
+    proof.sentinel === `.minepanel-restore-sentinel-${row.id}` &&
+    proof.deployment_id === config.deploymentId &&
+    proof.boot_id === config.bootId &&
+    proof.receipt_sha256 === digest &&
+    checkedAt * 1000 >= Date.parse(startedAt) &&
+    checkedAt * 1000 <= nowMs + 60_000 &&
+    nowMs - checkedAt * 1000 <= HOST_PROOF_MAX_AGE_MS
+  );
+}
+
 @Injectable()
 export class RestoreExecutionService {
   constructor(
@@ -111,12 +167,11 @@ export class RestoreExecutionService {
         await this.serversService.stopRestoreOwned(row.serverId, row.id, Math.max(1, row.attempts));
       }
     }
-    await this.updatePhase(row, row.phase, 'EXCHANGE_INTENT', 'RUNNING', null);
     const rollbackReceipt = await this.runAgent(row, config, 'rollback');
     this.assertAgentReceipt(rollbackReceipt, 'rollback', ['ROLLED_BACK'], row);
     await this.updatePhase(
       row,
-      'EXCHANGE_INTENT',
+      row.phase,
       'ROLLED_BACK',
       'ROLLED_BACK',
       null,
@@ -143,13 +198,31 @@ export class RestoreExecutionService {
       throw new RestoreStateUnavailableError();
     }
     const config = readFilesystemConfig(this.configService);
-    if (!config.enabled || !config.restoreEnabled) throw new RestoreStateUnavailableError();
+    if (!config.enabled || !config.restoreEnabled || !this.executionProfileComplete(config)) {
+      throw new RestoreStateUnavailableError();
+    }
     const started = await this.updatePhase(row, 'SWAPPED', 'START_INTENT', 'RUNNING', null);
     try {
       await this.startAndFinish(started, config, actorId);
     } catch (error) {
       const failure = error instanceof Error ? error : new Error('restore start failed');
-      if (this.isAuthorizationLost(failure)) return { restoreId: row.id, status: 'RUNNING' };
+      if (this.isAuthorizationLost(failure)) {
+        try {
+          const reverted = await this.updatePhase(
+            started,
+            'START_INTENT',
+            'SWAPPED',
+            'RUNNING',
+            null,
+            started.attempts,
+          );
+          return { restoreId: row.id, status: reverted.status };
+        } catch {
+          await this.classifyFailure(row.id, 'START_INTENT', config, failure);
+          const current = await this.load(row.id);
+          return { restoreId: row.id, status: current.status };
+        }
+      }
       await this.classifyFailure(row.id, 'START_INTENT', config, failure);
       throw failure;
     }
@@ -163,6 +236,7 @@ export class RestoreExecutionService {
     let durablePhase: Phase = 'ADMITTED';
     const attempt = row.attempts + 1;
     try {
+      if (!this.executionProfileComplete(config)) throw new RestoreStateUnavailableError();
       await this.assertExecutionAllowed(row.actorId, row.serverId);
       row = await this.updatePhase(row, 'ADMITTED', 'EXTRACTING', 'RUNNING', null, attempt);
       durablePhase = 'EXTRACTING';
@@ -256,47 +330,7 @@ export class RestoreExecutionService {
     const name = `boot-${row.id}-${Math.max(1, row.attempts)}.json`;
     try {
       const bytes = await fs.readFile(path.join(config.hostProofDir, name), 'utf8');
-      if (bytes.length > 16 * 1024) return false;
-      const parsed = z
-        .object({
-          version: z.literal(1),
-          deployment_id: z.string().min(1),
-          boot_id: z.string().min(1),
-          restore_id: z.string().uuid(),
-          server_id: z.string().uuid(),
-          attempt: z.number().int().positive(),
-          pid: z.number().int().positive(),
-          started_at: z.string().min(1),
-          pid_start_time: z.number().int().positive(),
-          device: z.number().int().positive(),
-          inode: z.number().int().positive(),
-          sentinel: z.string().min(1),
-          sentinel_inode: z.number().int().positive(),
-          checked_at: z.string().regex(/^\d+$/u),
-          receipt_sha256: z.string().regex(/^[0-9a-f]{64}$/u),
-        })
-        .strict()
-        .safeParse(JSON.parse(bytes));
-      if (!parsed.success) return false;
-      const proof = parsed.data;
-      const digest = createHash('sha256')
-        .update(JSON.stringify({ ...proof, receipt_sha256: '' }))
-        .digest('hex');
-      const checkedAt = Number(proof.checked_at);
-      return (
-        proof.restore_id === row.id &&
-        proof.server_id === row.serverId &&
-        proof.attempt === Math.max(1, row.attempts) &&
-        proof.pid === pid &&
-        proof.started_at === startedAt &&
-        proof.sentinel === `.minepanel-restore-sentinel-${row.id}` &&
-        proof.deployment_id === config.deploymentId &&
-        proof.boot_id === config.bootId &&
-        proof.receipt_sha256 === digest &&
-        checkedAt * 1000 >= Date.parse(startedAt) &&
-        checkedAt * 1000 <= Date.now() + 60_000 &&
-        Date.now() - checkedAt * 1000 <= HOST_PROOF_MAX_AGE_MS
-      );
+      return verifyHostBootProof(bytes, row, config, startedAt, pid);
     } catch {
       return false;
     }
@@ -369,7 +403,18 @@ export class RestoreExecutionService {
       );
       return await this.readContainerJson<WorkerReceipt>(id, 64 * 1024);
     } finally {
-      await this.dockerService.removeContainer(id);
+      await this.removeEphemeral(id);
+    }
+  }
+
+  private async removeEphemeral(id: string): Promise<void> {
+    try {
+      await this.dockerService.removeContainer(id, true);
+    } catch (error) {
+      Logger.warn(
+        `restore container ${id} cleanup failed: ${this.errorCode(error)}`,
+        'RestoreExecution',
+      );
     }
   }
 
@@ -421,7 +466,7 @@ export class RestoreExecutionService {
       );
       return await this.readContainerJson<AgentReceipt>(id, 16 * 1024);
     } finally {
-      await this.dockerService.removeContainer(id);
+      await this.removeEphemeral(id);
     }
   }
 
@@ -538,6 +583,18 @@ export class RestoreExecutionService {
     if (!(error instanceof HttpException)) return false;
     const response = z.object({ error: z.string() }).safeParse(error.getResponse());
     return response.success && response.data.error === 'RestoreAuthorizationLost';
+  }
+
+  private executionProfileComplete(config: FilesystemConfig): boolean {
+    return (
+      config.workerImage !== null &&
+      config.backupPathHost !== null &&
+      config.restoreStagePathHost !== null &&
+      config.dataPathHost !== null &&
+      config.hostProofDir !== null &&
+      config.deploymentId !== null &&
+      config.bootId !== null
+    );
   }
 
   private async assertExecutionAllowed(userId: string, serverId: string): Promise<void> {

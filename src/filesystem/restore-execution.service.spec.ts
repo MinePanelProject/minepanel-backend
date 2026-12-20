@@ -1,8 +1,10 @@
+import { readFileSync } from 'node:fs';
 import { ConfigService } from '@nestjs/config';
 import { serverRestores } from 'src/db/schema';
+import { isRestoreStopEligible } from 'src/servers/servers.service';
 import { RestoreAuthorizationLostError } from './backup.errors';
 import type { FilesystemConfig } from './filesystem-config';
-import { RestoreExecutionService } from './restore-execution.service';
+import { RestoreExecutionService, verifyHostBootProof } from './restore-execution.service';
 
 type RestoreRow = typeof serverRestores.$inferSelect;
 
@@ -20,6 +22,7 @@ type Internals = {
   runWorker: jest.Mock;
   runAgent: jest.Mock;
   startAndFinish: jest.Mock;
+  rollback: (restoreId: string, actorId: string) => Promise<{ status: string }>;
   assertExecutionAllowed: jest.Mock;
 };
 
@@ -45,15 +48,21 @@ const testConfig = {
   backupPathHost: '/backups',
   restoreStagePathHost: '/stage',
   dataPathHost: '/data',
+  hostProofDir: '/proof',
+  deploymentId: 'e2e',
+  bootId: 'boot',
 } as FilesystemConfig;
 
 const configService = new ConfigService({
   SERVER_FILESYSTEM_ENABLED: 'true',
   SERVER_FILESYSTEM_RESTORE_ENABLED: 'true',
   FS_RESTORE_WORKER_IMAGE: 'helper@sha256:abc',
-  FS_BACKUP_PATH: '/backups',
-  FS_RESTORE_STAGE_PATH: '/stage',
-  MC_DATA_PATH: '/data',
+  FS_BACKUP_PATH_HOST: '/backups',
+  FS_RESTORE_STAGE_PATH_HOST: '/stage',
+  MC_DATA_PATH_HOST: '/data',
+  FS_RESTORE_HOST_PROOF_DIR: '/proof',
+  FS_DEPLOYMENT_ID: 'e2e',
+  FS_BOOT_ID: 'boot',
 });
 
 const makeService = () => {
@@ -146,6 +155,155 @@ describe('RestoreExecutionService failure classification', () => {
       expect.anything(),
       expect.any(Error),
     );
+  });
+
+  it('classifies direct phase/status pairs from the durable phase', async () => {
+    const { internals } = makeService();
+    internals.load = jest
+      .fn()
+      .mockResolvedValue({ ...row, phase: 'EXTRACTING', status: 'RUNNING' });
+    internals.updatePhase = jest.fn().mockResolvedValue(row);
+    await internals.classifyFailure(row.id, 'EXTRACTING', testConfig, new Error('worker'));
+    expect(internals.updatePhase).toHaveBeenLastCalledWith(
+      expect.objectContaining({ phase: 'EXTRACTING' }),
+      'EXTRACTING',
+      'FAILED',
+      'FAILED',
+      expect.any(String),
+    );
+
+    internals.load = jest
+      .fn()
+      .mockResolvedValue({ ...row, phase: 'START_INTENT', status: 'RUNNING' });
+    await internals.classifyFailure(row.id, 'START_INTENT', testConfig, new Error('start'));
+    expect(internals.updatePhase).toHaveBeenLastCalledWith(
+      expect.objectContaining({ phase: 'START_INTENT' }),
+      'START_INTENT',
+      'NEEDS_ROLLBACK',
+      'NEEDS_ROLLBACK',
+      expect.any(String),
+    );
+  });
+
+  it('classifies exchange orientation and unknown orientation explicitly', async () => {
+    const { internals } = makeService();
+    internals.load = jest
+      .fn()
+      .mockResolvedValue({ ...row, phase: 'EXCHANGE_INTENT', status: 'RUNNING' });
+    internals.updatePhase = jest.fn().mockResolvedValue(row);
+    const receipt = {
+      version: 1,
+      verb: 'inspect',
+      server_id: row.serverId,
+      restore_id: row.id,
+      status: 'EXCHANGED',
+      phase: 'EXCHANGED',
+      attempt: 1,
+      live_inode: 2,
+      candidate_inode: 3,
+      live_sentinel: '.minepanel-restore-sentinel-22222222-2222-4222-8222-222222222222',
+      candidate_sentinel: '.minepanel-restore-sentinel-33333333-3333-4333-8333-333333333333',
+    } as const;
+    internals.runAgent = jest.fn().mockResolvedValue(receipt);
+    await internals.classifyFailure(row.id, 'EXCHANGE_INTENT', testConfig, new Error('exchange'));
+    expect(internals.updatePhase).toHaveBeenLastCalledWith(
+      expect.anything(),
+      'EXCHANGE_INTENT',
+      'NEEDS_ROLLBACK',
+      'NEEDS_ROLLBACK',
+      expect.any(String),
+    );
+
+    internals.runAgent = jest.fn().mockRejectedValue(new Error('orientation unknown'));
+    await internals.classifyFailure(row.id, 'EXCHANGE_INTENT', testConfig, new Error('exchange'));
+    expect(internals.updatePhase).toHaveBeenLastCalledWith(
+      expect.anything(),
+      'EXCHANGE_INTENT',
+      'AMBIGUOUS',
+      'AMBIGUOUS',
+      expect.any(String),
+    );
+  });
+
+  it('leaves rollback retryable when the agent fails before the row changes', async () => {
+    const { internals } = makeService();
+    internals.load = jest.fn().mockResolvedValue({
+      ...row,
+      phase: 'SWAPPED',
+      status: 'NEEDS_ROLLBACK',
+      capturedContainerId: null,
+    });
+    internals.runAgent = jest.fn().mockRejectedValue(new Error('agent timeout'));
+    internals.updatePhase = jest.fn();
+    await expect(internals.rollback(row.id, row.actorId)).rejects.toThrow('agent timeout');
+    expect(internals.updatePhase).not.toHaveBeenCalled();
+  });
+
+  it('reverts START_INTENT to SWAPPED when approve-start loses authorization before boot', async () => {
+    const { internals } = makeService();
+    internals.load = jest.fn().mockResolvedValue({
+      ...row,
+      phase: 'SWAPPED',
+      status: 'RUNNING',
+    });
+    internals.updatePhase = jest
+      .fn()
+      .mockImplementation(async (_row, _from, to, status) => ({ ...row, phase: to, status }));
+    internals.startAndFinish = jest.fn().mockRejectedValue(new RestoreAuthorizationLostError());
+    const result = await internals.approveStart(row.id, row.actorId);
+    expect(result.status).toBe('RUNNING');
+    expect(internals.updatePhase).toHaveBeenLastCalledWith(
+      expect.anything(),
+      'START_INTENT',
+      'SWAPPED',
+      'RUNNING',
+      null,
+      expect.any(Number),
+    );
+  });
+
+  it('accepts the direct restore stop status/phase recovery matrix', () => {
+    for (const status of ['RUNNING', 'NEEDS_ROLLBACK', 'AMBIGUOUS']) {
+      for (const phase of ['SWAPPED', 'NEEDS_ROLLBACK', 'AMBIGUOUS', 'START_INTENT', 'VERIFYING']) {
+        expect(isRestoreStopEligible(status, phase)).toBe(true);
+      }
+    }
+    expect(isRestoreStopEligible('FAILED', 'FAILED')).toBe(false);
+    expect(isRestoreStopEligible('RUNNING', 'EXCHANGE_INTENT')).toBe(false);
+    expect(isRestoreStopEligible('RUNNING', 'STATUS_MISMATCH')).toBe(false);
+  });
+
+  it('parses the committed Rust-generated host receipt strictly', () => {
+    const proof = readFileSync('test/fixtures/host-boot-proof.json', 'utf8');
+    const hostRow = { ...row, id: '33333333-3333-4333-8333-333333333333' };
+    const hostConfig = { deploymentId: 'e2e', bootId: '665bd3f6-3b1c-4f93-a4ef-2f802b2dc3e8' };
+    const nowMs = 1_797_776_929_000;
+    expect(
+      verifyHostBootProof(proof, hostRow, hostConfig, '2026-12-20T00:00:00Z', 322863, nowMs),
+    ).toBe(true);
+    expect(
+      verifyHostBootProof(
+        proof.replace('{', '{"extra":1,'),
+        hostRow,
+        hostConfig,
+        '2026-12-20T12:00:00Z',
+        4321,
+        nowMs,
+      ),
+    ).toBe(false);
+    expect(
+      verifyHostBootProof(
+        proof.replace(
+          '.minepanel-restore-sentinel-33333333-3333-4333-8333-333333333333',
+          '.minepanel-restore-sentinel-44444444-4444-4444-8444-444444444444',
+        ),
+        hostRow,
+        hostConfig,
+        '2026-12-20T12:00:00Z',
+        4321,
+        nowMs,
+      ),
+    ).toBe(false);
   });
 
   it('stops without swapping when authorization or flags change mid-run', async () => {

@@ -759,9 +759,9 @@ export class DockerService {
     return promise;
   }
 
-  async removeContainer(containerId: string): Promise<void> {
+  async removeContainer(containerId: string, force = false): Promise<void> {
     try {
-      await this.docker.getContainer(containerId).remove({ force: false });
+      await this.docker.getContainer(containerId).remove({ force });
     } catch (error) {
       if (this.isStatusCode(error, 404)) return; // already removed, treat as idempotent success
       this.handleDockerError(error, 'container');

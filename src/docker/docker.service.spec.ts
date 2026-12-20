@@ -719,6 +719,15 @@ describe('DockerService', () => {
       expect(remove).toHaveBeenCalledWith({ force: false });
     });
 
+    it('force-removes ephemeral restore containers', async () => {
+      const remove = jest.fn().mockResolvedValue(undefined);
+      fakeDocker.getContainer.mockReturnValue({ id: 'c1', remove });
+
+      await service.removeContainer('c1', true);
+
+      expect(remove).toHaveBeenCalledWith({ force: true });
+    });
+
     it('treats 404 as idempotent', async () => {
       const remove = jest.fn().mockRejectedValue(makeStatusError(404));
       fakeDocker.getContainer.mockReturnValue({ id: 'c1', remove });

@@ -65,6 +65,17 @@ type ReconciliationOutcome =
 
 type LifecycleUpdateSet = Partial<Omit<Server, 'updatedAt'>> & { updatedAt: SQL<unknown> };
 
+export function isRestoreStopEligible(status: string, phase: string): boolean {
+  return (
+    (status === 'RUNNING' || status === 'NEEDS_ROLLBACK' || status === 'AMBIGUOUS') &&
+    (phase === 'SWAPPED' ||
+      phase === 'NEEDS_ROLLBACK' ||
+      phase === 'AMBIGUOUS' ||
+      phase === 'START_INTENT' ||
+      phase === 'VERIFYING')
+  );
+}
+
 @Injectable()
 export class ServersService implements OnModuleInit {
   constructor(
@@ -403,11 +414,8 @@ export class ServersService implements OnModuleInit {
         .limit(1);
       if (
         restore === undefined ||
-        restore.status !== 'RUNNING' ||
+        !isRestoreStopEligible(restore.status, restore.phase) ||
         restore.attempts !== attempt ||
-        (restore.phase !== 'SWAPPED' &&
-          restore.phase !== 'NEEDS_ROLLBACK' &&
-          restore.phase !== 'AMBIGUOUS') ||
         restore.capturedContainerId === null
       ) {
         throw new ConflictException({ error: 'RestoreTargetMismatch' });
