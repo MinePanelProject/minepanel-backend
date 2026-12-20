@@ -132,7 +132,7 @@ can replace.
 |------|-----------|------------|--------------|----------------------|--------|
 | Append-only audit log | Durable record of privileged mutations (auth, admin, lifecycle, access, and later file/backup operations) | `minepanel-backend` | None | Every privileged mutation path writes an entry; application code never updates or deletes an entry | Completed |
 | Framework-neutral system-event model | One internal event model for later consumers (webhooks, notifications, realtime) that carries no HTTP/WebSocket framework types | `minepanel-backend` | None | Services emit events; an event can be consumed without an HTTP request in flight | Completed |
-| Scheduler | In-process recurring work | `minepanel-backend` | First real recurring feature | Added only when a concrete feature requires it; no scheduler dependency exists today | Conditional |
+| Scheduler | In-process recurring work | `minepanel-backend` | First real recurring feature | Foundation implemented behind `SERVER_SCHEDULER_ENABLED=false`; item-9 task types pending | Conditional |
 
 API keys, outbound webhooks and external integrations are **consumers** of these foundations (§7.1) and
 MUST NOT gate the core Minecraft management path.
@@ -160,7 +160,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 5 | Verified backup download | Done — flag-gated |
 | 6 | Stopped-server restore | Implemented behind flag — full backend real-Docker boot/rollback enable gate pending |
 | 7 | Controlled filesystem writes | Pending — helper boundary done, restore gate open |
-| 8 | Scheduler foundation | Design adopted — implementation pending (design: `plans/minepanel-phase3-scheduler-foundation-design-20261220.md`) |
+| 8 | Scheduler foundation | Implemented behind flag — enable gate pending (design: `plans/minepanel-phase3-scheduler-foundation-design-20261220.md`) |
 | 9 | Scheduled tasks | Pending |
 | 10 | File manager | Pending |
 | 11 | Player management | Pending |

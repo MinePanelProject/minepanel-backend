@@ -1,0 +1,448 @@
+/* eslint-disable anti-slop/no-known-value-widening */
+import { randomUUID } from 'node:crypto';
+import {
+  type BeforeApplicationShutdown,
+  Inject,
+  Injectable,
+  Logger,
+  type OnApplicationBootstrap,
+  type OnModuleDestroy,
+} from '@nestjs/common';
+import { and, asc, eq, inArray, lte, sql } from 'drizzle-orm';
+import { AuditService } from 'src/audit/audit.service';
+import { AUDIT_ACTIONS, AUDIT_TARGET_TYPES, SYSTEM_EVENT_TYPES } from 'src/audit/audit-actions';
+import { SYSTEM_ACTOR } from 'src/common/event-record';
+import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
+import { schedulerControl, schedulerDefinitions, schedulerRuns } from 'src/db/schema';
+import { ServersService } from 'src/servers/servers.service';
+import { SystemEventsService } from 'src/system-events/system-events.service';
+import {
+  jitterMs,
+  latestNominalAtOrBefore,
+  missedOccurrenceCount,
+  nextNominalAfter,
+} from './scheduler-time';
+
+type Tx = Parameters<Parameters<DrizzleDB['transaction']>[0]>[0];
+type RunRow = typeof schedulerRuns.$inferSelect;
+const PLANNER_LEASE_MS = 30_000;
+const WORKER_LEASE_MS = 30_000;
+const ATTEMPT_DEADLINE_MS = 10_000;
+const LATE_WINDOW_MS = 5 * 60_000;
+const RETRY_DELAYS = [15_000, 60_000] as const;
+
+const dbNow = async (tx: Tx): Promise<Date> => {
+  const rows = await tx.execute(sql`SELECT clock_timestamp() AS "now"`);
+  const value = rows[0]?.now;
+  return value instanceof Date ? value : new Date(String(value));
+};
+
+@Injectable()
+export class SchedulerPlannerService
+  implements OnApplicationBootstrap, BeforeApplicationShutdown, OnModuleDestroy
+{
+  private readonly logger = new Logger(SchedulerPlannerService.name);
+  private readonly bootId = randomUUID();
+  private timer: NodeJS.Timeout | null = null;
+  private planning = false;
+  private stopping = false;
+  private lastRenewAt = 0;
+
+  constructor(
+    @Inject(DRIZZLE) private readonly db: DrizzleDB,
+    private readonly servers: ServersService,
+    private readonly audit: AuditService,
+    private readonly events: SystemEventsService,
+  ) {}
+
+  async onApplicationBootstrap(): Promise<void> {
+    this.timer = setInterval(() => void this.tick(), 2_000);
+    this.timer.unref();
+    setImmediate(() => void this.tick());
+  }
+
+  async beforeApplicationShutdown(): Promise<void> {
+    await this.drain();
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    await this.drain();
+  }
+
+  async drain(): Promise<void> {
+    this.stopping = true;
+    if (this.timer !== null) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  async tick(): Promise<void> {
+    if (this.stopping || this.planning) return;
+    this.planning = true;
+    try {
+      await this.reap();
+      await this.plan();
+      await this.work();
+    } catch {
+      this.logger.warn('scheduler tick failed');
+    } finally {
+      this.planning = false;
+    }
+  }
+
+  private async plan(): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const [control] = await tx
+        .select()
+        .from(schedulerControl)
+        .where(eq(schedulerControl.id, 'singleton'))
+        .for('update');
+      if (control === undefined) return;
+      const now = await dbNow(tx);
+      const leaseValid =
+        control.plannerOwnerId === this.bootId &&
+        control.plannerLeaseExpiresAt !== null &&
+        control.plannerLeaseExpiresAt.getTime() > now.getTime();
+      if (!leaseValid) {
+        if (
+          control.plannerLeaseExpiresAt !== null &&
+          control.plannerLeaseExpiresAt.getTime() > now.getTime() &&
+          control.plannerOwnerId !== this.bootId
+        ) {
+          return;
+        }
+        await tx
+          .update(schedulerControl)
+          .set({
+            plannerOwnerId: this.bootId,
+            plannerEpoch: control.plannerEpoch + 1,
+            plannerLeaseExpiresAt: new Date(now.getTime() + PLANNER_LEASE_MS),
+            lastPlannerAt: now,
+          })
+          .where(eq(schedulerControl.id, 'singleton'));
+        this.lastRenewAt = now.getTime();
+      } else if (now.getTime() - this.lastRenewAt >= 10_000) {
+        await tx
+          .update(schedulerControl)
+          .set({
+            plannerLeaseExpiresAt: new Date(now.getTime() + PLANNER_LEASE_MS),
+            lastPlannerAt: now,
+          })
+          .where(
+            and(
+              eq(schedulerControl.id, 'singleton'),
+              eq(schedulerControl.plannerOwnerId, this.bootId),
+            ),
+          );
+        this.lastRenewAt = now.getTime();
+      } else {
+        return;
+      }
+      const due = await tx
+        .select()
+        .from(schedulerDefinitions)
+        .where(
+          and(
+            eq(schedulerDefinitions.state, 'ACTIVE'),
+            lte(schedulerDefinitions.nextNominalAt, now),
+          ),
+        )
+        .orderBy(asc(schedulerDefinitions.nextNominalAt), asc(schedulerDefinitions.id))
+        .limit(8)
+        .for('update', { skipLocked: true });
+      for (const definition of due) {
+        await this.materialize(tx, definition, now);
+      }
+    });
+  }
+
+  private async materialize(
+    tx: Tx,
+    definition: typeof schedulerDefinitions.$inferSelect,
+    now: Date,
+  ): Promise<void> {
+    if (definition.nextNominalAt === null) return;
+    const latest = latestNominalAtOrBefore(definition.anchorAt, definition.intervalMinutes, now);
+    if (latest === null) return;
+    const next = definition.nextNominalAt;
+    const olderThanWindow = next.getTime() < now.getTime() - LATE_WINDOW_MS;
+    if (olderThanWindow) {
+      const missed = missedOccurrenceCount(
+        definition.anchorAt,
+        definition.intervalMinutes,
+        next,
+        latest,
+      );
+      await tx
+        .insert(schedulerRuns)
+        .values({
+          scheduleId: definition.id,
+          serverId: definition.serverId,
+          origin: 'MISSED_RANGE',
+          definitionRevision: definition.revision,
+          taskType: definition.taskType,
+          handlerVersion: definition.handlerVersion,
+          inputSnapshot: definition.input,
+          authorityUserId: definition.authorityUserId,
+          nominalAt: latest,
+          readyAt: now,
+          startBy: now,
+          state: 'SKIPPED',
+          reason: 'MISSED_WINDOW',
+          firstNominalAt: next,
+          lastNominalAt: latest,
+          missedCount: missed,
+          finishedAt: now,
+        })
+        .onConflictDoNothing();
+      await tx
+        .update(schedulerDefinitions)
+        .set({
+          nextNominalAt: nextNominalAfter(latest, definition.intervalMinutes),
+          highWaterAt: latest,
+          updatedAt: now,
+        })
+        .where(eq(schedulerDefinitions.id, definition.id));
+      return;
+    }
+    if (latest.getTime() <= now.getTime() && next.getTime() <= latest.getTime()) {
+      const outstanding = await tx
+        .select({ id: schedulerRuns.id })
+        .from(schedulerRuns)
+        .where(
+          and(
+            eq(schedulerRuns.scheduleId, definition.id),
+            eq(schedulerRuns.origin, 'SCHEDULED'),
+            inArray(schedulerRuns.state, ['QUEUED', 'RETRY_WAIT', 'RUNNING']),
+          ),
+        )
+        .limit(1);
+      if (outstanding.length === 0) {
+        const readyAt = new Date(latest.getTime() + jitterMs(definition.id, latest));
+        await tx
+          .insert(schedulerRuns)
+          .values({
+            scheduleId: definition.id,
+            serverId: definition.serverId,
+            origin: 'SCHEDULED',
+            definitionRevision: definition.revision,
+            taskType: definition.taskType,
+            handlerVersion: definition.handlerVersion,
+            inputSnapshot: definition.input,
+            authorityUserId: definition.authorityUserId,
+            nominalAt: latest,
+            readyAt,
+            startBy: new Date(latest.getTime() + LATE_WINDOW_MS),
+            state: 'QUEUED',
+          })
+          .onConflictDoNothing();
+      }
+      await tx
+        .update(schedulerDefinitions)
+        .set({
+          nextNominalAt: nextNominalAfter(latest, definition.intervalMinutes),
+          highWaterAt: latest,
+          updatedAt: now,
+        })
+        .where(eq(schedulerDefinitions.id, definition.id));
+    }
+  }
+
+  private async work(): Promise<void> {
+    const run = await this.db.transaction(async (tx) => {
+      await tx
+        .select({ id: schedulerControl.id })
+        .from(schedulerControl)
+        .where(eq(schedulerControl.id, 'singleton'))
+        .for('update');
+      const now = await dbNow(tx);
+      const running = await tx
+        .select({ id: schedulerRuns.id })
+        .from(schedulerRuns)
+        .where(eq(schedulerRuns.state, 'RUNNING'))
+        .limit(1);
+      if (running.length > 0) return null;
+      const candidates = await tx
+        .select()
+        .from(schedulerRuns)
+        .where(
+          and(
+            inArray(schedulerRuns.state, ['QUEUED', 'RETRY_WAIT']),
+            lte(schedulerRuns.readyAt, now),
+            sql`${schedulerRuns.startBy} > ${now.toISOString()}::timestamptz`,
+          ),
+        )
+        .orderBy(asc(schedulerRuns.readyAt), asc(schedulerRuns.nominalAt), asc(schedulerRuns.id))
+        .limit(1)
+        .for('update', { skipLocked: true });
+      const candidate = candidates[0];
+      if (candidate === undefined) return null;
+      const [definition] = await tx
+        .select()
+        .from(schedulerDefinitions)
+        .where(eq(schedulerDefinitions.id, candidate.scheduleId))
+        .for('update');
+      if (
+        definition === undefined ||
+        definition.state !== 'ACTIVE' ||
+        definition.revision !== candidate.definitionRevision ||
+        candidate.attempts >= 3
+      ) {
+        await tx
+          .update(schedulerRuns)
+          .set({ state: 'CANCELLED', reason: 'STALE_DEFINITION', finishedAt: now })
+          .where(eq(schedulerRuns.id, candidate.id));
+        return null;
+      }
+      const [claimed] = await tx
+        .update(schedulerRuns)
+        .set({
+          state: 'RUNNING',
+          attempts: candidate.attempts + 1,
+          workerId: randomUUID(),
+          generation: candidate.generation + 1,
+          leaseExpiresAt: new Date(now.getTime() + WORKER_LEASE_MS),
+          deadlineAt: new Date(now.getTime() + ATTEMPT_DEADLINE_MS),
+          startedAt: candidate.startedAt ?? now,
+          reason: null,
+        })
+        .where(and(eq(schedulerRuns.id, candidate.id), eq(schedulerRuns.state, candidate.state)))
+        .returning();
+      return claimed ?? null;
+    });
+    if (run === null) return;
+    await this.execute(run);
+  }
+
+  private async execute(run: RunRow): Promise<void> {
+    let result: { code: string; reason?: string };
+    try {
+      const eligibility = await this.servers.schedulerEligibility(
+        run.serverId,
+        run.authorityUserId,
+      );
+      if (eligibility.kind === 'ABSENT') result = { code: 'SERVER_ABSENT' };
+      else if (eligibility.kind === 'AUTHORITY_LOST') result = { code: 'AUTHORITY_LOST' };
+      else if (eligibility.kind === 'NOT_ELIGIBLE') {
+        result = { code: 'SERVER_NOT_ELIGIBLE', reason: eligibility.reason };
+      } else result = { code: 'SERVER_ELIGIBLE' };
+    } catch {
+      result = { code: 'SERVER_NOT_ELIGIBLE', reason: 'STATUS' };
+    }
+    const now = new Date();
+    await this.db.transaction(async (tx) => {
+      const [current] = await tx
+        .select()
+        .from(schedulerRuns)
+        .where(
+          and(
+            eq(schedulerRuns.id, run.id),
+            eq(schedulerRuns.state, 'RUNNING'),
+            eq(schedulerRuns.workerId, run.workerId ?? ''),
+            eq(schedulerRuns.generation, run.generation),
+          ),
+        )
+        .for('update');
+      if (current === undefined || current.leaseExpiresAt === null) return;
+      const success = result.code === 'SERVER_ELIGIBLE';
+      const retryable =
+        !success && result.code !== 'SERVER_ABSENT' && result.code !== 'AUTHORITY_LOST';
+      const canRetry =
+        retryable &&
+        current.attempts < 3 &&
+        current.startBy.getTime() > now.getTime() + (RETRY_DELAYS[current.attempts - 1] ?? 60_000);
+      if (canRetry) {
+        const delay = RETRY_DELAYS[current.attempts - 1] ?? 60_000;
+        await tx
+          .update(schedulerRuns)
+          .set({
+            state: 'RETRY_WAIT',
+            resultCode: result.code,
+            result: { code: result.code, reason: result.reason ?? null },
+            reason: result.reason ?? null,
+            readyAt: new Date(now.getTime() + delay),
+            leaseExpiresAt: null,
+            workerId: null,
+            deadlineAt: null,
+          })
+          .where(eq(schedulerRuns.id, run.id));
+      } else {
+        await tx
+          .update(schedulerRuns)
+          .set({
+            state: success ? 'SUCCEEDED' : 'FAILED',
+            resultCode: result.code,
+            result: { code: result.code, reason: result.reason ?? null },
+            reason: result.reason ?? null,
+            finishedAt: now,
+            leaseExpiresAt: null,
+            workerId: null,
+            deadlineAt: null,
+          })
+          .where(eq(schedulerRuns.id, run.id));
+      }
+      await this.audit.record(
+        {
+          actor: SYSTEM_ACTOR,
+          action: AUDIT_ACTIONS.schedulerRunFinish,
+          targetType: AUDIT_TARGET_TYPES.schedulerRun,
+          targetId: run.id,
+          metadata: { scheduleId: run.scheduleId, result: result.code },
+        },
+        tx,
+      );
+      await this.events.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.schedulerRunFinished,
+          targetType: AUDIT_TARGET_TYPES.schedulerRun,
+          targetId: run.id,
+          actor: SYSTEM_ACTOR,
+          payload: { scheduleId: run.scheduleId, result: result.code },
+        },
+        tx,
+      );
+    });
+  }
+
+  private async reap(): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const now = await dbNow(tx);
+      const expired = await tx
+        .select()
+        .from(schedulerRuns)
+        .where(and(eq(schedulerRuns.state, 'RUNNING'), lte(schedulerRuns.leaseExpiresAt, now)))
+        .for('update', { skipLocked: true })
+        .limit(8);
+      for (const run of expired) {
+        const canRetry = run.attempts < 3 && run.startBy.getTime() > now.getTime();
+        await tx
+          .update(schedulerRuns)
+          .set({
+            state: canRetry ? 'RETRY_WAIT' : 'FAILED',
+            reason: 'LEASE_EXPIRED',
+            readyAt: canRetry ? new Date(now.getTime() + 15_000) : run.readyAt,
+            finishedAt: canRetry ? null : now,
+            leaseExpiresAt: null,
+            workerId: null,
+          })
+          .where(eq(schedulerRuns.id, run.id));
+      }
+      const expiredQueued = await tx
+        .select()
+        .from(schedulerRuns)
+        .where(
+          and(
+            inArray(schedulerRuns.state, ['QUEUED', 'RETRY_WAIT']),
+            lte(schedulerRuns.startBy, now),
+          ),
+        )
+        .for('update', { skipLocked: true })
+        .limit(8);
+      for (const run of expiredQueued) {
+        await tx
+          .update(schedulerRuns)
+          .set({ state: 'SKIPPED', reason: 'START_BY_EXPIRED', finishedAt: now })
+          .where(eq(schedulerRuns.id, run.id));
+      }
+    });
+  }
+}

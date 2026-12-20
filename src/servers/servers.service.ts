@@ -1261,6 +1261,44 @@ export class ServersService implements OnModuleInit {
     return row;
   }
 
+  async schedulerEligibility(
+    serverId: string,
+    authorityUserId: string,
+  ): Promise<
+    | { kind: 'ABSENT' }
+    | { kind: 'AUTHORITY_LOST' }
+    | { kind: 'ELIGIBLE'; status: string }
+    | { kind: 'NOT_ELIGIBLE'; reason: 'STATUS' | 'PROVIDER' | 'CREATING' }
+  > {
+    const [server] = await this.db
+      .select({
+        id: servers.id,
+        status: servers.status,
+        provider: servers.provider,
+        version: servers.version,
+      })
+      .from(servers)
+      .where(eq(servers.id, serverId))
+      .limit(1);
+    if (server === undefined) return { kind: 'ABSENT' };
+    const [actor] = await this.db
+      .select({ id: users.id, role: users.role, status: users.status })
+      .from(users)
+      .where(eq(users.id, authorityUserId))
+      .limit(1);
+    if (actor === undefined || actor.status !== 'ACTIVE' || actor.role !== 'ADMIN') {
+      return { kind: 'AUTHORITY_LOST' };
+    }
+    if (server.status === 'CREATING') return { kind: 'NOT_ELIGIBLE', reason: 'CREATING' };
+    if (server.status !== 'RUNNING' && server.status !== 'STOPPED') {
+      return { kind: 'NOT_ELIGIBLE', reason: 'STATUS' };
+    }
+    if (server.provider !== 'VANILLA' || server.version !== '1.21.1') {
+      return { kind: 'NOT_ELIGIBLE', reason: 'PROVIDER' };
+    }
+    return { kind: 'ELIGIBLE', status: server.status };
+  }
+
   async findVisibleServerForConsole(
     id: string,
     principal: ServerPrincipal,

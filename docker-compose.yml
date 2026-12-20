@@ -7,6 +7,7 @@ services:
     group_add:
       - "${DOCKER_GID:-999}"
     restart: unless-stopped
+    stop_grace_period: 20s
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -45,6 +46,7 @@ services:
       SERVER_CONSOLE_ENABLED: ${SERVER_CONSOLE_ENABLED:-false}
       SERVER_CONSOLE_STREAM_ENABLED: ${SERVER_CONSOLE_STREAM_ENABLED:-false}
       SERVER_PLAYER_TELEMETRY_ENABLED: ${SERVER_PLAYER_TELEMETRY_ENABLED:-false}
+      SERVER_SCHEDULER_ENABLED: ${SERVER_SCHEDULER_ENABLED:-false}
     volumes:
       - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
       - ${MC_DATA_PATH_HOST:?}:/mc-data:ro

@@ -10,6 +10,7 @@ import { resolvePanelVersion } from './common/panel-version';
 import { parseConsoleFlag } from './console/console-config';
 import { DockerService } from './docker/docker.service';
 import { parsePlayerTelemetryFlag } from './player-telemetry/player-telemetry.config';
+import { parseSchedulerFlag } from './scheduler/scheduler.config';
 
 export const PANEL_PROTOCOL_VERSION = 1;
 
@@ -31,6 +32,7 @@ export interface PanelCapabilities {
     backupRestore: boolean;
     playerTelemetry: boolean;
     playerStatsHistory: boolean;
+    scheduler: boolean;
   };
 }
 
@@ -91,6 +93,8 @@ export class AppController {
           playerStatsHistory: parsePlayerTelemetryFlag(
             this.configService.get<string>('SERVER_PLAYER_TELEMETRY_ENABLED'),
           ).enabled,
+          scheduler: parseSchedulerFlag(this.configService.get<string>('SERVER_SCHEDULER_ENABLED'))
+            .enabled,
         },
       },
     };

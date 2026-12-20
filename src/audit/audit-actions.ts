@@ -48,6 +48,18 @@ export const AUDIT_ACTIONS = {
   serverAccessRequest: 'server.access.request',
   serverAccessApprove: 'server.access.approve',
   serverAccessRevoke: 'server.access.revoke',
+  schedulerDefinitionCreate: 'scheduler.definition.create',
+  schedulerDefinitionUpdate: 'scheduler.definition.update',
+  schedulerDefinitionPause: 'scheduler.definition.pause',
+  schedulerDefinitionResume: 'scheduler.definition.resume',
+  schedulerDefinitionDelete: 'scheduler.definition.delete',
+  schedulerRunEnqueue: 'scheduler.run.enqueue',
+  schedulerRunClaim: 'scheduler.run.claim',
+  schedulerRunRetry: 'scheduler.run.retry',
+  schedulerRunSkip: 'scheduler.run.skip',
+  schedulerRunCancel: 'scheduler.run.cancel',
+  schedulerRunFinish: 'scheduler.run.finish',
+  schedulerRunReconcile: 'scheduler.run.reconcile',
 } as const;
 
 export const AUDIT_TARGET_TYPES = {
@@ -57,6 +69,8 @@ export const AUDIT_TARGET_TYPES = {
   modPermission: 'mod_permission',
   server: 'server',
   serverAccess: 'server_access',
+  schedulerSchedule: 'scheduler_schedule',
+  schedulerRun: 'scheduler_run',
 } as const;
 
 export const SYSTEM_EVENT_TYPES = {
@@ -73,6 +87,10 @@ export const SYSTEM_EVENT_TYPES = {
   serverAccessRequested: 'server.access.requested',
   serverAccessApproved: 'server.access.approved',
   serverAccessRevoked: 'server.access.revoked',
+  schedulerDefinitionCreated: 'scheduler.definition.created',
+  schedulerDefinitionChanged: 'scheduler.definition.changed',
+  schedulerRunChanged: 'scheduler.run.changed',
+  schedulerRunFinished: 'scheduler.run.finished',
   authSessionRevoked: 'auth.session.revoked',
   serverBackupStatusChanged: 'server.backup.status.changed',
   serverBackupRestoreStatusChanged: 'server.backup.restore.status.changed',

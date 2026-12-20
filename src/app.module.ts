@@ -18,6 +18,7 @@ import { FilesystemModule } from './filesystem/filesystem.module';
 import { GatewayModule } from './gateway/gateway.module';
 import { PlayerTelemetryModule } from './player-telemetry/player-telemetry.module';
 import { RealtimeModule } from './realtime/realtime.module';
+import { SchedulerModule } from './scheduler/scheduler.module';
 import { ServersModule } from './servers/servers.module';
 import { SetupModule } from './setup/setup.module';
 import { SystemEventsModule } from './system-events/system-events.module';
@@ -48,6 +49,7 @@ import { UsersModule } from './users/users.module';
     GatewayModule,
     RealtimeModule,
     PlayerTelemetryModule.register(),
+    SchedulerModule.register(),
   ],
   controllers: [AppController],
   providers: [

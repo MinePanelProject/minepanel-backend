@@ -513,6 +513,19 @@ describe('Database role separation (PostgreSQL e2e)', () => {
       await expect(
         hasTablePrivilege(appSql, appRole, 'public.player_sessions', 'TRUNCATE'),
       ).resolves.toBe(false);
+      for (const table of [
+        'scheduler_control',
+        'scheduler_definitions',
+        'scheduler_runs',
+        'scheduler_requests',
+      ]) {
+        await expect(hasTablePrivilege(appSql, appRole, `public.${table}`, 'SELECT')).resolves.toBe(
+          true,
+        );
+        await expect(
+          hasTablePrivilege(appSql, appRole, `public.${table}`, 'TRUNCATE'),
+        ).resolves.toBe(false);
+      }
     });
   });
 
@@ -539,7 +552,8 @@ describe('Database role separation (PostgreSQL e2e)', () => {
         entry.tag !== '0015_player_telemetry_session_fence' &&
         entry.tag !== '0016_player_telemetry_cleanup' &&
         entry.tag !== '0017_player_sessions' &&
-        entry.tag !== '0018_player_sessions_constraints',
+        entry.tag !== '0018_player_sessions_constraints' &&
+        entry.tag !== '0019_scheduler_foundation',
     );
     await fs.mkdir(path.join(folder, 'meta'), { recursive: true });
     await fs.writeFile(path.join(folder, 'meta', '_journal.json'), JSON.stringify(journal));

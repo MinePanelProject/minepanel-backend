@@ -134,6 +134,13 @@
       "when": 1797799280418,
       "tag": "0018_player_sessions_constraints",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1797800327768,
+      "tag": "0019_scheduler_foundation",
+      "breakpoints": true
     }
   ]
 }

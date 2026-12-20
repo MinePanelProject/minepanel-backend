@@ -519,6 +519,19 @@ export async function applyRuntimeGrants(
         `GRANT SELECT, INSERT, UPDATE, DELETE ON public.player_sessions TO ${appIdent}`,
       );
     }
+    for (const table of [
+      'scheduler_control',
+      'scheduler_definitions',
+      'scheduler_runs',
+      'scheduler_requests',
+    ]) {
+      const rows = await sql<{ relation: string | null }[]>`
+        SELECT to_regclass(${`public.${table}`})::text AS relation
+      `;
+      if (rows[0]?.relation === null || rows[0]?.relation === undefined) continue;
+      await sql.unsafe(`REVOKE TRUNCATE, REFERENCES, TRIGGER ON public.${table} FROM ${appIdent}`);
+      await sql.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON public.${table} TO ${appIdent}`);
+    }
     await sql.unsafe(
       `ALTER DEFAULT PRIVILEGES FOR ROLE ${ownerIdent} IN SCHEMA public ` +
         `GRANT USAGE, SELECT ON SEQUENCES TO ${appIdent}`,

@@ -618,6 +618,176 @@ export const playerEvents = pgTable(
   ],
 );
 
+export const schedulerControl = pgTable(
+  'scheduler_control',
+  {
+    id: text('id').primaryKey(),
+    plannerOwnerId: text('planner_owner_id'),
+    plannerEpoch: bigint('planner_epoch', { mode: 'number' }).default(0).notNull(),
+    plannerLeaseExpiresAt: timestamp('planner_lease_expires_at', { withTimezone: true }),
+    fairnessCursor: text('fairness_cursor'),
+    lastPlannerAt: timestamp('last_planner_at', { withTimezone: true }),
+    lastMaintenanceAt: timestamp('last_maintenance_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    check(
+      'scheduler_control_singleton_check',
+      sql`${table.id} = 'singleton' AND ${table.plannerEpoch} >= 0`,
+    ),
+  ],
+);
+
+export const schedulerDefinitions = pgTable(
+  'scheduler_definitions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    serverId: text('server_id')
+      .notNull()
+      .references(() => servers.id, { onDelete: 'cascade' }),
+    taskType: text('task_type').notNull(),
+    handlerVersion: integer('handler_version').default(1).notNull(),
+    input: jsonb('input').default({}).notNull(),
+    revision: integer('revision').default(1).notNull(),
+    state: text('state').default('ACTIVE').notNull(),
+    createdBy: text('created_by').notNull(),
+    authorityUserId: text('authority_user_id').notNull(),
+    cadenceKind: text('cadence_kind').default('INTERVAL').notNull(),
+    intervalMinutes: integer('interval_minutes').notNull(),
+    timeZone: text('time_zone').default('UTC').notNull(),
+    anchorAt: timestamp('anchor_at', { withTimezone: true }).notNull(),
+    nextNominalAt: timestamp('next_nominal_at', { withTimezone: true }),
+    highWaterAt: timestamp('high_water_at', { withTimezone: true }),
+    deletedAt: timestamp('deleted_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    check(
+      'scheduler_definitions_task_check',
+      sql`${table.taskType} = 'SERVER_CHECK' AND ${table.handlerVersion} = 1`,
+    ),
+    check(
+      'scheduler_definitions_state_check',
+      sql`${table.state} IN ('ACTIVE','PAUSED','SUSPENDED','DELETED')`,
+    ),
+    check(
+      'scheduler_definitions_cadence_check',
+      sql`${table.cadenceKind} = 'INTERVAL' AND ${table.intervalMinutes} BETWEEN 60 AND 10080`,
+    ),
+    check('scheduler_definitions_revision_check', sql`${table.revision} >= 1`),
+    index('scheduler_definitions_due_idx').on(table.state, table.nextNominalAt),
+    index('scheduler_definitions_server_idx').on(table.serverId, table.createdAt, table.id),
+  ],
+);
+
+export const schedulerRuns = pgTable(
+  'scheduler_runs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    scheduleId: uuid('schedule_id')
+      .notNull()
+      .references(() => schedulerDefinitions.id, { onDelete: 'cascade' }),
+    serverId: text('server_id').notNull(),
+    origin: text('origin').notNull(),
+    definitionRevision: integer('definition_revision').notNull(),
+    taskType: text('task_type').notNull(),
+    handlerVersion: integer('handler_version').notNull(),
+    inputSnapshot: jsonb('input_snapshot').default({}).notNull(),
+    authorityUserId: text('authority_user_id').notNull(),
+    requestId: uuid('request_id'),
+    nominalAt: timestamp('nominal_at', { withTimezone: true }).notNull(),
+    readyAt: timestamp('ready_at', { withTimezone: true }).notNull(),
+    startBy: timestamp('start_by', { withTimezone: true }).notNull(),
+    state: text('state').default('QUEUED').notNull(),
+    reason: text('reason'),
+    resultCode: text('result_code'),
+    result: jsonb('result'),
+    attempts: integer('attempts').default(0).notNull(),
+    workerId: uuid('worker_id'),
+    generation: bigint('generation', { mode: 'number' }).default(0).notNull(),
+    leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+    deadlineAt: timestamp('deadline_at', { withTimezone: true }),
+    firstNominalAt: timestamp('first_nominal_at', { withTimezone: true }),
+    lastNominalAt: timestamp('last_nominal_at', { withTimezone: true }),
+    missedCount: integer('missed_count').default(0).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    startedAt: timestamp('started_at', { withTimezone: true }),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+  },
+  (table) => [
+    check(
+      'scheduler_runs_origin_check',
+      sql`${table.origin} IN ('SCHEDULED','MANUAL','MISSED_RANGE')`,
+    ),
+    check(
+      'scheduler_runs_state_check',
+      sql`${table.state} IN ('QUEUED','RUNNING','RETRY_WAIT','SUCCEEDED','FAILED','SKIPPED','CANCELLED','AMBIGUOUS','EXPIRED')`,
+    ),
+    check(
+      'scheduler_runs_attempts_check',
+      sql`${table.attempts} >= 0 AND ${table.attempts} <= 3 AND ${table.generation} >= 0`,
+    ),
+    uniqueIndex('scheduler_runs_scheduled_occurrence_unique')
+      .on(table.scheduleId, table.nominalAt)
+      .where(sql`${table.origin} = 'SCHEDULED'`),
+    uniqueIndex('scheduler_runs_missed_range_unique')
+      .on(table.scheduleId, table.firstNominalAt)
+      .where(sql`${table.origin} = 'MISSED_RANGE'`),
+    uniqueIndex('scheduler_runs_one_scheduled_outstanding')
+      .on(table.scheduleId)
+      .where(
+        sql`${table.origin} = 'SCHEDULED' AND ${table.state} IN ('QUEUED','RETRY_WAIT','RUNNING')`,
+      ),
+    uniqueIndex('scheduler_runs_one_manual_outstanding')
+      .on(table.scheduleId)
+      .where(
+        sql`${table.origin} = 'MANUAL' AND ${table.state} IN ('QUEUED','RETRY_WAIT','RUNNING')`,
+      ),
+    uniqueIndex('scheduler_runs_one_running_per_server')
+      .on(table.serverId)
+      .where(sql`${table.state} = 'RUNNING'`),
+    index('scheduler_runs_ready_idx').on(table.readyAt, table.nominalAt, table.id),
+    index('scheduler_runs_lease_idx').on(table.leaseExpiresAt),
+    index('scheduler_runs_history_idx').on(table.scheduleId, table.createdAt, table.id),
+    index('scheduler_runs_finished_idx').on(table.finishedAt),
+  ],
+);
+
+export const schedulerRequests = pgTable(
+  'scheduler_requests',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    actorId: text('actor_id').notNull(),
+    serverId: text('server_id').notNull(),
+    operation: text('operation').notNull(),
+    idempotencyKey: uuid('idempotency_key').notNull(),
+    inputHash: text('input_hash').notNull(),
+    targetId: uuid('target_id'),
+    resultStatus: integer('result_status'),
+    resultBody: jsonb('result_body'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('scheduler_requests_key_unique').on(
+      table.actorId,
+      table.serverId,
+      table.operation,
+      table.idempotencyKey,
+    ),
+    index('scheduler_requests_expiry_idx').on(table.expiresAt),
+    check('scheduler_requests_operation_check', sql`${table.operation} IN ('CREATE','RUN_NOW')`),
+  ],
+);
+
 export const auditLog = pgTable(
   'audit_log',
   {

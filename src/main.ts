@@ -16,6 +16,7 @@ import { applyRuntimeGrants, parseRoleFromUrl } from './db/roles';
 import { SocketIoAdapter } from './gateway/socket-io.adapter';
 import { SocketReservationService } from './gateway/socket-reservation.service';
 import { playerTelemetryIngress } from './player-telemetry/player-telemetry-ingress';
+import { schedulerIngress } from './scheduler/scheduler.ingress';
 import { setupSwagger } from './swagger';
 
 const isTrimmedNonEmptyString = (value: string | undefined): value is string =>
@@ -80,6 +81,7 @@ async function bootstrap() {
   // Installed before Nest initializes its body parser; feature-off ingress must
   // not parse bodies, authenticate, or touch telemetry storage.
   app.use(playerTelemetryIngress());
+  app.use(schedulerIngress());
   app.use(helmet());
 
   app.use(cookieParser());
