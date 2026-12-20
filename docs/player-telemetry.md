@@ -100,8 +100,9 @@ Both routes are under `/api/servers/:serverId`:
 
 Both reads enforce the 30-day observation horizon even when cleanup has not
 run: an explicit `from` before the horizon is clamped and the response exposes
-`coverage.retainedFrom`; empty results do not certify inactivity. Cursors remain
-bound to their original window and never extend retention.
+`coverage.retainedFrom`; empty results do not certify inactivity. Events responses
+also expose the effective `window` and `clamped`; cursors carry that clamped
+bound and never extend retention.
 
 The API never invents observations. With the flag on but no collector, both
 routes report explicit `starting` coverage and empty event history.
@@ -173,10 +174,11 @@ Event and closed-segment rows are retained for 30 days from observation/closure.
 `PlayerTelemetryCleanupService` uses the singleton `player_telemetry_cleanup`
 lease and runs hourly, or at startup when collection is enabled or historical
 rows exist. It deletes at most 500 rows per batch and 20 batches per pass with
-500 ms statement and 250 ms lock budgets, closes stale open segments as
+500 ms statement and 250 ms lock budgets on deletion, close and
+retained-from advancement, with events deleted before segments; closes stale open segments as
 `retention`, removes expired closed segments/events in FK-safe order, and
-advances `player_collection_state.retained_from` only when event rows were
-actually deleted. It writes no audit/system-event per batch and no player names
+advances `player_collection_state.retained_from` only after event rows were
+actually deleted; a failed or cutoff-limited event delete leaves it unchanged. It writes no audit/system-event per batch and no player names
 to logs. `oldest_expired_at` and cleanup lag are stored on the singleton row;
 lag over 24 h emits a warning. The runbook is: keep the flag off, inspect the
 singleton row and application logs, restore DB budget if cleanup is lagging,

@@ -22,7 +22,6 @@ import * as schema from '../src/db/schema';
 import { DockerModule } from '../src/docker/docker.module';
 import { PlayerTelemetryModule } from '../src/player-telemetry/player-telemetry.module';
 import { PlayerTelemetryService } from '../src/player-telemetry/player-telemetry.service';
-import { PlayerTelemetryCleanupService } from '../src/player-telemetry/player-telemetry-cleanup.service';
 import { playerTelemetryIngress } from '../src/player-telemetry/player-telemetry-ingress';
 import { ServersModule } from '../src/servers/servers.module';
 
@@ -309,6 +308,8 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
       .expect(200);
     expect(response.body.items.some((item: { id: string }) => item.id === id)).toBe(false);
     expect(response.body.coverage.retainedFrom).toEqual(expect.any(String));
+    expect(response.body.clamped).toBe(true);
+    expect(Date.parse(response.body.window.from)).toBeGreaterThan(old.getTime());
   });
 
   it('returns stale/null rather than an old count and bounds the event window', async () => {

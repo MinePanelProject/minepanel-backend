@@ -483,6 +483,21 @@ describe('Database role separation (PostgreSQL e2e)', () => {
       await expect(
         hasTablePrivilege(appSql, appRole, 'public.player_events', 'TRUNCATE'),
       ).resolves.toBe(false);
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_telemetry_cleanup', 'SELECT'),
+      ).resolves.toBe(true);
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_telemetry_cleanup', 'INSERT'),
+      ).resolves.toBe(true);
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_telemetry_cleanup', 'UPDATE'),
+      ).resolves.toBe(true);
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_telemetry_cleanup', 'DELETE'),
+      ).resolves.toBe(false);
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_telemetry_cleanup', 'TRUNCATE'),
+      ).resolves.toBe(false);
     });
   });
 

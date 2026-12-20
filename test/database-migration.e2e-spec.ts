@@ -64,6 +64,20 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       return rows.length > 0;
     });
 
+  const columnExists = async (
+    databaseUrl: string,
+    tableName: string,
+    columnName: string,
+  ): Promise<boolean> =>
+    withDatabaseConnection(databaseUrl, async (sql) => {
+      const rows = await sql`
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = ${tableName}
+          AND column_name = ${columnName}
+      `;
+      return rows.length > 0;
+    });
+
   const hasModPermissionEnumValue = async (
     databaseUrl: string,
     enumLabel: string,
@@ -294,6 +308,10 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(tableExists(databaseUrl, 'player_collection_state')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'player_observation_segments')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'player_events')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'player_telemetry_cleanup')).resolves.toBe(true);
+    await expect(
+      columnExists(databaseUrl, 'player_collection_state', 'retained_from'),
+    ).resolves.toBe(true);
     await expect(
       hasCheckConstraint(databaseUrl, 'audit_log', 'audit_log_metadata_object_check'),
     ).resolves.toBe(true);

@@ -52,6 +52,8 @@ export type PlayerTelemetryEventItem = {
 export type PlayerTelemetryEvents = {
   items: PlayerTelemetryEventItem[];
   nextCursor: string | null;
+  window: { from: string; to: string };
+  clamped: boolean;
   coverage: PlayerTelemetryCoverage;
 };
 export type PlayerTelemetryEventsQuery = Readonly<{
@@ -214,7 +216,7 @@ export class PlayerTelemetryService {
             v: 1,
             serverId: server.id,
             kind: window.kind,
-            from: window.from.toISOString(),
+            from: queryFrom.toISOString(),
             to: window.to.toISOString(),
             limit: window.limit,
             ceiling,
@@ -231,6 +233,8 @@ export class PlayerTelemetryService {
             observedAt: row.observedAt.toISOString(),
           })),
           nextCursor,
+          window: { from: queryFrom.toISOString(), to: window.to.toISOString() },
+          clamped: queryFrom.getTime() !== window.from.getTime(),
           coverage: this.toCoverage(state, now),
         };
       });

@@ -36,6 +36,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
   private timer: NodeJS.Timeout | null = null;
   private lease: CleanupLease | null = null;
   private running = false;
+  private stopping = false;
 
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
@@ -46,7 +47,14 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
     const enabled = parsePlayerTelemetryFlag(
       this.configService.get<string>('SERVER_PLAYER_TELEMETRY_ENABLED'),
     ).enabled;
-    const shouldRun = enabled || (await this.hasData());
+    let hasData = false;
+    try {
+      hasData = await this.hasData();
+    } catch {
+      this.logger.warn('player telemetry cleanup bootstrap probe failed');
+      return;
+    }
+    const shouldRun = enabled || hasData;
     if (!shouldRun) return;
     this.timer = setInterval(() => void this.runOnce(), PLAYER_TELEMETRY_CLEANUP_INTERVAL_MS);
     this.timer.unref();
@@ -54,8 +62,9 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.stopping = true;
     if (this.timer !== null) clearInterval(this.timer);
-    if (this.lease !== null) {
+    if (this.lease !== null && !this.running) {
       await this.release(this.lease).catch(() => undefined);
       this.lease = null;
     }
@@ -75,7 +84,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
   }
 
   async runOnce(now = Date.now()): Promise<CleanupResult> {
-    if (this.running) {
+    if (this.running || this.stopping) {
       return {
         ran: false,
         deletedEvents: 0,
@@ -101,16 +110,17 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
     let deletedEvents = 0;
     let deletedSegments = 0;
     try {
-      await this.closeStaleOpenSegments(cutoff);
+      await this.closeStaleOpenSegments(cutoff, now);
       for (let batch = 0; batch < PLAYER_TELEMETRY_CLEANUP_MAX_BATCHES; batch += 1) {
-        if (!(await this.isCurrent(lease, now))) break;
+        if (this.stopping) break;
+        if (!(await this.isCurrent(lease))) break;
         const events = await this.deleteEventsBatch(cutoff);
         const segments = await this.deleteSegmentsBatch(cutoff);
         deletedEvents += events.count;
         deletedSegments += segments.count;
         if (events.count > 0) await this.advanceRetainedFrom(events.serverIds, cutoff);
         if (events.count === 0 && segments.count === 0) break;
-        await this.renew(lease, now);
+        if (!(await this.renew(lease))) break;
       }
       const oldestExpiredAt = await this.oldestExpired(cutoff);
       const lagging =
@@ -168,7 +178,8 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
     });
   }
 
-  private async isCurrent(lease: CleanupLease, now: number): Promise<boolean> {
+  private async isCurrent(lease: CleanupLease): Promise<boolean> {
+    const now = Date.now();
     const [row] = await this.db
       .select({
         ownerId: playerTelemetryCleanup.ownerId,
@@ -186,10 +197,10 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
     );
   }
 
-  private async renew(lease: CleanupLease, now: number): Promise<void> {
-    await this.db
+  private async renew(lease: CleanupLease): Promise<boolean> {
+    const result = await this.db
       .update(playerTelemetryCleanup)
-      .set({ leaseExpiresAt: new Date(now + PLAYER_TELEMETRY_CLEANUP_LEASE_MS) })
+      .set({ leaseExpiresAt: new Date(Date.now() + PLAYER_TELEMETRY_CLEANUP_LEASE_MS) })
       .where(
         and(
           eq(playerTelemetryCleanup.id, 'singleton'),
@@ -197,6 +208,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
           eq(playerTelemetryCleanup.generation, lease.generation),
         ),
       );
+    return result.count === 1;
   }
 
   private async release(lease: CleanupLease): Promise<void> {
@@ -212,32 +224,45 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
       );
   }
 
-  private async closeStaleOpenSegments(cutoff: Date): Promise<void> {
+  private async closeStaleOpenSegments(cutoff: Date, now: number): Promise<void> {
     await this.db.transaction(async (tx) => {
       await tx.execute(sql`SET LOCAL statement_timeout = '500ms'`);
       await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
-      await tx.execute(sql`
-        UPDATE player_observation_segments
-        SET ended_at = started_at, end_reason = 'retention'
-        WHERE id IN (
-          SELECT id FROM player_observation_segments
-          WHERE ended_at IS NULL AND started_at < ${cutoff.toISOString()}
-          ORDER BY started_at, id
+      const rows = await tx.execute(sql`
+        UPDATE player_observation_segments seg
+        SET ended_at = COALESCE(seg.last_verified_at, seg.started_at),
+            end_reason = 'retention'
+        WHERE seg.id IN (
+          SELECT seg.id
+          FROM player_observation_segments seg
+          LEFT JOIN player_collection_state state
+            ON state.current_segment_id = seg.id
+           AND state.collector_session_id = seg.collector_session_id
+          LEFT JOIN player_collector_lease lease ON lease.id = 'singleton'
+          WHERE seg.ended_at IS NULL
+            AND seg.started_at < ${cutoff.toISOString()}
+            AND NOT (
+              lease.expires_at > ${new Date(now).toISOString()}
+              AND state.current_segment_id IS NOT NULL
+            )
+          ORDER BY seg.started_at, seg.id
           LIMIT ${PLAYER_TELEMETRY_CLEANUP_BATCH}
         )
+        RETURNING seg.id
       `);
+      const ids = rows.map((row) => String(row.id));
+      if (ids.length === 0) return;
       await tx.execute(sql`
-        UPDATE player_collection_state s
+        UPDATE player_collection_state
         SET current_segment_id = NULL,
             current_run_identity = NULL,
             collector_session_id = NULL,
             events_state = 'unavailable',
-            retained_from = GREATEST(COALESCE(s.retained_from, ${cutoff.toISOString()}), ${cutoff.toISOString()}),
             updated_at = now()
-        WHERE s.current_segment_id IN (
-          SELECT id FROM player_observation_segments
-          WHERE ended_at IS NOT NULL AND ended_at < ${cutoff.toISOString()}
-        )
+        WHERE current_segment_id IN (${sql.join(
+          ids.map((id) => sql`${id}`),
+          sql`, `,
+        )})
       `);
     });
   }
@@ -282,15 +307,19 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
   private async advanceRetainedFrom(serverIds: readonly string[], cutoff: Date): Promise<void> {
     if (serverIds.length === 0) return;
     const unique = [...new Set(serverIds)];
-    await this.db.execute(sql`
-      UPDATE player_collection_state
-      SET retained_from = GREATEST(COALESCE(retained_from, ${cutoff.toISOString()}), ${cutoff.toISOString()}),
-          updated_at = now()
-      WHERE server_id IN (${sql.join(
-        unique.map((serverId) => sql`${serverId}`),
-        sql`, `,
-      )})
-    `);
+    await this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL statement_timeout = '500ms'`);
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`
+        UPDATE player_collection_state
+        SET retained_from = GREATEST(COALESCE(retained_from, ${cutoff.toISOString()}), ${cutoff.toISOString()}),
+            updated_at = now()
+        WHERE server_id IN (${sql.join(
+          unique.map((serverId) => sql`${serverId}`),
+          sql`, `,
+        )})
+      `);
+    });
   }
 
   private async oldestExpired(cutoff: Date): Promise<Date | null> {
