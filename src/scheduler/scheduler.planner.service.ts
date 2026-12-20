@@ -46,6 +46,7 @@ export class SchedulerPlannerService
   private timer: NodeJS.Timeout | null = null;
   private planning = false;
   private stopping = false;
+  private tickPromise: Promise<void> | null = null;
   private lastRenewAt = 0;
 
   constructor(
@@ -73,21 +74,28 @@ export class SchedulerPlannerService
     this.stopping = true;
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
+    if (this.tickPromise !== null) await this.tickPromise;
   }
 
   async tick(): Promise<void> {
-    if (this.stopping || this.planning) return;
+    if (this.stopping) return;
+    while (this.planning && this.tickPromise !== null) await this.tickPromise;
+    if (this.stopping) return;
     this.planning = true;
-    try {
-      await this.plan();
-      await this.reap();
-      await this.cleanup();
-      await this.work();
-    } catch {
-      this.logger.warn('scheduler tick failed');
-    } finally {
-      this.planning = false;
-    }
+    this.tickPromise = (async () => {
+      try {
+        await this.plan();
+        await this.reap();
+        await this.cleanup();
+        await this.work();
+      } catch {
+        this.logger.warn('scheduler tick failed');
+      } finally {
+        this.planning = false;
+        this.tickPromise = null;
+      }
+    })();
+    await this.tickPromise;
   }
 
   private async cleanup(): Promise<void> {

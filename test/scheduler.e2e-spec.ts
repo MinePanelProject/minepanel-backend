@@ -146,6 +146,8 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
   }, 60_000);
 
   afterAll(async () => {
+    if (app !== undefined) await app.close();
+    if (offApp !== undefined) await offApp.close();
     if (db !== undefined) {
       await db.delete(schema.servers).where(eq(schema.servers.id, serverId));
       await db.delete(schema.servers).where(eq(schema.servers.id, privateServerId));
