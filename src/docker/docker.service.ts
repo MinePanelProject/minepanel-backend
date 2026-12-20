@@ -60,6 +60,32 @@ export type ContainerInspectState = {
   oomKilled: boolean;
 };
 
+export type RestoreContainerSpec = {
+  name: string;
+  image: string;
+  cmd: readonly string[];
+  env: Readonly<Record<string, string>>;
+  labels: Readonly<Record<string, string>>;
+  binds: readonly string[];
+  memoryBytes: number;
+  nanoCpus: number;
+  pidsLimit: number;
+};
+
+export type RestoreContainerInspect = {
+  id: string;
+  image: string;
+  labels: Record<string, string>;
+  mounts: Array<{ source: string; destination: string; rw: boolean }>;
+  running: boolean;
+  status: string;
+  startedAt: string;
+  pid: number;
+  exitCode: number;
+};
+
+export type RestoreAgentWait = { exitCode: number };
+
 export type HostInfo = { totalRamMb: number | null; cpuCount: number | null };
 
 export type DiskInfo = { totalDiskMb: number | null; freeDiskMb: number | null };
@@ -508,6 +534,21 @@ export class DockerService {
     return { ok: true, handle };
   }
 
+  private decodeDockerLogPayload(buffer: Buffer): string {
+    const chunks: Buffer[] = [];
+    let offset = 0;
+    while (offset + 8 <= buffer.length) {
+      const stream = buffer[offset];
+      if (stream !== 1 && stream !== 2) break;
+      const length = buffer.readUInt32BE(offset + 4);
+      if (length <= 0 || offset + 8 + length > buffer.length) break;
+      chunks.push(buffer.subarray(offset + 8, offset + 8 + length));
+      offset += 8 + length;
+    }
+    if (chunks.length === 0) return buffer.toString('utf8');
+    return Buffer.concat(chunks).toString('utf8');
+  }
+
   private parseLogStreamOpenFailure(error: unknown): 'target_changed' | 'source_unavailable' {
     if (
       error instanceof ConsoleDeadlineSignal ||
@@ -723,6 +764,130 @@ export class DockerService {
       await this.docker.getContainer(containerId).remove({ force: false });
     } catch (error) {
       if (this.isStatusCode(error, 404)) return; // already removed, treat as idempotent success
+      this.handleDockerError(error, 'container');
+    }
+  }
+
+  async createRestoreContainer(spec: RestoreContainerSpec): Promise<string> {
+    try {
+      const container = await this.docker.createContainer({
+        name: spec.name,
+        Image: spec.image,
+        Cmd: [...spec.cmd],
+        Env: Object.entries(spec.env).map(([key, value]) => `${key}=${value}`),
+        Labels: { ...spec.labels },
+        User: '1000:1000',
+        AttachStdout: false,
+        AttachStderr: false,
+        Tty: false,
+        OpenStdin: false,
+        HostConfig: {
+          Binds: [...spec.binds],
+          NetworkMode: 'none',
+          CapAdd: [],
+          CapDrop: ['ALL'],
+          SecurityOpt: ['no-new-privileges'],
+          ReadonlyRootfs: true,
+          Privileged: false,
+          Memory: spec.memoryBytes,
+          NanoCpus: spec.nanoCpus,
+          PidsLimit: spec.pidsLimit,
+          AutoRemove: false,
+          Tmpfs: { '/tmp': 'rw,nosuid,nodev,size=16m,mode=1777' },
+        },
+      });
+      return container.id;
+    } catch (error) {
+      this.handleDockerError(error, 'container');
+    }
+  }
+
+  async waitRestoreContainer(containerId: string, timeoutMs: number): Promise<RestoreAgentWait> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const result = await this.docker.getContainer(containerId).wait({
+        condition: 'not-running',
+        abortSignal: controller.signal,
+      });
+      // SAFETY: Dockerode Container.wait resolves the daemon's WaitResponse with
+      // StatusCode; the optional shape is the documented Docker API field.
+      const statusCode = Number((result as { StatusCode?: number }).StatusCode ?? -1);
+      if (!Number.isFinite(statusCode) || statusCode < 0) {
+        throw new ServiceUnavailableException('Container exit proof unavailable');
+      }
+      return { exitCode: statusCode };
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException) throw error;
+      this.handleDockerError(error, 'container');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async inspectRestoreContainer(containerId: string): Promise<RestoreContainerInspect> {
+    try {
+      // SAFETY: Dockerode Container.inspect returns the documented Docker inspect
+      // object; this method reads only the named optional fields below.
+      const info = (await this.docker.getContainer(containerId).inspect()) as {
+        Id: string;
+        Config?: { Image?: string; Labels?: Record<string, string> };
+        HostConfig?: {
+          Binds?: string[];
+        };
+        Mounts?: Array<{ Type?: string; Source?: string; Destination?: string; RW?: boolean }>;
+        State?: {
+          Running?: boolean;
+          Status?: string;
+          StartedAt?: string;
+          Pid?: number;
+          ExitCode?: number;
+        };
+      };
+      return {
+        id: info.Id,
+        image: info.Config?.Image ?? '',
+        labels: info.Config?.Labels ?? {},
+        mounts: (info.Mounts ?? [])
+          .filter(
+            (mount): mount is { Source: string; Destination: string; RW?: boolean } =>
+              (mount.Type === undefined || mount.Type === 'bind') &&
+              typeof mount.Source === 'string' &&
+              typeof mount.Destination === 'string',
+          )
+          .map((mount) => ({
+            source: mount.Source,
+            destination: mount.Destination,
+            rw: mount.RW === true,
+          })),
+        running: info.State?.Running === true,
+        status: info.State?.Status ?? '',
+        startedAt: info.State?.StartedAt ?? '',
+        pid: Number(info.State?.Pid ?? 0),
+        exitCode: Number(info.State?.ExitCode ?? 0),
+      };
+    } catch (error) {
+      this.handleDockerError(error, 'container');
+    }
+  }
+
+  async readRestoreContainerLogs(
+    containerId: string,
+    since: string,
+    maxBytes = 64 * 1024,
+  ): Promise<string> {
+    try {
+      const raw = await this.docker.getContainer(containerId).logs({
+        follow: false,
+        stdout: true,
+        stderr: true,
+        timestamps: true,
+        tail: 200,
+        since: Math.floor(new Date(since).getTime() / 1000),
+      });
+      const buffer = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw));
+      return this.decodeDockerLogPayload(buffer.subarray(0, maxBytes));
+    } catch (error) {
       this.handleDockerError(error, 'container');
     }
   }

@@ -154,6 +154,47 @@ describe('DockerService', () => {
     freeMemorySpy.mockRestore();
   });
 
+  describe('createRestoreContainer', () => {
+    it('pins network=none, uid 1000, dropped caps and exact binds', async () => {
+      fakeDocker.createContainer.mockResolvedValue({ id: 'restore-container' });
+      await expect(
+        service.createRestoreContainer({
+          name: 'minepanel-restore-agent-op-1-prepare',
+          image: 'ghcr.io/example/fs-helper@sha256:abc',
+          cmd: ['restore-agent', 'prepare', 'server-1', 'restore-1', '1'],
+          env: { FS_DATA_ROOT: '/data' },
+          labels: {
+            'minepanel.ops': 'restore:restore-1',
+            'minepanel.restore-server': 'server-1',
+            'minepanel.restore-attempt': '1',
+            'minepanel.restore-verb': 'prepare',
+          },
+          binds: ['/data:/data:rw', '/journal:/journal:rw', '/stage:/stage:ro'],
+          memoryBytes: 256 * 1024 * 1024,
+          nanoCpus: 500_000_000,
+          pidsLimit: 32,
+        }),
+      ).resolves.toBe('restore-container');
+      const config = fakeDocker.createContainer.mock.calls[0][0];
+      expect(config.User).toBe('1000:1000');
+      expect(config.ReadonlyRootfs).toBeUndefined();
+      expect(config.HostConfig).toEqual(
+        expect.objectContaining({
+          NetworkMode: 'none',
+          CapAdd: [],
+          CapDrop: ['ALL'],
+          SecurityOpt: ['no-new-privileges'],
+          Privileged: false,
+          ReadonlyRootfs: true,
+          Binds: ['/data:/data:rw', '/journal:/journal:rw', '/stage:/stage:ro'],
+          AutoRemove: false,
+        }),
+      );
+      expect(config.HostConfig.PortBindings).toBeUndefined();
+      expect(config.Cmd).toEqual(['restore-agent', 'prepare', 'server-1', 'restore-1', '1']);
+    });
+  });
+
   describe('createContainer', () => {
     it('creates a container with the exact hardened config', async () => {
       fakeDocker.createContainer.mockResolvedValue({ id: 'container-id-1' });

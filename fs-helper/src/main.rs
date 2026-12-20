@@ -10,6 +10,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use tokio::net::TcpListener;
 
+use minepanel_fs_helper::agent::{self, AgentRequest, AgentVerb};
 use minepanel_fs_helper::auth::is_authorized;
 use minepanel_fs_helper::backup::{cancel, capacity, create, status as backup_status};
 use minepanel_fs_helper::config::Config;
@@ -18,6 +19,7 @@ use minepanel_fs_helper::download::{
     archive, capabilities as download_capabilities, verify as verify_artifact,
 };
 use minepanel_fs_helper::extract::{self, TrustedExtract};
+use minepanel_fs_helper::hostverify::{self, HostVerifyRequest};
 use minepanel_fs_helper::probe::{healthz, probe, startup_readiness, version, AppState};
 use minepanel_fs_helper::store::Store;
 use std::sync::Arc;
@@ -35,6 +37,12 @@ async fn main() {
     }
     if mode.as_deref() == Some("extract") {
         std::process::exit(run_extract(args.collect()));
+    }
+    if mode.as_deref() == Some("restore-agent") {
+        std::process::exit(run_agent(args.collect()));
+    }
+    if mode.as_deref() == Some("host-verify") {
+        std::process::exit(run_host_verify(args.collect()));
     }
     let config = match Config::from_env() {
         Ok(config) => config,
@@ -331,4 +339,129 @@ fn root_path(name: &str, default: &str) -> Result<std::path::PathBuf, String> {
         return Err(format!("{name} is invalid"));
     }
     Ok(std::path::PathBuf::from(value))
+}
+
+fn run_agent(args: Vec<String>) -> i32 {
+    if args.len() != 4 {
+        eprintln!("restore-agent mode requires verb serverId restoreId attempt");
+        return 2;
+    }
+    if unsafe { libc::geteuid() } != 1000 || unsafe { libc::getegid() } != 1000 {
+        eprintln!("restore-agent mode requires uid:gid 1000:1000");
+        return 2;
+    }
+    let Some(verb) = AgentVerb::parse(&args[0]) else {
+        eprintln!("restore-agent verb is not allowlisted");
+        return 2;
+    };
+    let attempt = match args[3].parse::<u64>() {
+        Ok(value) if value > 0 => value,
+        _ => {
+            eprintln!("restore-agent attempt is invalid");
+            return 2;
+        }
+    };
+    let data_root = std::path::PathBuf::from(
+        std::env::var("FS_DATA_ROOT").unwrap_or_else(|_| "/data".to_string()),
+    );
+    let journal_root = std::path::PathBuf::from(
+        std::env::var("FS_RESTORE_JOURNAL_ROOT").unwrap_or_else(|_| "/journal".to_string()),
+    );
+    let stage_root = std::path::PathBuf::from(
+        std::env::var("FS_RESTORE_STAGE_ROOT").unwrap_or_else(|_| "/stage".to_string()),
+    );
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(
+            std::env::var("FS_RESTORE_AGENT_DEADLINE_SECONDS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| *value > 0 && *value <= 1800)
+                .unwrap_or(1800),
+        );
+    let request = AgentRequest {
+        verb,
+        server_id: args[1].clone(),
+        restore_id: args[2].clone(),
+        attempt,
+        data_root,
+        journal_root,
+        stage_root,
+        deadline,
+    };
+    match agent::run(&request) {
+        Ok(receipt) => match serde_json::to_string(&receipt) {
+            Ok(json) => {
+                println!("{json}");
+                0
+            }
+            Err(_) => {
+                eprintln!("restore-agent receipt serialization failed");
+                1
+            }
+        },
+        Err(error) => {
+            eprintln!("restore-agent failed: {}", error.code());
+            1
+        }
+    }
+}
+
+fn run_host_verify(args: Vec<String>) -> i32 {
+    if args.len() != 8 {
+        eprintln!("host-verify requires pid serverId restoreId attempt device inode sentinel sentinelInode");
+        return 2;
+    }
+    let parse_u64 = |value: &str| value.parse::<u64>().ok();
+    let Some(pid) = args[0].parse::<u32>().ok() else {
+        return 2;
+    };
+    let Some(attempt) = parse_u64(&args[3]) else {
+        return 2;
+    };
+    let Some(expected_device) = parse_u64(&args[4]) else {
+        return 2;
+    };
+    let Some(expected_inode) = parse_u64(&args[5]) else {
+        return 2;
+    };
+    let Some(sentinel_inode) = parse_u64(&args[7]) else {
+        return 2;
+    };
+    let request = HostVerifyRequest {
+        pid,
+        server_id: args[1].clone(),
+        restore_id: args[2].clone(),
+        attempt,
+        data_root: std::path::PathBuf::from(
+            std::env::var("FS_HOST_VERIFY_DATA_ROOT").unwrap_or_else(|_| "/mc-data".to_string()),
+        ),
+        expected_device,
+        expected_inode,
+        sentinel: args[6].clone(),
+        sentinel_inode,
+        deployment_id: std::env::var("FS_DEPLOYMENT_ID").unwrap_or_default(),
+        boot_id: std::env::var("FS_BOOT_ID").unwrap_or_default(),
+        started_at: std::env::var("FS_HOST_VERIFY_STARTED_AT").unwrap_or_default(),
+    };
+    match hostverify::verify(&request) {
+        Ok(proof) => {
+            let directory = std::path::PathBuf::from(
+                std::env::var("FS_HOST_PROOF_DIR").unwrap_or_else(|_| "/proof".to_string()),
+            );
+            match hostverify::write_receipt(&directory, &proof) {
+                Ok(path) => {
+                    println!("{}", path.display());
+                    0
+                }
+                Err(error) => {
+                    eprintln!("host-verify failed: {}", error.code());
+                    1
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("host-verify failed: {}", error.code());
+            1
+        }
+    }
 }

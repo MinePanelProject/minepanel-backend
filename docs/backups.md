@@ -104,8 +104,9 @@ Verified download and stopped-server restore are specified in
 `4452533` with CI `50504973185` green; increment B (download relay and audit)
 landed on `e8a7408` behind the flag; its real-Docker download smoke is green in
 CI `50531624038`, and pinned-image release evidence remains release-only; restore
-increment C is admission/preflight only; D is isolated extraction; E (worker/agent,
-exchange and boot proof) is not implemented. Download is
+increments C (admission/preflight), D (isolated extraction) and E (worker/agent,
+exchange and boot proof) are implemented behind the off flags; the trusted
+real-Docker boot/rollback smoke remains the enable gate. Download is
 independently shippable after its own trusted gate and needs no host-quota
 proof. Restore adds a per-operation networkless
 `restore-agent`, a `server_restores` table (`0012`), hard ext4 project quota (or
@@ -165,7 +166,8 @@ The worker-equivalent container profile is fixed: only the verified pair
 `:ro` and the exact quota stage slot `:rw`, `network=none`, no bearer/socket/DB,
 UID/GID `1000:1000`, `cap_drop: ALL`, `no-new-privileges`, read-only rootfs,
 bounded CPU/RAM/PIDs and the 30-minute deadline. This increment does not create
-that container; the operator/worker wiring is increment E.
+that container; the operator/worker wiring and per-operation agent are
+increment E (see below).
 
 The pipeline hashes the entire compressed archive and reads the bounded strict
 manifest before any tar parse. Limits are 10 GB compressed, 30 GB payload,
@@ -193,6 +195,62 @@ On 2026-12-20 the Pi was provisioned with a disposable 2 GiB loop-backed ext4
 identity-checked slot cleanup. Opening the stage slot as `O_RDONLY` is required
 for `FS_IOC_FSGETXATTR`; `O_PATH` made the ioctl fail and was fixed in `a40c2d7`.
 The loop volume is test-only, not production storage.
+
+## Restore execution (increment E)
+
+The opt-in overlay is `docker-compose.restore.yml`; it sets the restore flag,
+the pinned helper digest used for both worker and agent, the canonical host
+backup/stage roots, and mounts the host-owned boot-proof projection read-only
+into the backend. The backend data mount stays read-only. New restore admission
+is still closed unless both `SERVER_FILESYSTEM_ENABLED=true` and
+`SERVER_FILESYSTEM_RESTORE_ENABLED=true`; exact-op status remains readable with
+flags off, and rollback can use the narrow recovery path only when the pinned
+agent image, roots and journal are present.
+
+Each operation runs the pinned image as `extract` (worker), then as
+`restore-agent <verb> <serverId> <restoreId> <attempt>` with the allowlist
+`prepare`, `exchange`, `inspect`, `rollback`, `cleanup-sentinel`. Containers get
+`network=none`, UID/GID `1000:1000`, `cap_drop: ALL`, `no-new-privileges`, a
+read-only rootfs, bounded memory/CPU/PIDs and no bearer, DB, Docker socket or
+helper network. The worker binds only the verified pair `:ro` and its exact
+quota stage `:rw`; the agent binds only the data root `:rw`, the exact journal
+slice `:rw`, and the exact stage `:ro` for `prepare`. Labels are
+`minepanel.ops=restore:<restoreId>`, server, attempt and verb; backend recovery
+checks labels, exact binds, staged exit and receipt before advancing.
+
+The agent journal records exact live/candidate device/inode, distinct
+top-level sentinels and phase/attempt. `exchange` performs exactly one
+`renameat2(RENAME_EXCHANGE)` after orientation checks, fsyncs both parents and
+verifies the post inode orientation; a repeated request reports the proven
+post-state and never swaps again. `rollback` reverses only the expected
+post-state. `cleanup-sentinel` removes only the exact live top-level sentinel;
+the rollback tree keeps its own sentinel. Sentinels use only the immediate
+child prefix `.minepanel-restore-sentinel-<uuid>` under the server directory;
+archives exclude that top-level prefix but keep a nested basename as ordinary
+data.
+
+After exchange the backend commits `START_INTENT`, claims restore-owned start
+under lifecycle lock `7332`, requires the exact captured container generation,
+and proves readiness from a bounded fresh Docker log line
+`Done (...)! For help, type "help"`, filtered to that `StartedAt`, plus a
+host-owned one-shot boot receipt. The host verifier is
+`minepanel-fs-helper host-verify <pid> <serverId> <restoreId> <attempt>
+<device> <inode> <sentinel> <sentinelInode>` with
+`FS_HOST_VERIFY_DATA_ROOT`, `FS_DEPLOYMENT_ID`, `FS_BOOT_ID`,
+`FS_HOST_VERIFY_STARTED_AT` and `FS_HOST_PROOF_DIR`. It pins the process with `pidfd_open`, inspects
+`/proc/<pid>/root`, checks the process start time before and after, and writes
+`boot-<restoreId>-<attempt>.json` into the root-owned proof projection. A
+missing, stale, mismatched or old-generation proof leaves the operation in
+`NEEDS_ROLLBACK`/`AMBIGUOUS` and retains the lease. `BOOT_PROVED` is not
+committed on log proof alone.
+
+`POST /api/servers/:serverId/restores/:restoreId/rollback` and
+`.../approve-start` both require exact `{}`, a UUID idempotency key and a
+fresh ADMIN; rollback accepts `NEEDS_ROLLBACK` or reconciled post-swap
+`AMBIGUOUS`, while approve-start accepts only a proved not-yet-started
+`SWAPPED` operation. Neither endpoint performs an automatic reverse exchange on
+uncertainty; the original tree remains for offline disposition and terminal
+rollback leaves the server stopped.
 
 ## Known Slice 1 limits
 

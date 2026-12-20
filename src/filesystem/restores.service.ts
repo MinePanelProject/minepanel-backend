@@ -35,6 +35,7 @@ import {
   RestoreValidationError,
 } from './backup.errors';
 import { isCanonicalUuidV4, readFilesystemConfig } from './filesystem-config';
+import { RestoreExecutionService } from './restore-execution.service';
 import { loadHostProof } from './restore-host-proof';
 
 const RESTORE_DURATION_MS = 30 * 60 * 1000;
@@ -73,6 +74,7 @@ export class RestoresService {
     private readonly serversService: ServersService,
     private readonly audit: AuditService,
     private readonly systemEvents: SystemEventsService,
+    private readonly execution: RestoreExecutionService,
   ) {}
 
   async create(
@@ -104,7 +106,7 @@ export class RestoresService {
     const proof = await this.loadProof(config, server, backup);
     const requestId = currentRequestId() ?? null;
 
-    return this.db.transaction(async (tx) => {
+    const created = await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
       await this.assertFreshAdminInTx(tx, principal.id);
       const currentServer = await this.loadServerInTx(tx, serverId);
@@ -177,6 +179,10 @@ export class RestoresService {
       );
       return { restoreId: row.id, status: row.status };
     });
+    if (config.workerImage !== null) {
+      void this.execution.dispatch(created.restoreId);
+    }
+    return created;
   }
 
   async status(

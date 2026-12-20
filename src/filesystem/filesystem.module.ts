@@ -12,6 +12,7 @@ import { BackupsService } from './backups.service';
 import { BackupsDownloadService } from './download.service';
 import { FilesystemsEnabledGuard } from './filesystems-enabled.guard';
 import { HelperClient } from './helper-client';
+import { RestoreExecutionService } from './restore-execution.service';
 import { RestoresController } from './restores.controller';
 import { RestoresService } from './restores.service';
 
@@ -22,6 +23,7 @@ import { RestoresService } from './restores.service';
     BackupsService,
     BackupsDownloadService,
     RestoresService,
+    RestoreExecutionService,
     RefreshSessionVerifier,
     HelperClient,
     FilesystemsEnabledGuard,

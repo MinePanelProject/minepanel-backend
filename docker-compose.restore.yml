@@ -1,0 +1,19 @@
+# Opt-in D-8 restore overlay (increment E). Never enable in production without
+# the operator preflight and trusted restore smoke. This overlay does not
+# change the backend data mount: it stays read-only; only the short-lived
+# per-operation agent gets the data root :rw.
+services:
+  nestjs:
+    environment:
+      SERVER_FILESYSTEM_RESTORE_ENABLED: ${SERVER_FILESYSTEM_RESTORE_ENABLED:-false}
+      FS_RESTORE_WORKER_IMAGE: ${FS_RESTORE_WORKER_IMAGE:?Set the pinned helper digest for worker and agent}
+      FS_BACKUP_PATH_HOST: ${FS_BACKUP_PATH_HOST:?Set the canonical host backup root}
+      FS_RESTORE_STAGE_PATH_HOST: ${FS_RESTORE_STAGE_PATH_HOST:?Set the canonical host quota stage root}
+      FS_RESTORE_STAGE_ROOT: /restore-stage
+      FS_RESTORE_HOST_PROOF_DIR: /run/minepanel-restore-proof
+    volumes:
+      - ${FS_RESTORE_HOST_PROOF_PATH_HOST:?Set the host proof projection root}:/run/minepanel-restore-proof:ro
+
+  fs-helper:
+    volumes:
+      - ${FS_RESTORE_STAGE_PATH_HOST:?Set the canonical host quota stage root}:/restore-stage:ro

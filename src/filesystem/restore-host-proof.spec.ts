@@ -20,6 +20,7 @@ const config: FilesystemConfig = {
   dataBindSource: '/srv/data',
   hostProofDir: '/srv/proof',
   restoreStageRoot: '/restore-stage',
+  workerImage: null,
 };
 
 const proof = () => ({

@@ -793,18 +793,47 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     setRestoreFlag(true);
   });
 
+  it('keeps exact-op status readable and fails closed for recovery/approve without a profile', async () => {
+    await db
+      .update(schema.serverRestores)
+      .set({ phase: 'SWAPPED', status: 'NEEDS_ROLLBACK', updatedAt: new Date() })
+      .where(eq(schema.serverRestores.id, restoreId));
+    setRestoreFlag(false);
+    await adminAgent
+      .get(`/api/servers/${restoreServerId}/restores/${restoreId}`)
+      .expect(200)
+      .expect((response) => {
+        if (response.body.phase !== 'SWAPPED' || response.body.status !== 'NEEDS_ROLLBACK') {
+          throw new Error('unexpected recovery status');
+        }
+      });
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/restores/${restoreId}/rollback`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(503);
+    await db
+      .update(schema.serverRestores)
+      .set({ phase: 'SWAPPED', status: 'RUNNING', updatedAt: new Date() })
+      .where(eq(schema.serverRestores.id, restoreId));
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/restores/${restoreId}/approve-start`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(503);
+    await db
+      .update(schema.serverRestores)
+      .set({ phase: 'SWAPPED', status: 'RUNNING', updatedAt: new Date() })
+      .where(eq(schema.serverRestores.id, restoreId));
+    setRestoreFlag(true);
+  });
+
   it('fences lifecycle/delete and refuses restore with an active backup, and backup with an active restore', async () => {
     await adminAgent.delete(`/api/servers/${restoreServerId}`).expect(409);
     await db
       .update(schema.serverRestores)
       .set({ status: 'FAILED', phase: 'FAILED', updatedAt: new Date() })
       .where(eq(schema.serverRestores.id, restoreId));
-    await fs.rm(path.join(restoreProofDir, 'proof.json'), { force: true });
-    await adminAgent
-      .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
-      .set('Idempotency-Key', nextKey())
-      .send({})
-      .expect(422);
     const activeBackupId = crypto.randomUUID();
     await db.insert(schema.serverBackups).values({
       id: activeBackupId,

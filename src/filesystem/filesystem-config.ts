@@ -15,6 +15,7 @@ export type FilesystemConfig = {
   dataBindSource: string | null;
   hostProofDir: string | null;
   restoreStageRoot: string;
+  workerImage: string | null;
 };
 
 const HELPER_URL = /^https?:\/\/[^/?#@\s]+$/u;
@@ -43,6 +44,12 @@ const parseHelperUrl = (value: string | undefined): string | null => {
   } catch {
     return null;
   }
+};
+
+const parseWorkerImage = (value: string | undefined): string | null => {
+  if (value === undefined || value === '') return null;
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.\-/:@]{0,255}$/u.test(value)) return null;
+  return value;
 };
 
 const parseTokenFile = (value: string | undefined): string | null => {
@@ -86,5 +93,6 @@ export const readFilesystemConfig = (configService: ConfigService): FilesystemCo
     restoreStageRoot:
       parseCanonicalAbsolute(configService.get<string>('FS_RESTORE_STAGE_ROOT')) ??
       '/restore-stage',
+    workerImage: parseWorkerImage(configService.get<string>('FS_RESTORE_WORKER_IMAGE')),
   };
 };

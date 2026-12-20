@@ -32,6 +32,7 @@ import {
   RestoreValidationError,
 } from './backup.errors';
 import { BackupParamDto, EmptyRestoreBodyDto, RestoreParamDto } from './backup-params.dto';
+import { RestoreExecutionService } from './restore-execution.service';
 import { type RestoreSummary, RestoresService } from './restores.service';
 
 type UserPayload = { id: string; username: string; role: string; temporaryAuth?: boolean };
@@ -102,7 +103,10 @@ const mapRestoreError = (error: Error): Error => {
 @ApiTags('restores')
 @Controller('servers/:serverId')
 export class RestoresController {
-  constructor(private readonly restoresService: RestoresService) {}
+  constructor(
+    private readonly restoresService: RestoresService,
+    private readonly execution: RestoreExecutionService,
+  ) {}
 
   @ApiOperation({ summary: 'Admit a stopped-server restore (preflight only)' })
   @ApiResponse({ status: 202 })
@@ -160,16 +164,42 @@ export class RestoresController {
     const user = this.extractUser(req);
     try {
       if (idempotencyKey === undefined) throw new RestoreValidationError();
-      const result = await this.restoresService.rollback(
+      await this.restoresService.status(
         { id: user.id, role: user.role },
         param.serverId,
         param.restoreId,
-        idempotencyKey,
       );
+      const result = await this.execution.rollback(param.restoreId, user.id);
       res.status(HttpStatus.ACCEPTED);
       return result;
     } catch (error) {
       throw mapRestoreError(error instanceof Error ? error : new Error('Restore rollback failed'));
+    }
+  }
+
+  @ApiOperation({ summary: 'Adopt a proved swapped restore for start' })
+  @ApiResponse({ status: 202 })
+  @Post('restores/:restoreId/approve-start')
+  async approveStart(
+    @Param() param: RestoreParamDto,
+    @Body() _body: EmptyRestoreBodyDto,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Pick<Response, 'status'>,
+  ): Promise<{ restoreId: string; status: string }> {
+    const user = this.extractUser(req);
+    try {
+      if (idempotencyKey === undefined) throw new RestoreValidationError();
+      await this.restoresService.status(
+        { id: user.id, role: user.role },
+        param.serverId,
+        param.restoreId,
+      );
+      const result = await this.execution.approveStart(param.restoreId, user.id);
+      res.status(HttpStatus.ACCEPTED);
+      return result;
+    } catch (error) {
+      throw mapRestoreError(error instanceof Error ? error : new Error('Restore approval failed'));
     }
   }
 

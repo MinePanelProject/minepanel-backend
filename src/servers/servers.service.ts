@@ -255,6 +255,133 @@ export class ServersService implements OnModuleInit {
     });
   }
 
+  async startRestoreOwned(
+    serverId: string,
+    restoreId: string,
+    attempt: number,
+  ): Promise<PublicServer> {
+    const prepared = await this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      const [restore] = await tx
+        .select()
+        .from(serverRestores)
+        .where(and(eq(serverRestores.id, restoreId), eq(serverRestores.serverId, serverId)))
+        .limit(1);
+      if (
+        restore === undefined ||
+        restore.status !== 'RUNNING' ||
+        restore.phase !== 'START_INTENT' ||
+        restore.attempts !== attempt ||
+        restore.capturedContainerId === null
+      ) {
+        throw new ConflictException({ error: 'RestoreTargetMismatch' });
+      }
+      const [server] = await tx.select().from(servers).where(eq(servers.id, serverId)).limit(1);
+      if (
+        server === undefined ||
+        server.status !== 'STOPPED' ||
+        server.containerId !== restore.capturedContainerId
+      ) {
+        throw new ConflictException({ error: 'RestoreTargetMismatch' });
+      }
+      const row = await this.transitionInTx(
+        tx,
+        serverId,
+        'STOPPED',
+        'STARTING',
+        server.containerId,
+        undefined,
+        restore.actorId,
+      );
+      if (row === null) throw new ConflictException({ error: 'RestoreTargetMismatch' });
+      return row;
+    });
+    const containerId = prepared.containerId;
+    if (containerId === null) throw new InternalServerErrorException('Restore container missing');
+    try {
+      await this.dockerService.startContainer(containerId);
+    } catch (error) {
+      await this.transition(
+        serverId,
+        'STARTING',
+        'ERROR',
+        prepared.containerId,
+        undefined,
+        prepared.ownerId,
+      );
+      throw error;
+    }
+    const running = await this.transition(
+      serverId,
+      'STARTING',
+      'RUNNING',
+      prepared.containerId,
+      undefined,
+      prepared.ownerId,
+    );
+    if (running === null)
+      throw new InternalServerErrorException('Failed to finalize restore start');
+    return toPublicServer(running);
+  }
+
+  async stopRestoreOwned(
+    serverId: string,
+    restoreId: string,
+    attempt: number,
+  ): Promise<PublicServer> {
+    const prepared = await this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      const [restore] = await tx
+        .select()
+        .from(serverRestores)
+        .where(and(eq(serverRestores.id, restoreId), eq(serverRestores.serverId, serverId)))
+        .limit(1);
+      if (
+        restore === undefined ||
+        restore.status !== 'RUNNING' ||
+        restore.attempts !== attempt ||
+        (restore.phase !== 'SWAPPED' &&
+          restore.phase !== 'NEEDS_ROLLBACK' &&
+          restore.phase !== 'AMBIGUOUS') ||
+        restore.capturedContainerId === null
+      ) {
+        throw new ConflictException({ error: 'RestoreTargetMismatch' });
+      }
+      const [server] = await tx.select().from(servers).where(eq(servers.id, serverId)).limit(1);
+      if (
+        server === undefined ||
+        server.status !== 'RUNNING' ||
+        server.containerId !== restore.capturedContainerId
+      ) {
+        throw new ConflictException({ error: 'RestoreTargetMismatch' });
+      }
+      const row = await this.transitionInTx(
+        tx,
+        serverId,
+        'RUNNING',
+        'STOPPING',
+        server.containerId,
+        undefined,
+        restore.actorId,
+      );
+      if (row === null) throw new ConflictException({ error: 'RestoreTargetMismatch' });
+      return row;
+    });
+    const containerId = prepared.containerId;
+    if (containerId === null) throw new InternalServerErrorException('Restore container missing');
+    await this.gracefulStopContainer(containerId, this.parseStopWarnSeconds());
+    const stopped = await this.transition(
+      serverId,
+      'STOPPING',
+      'STOPPED',
+      prepared.containerId,
+      undefined,
+      prepared.ownerId,
+    );
+    if (stopped === null) throw new InternalServerErrorException('Failed to finalize restore stop');
+    return toPublicServer(stopped);
+  }
+
   async createServer(dto: CreateServerDto, principal: ServerPrincipal): Promise<PublicServer> {
     const config = this.parseResourceConfig();
     const [hostInfo, diskInfo] = await Promise.all([

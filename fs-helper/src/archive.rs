@@ -189,6 +189,9 @@ fn walk_directory(
         if name == "." || name == ".." || is_excluded(&name) {
             continue;
         }
+        if depth == 0 && name.starts_with(crate::agent::SENTINEL_PREFIX) {
+            continue;
+        }
         if name.len() > MAX_NAME_BYTES {
             return Err(ArchiveError::SourceUnsafe);
         }
@@ -672,6 +675,44 @@ mod tests {
         assert_eq!(outcome.created_at.len(), 20);
         let bytes = fs::read(fixture.root.join("out.tar.gz")).expect("archive bytes");
         assert_eq!(bytes.len() as u64, outcome.archive_bytes);
+    }
+
+    #[test]
+    fn excludes_only_the_exact_top_level_sentinel_prefix() {
+        let fixture = Fixture::new();
+        let server = fixture.root.join("data").join(&fixture.server_id);
+        fs::write(
+            server.join(".minepanel-restore-sentinel-11111111-1111-4111-8111-111111111111"),
+            b"top",
+        )
+        .expect("top sentinel");
+        fs::write(
+            server.join("world/.minepanel-restore-sentinel-22222222-2222-4222-8222-222222222222"),
+            b"nested",
+        )
+        .expect("nested name");
+        archive(&fixture, limits()).expect("archive");
+        let file = File::open(fixture.root.join("out.tar.gz")).expect("archive file");
+        let decoder = flate2::read::GzDecoder::new(file);
+        let mut reader = tar::Archive::new(decoder);
+        let names: Vec<String> = reader
+            .entries()
+            .expect("entries")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .path()
+                    .expect("path")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(!names
+            .iter()
+            .any(|name| name.contains(".minepanel-restore-sentinel-11111111")));
+        assert!(names
+            .iter()
+            .any(|name| name.contains("world/.minepanel-restore-sentinel-22222222")));
     }
 
     #[test]
