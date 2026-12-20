@@ -33,6 +33,7 @@ const compose = read('docker-compose.yml');
 required(compose, 'image: ${MINEPANEL_IMAGE:-ghcr.io/minepanelproject/minepanel-backend:latest}', 'compose image');
 required(compose, 'pull_policy: missing', 'compose pull policy');
 required(compose, 'MINECRAFT_IMAGE:?Set MINECRAFT_IMAGE', 'minecraft image override');
+required(compose, 'SERVER_PLAYER_TELEMETRY_ENABLED: ${SERVER_PLAYER_TELEMETRY_ENABLED:-false}', 'player telemetry flag passthrough');
 required(compose, 'MINEPANEL_IMAGE', 'compose override');
 required(compose, 'cap_drop:', 'compose cap_drop');
 required(compose, 'read_only: true', 'compose read_only');

@@ -486,9 +486,21 @@ describe('Database role separation (PostgreSQL e2e)', () => {
 
     await runProductionMigrations(ownerUrl, realMigrationsFolder);
     await applyRuntimeGrants(ownerUrl, { appRole });
+    await runProductionMigrations(ownerUrl, realMigrationsFolder);
+    await applyRuntimeGrants(ownerUrl, { appRole });
     await expect(journalCount(mainAdminUrl)).resolves.toBe(beforeJournal);
     await expect(roleFlags(appRole)).resolves.toEqual(flagsBefore);
     await expect(readRelationOwner(mainAdminUrl, 'public', 'audit_log')).resolves.toBe(ownerBefore);
+    for (const privilege of ['SELECT', 'INSERT', 'DELETE']) {
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_events', privilege),
+      ).resolves.toBe(true);
+    }
+    for (const privilege of ['UPDATE', 'TRUNCATE']) {
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_events', privilege),
+      ).resolves.toBe(false);
+    }
   });
 
   it('upgrades a legacy superuser-owned database and reassigns all object ownership', async () => {

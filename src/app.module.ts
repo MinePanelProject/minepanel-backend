@@ -15,6 +15,7 @@ import { DbModule } from './db/db.module';
 import { DockerModule } from './docker/docker.module';
 import { FilesystemModule } from './filesystem/filesystem.module';
 import { GatewayModule } from './gateway/gateway.module';
+import { PlayerTelemetryModule } from './player-telemetry/player-telemetry.module';
 import { RealtimeModule } from './realtime/realtime.module';
 import { ServersModule } from './servers/servers.module';
 import { SetupModule } from './setup/setup.module';
@@ -45,6 +46,7 @@ import { UsersModule } from './users/users.module';
     FilesystemModule,
     GatewayModule,
     RealtimeModule,
+    PlayerTelemetryModule.register(),
   ],
   controllers: [AppController],
   providers: [

@@ -483,12 +483,32 @@ export async function applyRuntimeGrants(
       `ALTER DEFAULT PRIVILEGES FOR ROLE ${ownerIdent} IN SCHEMA public ` +
         `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${appIdent}`,
     );
+
+    // Player telemetry is intentionally not append-only: retention deletes old
+    // rows, but event content is immutable while it exists. Re-apply the narrow
+    // exception after the ALL TABLES and default-privilege sweeps so repeated
+    // migrate/startup runs cannot silently restore UPDATE/TRUNCATE.
+    const playerEvents = await sql<{ relation: string | null }[]>`
+      SELECT to_regclass('public.player_events')::text AS relation
+    `;
+    if (playerEvents[0]?.relation !== null && playerEvents[0]?.relation !== undefined) {
+      await sql.unsafe(
+        `REVOKE UPDATE, TRUNCATE, REFERENCES, TRIGGER ON public.player_events FROM ${appIdent}`,
+      );
+      await sql.unsafe(`GRANT SELECT, INSERT, DELETE ON public.player_events TO ${appIdent}`);
+    }
     await sql.unsafe(
       `ALTER DEFAULT PRIVILEGES FOR ROLE ${ownerIdent} IN SCHEMA public ` +
         `GRANT USAGE, SELECT ON SEQUENCES TO ${appIdent}`,
     );
 
     const appLiteral = quotePgLiteral(appRole);
+    await sql.unsafe(
+      `DO $do$ BEGIN IF has_table_privilege(${appLiteral}, 'public.player_events', 'UPDATE') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.player_events', 'TRUNCATE') ` +
+        `THEN RAISE EXCEPTION 'runtime role retains write privileges on player_events'; ` +
+        `END IF; END $do$;`,
+    );
     await sql.unsafe(
       `DO $do$ BEGIN IF has_table_privilege(${appLiteral}, 'public.audit_log', 'UPDATE') ` +
         `OR has_table_privilege(${appLiteral}, 'public.audit_log', 'DELETE') ` +

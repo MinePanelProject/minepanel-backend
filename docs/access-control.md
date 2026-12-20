@@ -180,3 +180,11 @@ The future player-management phase may consume linked identities for whitelist a
 - Migration lock = 7333 (database migrations)
 
 Total DB outage behaviour is unchanged: `JwtAuthGuard`/`AccessTokenService` fail closed to `401` because current role/status cannot be verified without the database.
+
+## Player telemetry permission
+
+`SERVER_PLAYER_TELEMETRY_READ` grants a MOD read access to the default-off
+player telemetry summary/events routes for the exact server or globally where
+the grant is global. ADMIN does not require the grant; visibility is still
+resolved before the grant. The value is additive in migration 0013 and is
+grantable through the existing ADMIN endpoints.

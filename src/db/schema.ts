@@ -53,6 +53,7 @@ export const modPermissionEnum = pgEnum('mod_permission', [
   'FILE_MANAGER',
   'SERVER_CONSOLE_EXECUTE',
   'SERVER_CONSOLE_READ',
+  'SERVER_PLAYER_TELEMETRY_READ',
 ]);
 
 export const userStatusEnum = pgEnum('user_status', ['ACTIVE', 'PENDING', 'BANNED']);
@@ -371,6 +372,134 @@ export const serverRestores = pgTable(
     check(
       'server_restores_counters_nonnegative_check',
       sql`${table.backupArchiveBytes} >= 0 AND (${table.errorCode} IS NULL OR length(${table.errorCode}) <= 64)`,
+    ),
+  ],
+);
+
+export const playerOnlineStateEnum = pgEnum('player_online_state', [
+  'fresh',
+  'stale',
+  'starting',
+  'unavailable',
+  'unsupported',
+  'notRunning',
+  'capacityLimited',
+]);
+
+export const playerEventsStateEnum = pgEnum('player_events_state', [
+  'observing',
+  'starting',
+  'unavailable',
+  'unsupported',
+  'notRunning',
+  'capacityLimited',
+]);
+
+export const playerEventKindEnum = pgEnum('player_event_kind', ['join', 'leave']);
+
+export const playerCollectionState = pgTable(
+  'player_collection_state',
+  {
+    serverId: text('server_id')
+      .primaryKey()
+      .references(() => servers.id, { onDelete: 'cascade' }),
+    generation: integer('generation').default(0).notNull(),
+    onlineState: playerOnlineStateEnum('online_state').default('starting').notNull(),
+    onlineCount: integer('online_count'),
+    onlineObservedAt: timestamp('online_observed_at', { withTimezone: true }),
+    eventsState: playerEventsStateEnum('events_state').default('starting').notNull(),
+    eventsCoverageSince: timestamp('events_coverage_since', { withTimezone: true }),
+    eventsLastVerifiedAt: timestamp('events_last_verified_at', { withTimezone: true }),
+    currentSegmentId: uuid('current_segment_id'),
+    lastEventSequence: bigint('last_event_sequence', { mode: 'number' }).default(0).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    check(
+      'player_collection_state_counts_check',
+      sql`${table.generation} >= 0 AND ${table.lastEventSequence} >= 0 AND (${table.onlineCount} IS NULL OR ${table.onlineCount} >= 0)`,
+    ),
+    index('player_collection_state_updated_at_idx').on(table.updatedAt),
+  ],
+);
+
+export const playerObservationSegments = pgTable(
+  'player_observation_segments',
+  {
+    id: uuid('id')
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    serverId: text('server_id')
+      .notNull()
+      .references(() => servers.id, { onDelete: 'cascade' }),
+    sequence: bigint('sequence', { mode: 'number' }).notNull(),
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
+    endedAt: timestamp('ended_at', { withTimezone: true }),
+    endReason: text('end_reason'),
+    parserProfile: text('parser_profile').notNull(),
+    lastVerifiedAt: timestamp('last_verified_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    unique('player_observation_segments_server_sequence_unique').on(table.serverId, table.sequence),
+    index('player_observation_segments_server_started_at_idx').on(
+      table.serverId,
+      table.startedAt,
+      table.id,
+    ),
+    index('player_observation_segments_ended_at_idx').on(table.endedAt),
+    check('player_observation_segments_sequence_nonnegative_check', sql`${table.sequence} >= 0`),
+    check(
+      'player_observation_segments_end_check',
+      sql`(${table.endedAt} IS NULL AND ${table.endReason} IS NULL) OR (${table.endedAt} IS NOT NULL AND ${table.endReason} IS NOT NULL)`,
+    ),
+  ],
+);
+
+export const playerEvents = pgTable(
+  'player_events',
+  {
+    id: uuid('id')
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    serverId: text('server_id')
+      .notNull()
+      .references(() => servers.id, { onDelete: 'cascade' }),
+    seq: bigint('seq', { mode: 'number' }).notNull(),
+    segmentId: uuid('segment_id').notNull(),
+    inputOrdinal: integer('input_ordinal').notNull(),
+    kind: playerEventKindEnum('kind').notNull(),
+    playerName: varchar('player_name', { length: 16 }).notNull(),
+    normalizedName: varchar('normalized_name', { length: 16 }).notNull(),
+    observedAt: timestamp('observed_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    unique('player_events_server_seq_unique').on(table.serverId, table.seq),
+    unique('player_events_server_segment_ordinal_unique').on(
+      table.serverId,
+      table.segmentId,
+      table.inputOrdinal,
+    ),
+    index('player_events_server_observed_at_idx').on(table.serverId, table.observedAt, table.seq),
+    index('player_events_server_kind_observed_at_idx').on(
+      table.serverId,
+      table.kind,
+      table.observedAt,
+      table.seq,
+    ),
+    index('player_events_observed_at_idx').on(table.observedAt),
+    check(
+      'player_events_seq_nonnegative_check',
+      sql`${table.seq} >= 0 AND ${table.inputOrdinal} >= 0`,
+    ),
+    check(
+      'player_events_name_check',
+      sql`${table.playerName} ~ '^[A-Za-z0-9_]{1,16}$' AND ${table.normalizedName} = lower(${table.playerName})`,
     ),
   ],
 );

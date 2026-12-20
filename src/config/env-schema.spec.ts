@@ -243,12 +243,14 @@ describe('envSchema', () => {
       REQUIRE_ADMIN_APPROVAL: 'maybe',
       SERVER_CONSOLE_ENABLED: 'TRUE',
       SERVER_CONSOLE_STREAM_ENABLED: 'TRUE',
+      SERVER_PLAYER_TELEMETRY_ENABLED: 'TRUE',
       SWAGGER_ENABLED: '1',
       PANEL_VERSION: 'not a version!',
     });
     expect(fallback.REQUIRE_ADMIN_APPROVAL).toBe('false');
     expect(fallback.SERVER_CONSOLE_ENABLED).toBe('false');
     expect(fallback.SERVER_CONSOLE_STREAM_ENABLED).toBe('false');
+    expect(fallback.SERVER_PLAYER_TELEMETRY_ENABLED).toBe('false');
     expect(fallback.SWAGGER_ENABLED).toBe('false');
     expect(fallback.PANEL_VERSION).toBeUndefined();
 
@@ -257,12 +259,14 @@ describe('envSchema', () => {
       REQUIRE_ADMIN_APPROVAL: 'false',
       SERVER_CONSOLE_ENABLED: 'true',
       SERVER_CONSOLE_STREAM_ENABLED: 'true',
+      SERVER_PLAYER_TELEMETRY_ENABLED: 'true',
       SWAGGER_ENABLED: 'true',
       PANEL_VERSION: ' 1.2.3-rc1 ',
     });
     expect(explicit.REQUIRE_ADMIN_APPROVAL).toBe('false');
     expect(explicit.SERVER_CONSOLE_ENABLED).toBe('true');
     expect(explicit.SERVER_CONSOLE_STREAM_ENABLED).toBe('true');
+    expect(explicit.SERVER_PLAYER_TELEMETRY_ENABLED).toBe('true');
     expect(explicit.SWAGGER_ENABLED).toBe('true');
     expect(explicit.PANEL_VERSION).toBe('1.2.3-rc1');
   });

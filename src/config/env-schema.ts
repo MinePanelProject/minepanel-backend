@@ -217,6 +217,12 @@ const envFields = {
     })
     .default('false')
     .catch('false'),
+  SERVER_PLAYER_TELEMETRY_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'SERVER_PLAYER_TELEMETRY_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
   SERVER_CONSOLE_STREAM_ENABLED: z
     .enum(['true', 'false'], {
       message: 'SERVER_CONSOLE_STREAM_ENABLED must be exactly "true" or "false"',
@@ -302,6 +308,7 @@ export const CONSUMED_ENV_KEYS = [
   'REQUIRE_ADMIN_APPROVAL',
   'SERVER_CONSOLE_ENABLED',
   'SERVER_CONSOLE_STREAM_ENABLED',
+  'SERVER_PLAYER_TELEMETRY_ENABLED',
   'SERVER_FILESYSTEM_ENABLED',
   'SERVER_FILESYSTEM_RESTORE_ENABLED',
   'FS_BACKUP_PATH_HOST',

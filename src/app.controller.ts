@@ -9,6 +9,7 @@ import { Public } from './common/decorators/public.decorator';
 import { resolvePanelVersion } from './common/panel-version';
 import { parseConsoleFlag } from './console/console-config';
 import { DockerService } from './docker/docker.service';
+import { parsePlayerTelemetryFlag } from './player-telemetry/player-telemetry.config';
 
 export const PANEL_PROTOCOL_VERSION = 1;
 
@@ -28,6 +29,7 @@ export interface PanelCapabilities {
     backups: boolean;
     backupDownload: boolean;
     backupRestore: boolean;
+    playerTelemetry: boolean;
   };
 }
 
@@ -82,6 +84,9 @@ export class AppController {
           backups: filesystem.enabled,
           backupDownload: filesystem.enabled,
           backupRestore: filesystem.enabled && filesystem.restoreEnabled,
+          playerTelemetry: parsePlayerTelemetryFlag(
+            this.configService.get<string>('SERVER_PLAYER_TELEMETRY_ENABLED'),
+          ).enabled,
         },
       },
     };
