@@ -469,6 +469,23 @@ describe('Database role separation (PostgreSQL e2e)', () => {
     }
   });
 
+  it('grants mutable collector state and keeps event rows append-only', async () => {
+    await withConnection(appUrl, async (appSql) => {
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_collector_lease', 'UPDATE'),
+      ).resolves.toBe(true);
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_observation_segments', 'UPDATE'),
+      ).resolves.toBe(true);
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_events', 'UPDATE'),
+      ).resolves.toBe(false);
+      await expect(
+        hasTablePrivilege(appSql, appRole, 'public.player_events', 'TRUNCATE'),
+      ).resolves.toBe(false);
+    });
+  });
+
   it('applies grants before 0013 without failing on the absent telemetry table', async () => {
     const created = await createBlankDatabase('pre0013');
     const preOwnerRole = `minepanel_owner_pre_${suffix}`;
@@ -485,7 +502,10 @@ describe('Database role separation (PostgreSQL e2e)', () => {
     ) as {
       entries: Array<{ tag: string }>;
     };
-    journal.entries = journal.entries.filter((entry) => entry.tag !== '0013_sticky_whizzer');
+    journal.entries = journal.entries.filter(
+      (entry) =>
+        entry.tag !== '0013_sticky_whizzer' && entry.tag !== '0014_player_telemetry_collector',
+    );
     await fs.mkdir(path.join(folder, 'meta'), { recursive: true });
     await fs.writeFile(path.join(folder, 'meta', '_journal.json'), JSON.stringify(journal));
     for (const entry of journal.entries) {

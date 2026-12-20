@@ -99,6 +99,13 @@
       "when": 1797782257162,
       "tag": "0013_sticky_whizzer",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1797787812183,
+      "tag": "0014_player_telemetry_collector",
+      "breakpoints": true
     }
   ]
 }

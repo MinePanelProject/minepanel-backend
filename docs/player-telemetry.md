@@ -1,9 +1,10 @@
-# Player telemetry (Slice 1 increment A)
+# Player telemetry (Slice 1 increment B)
 
-Status: storage, flag/capability and read API foundation only. The flag is
-default-off and there is **no collector, scheduler, RCON sampler, Docker log
-follower, session projection, retention job, WebSocket or frontend in this
-increment**. Empty responses do not mean that no player was active.
+Status: storage, flag/capability and read API foundation plus the flag-gated
+collector source, singleton lease and segment/event writer. The flag remains
+default-off; there is **no retention cleanup, statistics, WebSocket, PWA or
+enablement claim** in this increment. Empty responses do not mean that no
+player was active.
 
 ## Scope and source
 
@@ -11,9 +12,51 @@ The adopted design is
 `plans/minepanel-phase3-player-stats-events-design-20261220.md`. Slice 1 will
 use a sampled vanilla RCON `list` for a best-effort observed count and a live
 managed Docker log follower for observed `join`/`leave` events. Neither source
-may repair or invent the other. The target is a managed VANILLA Java profile;
+may repair or invent the other. The target is a managed VANILLA Java 1.21.1 profile;
 Paper, Fabric, Forge, Bedrock, custom logs and localization are not enabled by
 guesswork. Incumbent raw Docker/console logs are unaffected.
+
+## Collector
+
+When the boot flag is exactly `true`, `PlayerTelemetryCollectorService` runs a
+single background scheduler after application bootstrap. It acquires the one
+row in `player_collector_lease` (`singleton`) with a 15 s expiry, renews every
+5 s and never writes under a stale owner/generation. A second process may serve
+reads but cannot collect; takeover is allowed only after expiry. Timers are
+unref'd and are stopped through the Nest shutdown hook, and the lease is
+released on shutdown. Flag-off does not register the collector and does not
+touch the lease.
+
+The count source is the private `DockerService.samplePlayerList`: the literal
+`list` through the existing non-root `rcon-cli` transport (fixed uid 1000:1000,
+no shell/stdin/TTY/privilege, 7 s watchdog plus 1 s kill grace, bounded output).
+Only the strict whole reply `There are <n> of a max of <m> players online:` with
+an optional comma-separated roster whose cardinality equals `n` is accepted;
+names are validated and discarded before returning `{count, observedAt}`.
+The scheduler scans at most four DB `RUNNING` VANILLA 1.21.1 candidates, executes
+one sample at a time, uses a 30 s jittered cadence with a maximum of eight starts
+per rolling minute and no catch-up queue. A failed sample records a typed gap
+and never becomes zero.
+
+The event source opens one live-only managed log follower per admitted server
+(`tail=0`, no `since`/replay), decodes bounded Docker multiplex frames and parses
+only whole vanilla lines `[HH:MM:SS] [Server thread/INFO]: <name> joined the game`
+and `... left the game`. Chat, login-address, disconnect, malformed, control or
+forged lines are ignored or rejected; no raw line or roster is retained. A
+follower opens a new observation segment; EOF, errors, stop/restart and lease
+loss close it with an explicit reason. RCON failure does not stop the log
+follower. Segment rows store an internal `run_identity`/`StartedAt` marker for
+fenced restart detection; container-only identity is not treated as proof of a
+continuous JVM across a JVM restart.
+
+Every sample/event/segment write checks the server row under `FOR UPDATE`, the
+current `RUNNING`/container state and the lease owner/generation before commit;
+Docker I/O is outside those short transactions. Event sequences and segment
+ordinals are allocated by the server row lock; `(server_id,seq)` and
+`(server_id,segment_id,input_ordinal)` make a retry idempotent. Duplicate source
+batches do not advance the sequence or create rows. The read API contract and
+states are unchanged; collected fresh samples/events are served by the existing
+summary/events routes. No collector is enabled by the read e2e alone.
 
 ## Flag and capability
 
@@ -48,7 +91,7 @@ Both routes are under `/api/servers/:serverId`:
   `id` is a random UUID, never the per-server sequence. `kind` is optional
   join/leave; `from` is inclusive and `to` exclusive; the default window is 24
   hours, the maximum 7 days; `limit` is 25 by default and 100 maximum. Ordering
-  is descending `(observedAt, seq)`. The opaque cursor is HMAC-authenticated,
+  is descending `(observedAt, seq)`. The opaque cursor is encrypted and authenticated (AES-256-GCM),
   bound to server, filters, window, sequence ceiling and limit, expires in ten
   minutes, and rejects tampering, wrong-server use and expiry.
 - `GET /players/statistics` is not implemented in increment A and has no stub.
@@ -74,7 +117,8 @@ and errors set `Cache-Control: no-store`.
 
 ## Storage and privileges
 
-Migration `0013_sticky_whizzer.sql` adds the `SERVER_PLAYER_TELEMETRY_READ`
+Migration `0014_player_telemetry_collector.sql` adds the singleton lease and
+internal run-identity columns additively. Migration `0013_sticky_whizzer.sql` adds the `SERVER_PLAYER_TELEMETRY_READ`
 enum value and the `player_collection_state`, `player_observation_segments`
 and `player_events` tables. Rows are server-owned and cascade on server
 deletion. Events have no FK to segments (retention may delete events first) and
@@ -92,6 +136,24 @@ increment A does not delete rows or write per-read audit. Permission grants and
 revocations continue through the existing audited path. Rollback is
 flag-off/restart: do not remove enum values; keep the schema and grants unless
 Cristian requests a separate purge, and arrange a bounded operator purge before
-the retention deadline if rolling back to a binary without cleanup. Increment B
-owns the collector lease/reconciliation/retention and the full real-client
-enable gate; this increment claims neither.
+the retention deadline if rolling back to a binary without cleanup. Increment B implements the collector lease, segment/event writer and bounded
+sources behind the off flag; retention cleanup, statistics, WS/PWA and the real
+client/Pi enable gate remain open.
+
+## Collector runbook (pilot)
+
+- Keep `SERVER_PLAYER_TELEMETRY_ENABLED=false` until the pinned vanilla
+  real-client/RCON/daemon and Pi budget gate is independently executed. These
+  merge tests use fake sources and are not enablement evidence.
+- To inspect health while off: the collector is not registered and the lease is
+  not touched. To disable an enabled pilot: set the flag to `false`, restart the
+  backend, verify the feature routes are uniform 404/no-store and
+  `capabilities.servers.playerTelemetry` is false; no game restart or migration
+  rollback is needed.
+- While enabled, one row in `player_collector_lease` should have a non-expired
+  `expires_at` and heartbeat near now. Repeated lease takeover, `events_state =
+  unavailable`, stale summaries only while eligible, or segment churn are
+  operational gaps; they are not fabricated zero counts. Do not increase caps
+  or relax the parser to mask them.
+- The collector does not write audit/system-event rows per sample, event or gap
+  and does not write raw lines, names, Docker IDs or player addresses to logs.

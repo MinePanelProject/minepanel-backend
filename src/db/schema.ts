@@ -411,6 +411,7 @@ export const playerCollectionState = pgTable(
     eventsCoverageSince: timestamp('events_coverage_since', { withTimezone: true }),
     eventsLastVerifiedAt: timestamp('events_last_verified_at', { withTimezone: true }),
     currentSegmentId: uuid('current_segment_id'),
+    currentRunIdentity: text('current_run_identity'),
     lastEventSequence: bigint('last_event_sequence', { mode: 'number' }).default(0).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true })
@@ -441,6 +442,7 @@ export const playerObservationSegments = pgTable(
     endedAt: timestamp('ended_at', { withTimezone: true }),
     endReason: text('end_reason'),
     parserProfile: text('parser_profile').notNull(),
+    runIdentity: text('run_identity'),
     lastVerifiedAt: timestamp('last_verified_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
@@ -456,6 +458,30 @@ export const playerObservationSegments = pgTable(
     check(
       'player_observation_segments_end_check',
       sql`((${table.endedAt} IS NULL AND ${table.endReason} IS NULL) OR (${table.endedAt} IS NOT NULL AND ${table.endReason} IS NOT NULL)) AND (${table.endedAt} IS NULL OR ${table.endedAt} >= ${table.startedAt})`,
+    ),
+  ],
+);
+
+export const playerCollectorLease = pgTable(
+  'player_collector_lease',
+  {
+    id: text('id').primaryKey(),
+    ownerId: text('owner_id').notNull(),
+    bootId: text('boot_id').notNull(),
+    generation: bigint('generation', { mode: 'number' }).notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    heartbeatAt: timestamp('heartbeat_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    index('player_collector_lease_expires_at_idx').on(table.expiresAt),
+    check(
+      'player_collector_lease_singleton_check',
+      sql`${table.id} = 'singleton' AND ${table.generation} >= 0 AND ${table.expiresAt} > ${table.heartbeatAt}`,
     ),
   ],
 );

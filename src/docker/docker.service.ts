@@ -31,6 +31,7 @@ import {
   hasReservedRconWarning,
 } from 'src/console/console-output';
 import type { Server } from 'src/db/schema';
+import { parsePlayerListReply } from 'src/player-telemetry/player-list-parser';
 import {
   DOCKERODE,
   MAX_STOP_TIMEOUT_SECONDS,
@@ -330,6 +331,33 @@ export class DockerService {
     } finally {
       clearTimeout(deadline);
     }
+  }
+
+  async samplePlayerList(
+    serverId: string,
+    containerId: string,
+    signal: AbortSignal,
+  ): Promise<
+    | Readonly<{ ok: true; count: number; observedAt: Date }>
+    | Readonly<{ ok: false; reason: 'timeout' | 'target_changed' | 'unavailable' | 'malformed' }>
+  > {
+    const result = await this.executeConsoleTransport(
+      { serverId, localContainerId: containerId },
+      { verb: 'list' },
+      { signal, stdoutLimitBytes: 4096, beforeStart: async () => undefined },
+    );
+    if (!result.ok) {
+      if (result.failure.reason === 'timeout') return { ok: false, reason: 'timeout' };
+      if (result.failure.reason === 'target_changed')
+        return { ok: false, reason: 'target_changed' };
+      return { ok: false, reason: 'unavailable' };
+    }
+    if (result.value.truncated || hasReservedRconWarning(result.value.output)) {
+      return { ok: false, reason: 'malformed' };
+    }
+    const parsed = parsePlayerListReply(result.value.output);
+    if (!parsed.ok) return { ok: false, reason: 'malformed' };
+    return { ok: true, count: parsed.count, observedAt: new Date() };
   }
 
   async executeConsoleTransport(

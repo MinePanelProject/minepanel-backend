@@ -58,7 +58,7 @@ src/
   system-events/          framework-neutral event persistence, optional tx executor + best-effort in-process fanout
   db/                     sole Drizzle provider, schema, production migration runner, role provisioning/grants (roles.ts), migrate-cli entrypoint
   common/                 decorators, guards, filters, logger, request-id middleware, AsyncLocalStorage request context, utilities
-drizzle/                  generated migrations 0000–0013 + metadata
+drizzle/                  generated migrations 0000–0014 + metadata
 test/                     e2e suites (live PostgreSQL, mocked Docker)
 scripts/                  postbuild rewrite, CI contract checks, TOTP and Docker lifecycle smokes
 tools/oxlint/anti-slop/   repository lint rules and their tests

@@ -7,12 +7,18 @@ import {
   RequestMethod,
 } from '@nestjs/common';
 import { DbModule } from 'src/db/db.module';
+import { DockerModule } from 'src/docker/docker.module';
 import { ServersModule } from 'src/servers/servers.module';
+import { DockerPlayerTelemetrySource } from './docker-player-telemetry-source';
+import { PlayerCollectorLeaseService } from './player-collector-lease.service';
 import { PLAYER_TELEMETRY_ENABLED_ENV, parsePlayerTelemetryFlag } from './player-telemetry.config';
 import { PlayerTelemetryController } from './player-telemetry.controller';
 import { PlayerTelemetryHeadersMiddleware } from './player-telemetry.disabled.middleware';
 import { PlayerTelemetryService } from './player-telemetry.service';
+import { PlayerTelemetryCollectorService } from './player-telemetry-collector.service';
 import { PlayerTelemetryRateLimiter } from './player-telemetry-rate-limiter';
+import { PLAYER_TELEMETRY_SOURCE } from './player-telemetry-source';
+import { PlayerTelemetryWriter } from './player-telemetry-writer';
 
 @Module({})
 export class PlayerTelemetryModule implements NestModule {
@@ -27,12 +33,24 @@ export class PlayerTelemetryModule implements NestModule {
     const active = enabled ?? flag.enabled;
     return {
       module: PlayerTelemetryModule,
-      imports: [DbModule, ServersModule],
+      imports: [DbModule, ServersModule, DockerModule],
       controllers: active ? [PlayerTelemetryController] : [],
       providers: [
         PlayerTelemetryService,
         PlayerTelemetryRateLimiter,
         PlayerTelemetryHeadersMiddleware,
+        ...(active
+          ? [
+              PlayerCollectorLeaseService,
+              PlayerTelemetryWriter,
+              DockerPlayerTelemetrySource,
+              {
+                provide: PLAYER_TELEMETRY_SOURCE,
+                useExisting: DockerPlayerTelemetrySource,
+              },
+              PlayerTelemetryCollectorService,
+            ]
+          : []),
       ],
       exports: [PlayerTelemetryService],
     };
