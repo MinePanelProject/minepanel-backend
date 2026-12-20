@@ -566,7 +566,9 @@ export class RestoreExecutionService {
         return (
           Number.isFinite(timestamp) &&
           timestamp >= startedMs &&
-          /\[Server thread\/INFO\]: Done \(\d+(?:\.\d+)?s\)! For help, type "help"/u.test(match[2])
+          /^\[\d{2}:\d{2}:\d{2}\] \[Server thread\/INFO\]: Done \(\d+(?:\.\d+)?s\)! For help, type "help"$/u.test(
+            match[2],
+          )
         );
       });
       if (fresh) {
