@@ -25,6 +25,7 @@ import {
   type PlayerTelemetryCursor,
 } from './player-telemetry-cursor';
 import { PlayerTelemetryRateLimiter } from './player-telemetry-rate-limiter';
+import { playerTelemetryRetainedFrom } from './player-telemetry-retention';
 
 const SERVER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const SAMPLE_FRESH_MS = 75_000;
@@ -35,6 +36,7 @@ export type PlayerTelemetryPrincipal = Readonly<{ id: string; role: string }>;
 export type PlayerTelemetryCoverage = {
   state: PlayerEventsState;
   coverageSince: string | null;
+  retainedFrom: string | null;
   lastVerifiedAt: string | null;
 };
 export type PlayerTelemetrySummary = {
@@ -176,9 +178,11 @@ export class PlayerTelemetryService {
         this.rateLimiter.consume(principal.id);
         const state = await this.loadState(server.id, tx);
         ceiling = decoded?.ceiling ?? state?.lastEventSequence ?? 0;
+        const retainedFrom = playerTelemetryRetainedFrom(state?.retainedFrom, now);
+        const queryFrom = new Date(Math.max(window.from.getTime(), retainedFrom.getTime()));
         const conditions = [
           eq(playerEvents.serverId, server.id),
-          gte(playerEvents.observedAt, window.from),
+          gte(playerEvents.observedAt, queryFrom),
           lt(playerEvents.observedAt, window.to),
           lte(playerEvents.seq, ceiling),
         ];
@@ -227,7 +231,7 @@ export class PlayerTelemetryService {
             observedAt: row.observedAt.toISOString(),
           })),
           nextCursor,
-          coverage: this.toCoverage(state),
+          coverage: this.toCoverage(state, now),
         };
       });
     } catch (error) {
@@ -324,16 +328,18 @@ export class PlayerTelemetryService {
         observedAt: iso(state?.onlineObservedAt),
         state: onlineState,
       },
-      events: this.toCoverage(state),
+      events: this.toCoverage(state, Date.now()),
     };
   }
 
   private toCoverage(
     state: Awaited<ReturnType<PlayerTelemetryService['loadState']>>,
+    now: number,
   ): PlayerTelemetryCoverage {
     return {
       state: state?.eventsState ?? 'starting',
       coverageSince: iso(state?.eventsCoverageSince),
+      retainedFrom: iso(playerTelemetryRetainedFrom(state?.retainedFrom, now)),
       lastVerifiedAt: iso(state?.eventsLastVerifiedAt),
     };
   }

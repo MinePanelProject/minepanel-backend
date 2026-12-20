@@ -1,9 +1,9 @@
-# Player telemetry (Slice 1 increment B)
+# Player telemetry (Slice 1 increment C)
 
-Status: storage, flag/capability and read API foundation plus the flag-gated
-collector source, singleton lease and segment/event writer. The flag remains
-default-off; there is **no retention cleanup, statistics, WebSocket, PWA or
-enablement claim** in this increment. Empty responses do not mean that no
+Status: storage, flag/capability and read API foundation, the flag-gated
+collector source, and bounded retention/expiry. The flag remains default-off;
+there is **no statistics, WebSocket, PWA or enablement claim** in this
+increment. Empty responses do not mean that no
 player was active.
 
 ## Scope and source
@@ -96,7 +96,12 @@ Both routes are under `/api/servers/:serverId`:
   is descending `(observedAt, seq)`. The opaque cursor is encrypted and authenticated (AES-256-GCM),
   bound to server, filters, window, sequence ceiling and limit, expires in ten
   minutes, and rejects tampering, wrong-server use and expiry.
-- `GET /players/statistics` is not implemented in increment A and has no stub.
+- `GET /players/statistics` is not implemented in increment C and has no stub.
+
+Both reads enforce the 30-day observation horizon even when cleanup has not
+run: an explicit `from` before the horizon is clamped and the response exposes
+`coverage.retainedFrom`; empty results do not certify inactivity. Cursors remain
+bound to their original window and never extend retention.
 
 The API never invents observations. With the flag on but no collector, both
 routes report explicit `starting` coverage and empty event history.
@@ -160,3 +165,20 @@ client/Pi enable gate remain open.
   or relax the parser to mask them.
 - The collector does not write audit/system-event rows per sample, event or gap
   and does not write raw lines, names, Docker IDs or player addresses to logs.
+
+
+## Retention and cleanup
+
+Event and closed-segment rows are retained for 30 days from observation/closure.
+`PlayerTelemetryCleanupService` uses the singleton `player_telemetry_cleanup`
+lease and runs hourly, or at startup when collection is enabled or historical
+rows exist. It deletes at most 500 rows per batch and 20 batches per pass with
+500 ms statement and 250 ms lock budgets, closes stale open segments as
+`retention`, removes expired closed segments/events in FK-safe order, and
+advances `player_collection_state.retained_from` only when event rows were
+actually deleted. It writes no audit/system-event per batch and no player names
+to logs. `oldest_expired_at` and cleanup lag are stored on the singleton row;
+lag over 24 h emits a warning. The runbook is: keep the flag off, inspect the
+singleton row and application logs, restore DB budget if cleanup is lagging,
+then use the bounded operator purge/rollback procedure if the binary is rolled
+back; no partition DDL is issued.

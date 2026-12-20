@@ -155,7 +155,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 |---|---------|--------|
 | 1 | Console command broker | Done — flag-gated |
 | 2 | Read-only console log streaming | Done — flag-gated |
-| 3 | Player stats and events | Increment B storage/flag/read API + lease-gated collector implemented behind flag; retention/statistics and enable gate pending (`docs/player-telemetry.md`) |
+| 3 | Player stats and events | Increment C storage/flag/read API + lease-gated collector and bounded retention implemented behind flag; statistics and enable gate pending (`docs/player-telemetry.md`) |
 | 4 | Stopped-server backups | Done — flag-gated |
 | 5 | Verified backup download | Done — flag-gated |
 | 6 | Stopped-server restore | Implemented behind flag — full backend real-Docker boot/rollback enable gate pending |
@@ -174,9 +174,9 @@ backups are implemented, covered by unit/e2e and trusted real-Docker smokes, and
 default. Verified download is implemented behind the flag with a green real-Docker smoke. Restore
 E is implemented and merged (`a475326`, CI `50639832723` green) but its full backend real-Docker
 boot/rollback fixture remains the enable gate. Player stats/events design is adopted
-(`plans/minepanel-phase3-player-stats-events-design-20261220.md`); increment B storage/flag/read API and
-the lease-gated collector are implemented behind the default-off flag, while
-retention, statistics, owner enable decisions and the real-client enable gate remain pending. The long design details stay in SPEC §10.4/§17.2/§18 and the
+(`plans/minepanel-phase3-player-stats-events-design-20261220.md`); increment C storage/flag/read API, lease-gated collector and
+bounded 30-day retention are implemented behind the default-off flag, while
+statistics, owner enable decisions and the real-client enable gate remain pending. The long design details stay in SPEC §10.4/§17.2/§18 and the
 D-6/D-8 decision register.
 
 Open decisions and accepted engineering items that constrain this phase are listed in §8.

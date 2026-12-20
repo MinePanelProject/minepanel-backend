@@ -22,6 +22,7 @@ import * as schema from '../src/db/schema';
 import { DockerModule } from '../src/docker/docker.module';
 import { PlayerTelemetryModule } from '../src/player-telemetry/player-telemetry.module';
 import { PlayerTelemetryService } from '../src/player-telemetry/player-telemetry.service';
+import { PlayerTelemetryCleanupService } from '../src/player-telemetry/player-telemetry-cleanup.service';
 import { playerTelemetryIngress } from '../src/player-telemetry/player-telemetry-ingress';
 import { ServersModule } from '../src/servers/servers.module';
 
@@ -190,7 +191,12 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
     expect(response.headers['cache-control']).toBe('no-store');
     expect(response.body).toEqual({
       online: { count: null, observedAt: null, state: 'starting' },
-      events: { state: 'starting', coverageSince: null, lastVerifiedAt: null },
+      events: {
+        state: 'starting',
+        coverageSince: null,
+        retainedFrom: expect.any(String),
+        lastVerifiedAt: null,
+      },
     });
   });
 
@@ -272,6 +278,37 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
     expect(second.body.items).toHaveLength(1);
     expect(second.body.items[0].playerName).toBe('Alice');
     expect(second.body.nextCursor).toBeNull();
+  });
+
+  it('clamps reads to the retention horizon and reports retainedfrom', async () => {
+    const old = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
+    const id = crypto.randomUUID();
+    await db.insert(schema.playerEvents).values({
+      id,
+      serverId: openServerId,
+      seq: 4,
+      segmentId: crypto.randomUUID(),
+      inputOrdinal: 0,
+      kind: 'join',
+      playerName: 'Old',
+      normalizedName: 'old',
+      observedAt: old,
+    });
+    await db
+      .update(schema.playerCollectionState)
+      .set({ lastEventSequence: 4 })
+      .where(eq(schema.playerCollectionState.serverId, openServerId));
+    const response = await request(app.getHttpServer())
+      .get(
+        `/api/servers/${openServerId}/players/events?from=${encodeURIComponent(
+          old.toISOString(),
+        )}&to=${encodeURIComponent(new Date(old.getTime() + 3600_000).toISOString())}`,
+      )
+      .set('Cookie', adminCookie)
+      .set('X-Forwarded-For', '10.0.0.40')
+      .expect(200);
+    expect(response.body.items.some((item: { id: string }) => item.id === id)).toBe(false);
+    expect(response.body.coverage.retainedFrom).toEqual(expect.any(String));
   });
 
   it('returns stale/null rather than an old count and bounds the event window', async () => {

@@ -410,6 +410,7 @@ export const playerCollectionState = pgTable(
     eventsState: playerEventsStateEnum('events_state').default('starting').notNull(),
     eventsCoverageSince: timestamp('events_coverage_since', { withTimezone: true }),
     eventsLastVerifiedAt: timestamp('events_last_verified_at', { withTimezone: true }),
+    retainedFrom: timestamp('retained_from', { withTimezone: true }),
     currentSegmentId: uuid('current_segment_id'),
     currentRunIdentity: text('current_run_identity'),
     collectorSessionId: text('collector_session_id'),
@@ -457,6 +458,7 @@ export const playerObservationSegments = pgTable(
       table.id,
     ),
     index('player_observation_segments_ended_at_idx').on(table.endedAt),
+    index('player_observation_segments_ended_at_id_idx').on(table.endedAt, table.id),
     check('player_observation_segments_sequence_nonnegative_check', sql`${table.sequence} >= 0`),
     check(
       'player_observation_segments_end_check',
@@ -485,6 +487,31 @@ export const playerCollectorLease = pgTable(
     check(
       'player_collector_lease_singleton_check',
       sql`${table.id} = 'singleton' AND ${table.generation} >= 0 AND ${table.expiresAt} > ${table.heartbeatAt}`,
+    ),
+  ],
+);
+
+export const playerTelemetryCleanup = pgTable(
+  'player_telemetry_cleanup',
+  {
+    id: text('id').primaryKey(),
+    ownerId: text('owner_id').notNull(),
+    generation: bigint('generation', { mode: 'number' }).notNull(),
+    leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }).notNull(),
+    lastStartedAt: timestamp('last_started_at', { withTimezone: true }),
+    lastFinishedAt: timestamp('last_finished_at', { withTimezone: true }),
+    oldestExpiredAt: timestamp('oldest_expired_at', { withTimezone: true }),
+    lastDeletedEvents: integer('last_deleted_events').default(0).notNull(),
+    lastDeletedSegments: integer('last_deleted_segments').default(0).notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    check(
+      'player_telemetry_cleanup_singleton_check',
+      sql`${table.id} = 'singleton' AND ${table.generation} >= 0 AND ${table.lastDeletedEvents} >= 0 AND ${table.lastDeletedSegments} >= 0`,
     ),
   ],
 );
@@ -522,6 +549,7 @@ export const playerEvents = pgTable(
       table.seq,
     ),
     index('player_events_observed_at_idx').on(table.observedAt),
+    index('player_events_observed_at_id_idx').on(table.observedAt, table.id),
     check(
       'player_events_seq_nonnegative_check',
       sql`${table.seq} >= 0 AND ${table.inputOrdinal} >= 0`,

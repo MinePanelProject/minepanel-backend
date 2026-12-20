@@ -15,6 +15,7 @@ import { PLAYER_TELEMETRY_ENABLED_ENV, parsePlayerTelemetryFlag } from './player
 import { PlayerTelemetryController } from './player-telemetry.controller';
 import { PlayerTelemetryHeadersMiddleware } from './player-telemetry.disabled.middleware';
 import { PlayerTelemetryService } from './player-telemetry.service';
+import { PlayerTelemetryCleanupService } from './player-telemetry-cleanup.service';
 import { PlayerTelemetryCollectorService } from './player-telemetry-collector.service';
 import { PlayerTelemetryRateLimiter } from './player-telemetry-rate-limiter';
 import { PLAYER_TELEMETRY_SOURCE } from './player-telemetry-source';
@@ -40,6 +41,7 @@ export class PlayerTelemetryModule implements NestModule {
         PlayerTelemetryService,
         PlayerTelemetryRateLimiter,
         PlayerTelemetryHeadersMiddleware,
+        PlayerTelemetryCleanupService,
         ...(active && withCollector
           ? [
               PlayerCollectorLeaseService,
