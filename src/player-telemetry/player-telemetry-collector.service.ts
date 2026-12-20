@@ -6,7 +6,7 @@ import {
   type OnModuleDestroy,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { and, asc, eq, isNotNull } from 'drizzle-orm';
+import { asc } from 'drizzle-orm';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { servers } from 'src/db/schema';
 import {
@@ -35,6 +35,14 @@ type Follower = Readonly<{
   task: Promise<void>;
 }>;
 
+type ApprovedTarget = Readonly<{ serverId: string; containerId: string; runIdentity: string }>;
+
+const isCandidateProfile = (row: ServerRow): row is ServerRow & { containerId: string } =>
+  row.status === 'RUNNING' &&
+  row.provider === 'VANILLA' &&
+  row.version === '1.21.1' &&
+  row.containerId !== null;
+
 type ServerRow = Readonly<{
   id: string;
   status: string;
@@ -49,6 +57,8 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
   private readonly logger = new Logger(PlayerTelemetryCollectorService.name);
   private readonly followers = new Map<string, Follower>();
   private readonly starting = new Set<string>();
+  private readonly approved = new Map<string, ApprovedTarget>();
+  private readonly sampleControllers = new Set<AbortController>();
   private readonly sampleStarts: number[] = [];
   private readonly retryAfter = new Map<string, number>();
   private lease: CollectorLease | null = null;
@@ -77,6 +87,7 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
   async onModuleDestroy(): Promise<void> {
     this.stopping = true;
     if (this.tickTimer !== null) clearInterval(this.tickTimer);
+    for (const controller of this.sampleControllers) controller.abort('shutdown');
     if (this.inFlight !== null) await this.inFlight.catch(() => undefined);
     await this.dropFollowers();
     if (this.lease !== null) {
@@ -118,6 +129,7 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
   private async reconcile(lease: CollectorLease, now: number): Promise<void> {
     if (now - this.lastReconcileAt < RECONCILE_INTERVAL_MS) return;
     this.lastReconcileAt = now;
+    this.approved.clear();
     const rows = await this.db
       .select({
         id: servers.id,
@@ -130,24 +142,17 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
       .from(servers)
       .orderBy(asc(servers.createdAt), asc(servers.id))
       .limit(256);
-    const eligible: ServerRow[] = [];
+    let approvedCount = 0;
     for (const row of rows) {
-      if (row.status !== 'RUNNING') {
-        await this.classify(lease, row.id, 'notRunning', 'not_running');
+      if (!isCandidateProfile(row)) {
+        await this.classify(
+          lease,
+          row.id,
+          row.status === 'RUNNING' ? 'unsupported' : 'notRunning',
+          row.status === 'RUNNING' ? 'unsupported' : 'not_running',
+        );
         continue;
       }
-      if (row.provider !== 'VANILLA' || row.version !== '1.21.1' || row.containerId === null) {
-        await this.classify(lease, row.id, 'unsupported', 'unsupported');
-        continue;
-      }
-      eligible.push(row);
-    }
-    for (const [index, row] of eligible.entries()) {
-      if (index >= MAX_CANDIDATES) {
-        await this.classify(lease, row.id, 'capacityLimited', 'capacity');
-        continue;
-      }
-      if (row.containerId === null) continue;
       const inspected = await this.source.inspectRun(
         row.id,
         row.containerId,
@@ -158,6 +163,16 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
         await this.classify(lease, row.id, state, inspected.reason);
         continue;
       }
+      if (approvedCount >= MAX_CANDIDATES) {
+        await this.classify(lease, row.id, 'capacityLimited', 'capacity');
+        continue;
+      }
+      approvedCount += 1;
+      this.approved.set(row.id, {
+        serverId: row.id,
+        containerId: row.containerId,
+        runIdentity: inspected.runIdentity,
+      });
       const follower = this.followers.get(row.id);
       if (follower !== undefined && follower.runIdentity !== inspected.runIdentity) {
         await this.closeFollower(row.id, lease, 'run_changed');
@@ -166,24 +181,12 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
   }
 
   private async scan(lease: CollectorLease, now: number): Promise<void> {
-    const rows = await this.db
-      .select({ id: servers.id, containerId: servers.containerId })
-      .from(servers)
-      .where(
-        and(
-          eq(servers.status, 'RUNNING'),
-          isNotNull(servers.containerId),
-          eq(servers.provider, 'VANILLA'),
-          eq(servers.version, '1.21.1'),
-        ),
-      )
-      .orderBy(asc(servers.createdAt), asc(servers.id))
-      .limit(MAX_CANDIDATES);
-    for (const row of rows) {
-      if (row.containerId === null) continue;
-      const retryAt = this.retryAfter.get(row.id) ?? 0;
+    if (this.stopping) return;
+    for (const target of this.approved.values()) {
+      if (this.stopping) break;
+      const retryAt = this.retryAfter.get(target.serverId) ?? 0;
       if (now < retryAt) continue;
-      await this.sampleAndStart(lease, row.id, row.containerId, now);
+      await this.sampleAndStart(lease, target, now);
     }
   }
 
@@ -193,6 +196,8 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
     onlineState: 'notRunning' | 'unsupported' | 'capacityLimited' | 'unavailable',
     reason: string,
   ): Promise<void> {
+    this.approved.delete(serverId);
+    this.retryAfter.delete(serverId);
     await this.closeFollower(serverId, lease, reason);
     await this.writer
       .recordEligibility(serverId, lease, onlineState, onlineState)
@@ -208,20 +213,22 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
 
   private async sampleAndStart(
     lease: CollectorLease,
-    serverId: string,
-    containerId: string,
+    target: ApprovedTarget,
     now: number,
   ): Promise<void> {
-    if (this.starting.has(serverId)) return;
+    if (this.stopping || this.starting.has(target.serverId)) return;
+    const { serverId, containerId } = target;
     const alreadyFollowing = this.followers.has(serverId);
     if (!this.canStartSample(now)) return;
     const controller = new AbortController();
-    const deadline = setTimeout(() => controller.abort(), SAMPLE_BUDGET_MS);
+    const deadline = setTimeout(() => controller.abort('sample_timeout'), SAMPLE_BUDGET_MS);
     this.starting.add(serverId);
+    this.sampleControllers.add(controller);
     try {
       this.sampleStarts.push(now);
       const sample = await this.source.sampleList(serverId, containerId, controller.signal);
       if (sample.ok) {
+        this.retryAfter.delete(serverId);
         await this.writer.recordSample(
           serverId,
           lease,
@@ -234,7 +241,7 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
         this.scheduleRetry(serverId, now);
       }
       if (!alreadyFollowing) {
-        const opened = await this.startFollower(lease, serverId, containerId);
+        const opened = await this.startFollower(lease, serverId, containerId, target.runIdentity);
         if (!opened) this.scheduleRetry(serverId, now);
       }
     } catch {
@@ -245,6 +252,7 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
     } finally {
       clearTimeout(deadline);
       this.starting.delete(serverId);
+      this.sampleControllers.delete(controller);
       const recent = this.sampleStarts.filter((startedAt) => now - startedAt < 60_000);
       this.sampleStarts.splice(0, this.sampleStarts.length, ...recent);
     }
@@ -265,12 +273,18 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
     lease: CollectorLease,
     serverId: string,
     containerId: string,
+    expectedRunIdentity: string,
   ): Promise<boolean> {
     if (this.followers.has(serverId)) return false;
+    this.retryAfter.delete(serverId);
     const controller = new AbortController();
     const opened = await this.source.openLog(serverId, containerId, controller.signal);
     if (!opened.ok) {
       await this.writer.markEventsUnavailable(serverId, lease, containerId).catch(() => undefined);
+      return false;
+    }
+    if (opened.runIdentity !== expectedRunIdentity) {
+      controller.abort('run_changed');
       return false;
     }
     const segment = await this.writer.ensureSegment(
@@ -320,7 +334,9 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
       if (batch.length > 0) {
         await this.flush(serverId, segment, lease, batch, baseOrdinal);
       }
-      await this.writer.closeSegment(serverId, segment, lease, 'eof');
+      const reason =
+        controller.signal.reason === undefined ? 'eof' : String(controller.signal.reason);
+      await this.writer.closeSegment(serverId, segment, lease, reason);
     } catch {
       await this.writer
         .markEventsUnavailable(serverId, lease, segment.containerId)
@@ -355,7 +371,7 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
     const follower = this.followers.get(serverId);
     if (follower === undefined) return;
     this.followers.delete(serverId);
-    follower.controller.abort();
+    follower.controller.abort(reason);
     await follower.task.catch(() => undefined);
     await this.writer
       .closeSegment(serverId, follower.segment, lease, reason)
@@ -366,7 +382,7 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
     const tasks: Promise<void>[] = [];
     for (const [serverId, follower] of this.followers) {
       this.followers.delete(serverId);
-      follower.controller.abort();
+      follower.controller.abort('shutdown');
       tasks.push(follower.task.catch(() => undefined));
     }
     await Promise.allSettled(tasks);

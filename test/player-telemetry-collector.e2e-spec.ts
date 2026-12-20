@@ -22,17 +22,23 @@ class FakeSource implements PlayerTelemetrySource {
   listCalls = 0;
   openCalls = 0;
   openFail = false;
+  unapprovedServerId: string | null = null;
+  readonly sampledServerIds: string[] = [];
   sampleDelayMs = 0;
   activeSamples = 0;
   maxActiveSamples = 0;
   readonly streams: Array<{ closed: boolean }> = [];
 
-  async inspectRun(): Promise<{ ok: true; runIdentity: string }> {
+  async inspectRun(
+    serverId: string,
+  ): Promise<{ ok: true; runIdentity: string } | { ok: false; reason: 'unsupported' }> {
+    if (this.unapprovedServerId === serverId) return { ok: false, reason: 'unsupported' };
     return { ok: true, runIdentity: 'run-1' };
   }
 
-  async sampleList(): Promise<PlayerTelemetryListResult> {
+  async sampleList(serverId: string): Promise<PlayerTelemetryListResult> {
     this.listCalls += 1;
+    this.sampledServerIds.push(serverId);
     this.activeSamples += 1;
     this.maxActiveSamples = Math.max(this.maxActiveSamples, this.activeSamples);
     if (this.sampleDelayMs > 0)
@@ -155,6 +161,10 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
       await db.execute(drizzleSql`DELETE FROM player_collector_lease WHERE id = 'singleton'`);
     }
     await sql.end({ timeout: 5 });
+  });
+
+  beforeEach(async () => {
+    await db.execute(drizzleSql`DELETE FROM player_collector_lease WHERE id = 'singleton'`);
   });
 
   it('samples, opens one segment, writes only parsed events and dedupes a retry', async () => {
@@ -400,8 +410,43 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
     const states = await db
       .select()
       .from(schema.playerCollectionState)
-      .where(inArray(schema.playerCollectionState.serverId, extraServerIds));
+      .where(
+        inArray(schema.playerCollectionState.serverId, [
+          serverId,
+          secondServerId,
+          ...extraServerIds,
+        ]),
+      );
     expect(states.some((row) => row.onlineState === 'capacityLimited')).toBe(true);
+    for (const stream of source.streams) stream.closed = true;
+    await collector.onModuleDestroy();
+  }, 20_000);
+
+  it('never samples an unapproved image and reuses the freed slot only after approval', async () => {
+    const source = new FakeSource();
+    source.unapprovedServerId = serverId;
+    const lease = new PlayerCollectorLeaseService(db);
+    const writer = new PlayerTelemetryWriter(db);
+    const collector = collectorFor(source, lease, writer);
+    await db
+      .update(schema.servers)
+      .set({ provider: 'VANILLA', status: 'RUNNING' })
+      .where(inArray(schema.servers.id, [serverId, secondServerId, ...extraServerIds]));
+    await collector.collectOnce(Date.now() + 80_000);
+    expect(source.sampledServerIds).not.toContain(serverId);
+    const [unsupported] = await db
+      .select()
+      .from(schema.playerCollectionState)
+      .where(eq(schema.playerCollectionState.serverId, serverId));
+    expect(unsupported.onlineState).toBe('unsupported');
+    source.unapprovedServerId = null;
+    await collector.collectOnce(Date.now() + 140_000);
+    expect(source.sampledServerIds).toContain(serverId);
+    const [approved] = await db
+      .select()
+      .from(schema.playerCollectionState)
+      .where(eq(schema.playerCollectionState.serverId, serverId));
+    expect(approved.onlineState).not.toBe('unsupported');
     for (const stream of source.streams) stream.closed = true;
     await collector.onModuleDestroy();
   }, 20_000);

@@ -169,6 +169,7 @@ export class PlayerTelemetryWriter {
         .where(eq(playerCollectionState.serverId, serverId))
         .for('update');
       const currentSession = sessionId(lease);
+      const now = new Date();
       if (state?.currentSegmentId) {
         const [existing] = await tx
           .select()
@@ -187,10 +188,14 @@ export class PlayerTelemetryWriter {
           return this.toSegment(existing);
         }
         if (existing !== undefined && existing.endedAt === null) {
+          const lastVerified = state.eventsLastVerifiedAt ?? existing.lastVerifiedAt ?? now;
+          const endedAt = new Date(
+            Math.max(existing.startedAt.getTime(), Math.min(lastVerified.getTime(), now.getTime())),
+          );
           await tx
             .update(playerObservationSegments)
             .set({
-              endedAt: new Date(),
+              endedAt,
               endReason:
                 state.collectorSessionId === currentSession ? 'run_changed' : 'collector_restart',
             })
@@ -202,7 +207,6 @@ export class PlayerTelemetryWriter {
             );
         }
       }
-      const now = new Date();
       const [max] = await tx
         .select({ value: sql<number>`coalesce(max(${playerObservationSegments.sequence}), 0)` })
         .from(playerObservationSegments)
