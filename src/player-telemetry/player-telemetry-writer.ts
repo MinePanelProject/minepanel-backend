@@ -288,11 +288,12 @@ export class PlayerTelemetryWriter {
       ) {
         return -1;
       }
+      const baseSeq = state.lastEventSequence;
       let lastSequence = state.lastEventSequence;
       let inserted = 0;
       for (const [ordinal, event] of events.entries()) {
         const inputOrdinal = baseOrdinal + ordinal;
-        const seq = lastSequence + ordinal + 1;
+        const seq = baseSeq + ordinal + 1;
         const rows = await tx
           .insert(playerEvents)
           .values({
@@ -336,10 +337,27 @@ export class PlayerTelemetryWriter {
     return this.db.transaction(async (tx) => {
       if (!(await this.lockServer(tx, serverId, lease, false))) return false;
       const now = new Date();
-      await this.closeOpenSessionsForSegment(tx, serverId, segment.id, now);
+      const [state] = await tx
+        .select({ lastVerifiedAt: playerCollectionState.eventsLastVerifiedAt })
+        .from(playerCollectionState)
+        .where(eq(playerCollectionState.serverId, serverId))
+        .limit(1);
+      const [segmentRow] = await tx
+        .select({ startedAt: playerObservationSegments.startedAt })
+        .from(playerObservationSegments)
+        .where(eq(playerObservationSegments.id, segment.id))
+        .limit(1);
+      const candidateEnd = Math.min(
+        now.getTime(),
+        state?.lastVerifiedAt?.getTime() ?? now.getTime(),
+      );
+      const endedAt = new Date(
+        Math.max(segmentRow?.startedAt.getTime() ?? candidateEnd, candidateEnd),
+      );
+      await this.closeOpenSessionsForSegment(tx, serverId, segment.id, endedAt, now);
       await tx
         .update(playerObservationSegments)
-        .set({ endedAt: now, endReason: reason })
+        .set({ endedAt, endReason: reason })
         .where(
           and(
             eq(playerObservationSegments.id, segment.id),
@@ -414,9 +432,7 @@ export class PlayerTelemetryWriter {
         })
         .where(eq(playerSessions.id, row?.id ?? ''));
       decision =
-        decision.action === 'right_censor_then_open'
-          ? { action: 'open' }
-          : { action: 'left_censored' };
+        decision.action === 'right_censor_then_open' ? { action: 'open' } : { action: 'suppress' };
     }
     if (decision.action === 'supersede' && row !== undefined) {
       await tx
@@ -506,11 +522,12 @@ export class PlayerTelemetryWriter {
     serverId: string,
     segmentId: string,
     endedAt: Date,
+    now = new Date(),
   ): Promise<void> {
     await tx
       .update(playerSessions)
       .set({
-        endedAt,
+        endedAt: sql`GREATEST(COALESCE(${playerSessions.startedAt}, ${endedAt.toISOString()}::timestamptz), LEAST(${endedAt.toISOString()}::timestamptz, ${now.toISOString()}::timestamptz))`,
         quality: 'partial',
         closureCode: 'right_censored',
         endSegmentId: segmentId,

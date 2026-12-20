@@ -6,7 +6,8 @@ export type SessionDecision =
   | Readonly<{ action: 'complete'; durationMs: number }>
   | Readonly<{ action: 'left_censored' }>
   | Readonly<{ action: 'right_censor_then_open' }>
-  | Readonly<{ action: 'right_censor_then_left_censored' }>;
+  | Readonly<{ action: 'right_censor_then_left_censored' }>
+  | Readonly<{ action: 'suppress' }>;
 
 /**
  * Pure session state machine. The writer applies the decision atomically with
@@ -19,9 +20,7 @@ export const decideSessionEvent = (
   observedAt: Date,
 ): SessionDecision => {
   if (open !== null && open.segmentId !== segmentId) {
-    return kind === 'join'
-      ? { action: 'right_censor_then_open' }
-      : { action: 'right_censor_then_left_censored' };
+    return kind === 'join' ? { action: 'right_censor_then_open' } : { action: 'suppress' };
   }
   if (kind === 'join') {
     return open === null ? { action: 'open' } : { action: 'supersede' };

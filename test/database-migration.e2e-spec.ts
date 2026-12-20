@@ -226,6 +226,12 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       return rows.length > 0;
     });
 
+  const hasIndex = async (databaseUrl: string, indexName: string): Promise<boolean> =>
+    withDatabaseConnection(databaseUrl, async (sql) => {
+      const rows = await sql`SELECT 1 FROM pg_indexes WHERE indexname = ${indexName}`;
+      return rows.length > 0;
+    });
+
   const hasModPermissionPartialUnique = async (databaseUrl: string): Promise<boolean> =>
     withDatabaseConnection(databaseUrl, async (sql) => {
       const rows = await sql`
@@ -299,7 +305,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(18);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(19);
     await expect(serversTableExists(databaseUrl)).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'audit_log')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'server_backups')).resolves.toBe(true);
@@ -316,6 +322,16 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(
       columnExists(databaseUrl, 'player_collection_state', 'retained_from'),
     ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(databaseUrl, 'player_sessions', 'player_sessions_quality_check'),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(databaseUrl, 'player_sessions', 'player_sessions_time_check'),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(databaseUrl, 'player_sessions', 'player_sessions_name_check'),
+    ).resolves.toBe(true);
+    await expect(hasIndex(databaseUrl, 'player_sessions_ended_at_id_idx')).resolves.toBe(true);
     await expect(
       hasCheckConstraint(databaseUrl, 'audit_log', 'audit_log_metadata_object_check'),
     ).resolves.toBe(true);
@@ -397,7 +413,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(18);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(19);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -409,7 +425,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       runProductionMigrations(databaseUrl, realMigrationsFolder),
     ]);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(18);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(19);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -439,7 +455,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(countRefreshTokens(databaseUrl)).resolves.toBe(1);
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(18);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(19);
     await expect(readServerAccessType(databaseUrl, serverId)).resolves.toBe('OPEN');
     await expect(hasAccessTypeEnum(databaseUrl)).resolves.toBe(true);
     await expect(hasServerAccessCheck(databaseUrl)).resolves.toBe(true);

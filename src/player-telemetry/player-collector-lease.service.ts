@@ -96,12 +96,13 @@ export class PlayerCollectorLeaseService {
   }
 
   async release(lease: CollectorLease): Promise<void> {
+    const now = this.now();
     await this.db
       .update(playerCollectorLease)
       .set({
-        expiresAt: new Date(this.now()),
-        heartbeatAt: new Date(this.now() - 1),
-        updatedAt: new Date(this.now()),
+        expiresAt: new Date(now),
+        heartbeatAt: new Date(now - 1000),
+        updatedAt: new Date(now),
       })
       .where(
         and(

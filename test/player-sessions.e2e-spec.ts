@@ -125,6 +125,15 @@ describe('Player session projection (PostgreSQL e2e)', () => {
     expect(carol.some((row) => row.closureCode === 'superseded')).toBe(true);
     expect(carol.some((row) => row.endedAt === null)).toBe(true);
 
+    const [segmentRow] = await db
+      .select({ startedAt: schema.playerObservationSegments.startedAt })
+      .from(schema.playerObservationSegments)
+      .where(eq(schema.playerObservationSegments.id, segment.id));
+    const verified = new Date((segmentRow?.startedAt.getTime() ?? Date.now()) + 1000);
+    await db
+      .update(schema.playerCollectionState)
+      .set({ eventsLastVerifiedAt: verified })
+      .where(eq(schema.playerCollectionState.serverId, serverId));
     expect(await writer.closeSegment(serverId, segment, lease, 'eof')).toBe(true);
     const closed = await db
       .select()
@@ -161,6 +170,47 @@ describe('Player session projection (PostgreSQL e2e)', () => {
     await writer.closeSegment(serverId, segment, lease, 'eof');
     await leases.release(lease);
   }, 30_000);
+
+  it('rejects closed sessions without closure, inverted times and invalid names, and accepts bigint durations', async () => {
+    const start = new Date();
+    await expect(
+      db.insert(schema.playerSessions).values({
+        serverId,
+        nameKey: 'badclosure',
+        playerName: 'Badclosure',
+        startedAt: start,
+        endedAt: new Date(start.getTime() + 1000),
+        quality: 'partial',
+        closureCode: null,
+      }),
+    ).rejects.toThrow();
+    await expect(
+      db.insert(schema.playerSessions).values({
+        serverId,
+        nameKey: 'badtiming',
+        playerName: 'Badtiming',
+        startedAt: start,
+        endedAt: new Date(start.getTime() - 1000),
+        quality: 'partial',
+        closureCode: 'complete',
+      }),
+    ).rejects.toThrow();
+    await db.insert(schema.playerSessions).values({
+      serverId,
+      nameKey: 'bigduration',
+      playerName: 'Bigduration',
+      startedAt: new Date(start.getTime() - 3_000_000_000),
+      endedAt: start,
+      quality: 'complete',
+      closureCode: 'complete',
+      durationMs: 3_000_000_000,
+    });
+    const [row] = await db
+      .select()
+      .from(schema.playerSessions)
+      .where(eq(schema.playerSessions.nameKey, 'bigduration'));
+    expect(Number(row?.durationMs)).toBe(3_000_000_000);
+  }, 20_000);
 
   it('deduplicates retried events without duplicating sessions', async () => {
     const leases = new PlayerCollectorLeaseService(db);

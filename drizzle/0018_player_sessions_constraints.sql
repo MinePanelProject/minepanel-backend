@@ -1,0 +1,8 @@
+ALTER TABLE "player_sessions" DROP CONSTRAINT "player_sessions_quality_check";--> statement-breakpoint
+ALTER TABLE "player_sessions" ALTER COLUMN "name_key" SET DATA TYPE varchar(16);--> statement-breakpoint
+ALTER TABLE "player_sessions" ALTER COLUMN "player_name" SET DATA TYPE varchar(16);--> statement-breakpoint
+ALTER TABLE "player_sessions" ALTER COLUMN "duration_ms" SET DATA TYPE bigint;--> statement-breakpoint
+CREATE INDEX "player_sessions_ended_at_id_idx" ON "player_sessions" USING btree ("ended_at","id") WHERE "player_sessions"."ended_at" is not null;--> statement-breakpoint
+ALTER TABLE "player_sessions" ADD CONSTRAINT "player_sessions_time_check" CHECK ("player_sessions"."ended_at" IS NULL OR "player_sessions"."started_at" IS NULL OR "player_sessions"."ended_at" >= "player_sessions"."started_at");--> statement-breakpoint
+ALTER TABLE "player_sessions" ADD CONSTRAINT "player_sessions_name_check" CHECK ("player_sessions"."player_name" ~ '^[A-Za-z0-9_]{1,16}$' AND "player_sessions"."name_key" = lower("player_sessions"."player_name"));--> statement-breakpoint
+ALTER TABLE "player_sessions" ADD CONSTRAINT "player_sessions_quality_check" CHECK (("player_sessions"."ended_at" is null AND "player_sessions"."quality" = 'open' AND "player_sessions"."closure_code" IS NULL) OR ("player_sessions"."ended_at" IS NOT NULL AND "player_sessions"."quality" IN ('complete','partial') AND "player_sessions"."closure_code" IS NOT NULL AND "player_sessions"."closure_code" IN ('complete','left_censored','right_censored','superseded','capacity')));

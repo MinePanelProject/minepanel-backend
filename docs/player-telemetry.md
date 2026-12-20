@@ -205,7 +205,10 @@ At most 200 sessions per server are open; excess oldest sessions are censored as
 (no FK to events/segments) and no IP/UUID/chat/raw lines.
 
 Statistics aggregate only sessions/events at or after the first Slice-2
-`statsCoverageSince` segment; windows before it report `incomplete`. A bounded
+`statsCoverageSince` segment; windows before it report `incomplete`. The
+statistics `incomplete` flag currently reflects only the retention cutoff and
+this floor, not individual in-window segment gaps; a gap-free window is not
+claimed. A bounded
 250 ms statement/lock transaction refuses with the normal telemetry error rather
 than returning partial counts labelled exact. Completed/closed sessions are
 deleted with the 30-day cleanup; stale open sessions are censored while a live

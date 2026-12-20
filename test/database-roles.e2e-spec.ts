@@ -538,7 +538,8 @@ describe('Database role separation (PostgreSQL e2e)', () => {
         entry.tag !== '0014_player_telemetry_collector' &&
         entry.tag !== '0015_player_telemetry_session_fence' &&
         entry.tag !== '0016_player_telemetry_cleanup' &&
-        entry.tag !== '0017_player_sessions',
+        entry.tag !== '0017_player_sessions' &&
+        entry.tag !== '0018_player_sessions_constraints',
     );
     await fs.mkdir(path.join(folder, 'meta'), { recursive: true });
     await fs.writeFile(path.join(folder, 'meta', '_journal.json'), JSON.stringify(journal));

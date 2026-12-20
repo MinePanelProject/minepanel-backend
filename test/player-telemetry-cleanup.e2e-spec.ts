@@ -203,6 +203,14 @@ describe('Player telemetry retention (PostgreSQL e2e)', () => {
       normalizedName: 'live',
       observedAt: new Date(now - 3600_000),
     });
+    await db.insert(schema.playerSessions).values({
+      serverId,
+      nameKey: 'liveplayer',
+      playerName: 'Liveplayer',
+      startedAt: new Date(cutoff.getTime() - 3600_000),
+      quality: 'open',
+      startSegmentId: activeId,
+    });
     await db
       .update(schema.playerCollectionState)
       .set({
@@ -227,6 +235,11 @@ describe('Player telemetry retention (PostgreSQL e2e)', () => {
     expect(state.currentSegmentId).toBe(activeId);
     expect(state.eventsState).toBe('observing');
     expect(state.retainedFrom).toBeNull();
+    const [activeSession] = await db
+      .select()
+      .from(schema.playerSessions)
+      .where(eq(schema.playerSessions.nameKey, 'liveplayer'));
+    expect(activeSession?.endedAt).toBeNull();
     await db.execute(drizzleSql`DELETE FROM player_collector_lease WHERE id = 'singleton'`);
   }, 20_000);
 
@@ -298,8 +311,8 @@ describe('Player telemetry retention (PostgreSQL e2e)', () => {
       {
         id: oldClosed,
         serverId,
-        nameKey: 'old-closed',
-        playerName: 'OldClosed',
+        nameKey: 'oldclosed',
+        playerName: 'Oldclosed',
         startedAt: new Date(cutoff.getTime() - 3600_000),
         endedAt: new Date(cutoff.getTime() - 1),
         quality: 'complete',
@@ -309,8 +322,8 @@ describe('Player telemetry retention (PostgreSQL e2e)', () => {
       {
         id: oldOpen,
         serverId,
-        nameKey: 'old-open',
-        playerName: 'OldOpen',
+        nameKey: 'oldopen',
+        playerName: 'Oldopen',
         startedAt: new Date(cutoff.getTime() - 3600_000),
         quality: 'open',
         startSegmentId: crypto.randomUUID(),

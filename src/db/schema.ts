@@ -499,8 +499,8 @@ export const playerSessions = pgTable(
     serverId: text('server_id')
       .notNull()
       .references(() => servers.id, { onDelete: 'cascade' }),
-    nameKey: text('name_key').notNull(),
-    playerName: text('player_name').notNull(),
+    nameKey: varchar('name_key', { length: 16 }).notNull(),
+    playerName: varchar('player_name', { length: 16 }).notNull(),
     startedAt: timestamp('started_at', { withTimezone: true }),
     endedAt: timestamp('ended_at', { withTimezone: true }),
     quality: text('quality').notNull(),
@@ -509,7 +509,7 @@ export const playerSessions = pgTable(
     endSegmentId: text('end_segment_id'),
     startSeq: bigint('start_seq', { mode: 'number' }),
     endSeq: bigint('end_seq', { mode: 'number' }),
-    durationMs: integer('duration_ms'),
+    durationMs: bigint('duration_ms', { mode: 'number' }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true })
       .defaultNow()
@@ -521,6 +521,9 @@ export const playerSessions = pgTable(
       .on(table.serverId, table.nameKey)
       .where(sql`${table.endedAt} is null`),
     index('player_sessions_server_ended_at_idx').on(table.serverId, table.endedAt),
+    index('player_sessions_ended_at_id_idx')
+      .on(table.endedAt, table.id)
+      .where(sql`${table.endedAt} is not null`),
     index('player_sessions_server_name_ended_at_idx').on(
       table.serverId,
       table.nameKey,
@@ -528,7 +531,15 @@ export const playerSessions = pgTable(
     ),
     check(
       'player_sessions_quality_check',
-      sql`(${table.endedAt} is null AND ${table.quality} = 'open' AND ${table.closureCode} IS NULL) OR (${table.endedAt} IS NOT NULL AND ${table.quality} IN ('complete','partial') AND ${table.closureCode} IN ('complete','left_censored','right_censored','superseded','capacity'))`,
+      sql`(${table.endedAt} is null AND ${table.quality} = 'open' AND ${table.closureCode} IS NULL) OR (${table.endedAt} IS NOT NULL AND ${table.quality} IN ('complete','partial') AND ${table.closureCode} IS NOT NULL AND ${table.closureCode} IN ('complete','left_censored','right_censored','superseded','capacity'))`,
+    ),
+    check(
+      'player_sessions_time_check',
+      sql`${table.endedAt} IS NULL OR ${table.startedAt} IS NULL OR ${table.endedAt} >= ${table.startedAt}`,
+    ),
+    check(
+      'player_sessions_name_check',
+      sql`${table.playerName} ~ '^[A-Za-z0-9_]{1,16}$' AND ${table.nameKey} = lower(${table.playerName})`,
     ),
     check(
       'player_sessions_duration_check',

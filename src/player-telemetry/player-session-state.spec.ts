@@ -31,8 +31,6 @@ describe('player session state machine', () => {
     expect(decideSessionEvent('join', open, 'segment-b', t1)).toEqual({
       action: 'right_censor_then_open',
     });
-    expect(decideSessionEvent('leave', open, 'segment-b', t1)).toEqual({
-      action: 'right_censor_then_left_censored',
-    });
+    expect(decideSessionEvent('leave', open, 'segment-b', t1)).toEqual({ action: 'suppress' });
   });
 });

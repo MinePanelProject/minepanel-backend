@@ -301,18 +301,19 @@ export class PlayerTelemetryService {
           partialSessions: 0,
           completeDurationMs: 0,
         };
+        const queryFrom =
+          statisticsSince === null
+            ? new Date(Math.max(from.getTime(), retainedFrom.getTime()))
+            : new Date(Math.max(from.getTime(), retainedFrom.getTime(), statisticsSince.getTime()));
         if (statisticsSince === null) {
           return {
-            window: { from: from.toISOString(), to: to.toISOString() },
-            clamped: false,
+            window: { from: queryFrom.toISOString(), to: to.toISOString() },
+            clamped: queryFrom.getTime() !== from.getTime(),
             incomplete: true,
             observed: zero,
             coverage,
           };
         }
-        const queryFrom = new Date(
-          Math.max(from.getTime(), retainedFrom.getTime(), statisticsSince.getTime()),
-        );
         if (queryFrom >= to) {
           return {
             window: { from: queryFrom.toISOString(), to: to.toISOString() },
