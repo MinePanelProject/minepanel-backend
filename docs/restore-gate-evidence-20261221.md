@@ -177,6 +177,37 @@ predated the stage/pair fix commit; this `ed644…` run is on current HEAD and
 includes the corrected harness marker assertion. No earlier-helper limitation
 remains for the happy path.
 
+## Final real-Docker crash after exchange — current HEAD
+
+Helper:
+`minepanel-fs-helper@sha256:ed6448542826b8b87d64d6f34b201b501ddc0ee32434b45145b90af76ffb162a`.
+
+The restore reached `START_INTENT`; the backend was stopped and restarted there.
+The startup journal was `EXCHANGED`:
+
+```text
+journal: phase=EXCHANGED attempt=1
+live_device=1792 live_inode=39  candidate_device=1792 candidate_inode=234
+live_sentinel=.minepanel-restore-sentinel-adb1ec39-... 
+candidate_sentinel=.minepanel-restore-sentinel-5d19f3c5-...
+```
+
+After restart:
+
+```text
+DB NEEDS_ROLLBACK/NEEDS_ROLLBACK/1/RESTORE_ABORTED
+workers=0
+live dir ino=234  candidate dir ino=39       (exact swap)
+live world/level.dat     sha256 7a1257af6194afcb3eb43dd12d1fad4de6107c9b266a06d35585474896c57991
+candidate world/level.dat sha256 1a3f58d83195af958cf13016cc9b516cc2a6ee5ed2cfdc442ddd3828aa7e4979
+stage world/level.dat     sha256 7a1257af6194afcb3eb43dd12d1fad4de6107c9b266a06d35585474896c57991
+```
+
+The live tree is the restored staged world, the candidate holds the exact old
+live tree (mutated level), the journal says `EXCHANGED`, and the row did not
+reach `SUCCEEDED`. No worker remained and no duplicate row was observed.
+`crash AFTER_EXCHANGE passed (NEEDS_ROLLBACK/NEEDS_ROLLBACK)`.
+
 ## Final real-Docker crash during EXTRACTING — current HEAD
 
 Helper:
