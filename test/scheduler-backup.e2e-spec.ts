@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { promises as fs } from 'node:fs';
 import { ConfigService } from '@nestjs/config';
 import { eq, inArray } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
@@ -16,7 +17,7 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
   let db: PostgresJsDatabase<typeof schema>;
   let service: SchedulerBackupService;
   const docker = { checkBackupQuiescence: jest.fn() };
-  const helper = { capacity: jest.fn(), create: jest.fn() };
+  const helper = { health: jest.fn(), capacity: jest.fn(), create: jest.fn() };
   let adminId: string;
   let serverId: string;
   let scheduleId: string;
@@ -27,13 +28,21 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
     if (url === undefined) throw new Error('TEST_DATABASE_URL missing');
     sql = postgres(url, { max: 4 });
     db = drizzle(sql, { schema });
+    process.env.SERVER_SCHEDULER_BACKUP_ENABLED = 'true';
+    process.env.SERVER_SCHEDULER_ENABLED = 'true';
     process.env.SERVER_FILESYSTEM_ENABLED = 'true';
     process.env.FS_HELPER_URL = 'http://helper.invalid';
     process.env.FS_HELPER_TOKEN_FILE = '/tmp/helper-token';
     process.env.FS_BACKUP_QUOTA_BYTES = '1000000000';
+    process.env.MC_DATA_PATH = '/tmp';
+    const data = await fs.stat('/tmp', { bigint: true });
+    helper.health.mockResolvedValue({
+      sourceRoot: { device: data.dev.toString(), inode: data.ino.toString() },
+    });
     adminId = crypto.randomUUID();
     serverId = crypto.randomUUID();
     const suffix = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+    await sql`INSERT INTO scheduler_control (id) VALUES ('singleton') ON CONFLICT (id) DO NOTHING`;
     await db.insert(schema.users).values({
       id: adminId,
       email: `sched-b-${suffix}@example.com`,
@@ -348,6 +357,42 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
     await db.update(schema.users).set({ status: 'ACTIVE' }).where(eq(schema.users.id, adminId));
   });
 
+  it('does not dispatch an existing queued backup when the backup flag is off', async () => {
+    process.env.SERVER_SCHEDULER_BACKUP_ENABLED = 'false';
+    const run = await runRow();
+    await service.execute(run);
+    expect(await db.select().from(schema.serverBackups)).toHaveLength(0);
+    expect(helper.create).not.toHaveBeenCalled();
+    process.env.SERVER_SCHEDULER_BACKUP_ENABLED = 'true';
+  });
+
+  it('rejects unsupported provider/version before admission', async () => {
+    await db
+      .update(schema.servers)
+      .set({ provider: 'PAPER' })
+      .where(eq(schema.servers.id, serverId));
+    const run = await runRow();
+    await service.execute(run);
+    expect(await db.select().from(schema.serverBackups)).toHaveLength(0);
+    await db
+      .update(schema.servers)
+      .set({ provider: 'VANILLA' })
+      .where(eq(schema.servers.id, serverId));
+  });
+
+  it('rejects a source-root identity mismatch before admission', async () => {
+    helper.health.mockResolvedValueOnce({ sourceRoot: { device: '0', inode: '0' } });
+    const run = await runRow();
+    await service.execute(run);
+    expect(await db.select().from(schema.serverBackups)).toHaveLength(0);
+  });
+
+  it('enforces one run per linked scheduled backup', async () => {
+    const backupId = await backupRow('PENDING');
+    await runRow({ scheduledBackupId: backupId });
+    await expect(runRow({ scheduledBackupId: backupId })).rejects.toThrow();
+  });
+
   it('blocks new permits after drain and reports the unresolved gauge', async () => {
     service.stopPermits();
     const backupId = await backupRow('RUNNING');
@@ -357,6 +402,9 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
       dispatchPermitAt: new Date(),
       domainDeadlineAt: new Date(Date.now() - 1000),
     });
+    await expect(service.permit(run.id, backupId, run.workerId, run.generation)).resolves.toBe(
+      false,
+    );
     await service.reconcile();
     expect(await service.ambiguousCount()).toBe(1);
     expect(

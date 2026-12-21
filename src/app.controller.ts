@@ -125,7 +125,7 @@ export class AppController {
     const [dbStatus, dockerStatus, ambiguous] = await Promise.all([
       db,
       docker,
-      this.backup?.ambiguousCount().catch(() => 0) ?? Promise.resolve(0),
+      this.backup?.ambiguousCount().catch(() => -1) ?? Promise.resolve(-1),
     ]);
     const healthy = dbStatus === 'ok' && dockerStatus === 'ok';
 

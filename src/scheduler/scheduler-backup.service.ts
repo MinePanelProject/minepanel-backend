@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
+import { promises as fs } from 'node:fs';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { and, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
 import { AUDIT_ACTIONS, AUDIT_TARGET_TYPES, SYSTEM_EVENT_TYPES } from 'src/audit/audit-actions';
 import { SYSTEM_ACTOR } from 'src/common/event-record';
@@ -35,6 +36,7 @@ import {
   lockLifecycle,
 } from 'src/servers/lifecycle-fence';
 import { SystemEventsService } from 'src/system-events/system-events.service';
+import { backupAdmissionEnabled } from './scheduler-task-registry';
 
 type RunRow = typeof schedulerRuns.$inferSelect;
 const DOMAIN_DEADLINE_MS = BACKUP_DURATION_MS;
@@ -53,6 +55,10 @@ export class SchedulerBackupService {
     private readonly events: SystemEventsService,
   ) {}
 
+  admissionEnabled(): boolean {
+    return backupAdmissionEnabled(this.configService);
+  }
+
   stopPermits(): void {
     this.stopping = true;
   }
@@ -67,23 +73,49 @@ export class SchedulerBackupService {
     return Number(row?.value ?? 0);
   }
 
+  async skipRun(runId: string, reason: string): Promise<void> {
+    await this.finishNoEffect(runId, reason);
+  }
+
   async execute(run: RunRow): Promise<void> {
+    if (!this.admissionEnabled()) {
+      await this.skipRun(run.id, 'BACKUP_DISABLED');
+      return;
+    }
+    let preflight: { ok: true; budget: number } | { ok: false; reason: string };
     try {
-      const preflight = await this.preflight(run);
-      if (!preflight.ok) {
-        await this.finishNoEffect(run.id, preflight.reason);
-        return;
-      }
-      const admitted = await this.admit(run, preflight);
-      if (!admitted.ok) {
-        await this.finishNoEffect(run.id, admitted.reason);
-        return;
-      }
-      const permit = await this.permit(run.id, admitted.backupId);
-      if (!permit) return;
-      await this.send(run.id, admitted.backupId);
+      preflight = await this.preflight(run);
     } catch {
-      await this.markAmbiguous(run.id, 'BACKUP_DOMAIN_ERROR');
+      await this.skipRun(run.id, 'BACKUP_PREFLIGHT_UNAVAILABLE');
+      return;
+    }
+    if (!preflight.ok) {
+      await this.skipRun(run.id, preflight.reason);
+      return;
+    }
+    let admitted: { ok: true; backupId: string } | { ok: false; reason: string };
+    try {
+      admitted = await this.admit(run, preflight);
+    } catch {
+      await this.skipRun(run.id, 'BACKUP_ADMISSION_UNAVAILABLE');
+      return;
+    }
+    if (!admitted.ok) {
+      await this.skipRun(run.id, admitted.reason);
+      return;
+    }
+    let permitted = false;
+    try {
+      permitted = await this.permit(run.id, admitted.backupId, run.workerId, run.generation);
+    } catch {
+      await this.skipRun(run.id, 'BACKUP_PERMIT_UNAVAILABLE');
+      return;
+    }
+    if (!permitted) return;
+    try {
+      await this.send(run.id, admitted.backupId, run.workerId, run.generation);
+    } catch {
+      await this.markAmbiguous(run.id, 'BACKUP_DISPATCH_AMBIGUOUS');
     }
   }
 
@@ -97,12 +129,17 @@ export class SchedulerBackupService {
       .limit(1);
     if (server === undefined) return { ok: false, reason: 'SERVER_ABSENT' };
     if (server.status !== 'STOPPED') return { ok: false, reason: 'SERVER_NOT_STOPPED' };
+    if (server.provider !== 'VANILLA' || server.version !== '1.21.1') {
+      return { ok: false, reason: 'SERVER_NOT_ELIGIBLE' };
+    }
     const config = readFilesystemConfig(this.configService);
     if (config.helperUrl === null || config.quotaBytes === null) {
       return { ok: false, reason: 'BACKUP_HELPER_UNAVAILABLE' };
     }
     const quiescence = await this.docker.checkBackupQuiescence(run.serverId, server.containerId);
     if (!quiescence.ok) return { ok: false, reason: 'BACKUP_DOCKER_UNAVAILABLE' };
+    const health = await this.helper.health();
+    await this.assertSourceRoot(health.sourceRoot);
     const capacity = await this.helper.capacity();
     if (capacity.quotaBytes !== config.quotaBytes || capacity.archiveBudgetBytes <= 0) {
       return { ok: false, reason: 'BACKUP_INSUFFICIENT_RESOURCES' };
@@ -110,11 +147,21 @@ export class SchedulerBackupService {
     return { ok: true, budget: Math.min(BACKUP_ARCHIVE_MAX_BYTES, capacity.archiveBudgetBytes) };
   }
 
+  private async assertSourceRoot(sourceRoot: { device: string; inode: string }): Promise<void> {
+    const path = this.configService.get<string>('MC_DATA_PATH');
+    if (path === undefined) throw new Error('MC_DATA_PATH missing');
+    const stat = await fs.stat(path, { bigint: true });
+    if (stat.dev.toString() !== sourceRoot.device || stat.ino.toString() !== sourceRoot.inode) {
+      throw new Error('source identity mismatch');
+    }
+  }
+
   private async admit(
     run: RunRow,
     preflight: { budget: number },
   ): Promise<{ ok: true; backupId: string } | { ok: false; reason: string }> {
     return this.db.transaction(async (tx) => {
+      if (!this.admissionEnabled()) return { ok: false, reason: 'BACKUP_DISABLED' };
       await tx
         .select({ id: schedulerControl.id })
         .from(schedulerControl)
@@ -130,6 +177,7 @@ export class SchedulerBackupService {
         .from(schedulerRuns)
         .where(eq(schedulerRuns.id, run.id))
         .for('update');
+      if (!this.admissionEnabled()) return { ok: false, reason: 'BACKUP_DISABLED' };
       await lockLifecycle(tx);
       const [clock] = await tx.execute<{ now: string }>(sql`SELECT clock_timestamp()::text AS now`);
       const dbNow = new Date(clock?.now ?? 0);
@@ -140,11 +188,26 @@ export class SchedulerBackupService {
         definition.state !== 'ACTIVE' ||
         definition.taskType !== 'SERVER_BACKUP' ||
         definition.revision !== current.definitionRevision ||
+        current.taskType !== 'SERVER_BACKUP' ||
+        current.workerId !== run.workerId ||
+        current.generation !== run.generation ||
+        current.leaseExpiresAt === null ||
+        current.leaseExpiresAt.getTime() <= dbNow.getTime() ||
+        current.startBy.getTime() <= dbNow.getTime() ||
         current.scheduledBackupId !== null
       ) {
         return { ok: false, reason: 'STALE_DEFINITION' };
       }
-      const [admin] = await tx
+      const [definitionAuthority] = await tx
+        .select({
+          role: users.role,
+          status: users.status,
+          mustChangePassword: users.mustChangePassword,
+        })
+        .from(users)
+        .where(eq(users.id, definition.authorityUserId))
+        .limit(1);
+      const [requester] = await tx
         .select({
           role: users.role,
           status: users.status,
@@ -153,17 +216,22 @@ export class SchedulerBackupService {
         .from(users)
         .where(eq(users.id, current.authorityUserId))
         .limit(1);
-      if (
-        admin === undefined ||
-        admin.role !== 'ADMIN' ||
-        admin.status !== 'ACTIVE' ||
-        admin.mustChangePassword
-      ) {
+      const validAdmin = (row: typeof definitionAuthority): boolean =>
+        row !== undefined &&
+        row.role === 'ADMIN' &&
+        row.status === 'ACTIVE' &&
+        !row.mustChangePassword;
+      if (!validAdmin(definitionAuthority) || !validAdmin(requester)) {
         return { ok: false, reason: 'AUTHORITY_LOST' };
       }
       const [server] = await tx.select().from(servers).where(eq(servers.id, run.serverId)).limit(1);
-      if (server === undefined || server.status !== 'STOPPED')
-        return { ok: false, reason: 'SERVER_NOT_STOPPED' };
+      if (
+        server === undefined ||
+        server.status !== 'STOPPED' ||
+        server.provider !== 'VANILLA' ||
+        server.version !== '1.21.1'
+      )
+        return { ok: false, reason: 'SERVER_NOT_ELIGIBLE' };
       if (
         (await hasFileEnrollment(tx, run.serverId)) ||
         (await hasActiveFileOperation(tx, run.serverId)) ||
@@ -228,22 +296,43 @@ export class SchedulerBackupService {
     });
   }
 
-  private async permit(runId: string, backupId: string): Promise<boolean> {
+  async permit(
+    runId: string,
+    backupId: string,
+    workerId: string | null,
+    generation: number,
+  ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
+      await tx
+        .select({ id: schedulerControl.id })
+        .from(schedulerControl)
+        .where(eq(schedulerControl.id, 'singleton'))
+        .for('update');
+      const [located] = await tx
+        .select({ scheduleId: schedulerRuns.scheduleId })
+        .from(schedulerRuns)
+        .where(eq(schedulerRuns.id, runId))
+        .limit(1);
+      if (located === undefined) return false;
+      await tx
+        .select({ id: schedulerDefinitions.id })
+        .from(schedulerDefinitions)
+        .where(eq(schedulerDefinitions.id, located.scheduleId))
+        .for('update');
       const [run] = await tx
         .select()
         .from(schedulerRuns)
         .where(eq(schedulerRuns.id, runId))
         .for('update');
+      await lockLifecycle(tx);
       const [backup] = await tx
         .select()
         .from(serverBackups)
         .where(eq(serverBackups.id, backupId))
         .for('update');
-      await lockLifecycle(tx);
       const [clock] = await tx.execute<{ now: string }>(sql`SELECT clock_timestamp()::text AS now`);
       const dbNow = new Date(clock?.now ?? 0);
-      if (this.stopping) return false;
+      if (this.stopping || !this.admissionEnabled()) return false;
       if (
         run === undefined ||
         backup === undefined ||
@@ -251,11 +340,48 @@ export class SchedulerBackupService {
         run.scheduledBackupId !== backupId ||
         backup.status !== 'PENDING' ||
         run.workerId === null ||
+        run.workerId !== workerId ||
+        run.generation !== generation ||
         run.generation === 0 ||
         run.leaseExpiresAt === null ||
         run.startBy.getTime() <= dbNow.getTime() ||
         run.leaseExpiresAt.getTime() <= dbNow.getTime()
       ) {
+        return false;
+      }
+      const [definition] = await tx
+        .select()
+        .from(schedulerDefinitions)
+        .where(eq(schedulerDefinitions.id, run.scheduleId))
+        .for('update');
+      const [server] = await tx.select().from(servers).where(eq(servers.id, run.serverId)).limit(1);
+      const [admin] = await tx
+        .select({
+          role: users.role,
+          status: users.status,
+          mustChangePassword: users.mustChangePassword,
+        })
+        .from(users)
+        .where(eq(users.id, run.authorityUserId))
+        .limit(1);
+      if (
+        definition === undefined ||
+        definition.state !== 'ACTIVE' ||
+        definition.taskType !== 'SERVER_BACKUP' ||
+        definition.revision !== run.definitionRevision ||
+        server === undefined ||
+        server.status !== 'STOPPED' ||
+        server.provider !== 'VANILLA' ||
+        server.version !== '1.21.1' ||
+        admin === undefined ||
+        admin.role !== 'ADMIN' ||
+        admin.status !== 'ACTIVE' ||
+        admin.mustChangePassword ||
+        (await hasFileEnrollment(tx, run.serverId)) ||
+        (await hasActiveFileOperation(tx, run.serverId)) ||
+        (await hasActiveRestore(tx, run.serverId))
+      ) {
+        this.logger.warn(`permit refused for ${runId}`);
         return false;
       }
       const now = dbNow;
@@ -287,7 +413,12 @@ export class SchedulerBackupService {
     });
   }
 
-  private async send(runId: string, backupId: string): Promise<void> {
+  private async send(
+    runId: string,
+    backupId: string,
+    workerId: string | null,
+    generation: number,
+  ): Promise<void> {
     const [backup] = await this.db
       .select()
       .from(serverBackups)
@@ -298,7 +429,17 @@ export class SchedulerBackupService {
       .from(schedulerRuns)
       .where(eq(schedulerRuns.id, runId))
       .limit(1);
-    if (backup === undefined || run === undefined || run.dispatchPermitAt === null) return;
+    if (
+      backup === undefined ||
+      run === undefined ||
+      run.dispatchPermitAt === null ||
+      run.state !== 'AWAITING_DOMAIN' ||
+      run.generation !== generation ||
+      backup.status !== 'RUNNING' ||
+      backup.deadlineAt.getTime() <= Date.now()
+    ) {
+      return;
+    }
     try {
       await this.helper.create({
         serverId: backup.serverId,
@@ -320,6 +461,12 @@ export class SchedulerBackupService {
 
   async sealPendingWithoutPermit(): Promise<void> {
     await this.db.transaction(async (tx) => {
+      await tx
+        .select({ id: schedulerControl.id })
+        .from(schedulerControl)
+        .where(eq(schedulerControl.id, 'singleton'))
+        .for('update');
+      await lockLifecycle(tx);
       const [clock] = await tx.execute<{ now: string }>(sql`SELECT clock_timestamp()::text AS now`);
       const now = new Date(clock?.now ?? 0);
       const rows = await tx
@@ -332,12 +479,13 @@ export class SchedulerBackupService {
             eq(schedulerRuns.state, 'RUNNING'),
             isNull(schedulerRuns.dispatchPermitAt),
             eq(serverBackups.status, 'PENDING'),
+            or(isNull(schedulerRuns.leaseExpiresAt), lt(schedulerRuns.leaseExpiresAt, now)),
           ),
         )
+        .orderBy(schedulerRuns.leaseExpiresAt)
         .limit(8)
         .for('update', { skipLocked: true });
       for (const { run, backup } of rows) {
-        await lockLifecycle(tx);
         const [fresh] = await tx
           .select({ run: schedulerRuns, backup: serverBackups })
           .from(schedulerRuns)
@@ -361,6 +509,26 @@ export class SchedulerBackupService {
           .update(schedulerRuns)
           .set({ state: 'SKIPPED', reason: 'BACKUP_NOT_DISPATCHED', finishedAt: now })
           .where(and(eq(schedulerRuns.id, run.id), eq(schedulerRuns.state, 'RUNNING')));
+        await this.audit.record(
+          {
+            actor: SYSTEM_ACTOR,
+            action: AUDIT_ACTIONS.schedulerBackupState,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            metadata: { backupId: backup.id, reason: 'BACKUP_NOT_DISPATCHED' },
+          },
+          tx,
+        );
+        await this.events.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            actor: SYSTEM_ACTOR,
+            payload: { to: 'SKIPPED', reason: 'BACKUP_NOT_DISPATCHED' },
+          },
+          tx,
+        );
       }
     });
   }
@@ -401,15 +569,17 @@ export class SchedulerBackupService {
     reason: string,
   ): Promise<void> {
     await this.db.transaction(async (tx) => {
-      await tx
+      const updated = await tx
         .update(schedulerRuns)
-        .set({ state, reason, finishedAt: new Date() })
+        .set({ state, reason, finishedAt: sql`clock_timestamp()` })
         .where(
           and(
             eq(schedulerRuns.id, runId),
             inArray(schedulerRuns.state, ['RUNNING', 'AWAITING_DOMAIN']),
           ),
-        );
+        )
+        .returning({ id: schedulerRuns.id });
+      if (updated.length === 0) return;
       await this.audit.record(
         {
           actor: SYSTEM_ACTOR,
@@ -434,7 +604,7 @@ export class SchedulerBackupService {
   }
 
   private async markAmbiguous(runId: string, reason: string): Promise<void> {
-    this.logger.error('scheduler.backup.ambiguous');
+    this.logger.error(`scheduler.backup.ambiguous run=${runId} reason=${reason}`);
     await this.db.transaction(async (tx) => {
       const [row] = await tx
         .select({ backupId: schedulerRuns.scheduledBackupId })
@@ -447,15 +617,37 @@ export class SchedulerBackupService {
           .set({ status: 'AMBIGUOUS', errorCode: reason })
           .where(eq(serverBackups.id, row.backupId));
       }
-      await tx
+      const updated = await tx
         .update(schedulerRuns)
-        .set({ state: 'AMBIGUOUS', reason, finishedAt: new Date() })
+        .set({ state: 'AMBIGUOUS', reason, finishedAt: sql`clock_timestamp()` })
         .where(
           and(
             eq(schedulerRuns.id, runId),
             inArray(schedulerRuns.state, ['RUNNING', 'AWAITING_DOMAIN']),
           ),
-        );
+        )
+        .returning({ id: schedulerRuns.id });
+      if (updated.length === 0) return;
+      await this.audit.record(
+        {
+          actor: SYSTEM_ACTOR,
+          action: AUDIT_ACTIONS.schedulerBackupAmbiguous,
+          targetType: AUDIT_TARGET_TYPES.schedulerRun,
+          targetId: runId,
+          metadata: { reason },
+        },
+        tx,
+      );
+      await this.events.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+          targetType: AUDIT_TARGET_TYPES.schedulerRun,
+          targetId: runId,
+          actor: SYSTEM_ACTOR,
+          payload: { to: 'AMBIGUOUS', reason },
+        },
+        tx,
+      );
     });
   }
 }

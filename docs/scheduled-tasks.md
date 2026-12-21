@@ -56,6 +56,22 @@ exact linked backup/scheduler run, helper store/marker and D-8 evidence, retain
 the slot and evidence, and escalate to the design §7 owner. Only a proven exact
 operation may be settled; a new job is never created.
 
+## E review fixes
+
+Effective backup admission now gates planner materialization, worker claim,
+`execute` before any read, and both admit and permit. `permit` takes the ordered
+control→definition→run→7332→domain locks and fresh-checks both principals,
+definition revision/state, flags, worker/generation, lease/`startBy`, target
+STOPPED/provider/version/container, and file/backup/restore fences. Failures are
+classified before intent as retry/skip with stable reasons; only post-permit/send
+unknown is `AMBIGUOUS`, with structured run/reason logging plus transactional
+audit/events. Preflight requires VANILLA 1.21.1, helper health and D-8 source-root
+identity. Seal filters expired leases and emits audit/events; the linked backup
+is unique; health returns `-1` instead of fail-open zero. The PG suite now has 14
+tests, including flag-off dispatch, unsupported provider, wrong source, unique
+link, concurrent permit, seal, lease/deadline, reconcile, cooldown, shared slot,
+authority and drain/permit refusal.
+
 ## Gaps
 
 The authority-loss detector, `PENDING`-without-permit seal path, >23 h edit/

@@ -772,6 +772,7 @@ export const schedulerRuns = pgTable(
     index('scheduler_runs_lease_idx').on(table.leaseExpiresAt),
     index('scheduler_runs_history_idx').on(table.scheduleId, table.createdAt, table.id),
     index('scheduler_runs_finished_idx').on(table.finishedAt),
+    uniqueIndex('scheduler_runs_scheduled_backup_unique').on(table.scheduledBackupId),
     index('scheduler_runs_backup_admission_idx')
       .on(table.serverId, table.backupAdmittedAt)
       .where(sql`${table.taskType} = 'SERVER_BACKUP' AND ${table.backupAdmittedAt} IS NOT NULL`),

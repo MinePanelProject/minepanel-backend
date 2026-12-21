@@ -234,6 +234,10 @@ export class SchedulerPlannerService
           and(
             eq(schedulerDefinitions.state, 'ACTIVE'),
             lte(schedulerDefinitions.nextNominalAt, now),
+            inArray(
+              schedulerDefinitions.taskType,
+              this.backup.admissionEnabled() ? ['SERVER_CHECK', 'SERVER_BACKUP'] : ['SERVER_CHECK'],
+            ),
           ),
         )
         .orderBy(asc(schedulerDefinitions.nextNominalAt), asc(schedulerDefinitions.id))
@@ -386,6 +390,10 @@ export class SchedulerPlannerService
         .where(
           and(
             inArray(schedulerRuns.state, ['QUEUED', 'RETRY_WAIT']),
+            inArray(
+              schedulerRuns.taskType,
+              this.backup.admissionEnabled() ? ['SERVER_CHECK', 'SERVER_BACKUP'] : ['SERVER_CHECK'],
+            ),
             lte(schedulerRuns.readyAt, now),
             sql`${schedulerRuns.startBy} > ${now.toISOString()}::timestamptz`,
           ),
@@ -541,6 +549,12 @@ export class SchedulerPlannerService
             and(
               eq(schedulerRuns.scheduleId, definition.id),
               inArray(schedulerRuns.state, ['QUEUED', 'RETRY_WAIT']),
+              inArray(
+                schedulerRuns.taskType,
+                this.backup.admissionEnabled()
+                  ? ['SERVER_CHECK', 'SERVER_BACKUP']
+                  : ['SERVER_CHECK'],
+              ),
             ),
           );
         await this.audit.record(
@@ -569,6 +583,10 @@ export class SchedulerPlannerService
 
   private async execute(run: RunRow): Promise<void> {
     if (run.taskType === 'SERVER_BACKUP') {
+      if (!this.backup.admissionEnabled()) {
+        await this.backup.skipRun(run.id, 'BACKUP_DISABLED');
+        return;
+      }
       await this.backup.execute(run);
       return;
     }
@@ -763,6 +781,10 @@ export class SchedulerPlannerService
         .where(
           and(
             inArray(schedulerRuns.state, ['QUEUED', 'RETRY_WAIT']),
+            inArray(
+              schedulerRuns.taskType,
+              this.backup.admissionEnabled() ? ['SERVER_CHECK', 'SERVER_BACKUP'] : ['SERVER_CHECK'],
+            ),
             lte(schedulerRuns.startBy, now),
           ),
         )
