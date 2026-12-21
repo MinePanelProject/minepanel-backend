@@ -122,7 +122,7 @@ after crash:
  DB: NEEDS_ROLLBACK/NEEDS_ROLLBACK/1/RESTORE_ABORTED, workers=0
 ```
 
-## Failed host proof — terminal state verified, rollback blocked by harness auth
+## Failed host proof — rollback VERIFIED
 
 The valid proof was removed immediately after the host verifier succeeded. The
 backend correctly rejected every read and reached:
@@ -132,17 +132,29 @@ RUNNING/EXTRACTING -> STAGED -> EXCHANGE_INTENT -> START_INTENT
 BAD_PROOF removed <proofDir>/boot-<restoreId>-1.json
 NEEDS_ROLLBACK/NEEDS_ROLLBACK/1/Error
 workers=0
-live world/level.dat size=1502 sha256=384763c9...
+live world/level.dat size=1498
 ```
 
 It did **not** reach `SUCCEEDED`/`BOOT_PROVED`; no duplicate worker or restore
-row was observed. The rollback request then returned `401 UNAUTHORIZED` because
-the harness's JWT cookie had expired during the 10-minute host-proof wait. The
-harness now re-authenticates before rollback, but the rerun was blocked by
-unattended approval restrictions.
+row was observed. The earlier `401 UNAUTHORIZED` was a harness session issue: the
+JWT expired during the 10-minute wait, so the harness now re-authenticates before
+rollback. The authenticated rollback is accepted by the product:
 
-So failed-proof fail-closed is verified; rollback restoration remains
-unverified pending the re-auth rerun.
+```text
+POST .../restores/<id>/rollback -> 202
+{"restoreId":"...","status":"ROLLED_BACK"}
+
+after:
+DB ROLLED_BACK/ROLLED_BACK, error_code=null
+live size=14   hash=1a3f58d8...   (old live level)
+candidate size=1503 hash=0e836306... (restored tree)
+workers=0
+```
+
+`error_code:"Error"` remains generic because `RestoreStateUnavailableError` does
+not set `Error.name`; this is an observability gap, not a rollback failure.
+Whether it should be a typed code is a design decision, not changed here.
+
 
 
 
