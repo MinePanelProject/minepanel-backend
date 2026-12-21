@@ -141,6 +141,19 @@ export function verifyHostBootProof(
   );
 }
 
+export const isFreshReadinessLine = (line: string, startedMs: number): boolean => {
+  const match = /^(\S+)\s+(.*)$/u.exec(line.trim());
+  if (match === null) return false;
+  const timestamp = Date.parse(match[1]);
+  return (
+    Number.isFinite(timestamp) &&
+    timestamp >= startedMs &&
+    /^\[\d{2}:\d{2}:\d{2}\] \[Server thread\/INFO\]: Done \(\d+(?:\.\d+)?s\)! For help, type "help"$/u.test(
+      match[2],
+    )
+  );
+};
+
 @Injectable()
 export class RestoreExecutionService {
   constructor(
@@ -633,7 +646,12 @@ export class RestoreExecutionService {
     const seen = new Set<string>();
     while (Date.now() < deadline) {
       const inspect = await this.dockerService.inspectContainer(containerId);
-      if (!inspect.running || inspect.startedAt !== startedAt) return false;
+      if (inspect.startedAt !== startedAt) return false;
+      if (!inspect.running) {
+        if (inspect.status === 'exited' || inspect.status === 'dead') return false;
+        await new Promise((resolve) => setTimeout(resolve, 2_000));
+        continue;
+      }
       const logs = await this.dockerService.readRestoreContainerLogs(
         containerId,
         startedAt,
@@ -646,18 +664,13 @@ export class RestoreExecutionService {
       }
       if (cumulative > 1024 * 1024) return false;
       const startedMs = Date.parse(startedAt);
-      const fresh = logs.split('\n').some((line) => {
-        const match = /^(\S+)\s+(.*)$/u.exec(line.trim());
-        if (match === null) return false;
-        const timestamp = Date.parse(match[1]);
-        return (
-          Number.isFinite(timestamp) &&
-          timestamp >= startedMs &&
-          /^\[\d{2}:\d{2}:\d{2}\] \[Server thread\/INFO\]: Done \(\d+(?:\.\d+)?s\)! For help, type "help"$/u.test(
-            match[2],
-          )
+      const fresh = logs.split('\n').some((line) => isFreshReadinessLine(line, startedMs));
+      if (!fresh && Math.floor((deadline - Date.now()) / 1000) % 10 === 0) {
+        Logger.warn(
+          `restore readiness waiting id=${containerId} startedAt=${startedAt} last=${logs.slice(-600)}`,
+          'RestoreExecution',
         );
-      });
+      }
       if (fresh) {
         const after = await this.dockerService.inspectContainer(containerId);
         return after.running && after.startedAt === startedAt;
