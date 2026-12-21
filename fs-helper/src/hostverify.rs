@@ -109,11 +109,26 @@ pub fn verify(request: &HostVerifyRequest) -> Result<HostBootProof, HostError> {
     let server = proc_root.join(relative_root).join(&request.server_id);
     let meta = fs::symlink_metadata(&server).map_err(|_| HostError::TargetMissing)?;
     if meta.dev() != request.expected_device || meta.ino() != request.expected_inode {
+        eprintln!(
+            "identity mismatch server={} expected_dev={} expected_ino={} observed_dev={} observed_ino={}",
+            server.display(),
+            request.expected_device,
+            request.expected_inode,
+            meta.dev(),
+            meta.ino()
+        );
         return Err(HostError::IdentityMismatch);
     }
     let sentinel = server.join(&request.sentinel);
     let sentinel_meta = fs::symlink_metadata(&sentinel).map_err(|_| HostError::SentinelMismatch)?;
     if sentinel_meta.ino() != request.sentinel_inode || sentinel_meta.file_type().is_symlink() {
+        eprintln!(
+            "sentinel mismatch path={} expected_ino={} observed_ino={} symlink={}",
+            sentinel.display(),
+            request.sentinel_inode,
+            sentinel_meta.ino(),
+            sentinel_meta.file_type().is_symlink()
+        );
         return Err(HostError::SentinelMismatch);
     }
     if read_start_time(request.pid) != Some(start_time) || !pidfd_alive(&pidfd, request.pid) {
@@ -153,7 +168,7 @@ pub fn write_receipt(directory: &Path, proof: &HostBootProof) -> Result<PathBuf,
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
-        .mode(0o600)
+        .mode(0o644)
         .open(&temp)
         .map_err(|_| HostError::ProofWriteFailed)?;
     file.write_all(&bytes)
