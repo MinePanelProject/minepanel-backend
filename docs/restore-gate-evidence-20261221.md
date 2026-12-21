@@ -151,9 +151,22 @@ candidate size=1503 hash=0e836306... (restored tree)
 workers=0
 ```
 
-`error_code:"Error"` remains generic because `RestoreStateUnavailableError` does
-not set `Error.name`; this is an observability gap, not a rollback failure.
-Whether it should be a typed code is a design decision, not changed here.
+`error_code` for this path is now typed
+`RestoreStateUnavailableError` (P2.3); it is no longer the generic literal
+`Error`. This is observability only, not a rollback behavior change.
+
+## Argus P2.3/P2.4 — typed codes and redacted logs
+
+All custom restore errors now set stable `name` values; `errorCode()` falls back
+to `RESTORE_EXECUTION_FAILED` for an unnamed `Error`, never literal `Error`.
+Focused tests assert terminal codes `RestoreStateUnavailableError`,
+`RESTORE_WORKER_EXIT_17`, `RestoreOrientationUnknownError`.
+
+Readiness WARN logs no longer include raw container tails or raw `last` logs;
+they log byte/line counts only. Worker stderr capture is retained and passed
+through `sanitizeRestoreContainerLog`, which now redacts UUIDs, Bearer values,
+absolute host paths and `KEY=value` env values, bounded to 4 KiB. Fixture covers
+path/env/UUID/Bearer removal while keeping the failure tail.
 
 ## Argus P1.1 — startup reconciliation corrected
 

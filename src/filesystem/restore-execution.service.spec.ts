@@ -2,7 +2,12 @@ import { readFileSync } from 'node:fs';
 import { ConfigService } from '@nestjs/config';
 import { serverRestores } from 'src/db/schema';
 import { isRestoreStopEligible } from 'src/servers/servers.service';
-import { RestoreAuthorizationLostError } from './backup.errors';
+import {
+  RestoreAuthorizationLostError,
+  RestoreOrientationUnknownError,
+  RestoreStateUnavailableError,
+  RestoreWorkerExitError,
+} from './backup.errors';
 import type { FilesystemConfig } from './filesystem-config';
 import {
   RestoreExecutionService,
@@ -98,6 +103,34 @@ describe('restore stage binds', () => {
 });
 
 describe('RestoreExecutionService failure classification', () => {
+  it('persists typed codes for proof timeout, worker exit and unknown orientation', async () => {
+    const { internals } = makeService();
+    const update = jest.fn().mockResolvedValue(undefined);
+    internals.load = jest.fn().mockResolvedValue({ ...row, status: 'RUNNING' });
+    internals.updatePhase = update;
+    await internals.classifyFailure(
+      row.id,
+      'START_INTENT',
+      testConfig,
+      new RestoreStateUnavailableError(),
+    );
+    expect(update.mock.calls.at(-1)?.[4]).toBe('RestoreStateUnavailableError');
+    await internals.classifyFailure(
+      row.id,
+      'EXTRACTING',
+      testConfig,
+      new RestoreWorkerExitError(17, 'extract stderr tail'),
+    );
+    expect(update.mock.calls.at(-1)?.[4]).toBe('RESTORE_WORKER_EXIT_17');
+    await internals.classifyFailure(
+      row.id,
+      'EXCHANGE_INTENT',
+      testConfig,
+      new RestoreOrientationUnknownError(),
+    );
+    expect(update.mock.calls.at(-1)?.[4]).toBe('RestoreOrientationUnknownError');
+  });
+
   it('classifies a worker failure before exchange as terminal FAILED', async () => {
     const { internals } = makeService();
     const classify = jest.fn().mockResolvedValue(undefined);

@@ -68,6 +68,8 @@ export const sanitizeRestoreContainerLog = (detail: string): string =>
   detail
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu, '<id>')
     .replace(/Bearer\s+[A-Za-z0-9._~-]+/giu, 'Bearer <redacted>')
+    .replace(/(?:\/(?:[A-Za-z0-9._-]+)){2,}/gu, '<path>')
+    .replace(/\b([A-Z][A-Z0-9_]{2,})=([^\s]+)/gu, '$1=<redacted>')
     .slice(-4000);
 
 export const parseRestoreBind = (bind: string) => {
@@ -839,12 +841,12 @@ export class RestoreExecutionService implements OnModuleInit {
       const startedMs = Date.parse(startedAt);
       const fresh = logs.split('\n').some((line) => isFreshReadinessLine(line, startedMs));
       Logger.warn(
-        `restore readiness logs bytes=${String(Buffer.byteLength(logs, 'utf8'))} fresh=${String(fresh)} tail=${JSON.stringify(logs.slice(-500))}`,
+        `restore readiness logs bytes=${String(Buffer.byteLength(logs, 'utf8'))} fresh=${String(fresh)} lines=${String(logs.split('\n').length)}`,
         'RestoreExecution',
       );
       if (!fresh && Math.floor((deadline - Date.now()) / 1000) % 10 === 0) {
         Logger.warn(
-          `restore readiness waiting id=${containerId} startedAt=${startedAt} last=${logs.slice(-600)}`,
+          `restore readiness waiting id=${containerId} startedAt=${startedAt} bytes=${String(Buffer.byteLength(logs, 'utf8'))}`,
           'RestoreExecution',
         );
       }
@@ -1050,7 +1052,9 @@ export class RestoreExecutionService implements OnModuleInit {
   }
 
   private errorCode(error: Error): string {
-    if (error instanceof Error && error.name.length > 0) return error.name.slice(0, 64);
+    if (error instanceof Error && error.name.length > 0 && error.name !== 'Error') {
+      return error.name.slice(0, 64);
+    }
     return 'RESTORE_EXECUTION_FAILED';
   }
 }

@@ -12,20 +12,90 @@ export class BackupArtifactUnavailableError extends Error {}
 export class BackupNotReadyError extends Error {}
 export class DownloadSessionInvalidError extends Error {}
 export class DownloadSessionExpiringError extends Error {}
-export class RestoreNotFoundError extends Error {}
-export class RestoreForbiddenError extends Error {}
-export class RestoreTargetNotStoppedError extends Error {}
-export class RestoreUnsupportedProfileError extends Error {}
-export class RestoreInProgressError extends Error {}
-export class RestoreArtifactUnavailableError extends Error {}
-export class RestoreInsufficientResourcesError extends Error {}
-export class RestoreStateUnavailableError extends Error {}
-export class RestoreIdempotencyConflictError extends Error {}
-export class RestoreRecoveryUnavailableError extends Error {}
-export class RestoreNotRollbackReadyError extends Error {}
-export class RestoreValidationError extends Error {}
-export class RestoreAuthorizationLostError extends Error {}
-export class RestoreOrientationUnknownError extends Error {}
+export class RestoreNotFoundError extends Error {
+  constructor() {
+    super('Restore not found');
+    this.name = 'RestoreNotFoundError';
+  }
+}
+export class RestoreForbiddenError extends Error {
+  constructor() {
+    super('Restore forbidden');
+    this.name = 'RestoreForbiddenError';
+  }
+}
+export class RestoreTargetNotStoppedError extends Error {
+  constructor() {
+    super('Restore target not stopped');
+    this.name = 'RestoreTargetNotStoppedError';
+  }
+}
+export class RestoreUnsupportedProfileError extends Error {
+  constructor() {
+    super('Restore profile unsupported');
+    this.name = 'RestoreUnsupportedProfileError';
+  }
+}
+export class RestoreInProgressError extends Error {
+  constructor() {
+    super('Restore in progress');
+    this.name = 'RestoreInProgressError';
+  }
+}
+export class RestoreArtifactUnavailableError extends Error {
+  constructor() {
+    super('Restore artifact unavailable');
+    this.name = 'RestoreArtifactUnavailableError';
+  }
+}
+export class RestoreInsufficientResourcesError extends Error {
+  constructor() {
+    super('Restore insufficient resources');
+    this.name = 'RestoreInsufficientResourcesError';
+  }
+}
+export class RestoreStateUnavailableError extends Error {
+  constructor() {
+    super('Restore state unavailable');
+    this.name = 'RestoreStateUnavailableError';
+  }
+}
+export class RestoreIdempotencyConflictError extends Error {
+  constructor() {
+    super('Restore idempotency conflict');
+    this.name = 'RestoreIdempotencyConflictError';
+  }
+}
+export class RestoreRecoveryUnavailableError extends Error {
+  constructor() {
+    super('Restore recovery unavailable');
+    this.name = 'RestoreRecoveryUnavailableError';
+  }
+}
+export class RestoreNotRollbackReadyError extends Error {
+  constructor() {
+    super('Restore not rollback ready');
+    this.name = 'RestoreNotRollbackReadyError';
+  }
+}
+export class RestoreValidationError extends Error {
+  constructor() {
+    super('Restore validation failed');
+    this.name = 'RestoreValidationError';
+  }
+}
+export class RestoreAuthorizationLostError extends Error {
+  constructor() {
+    super('Restore authorization lost');
+    this.name = 'RestoreAuthorizationLostError';
+  }
+}
+export class RestoreOrientationUnknownError extends Error {
+  constructor() {
+    super('Restore orientation unknown');
+    this.name = 'RestoreOrientationUnknownError';
+  }
+}
 export class RestoreWorkerExitError extends Error {
   constructor(
     readonly exitCode: number,

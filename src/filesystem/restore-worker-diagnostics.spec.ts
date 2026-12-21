@@ -17,11 +17,15 @@ describe('restore worker diagnostics', () => {
 
   it('redacts ids and bearer values while retaining the failure tail', () => {
     const detail = sanitizeRestoreContainerLog(
-      'extract failed for 11111111-1111-4111-8111-111111111111\nAuthorization: Bearer abc.def-123\nstage quota EXCEEDED',
+      'extract failed for 11111111-1111-4111-8111-111111111111\nAuthorization: Bearer abc.def-123\nopen /srv/minepanel-quota/stage/world/level.dat\nplayer Steve joined\nFS_HELPER_TOKEN=super-secret\nstage quota EXCEEDED',
     );
     expect(detail).not.toContain('11111111-1111-4111-8111-111111111111');
     expect(detail).not.toContain('abc.def-123');
+    expect(detail).not.toContain('/srv/minepanel-quota');
+    expect(detail).not.toContain('super-secret');
     expect(detail).toContain('<id>');
+    expect(detail).toContain('<path>');
+    expect(detail).toContain('FS_HELPER_TOKEN=<redacted>');
     expect(detail).toContain('stage quota EXCEEDED');
   });
 
