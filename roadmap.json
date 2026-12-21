@@ -191,8 +191,8 @@
       "name": "Core Operations",
       "status": "wip",
       "description": "Core Minecraft operations, built in dependency order on the stable backend and Phase 2A foundations.",
-      "progress": 33,
-      "progressLabel": "5/15 features complete",
+      "progress": 40,
+      "progressLabel": "6/15 features complete",
       "items": [
         {
           "text": "Console command broker",
@@ -216,7 +216,7 @@
         },
         {
           "text": "Stopped-server restore",
-          "done": false
+          "done": true
         },
         {
           "text": "Controlled filesystem writes",

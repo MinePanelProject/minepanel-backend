@@ -183,13 +183,12 @@ MUST NOT gate the core Minecraft management path.
 ## 5. Committed — Core operations (phase `3`)
 
 Item order is the published order in `roadmap.json`; it expresses dependency order, not a schedule.
-Four features are implemented and trusted-smoke green, behind their default-off flags: the console
-command broker, read-only console log streaming, stopped-server backups, and verified download.
-Restore E is implemented and merged behind the restore flag, but its full backend real-Docker
-boot/rollback fixture remains the enable gate. Restore create now returns the uniform
-authenticated `404` from a route guard before DTO/param validation when either restore flag is
-off; unauthenticated requests remain `401` from the global JWT guard. The remaining Phase 3
-features are pending.
+Six features are closed flag-gated behind their default-off flags: console command broker, read-only
+console log streaming, player telemetry, stopped-server backups, verified download and stopped-server
+restore. Restore passed the final real-Docker chain on code `8a02613` / helper `ed644854…` (happy path,
+EXTRACTING/post-exchange/EXCHANGE_INTENT restarts, failed-proof rollback, flag-off and idempotency);
+`SERVER_FILESYSTEM_RESTORE_ENABLED=false` and activation restrictions remain documented. The remaining
+Phase 3 features are pending.
 
 **Delivered prerequisite:** database role separation (break-glass superuser, migration/owner role,
 runtime DML role with append-only SELECT/INSERT-only privileges) is implemented and verified; it
@@ -202,7 +201,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 3 | Player stats and events | `CLOSED` — flag-gated | Nine-item real Vanilla/Pi enable gate passed; `SERVER_PLAYER_TELEMETRY_ENABLED=false`; owner retention/read-audit/online-mode restrictions documented in `docs/player-telemetry.md` |
 | 4 | Stopped-server backups | `CLOSED` — flag-gated | Unit/e2e and trusted stopped-server backup smoke; `SERVER_FILE_MANAGER_ENABLED=false` |
 | 5 | Verified backup download | `CLOSED` — flag-gated | Unit/e2e and real-Docker download smoke |
-| 6 | Stopped-server restore | `IMPLEMENTED` / `VERIFIED` partial | Happy path real-Docker reaches `SUCCEEDED` with host proof consumed; crash/restart, failed-proof rollback, failure matrix and flag-off 404 gate remain; `SERVER_FILESYSTEM_RESTORE_ENABLED=false` |
+| 6 | Stopped-server restore | `CLOSED` — flag-gated | Final real-Docker chain on `8a02613`/helpers `ed644854…` passed: happy path `SUCCEEDED`, EXTRACTING/post-exchange/EXCHANGE_INTENT restarts, failed-proof `NEEDS_ROLLBACK→ROLLED_BACK`, flag-off 404 and idempotency; independent final review PASS. Restrictions: single-backend pilot (multi-instance requires owner sign-off), 422 proof/quota coarse, `0644` unsigned proof trust; `SERVER_FILESYSTEM_RESTORE_ENABLED=false` |
 | 7 | Controlled filesystem writes | `IMPLEMENTED` (A only) | PG boundary/schema/fences merged behind flags; writer/routes/host quota and real gate pending |
 | 8 | Scheduler foundation | `IMPLEMENTED` | Migrations/tests merged behind `SERVER_SCHEDULER_ENABLED=false`; real-clock/lease/SIGTERM gate pending |
 | 9 | Scheduled tasks | `IMPLEMENTED` (backup-only) | Backup dispatch/recovery/core safety merged behind `SERVER_SCHEDULER_BACKUP_ENABLED=false`; restart/start/stop/commands and real gate pending |
@@ -227,8 +226,9 @@ Open decisions and accepted engineering items that constrain this phase are list
 
 ### 5.1 Closure gaps (reconciled 2026-12-21)
 
-- **Item 6 restore:** happy path real-Docker reaches `SUCCEEDED` with proof consumed; crash/restart
-  during boot, failed-proof rollback, failure matrix and flag-off 400-vs-404 remain. Not `CLOSED`.
+- **Item 6 restore:** `CLOSED` flag-gated after the final real-Docker chain and independent PASS;
+  single-backend pilot only (multi-instance requires owner sign-off), 422 proof/quota mapping coarse,
+  and the proof is an unsigned `0644` filesystem artifact.
 - **Item 7 filesystem writes:** only increment A (PG boundary/schema/fences) is implemented; writer,
   routes, host quota and the real gate remain.
 - **Items 8–9 scheduler:** foundation and backup-only scheduled tasks are implemented behind flags;
