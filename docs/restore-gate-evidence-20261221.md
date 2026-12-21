@@ -172,6 +172,23 @@ Focused tests cover PRE/POST/unknown `EXCHANGE_INTENT`, pre-exchange,
 `SWAPPED`, parallel startup double-run, audit count and row updates. Typecheck,
 lint and build pass; focused spec 14/14.
 
+## Argus P1.2 — stage binds and NO_XDEV confinement
+
+Worker now binds only the per-restore slot
+`${restoreStagePathHost}/${serverId}/${restoreId}` at
+`/restore-stage/${serverId}/${restoreId}:rw`; the agent binds the same slot at
+`/stage:ro`. The stage root is never mounted. `FS_EXTRACT_STAGE_ROOT` remains
+`/restore-stage`; the agent treats `/stage` as the exact slot.
+
+Archive/manifest opens keep `NO_XDEV`. `allow_final_mount` now opens the parent
+with `open_beneath` (NO_XDEV, no symlinks) and only the final component with a
+plain `openat` + `O_NOFOLLOW`, so the exception cannot cross a mount or symlink
+above the final component. Negative tests cover parent mount crossing
+(`/proc/version` with allow=true) and symlinked sibling escape.
+
+Rust: fmt/clippy clean, 84 helper tests pass. Nest: exact-bind unit assertions,
+typecheck/lint/build and focused spec pass.
+
 ## Failure matrix — coverage
 
 | Row | Evidence | State |

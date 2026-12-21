@@ -341,7 +341,7 @@ fn open_pair(
             .map_err(|_| ExtractError::ArchiveMissing)?,
         libc::O_RDONLY,
         0,
-        true,
+        false,
     )
     .map_err(map_pair_error)?;
     let manifest = open_beneath_with(
@@ -350,7 +350,7 @@ fn open_pair(
             .map_err(|_| ExtractError::ManifestMissing)?,
         libc::O_RDONLY,
         0,
-        true,
+        false,
     )
     .map_err(map_pair_error)?;
     Ok((File::from(archive), File::from(manifest)))

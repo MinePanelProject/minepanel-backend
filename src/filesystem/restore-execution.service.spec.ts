@@ -4,7 +4,12 @@ import { serverRestores } from 'src/db/schema';
 import { isRestoreStopEligible } from 'src/servers/servers.service';
 import { RestoreAuthorizationLostError } from './backup.errors';
 import type { FilesystemConfig } from './filesystem-config';
-import { RestoreExecutionService, verifyHostBootProof } from './restore-execution.service';
+import {
+  RestoreExecutionService,
+  restoreAgentStageBind,
+  restoreWorkerStageBind,
+  verifyHostBootProof,
+} from './restore-execution.service';
 
 type RestoreRow = typeof serverRestores.$inferSelect;
 
@@ -78,6 +83,19 @@ const makeService = () => {
   const internals = service as unknown as Internals;
   return { service, internals };
 };
+
+describe('restore stage binds', () => {
+  it('binds exactly the per-restore slot, never the stage root', () => {
+    expect(restoreWorkerStageBind('/stage', 'server', 'restore')).toBe(
+      '/stage/server/restore:/restore-stage/server/restore:rw',
+    );
+    expect(restoreAgentStageBind('/stage', 'server', 'restore')).toBe(
+      '/stage/server/restore:/stage:ro',
+    );
+    expect(restoreWorkerStageBind('/stage', 'server', 'restore')).not.toContain('/stage:/');
+    expect(restoreAgentStageBind('/stage', 'server', 'restore')).not.toContain('/stage:/');
+  });
+});
 
 describe('RestoreExecutionService failure classification', () => {
   it('classifies a worker failure before exchange as terminal FAILED', async () => {

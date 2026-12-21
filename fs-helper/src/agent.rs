@@ -233,11 +233,7 @@ fn prepare(
         &mut counter,
         request.deadline,
     )?;
-    let stage_world = request
-        .stage_root
-        .join(&request.server_id)
-        .join(&request.restore_id)
-        .join("world");
+    let stage_world = request.stage_root.join("world");
     copy_tree(
         &stage_world,
         &candidate_dir.join("world"),
@@ -723,7 +719,9 @@ mod tests {
                 attempt: 1,
                 data_root: self.root.join("data"),
                 journal_root: self.root.join("journal"),
-                stage_root: self.root.join("stage"),
+                stage_root: self
+                    .root
+                    .join("stage/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222"),
                 deadline: Instant::now() + std::time::Duration::from_secs(30),
             }
         }

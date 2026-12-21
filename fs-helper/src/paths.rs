@@ -136,10 +136,42 @@ pub fn open_beneath_with(
     allow_final_mount: bool,
 ) -> Result<OwnedFd, PathError> {
     let name = relative.as_cstring()?;
-    let mut resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
-    if !allow_final_mount {
-        resolve |= RESOLVE_NO_XDEV;
+    if allow_final_mount {
+        let (final_name, parent) = relative.components.split_last().ok_or(PathError::Empty)?;
+        let parent_relative = RelativePath {
+            components: parent.to_vec(),
+        };
+        let parent_fd = if parent.is_empty() {
+            None
+        } else {
+            Some(open_beneath(
+                root,
+                &parent_relative,
+                libc::O_RDONLY | libc::O_DIRECTORY,
+                0,
+            )?)
+        };
+        let final_c = CString::new(final_name.as_str()).map_err(|_| PathError::Nul)?;
+        // SAFETY: openat receives a directory fd (or the confined root when the
+        // final component is top-level), a NUL-terminated single component, and
+        // O_NOFOLLOW; only the final mount component may cross a mount.
+        let result = unsafe {
+            libc::openat(
+                parent_fd
+                    .as_ref()
+                    .map_or_else(|| root.as_raw_fd(), |fd| fd.as_raw_fd()),
+                final_c.as_ptr(),
+                flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                mode,
+            )
+        };
+        if result < 0 {
+            return Err(map_io_error(io::Error::last_os_error()));
+        }
+        // SAFETY: a non-negative openat result is a fresh owned file descriptor.
+        return Ok(unsafe { OwnedFd::from_raw_fd(result) });
     }
+    let resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
     let how = OpenHow {
         flags: (flags as u32 as u64) | libc::O_CLOEXEC as u64,
         mode: mode as u64,
@@ -342,6 +374,18 @@ mod tests {
         let root = File::open("/").expect("root /");
         let path = RelativePath::parse("proc/version").expect("valid path");
         assert!(open_beneath(root.as_fd(), &path, libc::O_RDONLY, 0).is_err());
+        // Even the final-mount exception cannot cross a mount above the final component.
+        assert!(open_beneath_with(root.as_fd(), &path, libc::O_RDONLY, 0, true).is_err());
+    }
+
+    #[test]
+    fn final_mount_exception_still_rejects_symlinked_parent_escape() {
+        let root = Root::new();
+        let outside = Root::new();
+        fs::create_dir(outside.path.join("slot")).expect("outside slot");
+        symlink(&outside.path, root.path.join("escape")).expect("escape symlink");
+        let path = RelativePath::parse("escape/slot").expect("valid path");
+        assert!(open_beneath_with(root.file.as_fd(), &path, libc::O_RDONLY, 0, true).is_err());
     }
 
     #[test]

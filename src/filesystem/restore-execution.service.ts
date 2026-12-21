@@ -36,6 +36,31 @@ const AGENT_NANO_CPUS = 500_000_000;
 const AGENT_PIDS = 32;
 const AGENT_TIMEOUT_MS = 14 * 60 * 1000;
 const HOST_PROOF_MAX_AGE_MS = 15 * 60 * 1000;
+
+export function restoreStageSlot(
+  stagePathHost: string,
+  serverId: string,
+  restoreId: string,
+): string {
+  return `${stagePathHost}/${serverId}/${restoreId}`;
+}
+
+export function restoreWorkerStageBind(
+  stagePathHost: string,
+  serverId: string,
+  restoreId: string,
+): string {
+  const slot = restoreStageSlot(stagePathHost, serverId, restoreId);
+  return `${slot}:/restore-stage/${serverId}/${restoreId}:rw`;
+}
+
+export function restoreAgentStageBind(
+  stagePathHost: string,
+  serverId: string,
+  restoreId: string,
+): string {
+  return `${restoreStageSlot(stagePathHost, serverId, restoreId)}:/stage:ro`;
+}
 const WORKER_TIMEOUT_MS = 31 * 60 * 1000;
 const BOOT_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -581,7 +606,7 @@ export class RestoreExecutionService implements OnModuleInit {
         labels,
         binds: [
           `${pair}:/backups/v1/${row.serverId}/${row.backupId}:ro`,
-          `${config.restoreStagePathHost}:/restore-stage:rw`,
+          restoreWorkerStageBind(config.restoreStagePathHost, row.serverId, row.id),
         ],
         memoryBytes: WORKER_MEMORY_BYTES,
         nanoCpus: WORKER_NANO_CPUS,
@@ -603,7 +628,7 @@ export class RestoreExecutionService implements OnModuleInit {
         labels,
         [
           `${pair}:/backups/v1/${row.serverId}/${row.backupId}:ro`,
-          `${config.restoreStagePathHost}:/restore-stage:rw`,
+          restoreWorkerStageBind(config.restoreStagePathHost, row.serverId, row.id),
         ],
         WORKER_TIMEOUT_MS,
         config.workerImage,
@@ -668,7 +693,7 @@ export class RestoreExecutionService implements OnModuleInit {
       binds: [
         `${config.dataPathHost}:/data:rw`,
         `${journal}:/journal:rw`,
-        `${config.restoreStagePathHost}:/stage:ro`,
+        restoreAgentStageBind(config.restoreStagePathHost, row.serverId, row.id),
       ],
       memoryBytes: AGENT_MEMORY_BYTES,
       nanoCpus: AGENT_NANO_CPUS,
@@ -682,7 +707,7 @@ export class RestoreExecutionService implements OnModuleInit {
         [
           `${config.dataPathHost}:/data:rw`,
           `${journal}:/journal:rw`,
-          `${config.restoreStagePathHost}:/stage:ro`,
+          restoreAgentStageBind(config.restoreStagePathHost, row.serverId, row.id),
         ],
         AGENT_TIMEOUT_MS,
         config.workerImage,

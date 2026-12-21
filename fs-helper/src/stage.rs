@@ -4,7 +4,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::paths::{open_beneath, open_beneath_with, RelativePath};
+use crate::paths::{open_beneath_with, RelativePath};
 
 const FS_IOC_FSGETXATTR: libc::c_ulong = 0x801c_581f;
 
