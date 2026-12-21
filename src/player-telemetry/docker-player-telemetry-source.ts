@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { APPROVED_MINECRAFT_IMAGE, DockerService } from 'src/docker/docker.service';
 import { DockerLogFrameDecoder } from 'src/realtime/stream-output';
 
@@ -91,7 +91,7 @@ export type PlayerTelemetryDockerSeam = Pick<
 
 @Injectable()
 export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
-  constructor(private readonly docker: PlayerTelemetryDockerSeam) {}
+  constructor(@Inject(DockerService) private readonly docker: PlayerTelemetryDockerSeam) {}
 
   async sampleList(
     serverId: string,

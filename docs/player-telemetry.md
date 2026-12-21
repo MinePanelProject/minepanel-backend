@@ -213,3 +213,7 @@ claimed. A bounded
 than returning partial counts labelled exact. Completed/closed sessions are
 deleted with the 30-day cleanup; stale open sessions are censored while a live
 current segment with an unexpired collector lease is preserved.
+
+## Real Debian/Pi Docker gate (2026-12-21)
+
+Gate evidence was collected on the Pi with the pinned itzg/minecraft-server 2026.8.2 digest, VANILLA 1.21.1, ONLINE_MODE=false, EULA/RCON, and a real mineflayer/minecraft-protocol offline client. Two join/chat/leave cycles produced 8 real events (4 join, 4 leave), 4 complete observed sessions (durations 5.5 s to 59 s), fresh summary at count 0 after leave, and statistics joins/leaves/complete sessions consistent with the DB. A JVM restart kept events/sessions at 8/4, closed segments with restart evidence and opened one new segment without duplicate rows; RCON list via the API returned the real zero-player roster. One prerequisite boot bug was fixed in DockerPlayerTelemetrySource with an @Inject(DockerService) token, and the first create attempt was blocked by a missing minepanel_network. The flag remains default-off; this is gate evidence, not an enablement decision.
