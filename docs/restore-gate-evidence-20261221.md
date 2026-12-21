@@ -155,6 +155,23 @@ workers=0
 not set `Error.name`; this is an observability gap, not a rollback failure.
 Whether it should be a typed code is a design decision, not changed here.
 
+## Argus P1.1 — startup reconciliation corrected
+
+`RestoreExecutionService.onModuleInit` now:
+- classifies `ADMITTED|EXTRACTING|STAGED` as pre-exchange `FAILED`;
+- inspects `EXCHANGE_INTENT` via the agent orientation receipt:
+  `PREPARED` → `FAILED`, `EXCHANGED` → `NEEDS_ROLLBACK`, anything unreadable →
+  `AMBIGUOUS`;
+- maps `SWAPPED|START_INTENT|VERIFYING` → `NEEDS_ROLLBACK`;
+- applies the result in a short transaction with `SELECT ... FOR UPDATE`, a
+  conditional `UPDATE ... RETURNING`, DB `clock_timestamp()`, and audit/system
+  event writes in the same transaction;
+- logs only after a row actually changed.
+
+Focused tests cover PRE/POST/unknown `EXCHANGE_INTENT`, pre-exchange,
+`SWAPPED`, parallel startup double-run, audit count and row updates. Typecheck,
+lint and build pass; focused spec 14/14.
+
 ## Failure matrix — coverage
 
 | Row | Evidence | State |
