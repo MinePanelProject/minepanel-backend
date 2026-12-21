@@ -177,6 +177,42 @@ predated the stage/pair fix commit; this `ed644…` run is on current HEAD and
 includes the corrected harness marker assertion. No earlier-helper limitation
 remains for the happy path.
 
+## Final real-Docker restart at EXCHANGE_INTENT — current HEAD
+
+Helper:
+`minepanel-fs-helper@sha256:ed6448542826b8b87d64d6f34b201b501ddc0ee32434b45145b90af76ffb162a`.
+
+The restore reached `RUNNING/EXCHANGE_INTENT/1`; the backend was stopped and
+restarted there. The journal had already moved to `EXCHANGED`:
+
+```text
+journal: phase=EXCHANGED attempt=1
+live_device=1792 live_inode=38  candidate_device=1792 candidate_inode=237
+live_sentinel=.minepanel-restore-sentinel-304ae7a5-...
+candidate_sentinel=.minepanel-restore-sentinel-e59c8519-...
+```
+
+Startup orientation therefore selected `NEEDS_ROLLBACK`:
+
+```text
+NEEDS_ROLLBACK/NEEDS_ROLLBACK/1/RESTORE_ABORTED
+workers=0
+live ino=237  candidate ino=38     (exact swap)
+live world sha256 c6484b54d4e58682164c2c79359ca3b8468cecacc99dd4e03411df88966746f9
+candidate world sha256 1a3f58d83195af958cf13016cc9b516cc2a6ee5ed2cfdc442ddd3828aa7e4979
+stage world sha256 c6484b54...
+crash EXCHANGE_INTENT passed (NEEDS_ROLLBACK/NEEDS_ROLLBACK)
+```
+
+No `SUCCEEDED`; no worker or duplicate row; the original tree is recoverable in
+candidate and live is the swapped-in staged world.
+
+The `PREPARED` orientation is covered by the focused startup-reconciliation test
+(`EXCHANGE_INTENT` + `PREPARED` receipt → `FAILED`), not by a second real run.
+Startup orientation also takes `pg_try_advisory_xact_lock(7334)` and re-reads
+row/attempt before inspecting; the lock and bumped-attempt skip are covered by
+focused unit tests.
+
 ## Final real-Docker crash after exchange — current HEAD
 
 Helper:
