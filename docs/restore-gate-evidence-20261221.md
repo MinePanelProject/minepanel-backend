@@ -177,6 +177,37 @@ predated the stage/pair fix commit; this `ed644…` run is on current HEAD and
 includes the corrected harness marker assertion. No earlier-helper limitation
 remains for the happy path.
 
+## Final real-Docker failed host proof → rollback — current HEAD
+
+Helper:
+`minepanel-fs-helper@sha256:ed6448542826b8b87d64d6f34b201b501ddc0ee32434b45145b90af76ffb162a`.
+
+The proof was removed after `START_INTENT`; the backend never accepted it:
+
+```text
+START inspect running=true pid=809886 startedAt=2026-12-21T21:57:26.08976086Z
+BAD_PROOF removed .../proof/boot-89ba9a5b-1f88-4a20-9193-b3db1d0aaa4c-1.json
+NEEDS_ROLLBACK/NEEDS_ROLLBACK/1/RestoreStateUnavailableError
+workers=0
+liveSize=1500 liveHash=8e8f6c43ce7e299fc10b480bf05bb0890046f38e147c17d22f1125f47fcaaaa5
+```
+
+No `BOOT_PROVED`/`SUCCEEDED`. Rollback (harness re-authenticated) returned 202:
+
+```text
+POST rollback -> 202 {"restoreId":"89ba9a5b-1f88-4a20-9193-b3db1d0aaa4c","status":"ROLLED_BACK"}
+
+after:
+DB ROLLED_BACK/ROLLED_BACK, error_code=null
+live size=14   hash=1a3f58d83195af958cf13016cc9b516cc2a6ee5ed2cfdc442ddd3828aa7e4979
+candidate size=1498 hash=add8403cf1fb7d07ba74fa0161ad1cca894d9d88bf2ec77ff875904bd8649090
+workers=0
+```
+
+The old live tree is back in live (14-byte mutated level); the restored tree is
+in candidate. The proof was never accepted/re-consumed; no duplicate worker or
+row.
+
 ## Final real-Docker restart at EXCHANGE_INTENT — current HEAD
 
 Helper:
