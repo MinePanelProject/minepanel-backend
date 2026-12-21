@@ -277,7 +277,13 @@ describe('Authentication flow (PostgreSQL e2e)', () => {
     await request(app.getHttpServer())
       .get('/health')
       .expect(200)
-      .expect({ status: 'ok', db: 'ok', docker: 'ok', version: process.env.PANEL_VERSION });
+      .expect({
+        status: 'ok',
+        db: 'ok',
+        docker: 'ok',
+        scheduler_backup_ambiguous_unresolved: 0,
+        version: process.env.PANEL_VERSION,
+      });
   });
 
   it('keeps the current refresh session and revokes others on a normal password change', async () => {

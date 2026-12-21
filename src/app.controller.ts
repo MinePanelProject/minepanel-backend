@@ -1,4 +1,4 @@
-import { Controller, Get, HttpCode, HttpStatus, Inject, Res } from '@nestjs/common';
+import { Controller, Get, HttpCode, HttpStatus, Inject, Optional, Res } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { sql } from 'drizzle-orm';
@@ -12,6 +12,7 @@ import { parseConsoleFlag } from './console/console-config';
 import { DockerService } from './docker/docker.service';
 import { parsePlayerTelemetryFlag } from './player-telemetry/player-telemetry.config';
 import { parseSchedulerFlag } from './scheduler/scheduler.config';
+import { SchedulerBackupService } from './scheduler/scheduler-backup.service';
 import { backupAdmissionEnabled } from './scheduler/scheduler-task-registry';
 
 export const PANEL_PROTOCOL_VERSION = 1;
@@ -56,6 +57,7 @@ export class AppController {
     private configService: ConfigService,
     private dockerService: DockerService,
     @Inject(DRIZZLE) private db: DrizzleDB,
+    @Optional() private readonly backup?: SchedulerBackupService,
   ) {}
 
   @Public()
@@ -120,7 +122,11 @@ export class AppController {
       .catch(() => 'error' as const);
     const docker = this.dockerService.ping().then((ok) => (ok ? 'ok' : 'error'));
 
-    const [dbStatus, dockerStatus] = await Promise.all([db, docker]);
+    const [dbStatus, dockerStatus, ambiguous] = await Promise.all([
+      db,
+      docker,
+      this.backup?.ambiguousCount().catch(() => 0) ?? Promise.resolve(0),
+    ]);
     const healthy = dbStatus === 'ok' && dockerStatus === 'ok';
 
     res.status(healthy ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE);
@@ -129,6 +135,7 @@ export class AppController {
       status: healthy ? 'ok' : 'degraded',
       db: dbStatus,
       docker: dockerStatus,
+      scheduler_backup_ambiguous_unresolved: ambiguous,
       version: resolvePanelVersion(this.configService.get<string>('PANEL_VERSION')),
     };
   }

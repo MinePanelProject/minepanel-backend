@@ -109,6 +109,7 @@ describe('AppController', () => {
       status: 'ok',
       db: 'ok',
       docker: 'ok',
+      scheduler_backup_ambiguous_unresolved: 0,
       version: '1.0',
     });
     expect(res.status).toHaveBeenCalledWith(HttpStatus.OK);
@@ -125,6 +126,7 @@ describe('AppController', () => {
       status: 'degraded',
       db: 'error',
       docker: 'ok',
+      scheduler_backup_ambiguous_unresolved: 0,
       version: '1.0',
     });
     expect(res.status).toHaveBeenCalledWith(HttpStatus.SERVICE_UNAVAILABLE);
@@ -141,6 +143,7 @@ describe('AppController', () => {
       status: 'degraded',
       db: 'ok',
       docker: 'error',
+      scheduler_backup_ambiguous_unresolved: 0,
       version: '1.0',
     });
     expect(res.status).toHaveBeenCalledWith(HttpStatus.SERVICE_UNAVAILABLE);

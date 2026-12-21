@@ -56,9 +56,12 @@ describe('AppController health (e2e)', () => {
   });
 
   it('reports the explicit healthy database and docker providers', async () => {
-    await request(app.getHttpServer())
-      .get('/health')
-      .expect(200)
-      .expect({ status: 'ok', db: 'ok', docker: 'ok', version: process.env.PANEL_VERSION });
+    await request(app.getHttpServer()).get('/health').expect(200).expect({
+      status: 'ok',
+      db: 'ok',
+      docker: 'ok',
+      scheduler_backup_ambiguous_unresolved: 0,
+      version: process.env.PANEL_VERSION,
+    });
   });
 });

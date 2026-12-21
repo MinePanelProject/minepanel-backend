@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { and, eq, gt, inArray } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
 import { AUDIT_ACTIONS, AUDIT_TARGET_TYPES, SYSTEM_EVENT_TYPES } from 'src/audit/audit-actions';
 import { SYSTEM_ACTOR } from 'src/common/event-record';
@@ -29,6 +29,8 @@ import {
   hasActiveBackup,
   hasActiveFileOperation,
   hasActiveRestore,
+  hasAnyActiveBackup,
+  hasAnyActiveRestore,
   hasFileEnrollment,
   lockLifecycle,
 } from 'src/servers/lifecycle-fence';
@@ -40,6 +42,7 @@ const DOMAIN_DEADLINE_MS = BACKUP_DURATION_MS;
 @Injectable()
 export class SchedulerBackupService {
   private readonly logger = new Logger(SchedulerBackupService.name);
+  private stopping = false;
 
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
@@ -49,6 +52,20 @@ export class SchedulerBackupService {
     private readonly audit: AuditService,
     private readonly events: SystemEventsService,
   ) {}
+
+  stopPermits(): void {
+    this.stopping = true;
+  }
+
+  async ambiguousCount(): Promise<number> {
+    const [row] = await this.db
+      .select({ value: sql<number>`count(*)` })
+      .from(schedulerRuns)
+      .where(
+        and(eq(schedulerRuns.state, 'AMBIGUOUS'), eq(schedulerRuns.taskType, 'SERVER_BACKUP')),
+      );
+    return Number(row?.value ?? 0);
+  }
 
   async execute(run: RunRow): Promise<void> {
     try {
@@ -114,6 +131,8 @@ export class SchedulerBackupService {
         .where(eq(schedulerRuns.id, run.id))
         .for('update');
       await lockLifecycle(tx);
+      const [clock] = await tx.execute<{ now: string }>(sql`SELECT clock_timestamp()::text AS now`);
+      const dbNow = new Date(clock?.now ?? 0);
       if (definition === undefined || current === undefined || current.state !== 'RUNNING') {
         return { ok: false, reason: 'STALE_RUN' };
       }
@@ -149,7 +168,9 @@ export class SchedulerBackupService {
         (await hasFileEnrollment(tx, run.serverId)) ||
         (await hasActiveFileOperation(tx, run.serverId)) ||
         (await hasActiveBackup(tx, run.serverId)) ||
-        (await hasActiveRestore(tx, run.serverId))
+        (await hasActiveRestore(tx, run.serverId)) ||
+        (await hasAnyActiveBackup(tx)) ||
+        (await hasAnyActiveRestore(tx))
       ) {
         return { ok: false, reason: 'BACKUP_BUSY' };
       }
@@ -160,13 +181,13 @@ export class SchedulerBackupService {
           and(
             eq(schedulerRuns.serverId, run.serverId),
             eq(schedulerRuns.taskType, 'SERVER_BACKUP'),
-            gt(schedulerRuns.backupAdmittedAt, new Date(Date.now() - 23 * 60 * 60_000)),
+            gt(schedulerRuns.backupAdmittedAt, new Date(dbNow.getTime() - 23 * 60 * 60_000)),
           ),
         )
         .limit(1);
       if (recent !== undefined) return { ok: false, reason: 'BACKUP_COOLDOWN' };
       const backupId = crypto.randomUUID();
-      const deadlineAt = new Date(Date.now() + DOMAIN_DEADLINE_MS);
+      const deadlineAt = new Date(dbNow.getTime() + DOMAIN_DEADLINE_MS);
       await tx.insert(serverBackups).values({
         id: backupId,
         serverId: run.serverId,
@@ -181,7 +202,7 @@ export class SchedulerBackupService {
       });
       await tx
         .update(schedulerRuns)
-        .set({ scheduledBackupId: backupId, backupAdmittedAt: new Date() })
+        .set({ scheduledBackupId: backupId, backupAdmittedAt: dbNow })
         .where(eq(schedulerRuns.id, run.id));
       await this.audit.record(
         {
@@ -220,6 +241,9 @@ export class SchedulerBackupService {
         .where(eq(serverBackups.id, backupId))
         .for('update');
       await lockLifecycle(tx);
+      const [clock] = await tx.execute<{ now: string }>(sql`SELECT clock_timestamp()::text AS now`);
+      const dbNow = new Date(clock?.now ?? 0);
+      if (this.stopping) return false;
       if (
         run === undefined ||
         backup === undefined ||
@@ -229,12 +253,12 @@ export class SchedulerBackupService {
         run.workerId === null ||
         run.generation === 0 ||
         run.leaseExpiresAt === null ||
-        run.startBy.getTime() <= Date.now() ||
-        run.leaseExpiresAt.getTime() <= Date.now()
+        run.startBy.getTime() <= dbNow.getTime() ||
+        run.leaseExpiresAt.getTime() <= dbNow.getTime()
       ) {
         return false;
       }
-      const now = new Date();
+      const now = dbNow;
       await tx
         .update(serverBackups)
         .set({ status: 'RUNNING', startedAt: now })
@@ -292,6 +316,53 @@ export class SchedulerBackupService {
     } catch {
       await this.markAmbiguous(runId, 'BACKUP_DISPATCH_AMBIGUOUS');
     }
+  }
+
+  async sealPendingWithoutPermit(): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const [clock] = await tx.execute<{ now: string }>(sql`SELECT clock_timestamp()::text AS now`);
+      const now = new Date(clock?.now ?? 0);
+      const rows = await tx
+        .select({ run: schedulerRuns, backup: serverBackups })
+        .from(schedulerRuns)
+        .innerJoin(serverBackups, eq(serverBackups.id, schedulerRuns.scheduledBackupId))
+        .where(
+          and(
+            eq(schedulerRuns.taskType, 'SERVER_BACKUP'),
+            eq(schedulerRuns.state, 'RUNNING'),
+            isNull(schedulerRuns.dispatchPermitAt),
+            eq(serverBackups.status, 'PENDING'),
+          ),
+        )
+        .limit(8)
+        .for('update', { skipLocked: true });
+      for (const { run, backup } of rows) {
+        await lockLifecycle(tx);
+        const [fresh] = await tx
+          .select({ run: schedulerRuns, backup: serverBackups })
+          .from(schedulerRuns)
+          .innerJoin(serverBackups, eq(serverBackups.id, schedulerRuns.scheduledBackupId))
+          .where(and(eq(schedulerRuns.id, run.id), eq(serverBackups.id, backup.id)))
+          .for('update');
+        if (
+          fresh === undefined ||
+          fresh.run.state !== 'RUNNING' ||
+          fresh.run.dispatchPermitAt !== null ||
+          fresh.backup.status !== 'PENDING' ||
+          (fresh.run.leaseExpiresAt !== null && fresh.run.leaseExpiresAt.getTime() > now.getTime())
+        ) {
+          continue;
+        }
+        await tx
+          .update(serverBackups)
+          .set({ status: 'FAILED', errorCode: 'BACKUP_NOT_DISPATCHED', finishedAt: now })
+          .where(and(eq(serverBackups.id, backup.id), eq(serverBackups.status, 'PENDING')));
+        await tx
+          .update(schedulerRuns)
+          .set({ state: 'SKIPPED', reason: 'BACKUP_NOT_DISPATCHED', finishedAt: now })
+          .where(and(eq(schedulerRuns.id, run.id), eq(schedulerRuns.state, 'RUNNING')));
+      }
+    });
   }
 
   async reconcile(): Promise<void> {

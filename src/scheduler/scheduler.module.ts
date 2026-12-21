@@ -38,7 +38,7 @@ export class SchedulerModule {
         SchedulerBackupService,
         ...(active ? [SchedulerPlannerService] : []),
       ],
-      exports: [SchedulerService],
+      exports: [SchedulerService, SchedulerBackupService],
     };
   }
 }

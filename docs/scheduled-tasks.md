@@ -35,6 +35,27 @@ exact linked backup (success/failure/ambiguous or domain deadline) and never
 retries or releases on worker lease. The worker routes `SERVER_BACKUP` away from
 `SERVER_CHECK`, and the scheduler slot covers `AWAITING_DOMAIN`.
 
+## C safety core
+
+The reaper scans active definitions under the control lock and suspends/bumps
+revision on lost creator/authority, cancelling only QUEUED/RETRY_WAIT runs with
+audit/events; admitted PENDING/AWAITING work is untouched. A bounded seal path
+moves PENDING-without-permit backups to `FAILED: BACKUP_NOT_DISPATCHED` and the
+run to `SKIPPED` under `7332`, so a late worker cannot take a permit. Admission
+also checks the shared host backup/restore singleton and DB-clock timestamps;
+the permit uses DB clock. Drain stops new permits and bounds the planner wait to
+12 s. `/api/health` exposes `scheduler_backup_ambiguous_unresolved`; the
+`scheduler.backup.ambiguous` ERROR log and runbook operator are documented below.
+
+## Ambiguity runbook
+
+Operator: the on-call panel/backup owner. Any nonzero
+`scheduler_backup_ambiguous_unresolved` or `scheduler.backup.ambiguous` means the
+backup may have run. Do not retry, delete archives, or force-unlock; inspect the
+exact linked backup/scheduler run, helper store/marker and D-8 evidence, retain
+the slot and evidence, and escalate to the design §7 owner. Only a proven exact
+operation may be settled; a new job is never created.
+
 ## Gaps
 
 The authority-loss detector, `PENDING`-without-permit seal path, >23 h edit/
