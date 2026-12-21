@@ -14,6 +14,7 @@ import {
   Req,
   Res,
   ServiceUnavailableException,
+  UseGuards,
 } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
@@ -32,6 +33,7 @@ import {
   RestoreValidationError,
 } from './backup.errors';
 import { BackupParamDto, EmptyRestoreBodyDto, RestoreParamDto } from './backup-params.dto';
+import { RestoreCreateFlagGuard } from './restore-create-flag.guard';
 import { RestoreExecutionService } from './restore-execution.service';
 import { type RestoreSummary, RestoresService } from './restores.service';
 
@@ -110,6 +112,7 @@ export class RestoresController {
 
   @ApiOperation({ summary: 'Admit a stopped-server restore (preflight only)' })
   @ApiResponse({ status: 202 })
+  @UseGuards(RestoreCreateFlagGuard)
   @Post('backups/:backupId/restore')
   async create(
     @Param() param: BackupParamDto,

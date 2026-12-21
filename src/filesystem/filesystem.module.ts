@@ -13,6 +13,7 @@ import { BackupsDownloadService } from './download.service';
 import { FileEnrollmentService } from './file-enrollment.service';
 import { FilesystemsEnabledGuard } from './filesystems-enabled.guard';
 import { HelperClient } from './helper-client';
+import { RestoreCreateFlagGuard } from './restore-create-flag.guard';
 import { RestoreExecutionService } from './restore-execution.service';
 import { RestoresController } from './restores.controller';
 import { RestoresService } from './restores.service';
@@ -28,6 +29,7 @@ import { RestoresService } from './restores.service';
     RefreshSessionVerifier,
     HelperClient,
     FilesystemsEnabledGuard,
+    RestoreCreateFlagGuard,
     FileEnrollmentService,
     BackupNoStoreMiddleware,
   ],

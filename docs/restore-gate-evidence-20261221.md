@@ -189,6 +189,21 @@ above the final component. Negative tests cover parent mount crossing
 Rust: fmt/clippy clean, 84 helper tests pass. Nest: exact-bind unit assertions,
 typecheck/lint/build and focused spec pass.
 
+## Argus P1.3 — flag gate before validation
+
+`RestoreCreateFlagGuard` runs after the global JWT guard and before route
+DTO/param validation on `POST /servers/:serverId/backups/:backupId/restore`.
+When either filesystem or restore flag is off it throws the same non-disclosing
+`NotFoundException` as the service; the service check remains as defence in
+depth.
+
+Focused e2e with both flags off and each flag off covers: missing
+`Idempotency-Key`, malformed server/backup IDs, hidden/unknown server and backup
+IDs, non-ADMIN user; all authenticated cases return `404` with no
+resource/capability fields. Unauthenticated stays `401` from the global guard.
+No restore row is added by any rejected admission. Status/rollback routes are
+unchanged.
+
 ## Failure matrix — coverage
 
 | Row | Evidence | State |

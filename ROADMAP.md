@@ -186,7 +186,10 @@ Item order is the published order in `roadmap.json`; it expresses dependency ord
 Four features are implemented and trusted-smoke green, behind their default-off flags: the console
 command broker, read-only console log streaming, stopped-server backups, and verified download.
 Restore E is implemented and merged behind the restore flag, but its full backend real-Docker
-boot/rollback fixture remains the enable gate; the remaining Phase 3 features are pending.
+boot/rollback fixture remains the enable gate. Restore create now returns the uniform
+authenticated `404` from a route guard before DTO/param validation when either restore flag is
+off; unauthenticated requests remain `401` from the global JWT guard. The remaining Phase 3
+features are pending.
 
 **Delivered prerequisite:** database role separation (break-glass superuser, migration/owner role,
 runtime DML role with append-only SELECT/INSERT-only privileges) is implemented and verified; it

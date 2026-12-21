@@ -809,16 +809,67 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .expect(409);
 
     await setFlag(false);
+    const restoresBefore = await db
+      .select()
+      .from(schema.serverRestores)
+      .where(eq(schema.serverRestores.serverId, restoreServerId));
+    await setFlag(true);
+    setRestoreFlag(false);
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
+      .send({})
+      .expect(404);
+    await setFlag(false);
+    setRestoreFlag(true);
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
+      .send({})
+      .expect(404);
+    await setFlag(false);
     await request(app.getHttpServer())
       .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
       .set('Idempotency-Key', nextKey())
       .send({})
       .expect(401);
+    const nonDisclosing = (response: { body?: { message?: string; restoreId?: string } }) => {
+      if (response.body?.message !== 'Not Found' || response.body?.restoreId !== undefined) {
+        throw new Error(`disclosing restore body ${JSON.stringify(response.body)}`);
+      }
+    };
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
+      .send({})
+      .expect(404)
+      .expect(nonDisclosing);
+    await adminAgent
+      .post(`/api/servers/not-a-uuid/backups/not-a-uuid/restore`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(404)
+      .expect(nonDisclosing);
+    await adminAgent
+      .post(`/api/servers/${crypto.randomUUID()}/backups/${crypto.randomUUID()}/restore`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(404)
+      .expect(nonDisclosing);
+    await userAgent
+      .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(404)
+      .expect(nonDisclosing);
     await adminAgent
       .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
       .set('Idempotency-Key', nextKey())
       .send({})
-      .expect(404);
+      .expect(404)
+      .expect(nonDisclosing);
+    const restoresAfter = await db
+      .select()
+      .from(schema.serverRestores)
+      .where(eq(schema.serverRestores.serverId, restoreServerId));
+    expect(restoresAfter).toHaveLength(restoresBefore.length);
     await adminAgent.get(`/api/servers/${restoreServerId}/restores/${restoreId}`).expect(200);
     await adminAgent
       .get(`/api/servers/${restoreServerId}/restores/${crypto.randomUUID()}`)
