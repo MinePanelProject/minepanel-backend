@@ -36,6 +36,7 @@ const AGENT_NANO_CPUS = 500_000_000;
 const AGENT_PIDS = 32;
 const AGENT_TIMEOUT_MS = 14 * 60 * 1000;
 const HOST_PROOF_MAX_AGE_MS = 15 * 60 * 1000;
+const STARTUP_RECONCILE_LOCK_KEY = 7334;
 
 export function restoreStageSlot(
   stagePathHost: string,
@@ -218,7 +219,9 @@ export class RestoreExecutionService implements OnModuleInit {
       if (row.phase === 'ADMITTED' || row.phase === 'EXTRACTING' || row.phase === 'STAGED') {
         to = 'FAILED';
       } else if (row.phase === 'EXCHANGE_INTENT') {
-        to = await this.startupExchangeOutcome(row, config);
+        const outcome = await this.startupExchangeOutcome(row, config);
+        if (outcome === null) continue;
+        to = outcome;
       } else if (
         row.phase === 'SWAPPED' ||
         row.phase === 'START_INTENT' ||
@@ -235,16 +238,40 @@ export class RestoreExecutionService implements OnModuleInit {
   private async startupExchangeOutcome(
     row: RestoreRow,
     config: FilesystemConfig,
-  ): Promise<'FAILED' | 'NEEDS_ROLLBACK' | 'AMBIGUOUS'> {
+  ): Promise<'FAILED' | 'NEEDS_ROLLBACK' | 'AMBIGUOUS' | null> {
     if (config.workerImage === null || config.restoreStagePathHost === null) return 'AMBIGUOUS';
-    try {
-      const receipt = await this.runAgent(row, config, 'inspect');
-      if (receipt.status === 'EXCHANGED') return 'NEEDS_ROLLBACK';
-      if (receipt.status === 'PREPARED') return 'FAILED';
-      return 'AMBIGUOUS';
-    } catch {
-      return 'AMBIGUOUS';
-    }
+    return this.db.transaction(async (tx) => {
+      const [lock] = await tx.execute<{ locked: boolean }>(
+        sql`SELECT pg_try_advisory_xact_lock(${STARTUP_RECONCILE_LOCK_KEY}) AS locked`,
+      );
+      if (lock?.locked !== true) return null;
+      const [current] = await tx
+        .select()
+        .from(serverRestores)
+        .where(eq(serverRestores.id, row.id))
+        .limit(1);
+      if (
+        current === undefined ||
+        current.phase !== row.phase ||
+        current.attempts !== row.attempts ||
+        (current.status !== 'PENDING' && current.status !== 'RUNNING')
+      ) {
+        return null;
+      }
+      try {
+        const receipt = await this.runAgent(row, config, 'inspect');
+        this.assertAgentReceipt(receipt, 'inspect', ['EXCHANGED', 'PREPARED'], row);
+        if (receipt.status === 'EXCHANGED') return 'NEEDS_ROLLBACK';
+        if (receipt.status === 'PREPARED') return 'FAILED';
+        return 'AMBIGUOUS';
+      } catch (error) {
+        Logger.warn(
+          `restore ${row.id} startup orientation unknown: ${error instanceof Error ? error.name : 'unknown'}`,
+          'RestoreExecution',
+        );
+        return 'AMBIGUOUS';
+      }
+    });
   }
 
   private async applyStartupAbort(
@@ -260,7 +287,8 @@ export class RestoreExecutionService implements OnModuleInit {
       if (
         locked === undefined ||
         (locked.status !== 'PENDING' && locked.status !== 'RUNNING') ||
-        locked.phase !== row.phase
+        locked.phase !== row.phase ||
+        locked.attempts !== row.attempts
       ) {
         return;
       }
@@ -277,6 +305,7 @@ export class RestoreExecutionService implements OnModuleInit {
           and(
             eq(serverRestores.id, row.id),
             eq(serverRestores.phase, row.phase),
+            eq(serverRestores.attempts, row.attempts),
             inArray(serverRestores.status, ['PENDING', 'RUNNING']),
           ),
         )

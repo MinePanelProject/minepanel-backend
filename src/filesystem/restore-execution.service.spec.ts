@@ -36,6 +36,7 @@ type Internals = {
   rollback: (restoreId: string, actorId: string) => Promise<{ status: string }>;
   assertExecutionAllowed: jest.Mock;
   waitForStartAuthority(containerId: string): Promise<{ startedAt: string; pid: number }>;
+  applyStartupAbort(row: RestoreRow, to: 'FAILED' | 'NEEDS_ROLLBACK' | 'AMBIGUOUS'): Promise<void>;
 };
 
 // SAFETY: this fixture supplies every serverRestores field the private run()
@@ -461,7 +462,7 @@ describe('RestoreExecutionService failure classification', () => {
       RestoreRow,
       'id' | 'serverId' | 'backupId' | 'actorId' | 'phase' | 'status' | 'attempts'
     >;
-    const makeHarness = (initial: StartupRow[], inspectStatus?: string) => {
+    const makeHarness = (initial: StartupRow[], inspectStatus?: string, lock = true) => {
       const rows = new Map(initial.map((value) => [value.id, { ...value }]));
       const updates: RestoreUpdate[] = [];
       const events = jest.fn().mockResolvedValue(undefined);
@@ -471,9 +472,11 @@ describe('RestoreExecutionService failure classification', () => {
           from: () => ({
             where: () => ({
               for: async () => [rows.get('r1')].filter((value) => value !== undefined),
+              limit: async () => [rows.get('r1')].filter((value) => value !== undefined),
             }),
           }),
         }),
+        execute: async () => [{ locked: lock }],
         update: () => ({
           set: (value: RestoreUpdate) => ({
             where: () => ({
@@ -515,8 +518,19 @@ describe('RestoreExecutionService failure classification', () => {
       const internals = service as unknown as Internals & {
         runAgent: jest.Mock;
       };
-      internals.runAgent = jest.fn().mockResolvedValue({ status: inspectStatus });
-      return { service, internals, updates, events, audit };
+      internals.runAgent = jest.fn().mockResolvedValue({
+        version: 1,
+        verb: 'inspect',
+        server_id: initial[0]?.serverId,
+        restore_id: initial[0]?.id,
+        attempt: initial[0]?.attempts,
+        status: inspectStatus,
+        live_inode: 1,
+        candidate_inode: 2,
+        live_sentinel: '.minepanel-restore-sentinel-live',
+        candidate_sentinel: '.minepanel-restore-sentinel-candidate',
+      });
+      return { service, internals, updates, events, audit, rows };
     };
     const base = {
       id: 'r1',
@@ -537,6 +551,11 @@ describe('RestoreExecutionService failure classification', () => {
     await prepared.service.onModuleInit();
     expect(prepared.updates[0]).toEqual(expect.objectContaining({ status: 'FAILED' }));
 
+    const lockedOut = makeHarness([{ ...base, phase: 'EXCHANGE_INTENT' }], 'PREPARED', false);
+    await lockedOut.service.onModuleInit();
+    expect(lockedOut.internals.runAgent).not.toHaveBeenCalled();
+    expect(lockedOut.updates).toHaveLength(0);
+
     const exchanged = makeHarness([{ ...base, phase: 'EXCHANGE_INTENT' }], 'EXCHANGED');
     await exchanged.service.onModuleInit();
     expect(exchanged.updates[0]).toEqual(
@@ -544,13 +563,23 @@ describe('RestoreExecutionService failure classification', () => {
     );
 
     const unknown = makeHarness([{ ...base, phase: 'EXCHANGE_INTENT' }]);
-    unknown.internals.runAgent.mockRejectedValue(new Error('unknown'));
+    unknown.internals.runAgent.mockResolvedValue({ status: 'PREPARED' });
     await unknown.service.onModuleInit();
     expect(unknown.updates[0]).toEqual(expect.objectContaining({ status: 'AMBIGUOUS' }));
 
     const swapped = makeHarness([{ ...base, phase: 'SWAPPED' }]);
     await swapped.service.onModuleInit();
     expect(swapped.updates[0]).toEqual(expect.objectContaining({ status: 'NEEDS_ROLLBACK' }));
+
+    const staleAttempt = makeHarness([{ ...base, phase: 'STAGED' }]);
+    const bumped = staleAttempt.rows.get('r1');
+    if (bumped === undefined) throw new Error('race fixture missing');
+    bumped.attempts = 2;
+    // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- test fixture supplies the row fields the CAS reads
+    const staleRow = { ...base, phase: 'STAGED' } as RestoreRow;
+    await staleAttempt.internals.applyStartupAbort(staleRow, 'FAILED');
+    expect(staleAttempt.updates).toHaveLength(0);
+    expect(staleAttempt.audit).not.toHaveBeenCalled();
 
     const zero = makeHarness([{ ...base, phase: 'STAGED' }]);
     // Two startups race the same row: row lock + terminal re-read allow one update/audit.
