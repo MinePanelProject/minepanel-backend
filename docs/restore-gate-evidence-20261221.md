@@ -155,10 +155,27 @@ workers=0
 not set `Error.name`; this is an observability gap, not a rollback failure.
 Whether it should be a typed code is a design decision, not changed here.
 
-The rejected proof was never accepted: the backend re-read and rejected the
-missing/invalid file until the host-proof timeout, then stopped consuming it
-before the terminal `NEEDS_ROLLBACK`. No second restore row and no worker
-container remained; rollback ran once and returned `ROLLED_BACK`.
+## Flag-off contract — verified
+
+The rejected failed-proof was never accepted or re-consumed; no duplicate row or
+worker remained, and rollback ran once to `ROLLED_BACK`.
+
+With `SERVER_FILESYSTEM_ENABLED=false` and
+`SERVER_FILESYSTEM_RESTORE_ENABLED=false`, the focused PostgreSQL e2e confirms:
+
+```text
+POST restore (unauthenticated) -> 401
+POST restore (ADMIN)           -> 404
+GET  restore status            -> 200
+GET  unknown restore status    -> 404
+POST rollback (PENDING)        -> 409
+```
+
+No mutation, worker or lease is created by the rejected admission. The status
+and safe rollback routes remain reachable, as designed. `backups.e2e-spec.ts`
+passes 16/16. Exact response bodies were asserted only by status, not captured
+separately.
+
 
 
 
