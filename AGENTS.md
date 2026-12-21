@@ -372,3 +372,77 @@ If any answer indicates the linter drove the code, fix the code or the lint rule
 - Never log or store plaintext passwords. Preserve bcrypt hashing and the dummy-hash comparison path.
 - Never expose the backend port directly in Compose deployments; Caddy is the trusted inbound proxy for throttling and CSRF origin semantics.
 - Never mount Minecraft data read-write into the backend before the write-architecture decision in `SPEC.md` is implemented.
+
+## 15. Delivery methodology and closure gates
+
+Owner directive (2026-12-21). This section defines how work is sequenced and closed; `ROADMAP.md` §1.3
+is the status vocabulary and §5 is the feature inventory.
+
+### 15.1 Strategic sequence
+
+1. Complete the committed NestJS backend scope.
+2. Run an independent comprehensive backend audit.
+3. Resolve audit blockers and establish a verified behavioural baseline.
+4. Port the backend to Elysia 2 only when a suitable stable release exists.
+5. Verify behavioural parity and evaluate performance.
+6. Complete the PWA.
+7. Develop the mobile application.
+8. Develop the Minecraft client-side mod.
+9. Prepare the coordinated public launch.
+
+Until step 1 is complete, do not allocate development resources to the PWA, mobile application,
+Minecraft mod or unrelated repositories without explicit owner authorization. Frontend feature parity
+is deliberately deferred and is not a current backend blocker.
+
+### 15.2 Canonical authority
+
+`SPEC.md` defines intended behaviour and invariants; `ARCHITECTURE.md` defines boundaries and approved
+design; source, schema, configuration and tests evidence actual behaviour; `ROADMAP.md` tracks
+committed scope and delivery; this file defines repository workflow. Never rewrite the specification
+to legitimize an implementation deviation. Classify a disagreement explicitly as an implementation
+defect, documentation defect, unresolved decision or approved scope change. Do not expand committed
+product scope autonomously.
+
+### 15.3 Closure states
+
+Every committed feature carries one explicit state: `SPECIFIED`, `IMPLEMENTED`, `VERIFIED`,
+`OPERATIONAL`, `CLOSED` (`ROADMAP.md` §1.3). A feature flag is **not** completion evidence. A
+flag-gated feature may be `CLOSED` only when its intended enabled behaviour has been verified and any
+remaining activation restrictions are documented. Never mark partially delivered functionality
+complete.
+
+### 15.4 Orchestration and integration
+
+Maintain the remaining-backend dependency graph. Parallelize independent work, but serialize or
+explicitly coordinate shared invariants, database schema, authorization, Docker lifecycle, filesystem
+authority, backup/restore and scheduler execution. Prefer closing an existing increment over opening
+another partial feature; avoid repeated analysis, duplicated review and documentation churn. For every
+nontrivial increment: define scope and acceptance; implement within boundaries; run applicable tests;
+obtain independent review; resolve blocking findings; validate the integrated result; commit/push
+through the established workflow; verify CI and reconcile delivery status. Review depth is
+proportional to risk; security-sensitive and destructive changes require concurrency, authorization,
+crash-recovery, idempotency and failure-path evidence. Never weaken assertions to make a pipeline pass.
+
+### 15.5 Parity baseline and complexity control
+
+Build reusable black-box contract/integration coverage for the eventual Elysia 2 port: HTTP
+behaviour/error contracts, WebSocket protocols, auth/session lifecycle, per-server authorization,
+persistence/migrations, Docker lifecycle, filesystem boundaries, backup/restore, scheduled execution
+and feature-flag configurations. Prefer externally observable assertions and reuse existing tests; do
+not duplicate the suite or add abstractions solely for the future port. Prefer the simplest
+implementation satisfying approved requirements and security invariants. Every significant
+abstraction, dependency, background process, persistent state machine or cross-module mechanism needs
+a concrete justification. Escalate consequential unresolved decisions to the owner and continue
+independent work instead of blocking the whole project.
+
+### 15.6 Reporting and audit readiness
+
+Maintain a concise current record of closed features, remaining committed features, pending
+activation/operational gates, known blockers and unresolved decisions, accepted technical debt,
+independent-review evidence and CI/real-infrastructure evidence. Report progress as features closed,
+acceptance criteria satisfied, blockers resolved, dependency-critical work and verification evidence —
+not commit counts, lines of code, agent activity or test counts alone. Before declaring the NestJS
+backend complete, produce an audit-ready release candidate with a pinned commit SHA, reproducible
+deployment instructions, reconciled canonical documentation, verified feature inventory and documented
+limitations. The final comprehensive audit is independent of the implementation agents.
+

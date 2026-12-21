@@ -65,6 +65,41 @@ schema, migrations, tests and deployment configuration, and the required behavio
 No deadlines, versions or release names are implied anywhere in this file. MinePanel has no stable
 release; `edge` from `master` is the current channel (see [`docs/deployment.md`](./docs/deployment.md)).
 
+### 1.3 Delivery closure states
+
+Every committed feature has one explicit delivery state. The state is evidence, not intent; a feature
+flag is never evidence of completion.
+
+| State | Meaning | Minimum evidence |
+|-------|---------|------------------|
+| `SPECIFIED` | Scope, dependencies, invariants and acceptance criteria are established | Approved design/spec section; no implementation claim |
+| `IMPLEMENTED` | Required implementation exists | Code, schema/migration and applicable automated tests |
+| `VERIFIED` | Independent review and applicable automated tests pass | Review record plus unit/e2e/CI evidence |
+| `OPERATIONAL` | Real-infrastructure validation, persistence, recovery and failure handling demonstrated | Real-Docker/host run, crash/restart, failure-path evidence |
+| `CLOSED` | All acceptance criteria and gates satisfied; docs reconciled; no blocking findings | Evidence for the applicable states above; activation restrictions documented |
+
+Mapping to this file's planning vocabulary: `Completed` means `CLOSED`; `Next`/`Committed` mean
+`SPECIFIED` or `IMPLEMENTED` only when explicitly stated; `Conditional`/`Exploratory` are not delivery
+states. A flag-gated feature may be `CLOSED` only when its intended enabled behaviour has been verified
+and any remaining activation restrictions are documented. Partially delivered functionality is never
+`CLOSED`.
+
+### 1.4 Development sequence (owner directive, 2026-12-21)
+
+1. Complete the committed NestJS backend scope.
+2. Run an independent comprehensive backend audit.
+3. Resolve audit blockers and establish a verified behavioural baseline.
+4. Port the backend to Elysia 2 once a suitable stable release is available.
+5. Verify behavioural parity and evaluate performance.
+6. Complete the PWA.
+7. Develop the mobile application.
+8. Develop the Minecraft client-side mod.
+9. Prepare the coordinated public launch.
+
+Until step 1 is complete, no development resources go to the PWA, mobile application, Minecraft mod
+or unrelated repositories without explicit owner authorization. Frontend feature parity is deferred
+and is not a current backend blocker.
+
 ---
 
 ## 2. Where the project stands
@@ -80,12 +115,13 @@ release; `edge` from `master` is the current channel (see [`docs/deployment.md`]
 | Backend — Backend 2.0, Elysia 2 | Conditional | `roadmap.json` phase `backend-2`; §6.1 |
 | Backend — MCP Server / Agent Interface | Conditional | `roadmap.json` phase `mcp-server`; §6.2 |
 | Hosted dashboard — discovery shell, hosted auth, management surface | Completed | `minepanel-pwa/roadmap.json` phases `1`, `1.5`, `2` |
-| Hosted dashboard — operations surface | Committed | `minepanel-pwa/roadmap.json` phase `3` |
-| Mobile client / player portal | Exploratory | no repository and no `roadmap.json` phase exist |
+| Hosted dashboard — operations surface | Committed — deferred until backend completion | `minepanel-pwa/roadmap.json` phase `3`; not a current backend blocker |
+| Mobile client / player portal | Exploratory — not active before backend completion | no repository and no `roadmap.json` phase exist |
 
-Phase `3` is `wip`: its console command broker has Slice 1 (ADMIN, flag-gated) and Slice 2 (MOD
-`SERVER_CONSOLE_EXECUTE`) implemented, and item 2's read-only log streaming Slice 1 is implemented behind `SERVER_CONSOLE_STREAM_ENABLED=false` with its real-Docker trusted smoke green (2026-12-19); item 1 itself stays `done: false` (MCP and TCP RCON pending). `roadmap.json` reports `completed` for `1`, `next`, `1.5` and `2a`, `wip` for
-`3`, and `planned`/`future` for the rest.
+Phase `3` is `wip`: items 1–5 are `CLOSED` behind documented flags with automated and trusted-smoke
+evidence; item 6 is implemented and partially verified but not closed; items 7–15 remain in the
+states recorded in §5. `roadmap.json` reports `completed` for `1`, `next`, `1.5` and `2a`, `wip` for
+`3` (5/15), and `planned`/`future` for the rest.
 
 ---
 
@@ -151,23 +187,23 @@ boot/rollback fixture remains the enable gate; the remaining Phase 3 features ar
 runtime DML role with append-only SELECT/INSERT-only privileges) is implemented and verified; it
 does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.1, §B.5).
 
-| # | Feature | Status |
-|---|---------|--------|
-| 1 | Console command broker | Done — flag-gated |
-| 2 | Read-only console log streaming | Done — flag-gated |
-| 3 | Player stats and events | Done — flag-gated. Storage/read API, lease-gated collector, bounded retention, observed sessions and windowed statistics; nine-item real Vanilla/Pi enable gate passed. Not enabled; owner retention/read-audit/online-mode decisions and P2 residuals remain before turning the flag on (`docs/player-telemetry.md`) |
-| 4 | Stopped-server backups | Done — flag-gated |
-| 5 | Verified backup download | Done — flag-gated |
-| 6 | Stopped-server restore | Implemented behind flag — full backend real-Docker boot/rollback enable gate pending |
-| 7 | Controlled filesystem writes | Pending — increment A PG boundary behind flags; writer/routes/host quota pending |
-| 8 | Scheduler foundation | Implemented behind flag — enable gate pending (design: `plans/minepanel-phase3-scheduler-foundation-design-20261220.md`) |
-| 9 | Scheduled tasks | Implemented behind flags — backup-only dispatch/recovery/core safety complete; restart/start/stop/commands pending |
-| 10 | File manager | Pending — increment A boundary behind flags; UI/routes pending |
-| 11 | Player management | Pending |
-| 12 | Microsoft Minecraft account linking | Pending |
-| 13 | Offline player UUID linking | Pending |
-| 14 | Plugin and mod management | Pending |
-| 15 | Notifications | Pending — in-app A implemented behind `SERVER_NOTIFICATIONS_ENABLED=false`; SMTP/webhook pending |
+| # | Feature | Delivery state | Evidence / remaining gate |
+|---|---------|----------------|---------------------------|
+| 1 | Console command broker | `CLOSED` — flag-gated | Unit/e2e and trusted real-Docker smoke; `SERVER_CONSOLE_ENABLED=false` |
+| 2 | Read-only console log streaming | `CLOSED` — flag-gated | Unit/e2e and trusted real-Docker smoke; `SERVER_CONSOLE_STREAM_ENABLED=false` |
+| 3 | Player stats and events | `CLOSED` — flag-gated | Nine-item real Vanilla/Pi enable gate passed; `SERVER_PLAYER_TELEMETRY_ENABLED=false`; owner retention/read-audit/online-mode restrictions documented in `docs/player-telemetry.md` |
+| 4 | Stopped-server backups | `CLOSED` — flag-gated | Unit/e2e and trusted stopped-server backup smoke; `SERVER_FILE_MANAGER_ENABLED=false` |
+| 5 | Verified backup download | `CLOSED` — flag-gated | Unit/e2e and real-Docker download smoke |
+| 6 | Stopped-server restore | `IMPLEMENTED` / `VERIFIED` partial | Happy path real-Docker reaches `SUCCEEDED` with host proof consumed; crash/restart, failed-proof rollback, failure matrix and flag-off 404 gate remain; `SERVER_FILESYSTEM_RESTORE_ENABLED=false` |
+| 7 | Controlled filesystem writes | `IMPLEMENTED` (A only) | PG boundary/schema/fences merged behind flags; writer/routes/host quota and real gate pending |
+| 8 | Scheduler foundation | `IMPLEMENTED` | Migrations/tests merged behind `SERVER_SCHEDULER_ENABLED=false`; real-clock/lease/SIGTERM gate pending |
+| 9 | Scheduled tasks | `IMPLEMENTED` (backup-only) | Backup dispatch/recovery/core safety merged behind `SERVER_SCHEDULER_BACKUP_ENABLED=false`; restart/start/stop/commands and real gate pending |
+| 10 | File manager | `SPECIFIED` / `IMPLEMENTED` A | Boundary behind flags; routes/UI/runtime pending |
+| 11 | Player management | `SPECIFIED` | Design adopted; no implementation |
+| 12 | Microsoft Minecraft account linking | `SPECIFIED` (scope only) | No design, code or enable gate |
+| 13 | Offline player UUID linking | `SPECIFIED` (scope only) | No design, code or enable gate |
+| 14 | Plugin and mod management | `SPECIFIED` (scope only) | No design, code or enable gate |
+| 15 | Notifications | `IMPLEMENTED` (in-app A) | In-app inbox behind `SERVER_NOTIFICATIONS_ENABLED=false`; SMTP/webhook/delivery pending |
 
 **Implementation note (2026-12-20):** Console broker, read-only log streaming and stopped-server
 backups are implemented, covered by unit/e2e and trusted real-Docker smokes, and remain off by
@@ -180,6 +216,24 @@ owner enable decisions and the real-client enable gate remain pending. The long 
 D-6/D-8 decision register.
 
 Open decisions and accepted engineering items that constrain this phase are listed in §8.
+
+### 5.1 Closure gaps (reconciled 2026-12-21)
+
+- **Item 6 restore:** happy path real-Docker reaches `SUCCEEDED` with proof consumed; crash/restart
+  during boot, failed-proof rollback, failure matrix and flag-off 400-vs-404 remain. Not `CLOSED`.
+- **Item 7 filesystem writes:** only increment A (PG boundary/schema/fences) is implemented; writer,
+  routes, host quota and the real gate remain.
+- **Items 8–9 scheduler:** foundation and backup-only scheduled tasks are implemented behind flags;
+  real-clock/lease/SIGTERM, planner wiring and restart/start/stop/commands remain.
+- **Item 10 file manager:** boundary only; routes, UI and runtime validation remain.
+- **Items 11–14:** player management design adopted but no code; Microsoft/offline linking and
+  plugin/mod management have scope only, no design.
+- **Item 15 notifications:** in-app A only; SMTP, webhook and delivery worker remain.
+- **Committed backend outside Phase 3:** API keys, outbound webhooks, external integrations and
+  system-event consumers (§7.1) are committed backend scope; complete them or obtain an explicit
+  owner scope change before the backend-complete audit.
+- **Cross-cutting:** Elysia-parity black-box contracts are incomplete; the independent comprehensive
+  backend audit has not run; owner retention/read-audit/online-mode decisions remain open.
 
 ---
 
