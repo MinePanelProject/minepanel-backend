@@ -97,7 +97,37 @@ The live tree marker remained unchanged, no worker containers remained, and no
 duplicate restore row was created. The restart no longer leaves an in-flight
 row indefinitely.
 
-The remaining failed-proof rollback, failure-path matrix and flag-off 400-vs-404
-are not represented by this bounded run.
+## Crash after exchange — blocked
+
+Backend restart at `START_INTENT` correctly maps the row to
+`NEEDS_ROLLBACK/NEEDS_ROLLBACK` with `RESTORE_ABORTED` (commit `6997bfb`), but
+the recoverability assertion fails: the live tree marker is still
+`restore-marker-mutated` and the candidate marker is also
+`restore-marker-mutated`, not the backed-up original.
+
+Observed:
+
+```text
+restore transition RUNNING/STAGED
+restore transition RUNNING/START_INTENT
+CRASH backend restarted at START_INTENT
+restore transition NEEDS_ROLLBACK/NEEDS_ROLLBACK/1/RESTORE_ABORTED
+{"db":{"status":"NEEDS_ROLLBACK","phase":"NEEDS_ROLLBACK","attempts":1,
+       "error_code":"RESTORE_ABORTED"},
+ "marker":"restore-marker-mutated\n",
+ "candidateMarker":"restore-marker-mutated\n",
+ "workers":0,"afterExchange":true}
+```
+
+So the row state and duplicate/worker cleanup are correct, but the exact
+original tree is not demonstrated as recoverable by this fixture. This needs a
+product exchange/rollback investigation: either the exchange did not install the
+extracted tree before `START_INTENT`, or the candidate/live path observed by the
+harness is not the intended one. No fix was made for this symptom.
+
+The happy path, helper-down 503 and pre-exchange EXTRACTING restart remain
+verified. Failed-proof rollback, the remaining failure matrix and flag-off
+400-vs-404 remain pending.
+
 
 
