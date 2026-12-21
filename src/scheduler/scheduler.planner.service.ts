@@ -16,6 +16,7 @@ import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { schedulerControl, schedulerDefinitions, schedulerRuns } from 'src/db/schema';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
+import { SchedulerBackupService } from './scheduler-backup.service';
 import {
   jitterMs,
   latestNominalAtOrBefore,
@@ -54,6 +55,7 @@ export class SchedulerPlannerService
     private readonly servers: ServersService,
     private readonly audit: AuditService,
     private readonly events: SystemEventsService,
+    private readonly backup: SchedulerBackupService,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -87,6 +89,7 @@ export class SchedulerPlannerService
         await this.plan();
         await this.reap();
         await this.cleanup();
+        await this.reconcileBackups();
         await this.work();
       } catch {
         this.logger.warn('scheduler tick failed');
@@ -366,7 +369,7 @@ export class SchedulerPlannerService
       const running = await tx
         .select({ id: schedulerRuns.id })
         .from(schedulerRuns)
-        .where(and(eq(schedulerRuns.state, 'RUNNING'), eq(schedulerRuns.taskType, 'SERVER_CHECK')))
+        .where(inArray(schedulerRuns.state, ['RUNNING', 'AWAITING_DOMAIN']))
         .limit(1);
       if (running.length > 0) return null;
       const candidates = await tx
@@ -375,7 +378,6 @@ export class SchedulerPlannerService
         .where(
           and(
             inArray(schedulerRuns.state, ['QUEUED', 'RETRY_WAIT']),
-            eq(schedulerRuns.taskType, 'SERVER_CHECK'),
             lte(schedulerRuns.readyAt, now),
             sql`${schedulerRuns.startBy} > ${now.toISOString()}::timestamptz`,
           ),
@@ -473,7 +475,15 @@ export class SchedulerPlannerService
     await this.execute(run);
   }
 
+  private async reconcileBackups(): Promise<void> {
+    await this.backup.reconcile();
+  }
+
   private async execute(run: RunRow): Promise<void> {
+    if (run.taskType === 'SERVER_BACKUP') {
+      await this.backup.execute(run);
+      return;
+    }
     let result: { code: string; reason?: string };
     try {
       const eligibility = await this.servers.schedulerEligibility(
@@ -665,7 +675,6 @@ export class SchedulerPlannerService
         .where(
           and(
             inArray(schedulerRuns.state, ['QUEUED', 'RETRY_WAIT']),
-            eq(schedulerRuns.taskType, 'SERVER_CHECK'),
             lte(schedulerRuns.startBy, now),
           ),
         )

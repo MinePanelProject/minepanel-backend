@@ -31,7 +31,7 @@ import { RestoresService } from './restores.service';
     FileEnrollmentService,
     BackupNoStoreMiddleware,
   ],
-  exports: [FileEnrollmentService],
+  exports: [FileEnrollmentService, HelperClient],
 })
 export class FilesystemModule implements NestModule {
   configure(consumer: MiddlewareConsumer): void {

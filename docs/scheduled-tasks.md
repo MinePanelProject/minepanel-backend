@@ -23,15 +23,25 @@ Restart/start/stop/typed-command tasks remain deferred.
 - Unit coverage for registry/version/cadence/flag chaining; migration/roles and
   API suites updated.
 
-## Not implemented / gaps
+## B core (dispatch/reconcile)
 
-The backup admission/permit transaction, `7332` joint handoff, PENDING backup
-reservation, helper create, domain-deadline reaper, authority-loss detector,
-rolling-23 h admission charge, 12 s drain, structured ambiguous health gauge and
-permit/reconcile e2e are **not** present in this increment. `SERVER_BACKUP`
-definitions can be created only in the enabled configuration, but no worker
-dispatch path settles them; keep the feature flag off. Design §7 owner decisions,
-item-8 gate evidence and all trusted real-Docker/Pi gates remain pending.
+`SchedulerBackupService` implements the DB-only admission under `7332`: fresh
+ADMIN/STOPPED/provider/version, file/backup/restore fences, shared local backup
+check, 23 h admission check, PENDING reservation, run link and audit/events; the
+separate permit transaction rechecks the run/lease/startBy and moves the domain
+row to RUNNING with one permit + `AWAITING_DOMAIN` + 30 min domain deadline. One
+same-process helper create is issued after the permit; reaper reconciles only the
+exact linked backup (success/failure/ambiguous or domain deadline) and never
+retries or releases on worker lease. The worker routes `SERVER_BACKUP` away from
+`SERVER_CHECK`, and the scheduler slot covers `AWAITING_DOMAIN`.
+
+## Gaps
+
+The authority-loss detector, `PENDING`-without-permit seal path, >23 h edit/
+run-now cooldown e2e, drain/health gauge/runbook, and many PG race/authority tests
+are still absent. Helper/Docker execution has not been exercised; real-Docker/Pi
+enable gates and design §7 decisions remain pending. Keep both scheduler flags
+off.
 
 ## Safety
 

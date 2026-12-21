@@ -62,6 +62,8 @@ export const AUDIT_ACTIONS = {
   schedulerRunRetry: 'scheduler.run.retry',
   schedulerRunSkip: 'scheduler.run.skip',
   schedulerRunCancel: 'scheduler.run.cancel',
+  schedulerBackupAmbiguous: 'scheduler.backup.ambiguous',
+  schedulerBackupState: 'scheduler.backup.state',
   schedulerRunFinish: 'scheduler.run.finish',
   schedulerRunReconcile: 'scheduler.run.reconcile',
   schedulerRetentionExpired: 'scheduler.retention.expired',
