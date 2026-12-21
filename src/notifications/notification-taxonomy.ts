@@ -87,7 +87,7 @@ export const mapSystemEvent = (event: SourceEventInput): ProjectedNotification |
         serverId,
         userId: null,
         occurredAt,
-        coalesceKey: `backup:${String(payload.backupId ?? 'missing')}:${to}`,
+        coalesceKey: `backup:${String(payload.backupId ?? 'missing')}:${to}:${bucket(occurredAt, 60 * 60_000)}`,
         coalesceUntil: new Date(occurredAt.getTime() + 60 * 60_000),
       };
     }
@@ -103,7 +103,7 @@ export const mapSystemEvent = (event: SourceEventInput): ProjectedNotification |
         serverId,
         userId: null,
         occurredAt,
-        coalesceKey: `restore:${String(payload.restoreId ?? 'missing')}:${to}`,
+        coalesceKey: `restore:${String(payload.restoreId ?? 'missing')}:${to}:${bucket(occurredAt, 60 * 60_000)}`,
         coalesceUntil: new Date(occurredAt.getTime() + 60 * 60_000),
       };
     }
@@ -118,7 +118,7 @@ export const mapSystemEvent = (event: SourceEventInput): ProjectedNotification |
         serverId: null,
         userId: null,
         occurredAt,
-        coalesceKey: `scheduler:${event.targetId}:${to}`,
+        coalesceKey: `scheduler:${event.targetId}:${to}:${bucket(occurredAt, 60 * 60_000)}`,
         coalesceUntil: new Date(occurredAt.getTime() + 60 * 60_000),
       };
     }
@@ -133,7 +133,7 @@ export const mapSystemEvent = (event: SourceEventInput): ProjectedNotification |
         serverId: null,
         userId: null,
         occurredAt,
-        coalesceKey: `scheduler:${event.targetId}:${to}`,
+        coalesceKey: `scheduler:${event.targetId}:${to}:${bucket(occurredAt, 60 * 60_000)}`,
         coalesceUntil: new Date(occurredAt.getTime() + 60 * 60_000),
       };
     }

@@ -331,6 +331,7 @@ export class NotificationsService {
     if (serversSeen.size > 4) throw new UnprocessableEntityException();
 
     return this.db.transaction(async (tx) => {
+      await tx.select({ id: users.id }).from(users).where(eq(users.id, user.id)).for('update');
       const [prefs] = await tx
         .select()
         .from(notificationPreferences)
@@ -358,7 +359,11 @@ export class NotificationsService {
         .values({ userId: user.id, version: current + 1, inAppEnabled: dto.inAppEnabled })
         .onConflictDoUpdate({
           target: notificationPreferences.userId,
-          set: { version: current + 1, inAppEnabled: dto.inAppEnabled },
+          set: {
+            version: current + 1,
+            inAppEnabled: dto.inAppEnabled,
+            startXid: sql`pg_current_xact_id()`,
+          },
         })
         .returning();
       await tx.delete(notificationRules).where(eq(notificationRules.userId, user.id));

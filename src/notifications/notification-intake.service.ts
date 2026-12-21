@@ -147,7 +147,10 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
           targetId: row.target_id,
           payload: row.payload,
         });
-        if (mapped === null) continue;
+        if (mapped === null) {
+          last = row;
+          continue;
+        }
         let serverId = mapped.serverId;
         if (mapped.topic === 'SCHEDULER_OUTCOMES') {
           const [run] = await tx
@@ -155,7 +158,10 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
             .from(schedulerRuns)
             .where(eq(schedulerRuns.id, row.target_id ?? ''))
             .limit(1);
-          if (run === undefined || run.state !== mapped.outcome) continue;
+          if (run === undefined || run.state !== mapped.outcome) {
+            last = row;
+            continue;
+          }
           serverId = run.serverId;
         }
         const recipients = await this.recipients(
@@ -186,8 +192,7 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
               outcome: mapped.outcome,
               occurredAt: mapped.occurredAt,
               coalesceKey: mapped.coalesceKey,
-              coalesceUntil:
-                mapped.coalesceKey === null ? null : new Date(Date.now() + 15 * 60_000),
+              coalesceUntil: mapped.coalesceUntil,
               expiresAt: new Date(mapped.occurredAt.getTime() + INBOX_TTL_MS),
             })
             .onConflictDoNothing();

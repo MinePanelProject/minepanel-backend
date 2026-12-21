@@ -57,11 +57,13 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
   let jwt: JwtService;
   let userId: string;
   let otherId: string;
+  let raceId: string;
   let serverId: string;
   let privateId: string;
   let requestId: string;
   let cookie: string;
   let otherCookie: string;
+  let raceCookie: string;
   let notificationId: string;
 
   beforeAll(async () => {
@@ -74,6 +76,7 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
     db = drizzle(sql, { schema });
     userId = crypto.randomUUID();
     otherId = crypto.randomUUID();
+    raceId = crypto.randomUUID();
     serverId = crypto.randomUUID();
     privateId = crypto.randomUUID();
     requestId = crypto.randomUUID();
@@ -83,6 +86,13 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
         id: userId,
         email: `notify-${suffix}@example.com`,
         username: `notify-${suffix}`,
+        role: 'USER',
+        status: 'ACTIVE',
+      },
+      {
+        id: raceId,
+        email: `notify-race-${suffix}@example.com`,
+        username: `notify-race-${suffix}`,
         role: 'USER',
         status: 'ACTIVE',
       },
@@ -160,6 +170,7 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
     jwt = app.get(JwtService);
     cookie = `access_token=${await jwt.signAsync({ sub: userId, username: `notify-${suffix}`, type: 'access' })}`;
     otherCookie = `access_token=${await jwt.signAsync({ sub: otherId, username: `notify-other-${suffix}`, type: 'access' })}`;
+    raceCookie = `access_token=${await jwt.signAsync({ sub: raceId, username: `notify-race-${suffix}`, type: 'access' })}`;
   }, 60_000);
 
   afterAll(async () => {
@@ -171,6 +182,7 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
       await db.delete(schema.servers).where(eq(schema.servers.id, requestId));
       await db.delete(schema.users).where(eq(schema.users.id, userId));
       await db.delete(schema.users).where(eq(schema.users.id, otherId));
+      await db.delete(schema.users).where(eq(schema.users.id, raceId));
     }
     await sql.end({ timeout: 5 });
   });
@@ -216,11 +228,21 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
     const intake = app.get(NotificationIntakeService);
     await intake.runOnce();
     await events.emit({
+      type: 'scheduler.run.finished',
+      targetType: 'scheduler_run',
+      targetId: crypto.randomUUID(),
+      payload: { to: 'SUCCEEDED' },
+    });
+    for (let index = 0; index < 15; index += 1) {
+      await events.emit({ type: 'user.registered', targetType: 'user', targetId: otherId });
+    }
+    await events.emit({
       type: 'server.status.changed',
       targetType: 'server',
       targetId: serverId,
       payload: { from: 'STARTING', to: 'RUNNING' },
     });
+    await intake.runOnce();
     await intake.runOnce();
     await intake.runOnce();
     const first = await db
@@ -288,6 +310,22 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
         rules: [{ topic: 'SERVER_LIFECYCLE', serverId: requestId, inApp: true }],
       })
       .expect(400);
+  });
+
+  it('serializes first-time If-Match zero preference writes', async () => {
+    const responses = await Promise.all([
+      request(app.getHttpServer())
+        .put('/api/notifications/preferences')
+        .set('Cookie', raceCookie)
+        .set('If-Match', '"0"')
+        .send({ inAppEnabled: true, rules: [] }),
+      request(app.getHttpServer())
+        .put('/api/notifications/preferences')
+        .set('Cookie', raceCookie)
+        .set('If-Match', '"0"')
+        .send({ inAppEnabled: true, rules: [] }),
+    ]);
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 412]);
   });
 
   it('replaces preferences with a strong ETag and rejects hidden servers', async () => {
