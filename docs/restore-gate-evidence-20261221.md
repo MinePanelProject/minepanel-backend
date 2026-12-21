@@ -122,46 +122,60 @@ workers=0
 
 The rejected proof was never accepted or re-consumed; no duplicate row/worker.
 
-## Final real-Docker rerun — chunk 1 (happy path)
+## Final real-Docker rerun — chunk 1b (happy path, current HEAD)
 
-Final helper built from HEAD `2f2dd27` after the P1.2 stage/pair open fixes:
+Helper rebuilt from current HEAD `8a02613`:
 
 ```text
-minepanel-fs-helper@sha256:adb1d35f07454d8f6d1d2cc417a14be5d80204253ff1a82427ef9edc7392e4c8
+minepanel-fs-helper@sha256:ed6448542826b8b87d64d6f34b201b501ddc0ee32434b45145b90af76ffb162a
 ```
 
-The run reached the full happy path on the final code:
+The run completed the full happy path:
 
 ```text
-RUNNING/EXTRACTING -> STAGED -> EXCHANGE_INTENT -> START_INTENT
-START inspect running=true pid=749686 startedAt=2026-12-21T21:18:38.031126626Z
-host-verify code=0 out=/proof/boot-6a8f2cbd-12dc-4d88-977f-06c531d45341-1.json
-SUCCEEDED/SUCCEEDED/1/null
+RUNNING/EXTRACTING -> STAGED -> START_INTENT -> BOOT_PROVED -> SUCCEEDED
+START inspect running=false exited pid=0 (startup transient)
+START inspect running=true pid=781205 startedAt=2026-12-21T21:30:19.204095298Z
+host-verify code=0 out=/proof/boot-3c2ac675-a752-428d-86e2-b3e44e47e940-1.json
+PROOF_SHA256 aed772b28960209ac0dfc23fbb0c7eb053219df4ab7a36be9dd3c3b7d297aa3a
+restore full smoke passed (3c2ac675-a752-428d-86e2-b3e44e47e940, bootProof=true)
+helper-down create 503 {"error":"BackupHelperUnavailable","requestId":"418ce8da-4732-40a2-bd17-9bab0a23d7c5"}
+```
+
+Proof content fields:
+
+```text
+version=1 deployment_id=restore-gate boot_id=665bd3f6-3b1c-4f93-a4ef-2f802b2dc3e8
+restore_id=3c2ac675-a752-428d-86e2-b3e44e47e940
+server_id=b7780ddf-be7e-4df3-b364-c8224d2633a3 attempt=1 pid=781205
+started_at=2026-12-21T21:30:19.204095298Z pid_start_time=33454139
+device=1792 inode=237 sentinel_inode=400 checked_at=1797888620
+receipt_sha256=a7127620aaf5426d292976301dcf61829cabefdc624f096935bd91e026968598
 ```
 
 Real container mounts captured by the watcher:
 
 ```text
-worker: /srv/.../stage/restore-gate-2dEocO/<server>/<restore> -> /restore-stage/<server>/<restore>:rw
-        (no stage-root bind)
-agent:  same source -> /stage:ro  (prepare, exchange, inspect, cleanup-sentinel)
+worker (only two binds):
+  /srv/.../backups/v1/<server>/<backup> -> /backups/v1/<server>/<backup>:ro
+  /srv/.../stage/.../<server>/<restore> -> /restore-stage/<server>/<restore>:rw
+  no stage-root bind
+agent (prepare, exchange, inspect, cleanup-sentinel):
+  /data:rw
+  journal -> /journal:rw
+  exact stage slot -> /stage:ro
 ```
 
-The worker had exactly two binds: backup pair `:ro` and the exact stage slot
-`:rw`. The agent had `/data`, journal, and the exact slot `/stage:ro`.
+Two P1.2-blocking open paths were found and fixed before this run:
+`inspect_stage` no longer requires the container stage root and slot to share a
+device when only the exact slot is mounted; `extract_pair` opens the backup pair
+as the final mount and archive/manifest beneath it with `NO_XDEV`. The stage
+slot write open also uses the final-mount exception.
 
-Two P1.2-blocking open paths were found and fixed during the rerun:
-`inspect_stage` must not require the container stage root and slot to share a
-device when only the exact slot is mounted, and `extract_pair` must open the
-backup pair as the final mount before opening archive/manifest beneath it with
-`NO_XDEV`. The stage slot write open also uses the final-mount exception.
-
-Harness note: the product reached `SUCCEEDED`, but the harness then failed on its
-own stale `restore-marker.txt` assertion (the marker is outside the restored
-`world/` tree). The assertion was corrected to the pre-restore live copy, but the
-confirming rerun was blocked because scratch cleanup needs approval in the
-unattended turn. No product failure. Proof file was removed with the harness
-scratch root before its digest could be recorded.
+The earlier `adb1…` run reached `SUCCEEDED` but was excluded because its helper
+predated the stage/pair fix commit; this `ed644…` run is on current HEAD and
+includes the corrected harness marker assertion. No earlier-helper limitation
+remains for the happy path.
 
 ## Test counts (final docs state)
 
@@ -262,9 +276,10 @@ no row/worker/lease. Status and safe rollback remain reachable.
   cryptographic signature. The directory must remain root/backend-controlled.
 - **`error_code` still has a fallback.** Known custom errors persist stable
   names; a genuinely unnamed `Error` persists `RESTORE_EXECUTION_FAILED`.
-- **Final-mount exception is unit-only after P1.2.** The two-step parent-NO_XDEV
-  open is covered by Rust tests, but the post-P1.2 image was not re-run through
-  the real-Docker gate; the real chain above used the earlier helper digest.
+- **Final-mount/stage/pair behavior is happy-path verified; crash chain pending.**
+  The current HEAD helper `ed644…` opened the exact stage slot and backup pair as
+  final mounts and completed `SUCCEEDED`; crash/restart/failure paths still need
+  the next real-Docker chunk.
 - **No enablement.** Passing this gate is not permission to turn either flag on;
   owner decisions and re-review remain.
 
