@@ -155,10 +155,31 @@ workers=0
 not set `Error.name`; this is an observability gap, not a rollback failure.
 Whether it should be a typed code is a design decision, not changed here.
 
-## Flag-off contract — verified
+## Failure matrix — coverage
+
+| Row | Evidence | State |
+|---|---|---|
+| Exchange failure | unit `classifies an exchange failure as EXCHANGE_INTENT` | covered |
+| Boot / host-proof timeout | unit `classifies boot and host-proof timeouts after start as NEEDS_ROLLBACK`; readiness specs | covered |
+| Missing/invalid archive | e2e `BackupArtifactUnavailable` 409 | covered |
+| Quota/preflight | `restore-host-proof.spec.ts`; real-Pi 422 evidence | covered |
+| Version mismatch | e2e `RestoreUnsupportedProfile` 409 | covered |
+| Concurrent restore/start | e2e lifecycle fence + backup/restore serialization | covered |
+| Cross-server IDOR | e2e restore with another server's backup -> 404 | covered |
+| Failed proof -> rollback | real-Pi `NEEDS_ROLLBACK` -> 202 `ROLLED_BACK` | covered |
+| Worker crash pre/post exchange | real-Pi restart evidence | covered |
+| Flag off admission/status/rollback | e2e 401/404/200/404/409 | covered |
+| Restore idempotency replay | backup replay covered; restore same-key replay not separately exercised | UNTESTED — deferred, unique idempotency index enforces one row; low incremental evidence |
+| Stale/expired proof | host-proof unit validation | covered |
+
+Remaining UNTESTED row is restore idempotency replay; no corruption/false-success
+path is known, and the DB unique index constrains duplicates.
+
 
 The rejected failed-proof was never accepted or re-consumed; no duplicate row or
 worker remained, and rollback ran once to `ROLLED_BACK`.
+
+## Flag-off contract — verified
 
 With `SERVER_FILESYSTEM_ENABLED=false` and
 `SERVER_FILESYSTEM_RESTORE_ENABLED=false`, the focused PostgreSQL e2e confirms:

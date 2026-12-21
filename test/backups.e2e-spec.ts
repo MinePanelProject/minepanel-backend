@@ -828,8 +828,50 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .set('Idempotency-Key', nextKey())
       .send({})
       .expect(409);
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/backups/${downloadBackupId}/restore`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(404);
     await setFlag(true);
     setRestoreFlag(true);
+
+    await db
+      .update(schema.serverRestores)
+      .set({ status: 'FAILED' })
+      .where(eq(schema.serverRestores.id, restoreId));
+    await db
+      .update(schema.serverBackups)
+      .set({ minecraftVersionAtClaim: '1.20.1' })
+      .where(eq(schema.serverBackups.id, restoreBackupId));
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(409)
+      .expect((response) => {
+        if (response.body?.error !== 'RestoreUnsupportedProfile') {
+          throw new Error(`unexpected version error ${response.body?.error}`);
+        }
+      });
+    await db
+      .update(schema.serverBackups)
+      .set({ minecraftVersionAtClaim: '1.21.1', status: 'FAILED' })
+      .where(eq(schema.serverBackups.id, restoreBackupId));
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(409)
+      .expect((response) => {
+        if (response.body?.error !== 'BackupArtifactUnavailable') {
+          throw new Error(`unexpected archive error ${response.body?.error}`);
+        }
+      });
+    await db
+      .update(schema.serverBackups)
+      .set({ status: 'SUCCEEDED' })
+      .where(eq(schema.serverBackups.id, restoreBackupId));
   });
 
   it('keeps exact-op status readable and fails closed for recovery/approve without a profile', async () => {

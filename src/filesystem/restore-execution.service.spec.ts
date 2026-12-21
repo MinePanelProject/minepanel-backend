@@ -109,6 +109,35 @@ describe('RestoreExecutionService failure classification', () => {
     expect(classify).toHaveBeenCalledWith(row.id, 'STAGED', testConfig, expect.any(Error));
   });
 
+  it('classifies an exchange failure as EXCHANGE_INTENT', async () => {
+    const { internals } = makeService();
+    const classify = jest.fn().mockResolvedValue(undefined);
+    internals.classifyFailure = classify;
+    internals.load = jest.fn().mockResolvedValue({ ...row });
+    internals.updatePhase = jest
+      .fn()
+      .mockImplementation(async (_row, _from, to, status) => ({ ...row, phase: to, status }));
+    internals.assertExecutionAllowed = jest.fn().mockResolvedValue(undefined);
+    internals.runWorker = jest.fn().mockResolvedValue({ status: 'STAGED' });
+    internals.runAgent = jest
+      .fn()
+      .mockResolvedValueOnce({
+        version: 1,
+        verb: 'prepare',
+        server_id: row.serverId,
+        restore_id: row.id,
+        attempt: 1,
+        status: 'PREPARED',
+        live_inode: 1,
+        candidate_inode: 2,
+        live_sentinel: '.minepanel-restore-sentinel-live',
+        candidate_sentinel: '.minepanel-restore-sentinel-candidate',
+      })
+      .mockRejectedValueOnce(new Error('exchange failed'));
+    await internals.run(row.id, testConfig).catch(() => undefined);
+    expect(classify).toHaveBeenCalledWith(row.id, 'EXCHANGE_INTENT', testConfig, expect.any(Error));
+  });
+
   it('keeps the lease by rethrowing after classification', async () => {
     const { internals } = makeService();
     internals.classifyFailure = jest.fn().mockResolvedValue(undefined);
