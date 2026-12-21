@@ -167,7 +167,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 12 | Microsoft Minecraft account linking | Pending |
 | 13 | Offline player UUID linking | Pending |
 | 14 | Plugin and mod management | Pending |
-| 15 | Notifications | Pending |
+| 15 | Notifications | Pending — in-app A implemented behind `SERVER_NOTIFICATIONS_ENABLED=false`; SMTP/webhook pending |
 
 **Implementation note (2026-12-20):** Console broker, read-only log streaming and stopped-server
 backups are implemented, covered by unit/e2e and trusted real-Docker smokes, and remain off by

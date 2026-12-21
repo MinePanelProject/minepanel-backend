@@ -5,6 +5,7 @@ import { sql } from 'drizzle-orm';
 import type { Response } from 'express';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { readFilesystemConfig } from 'src/filesystem/filesystem-config';
+import { readNotificationsConfig } from 'src/notifications/notification-config';
 import { Public } from './common/decorators/public.decorator';
 import { resolvePanelVersion } from './common/panel-version';
 import { parseConsoleFlag } from './console/console-config';
@@ -35,6 +36,7 @@ export interface PanelCapabilities {
     scheduler: boolean;
     filesystemWrites: boolean;
     fileManager: boolean;
+    notifications: { inApp: boolean };
   };
 }
 
@@ -99,6 +101,7 @@ export class AppController {
             .enabled,
           filesystemWrites: filesystem.writesEnabled,
           fileManager: filesystem.fileManagerEnabled,
+          notifications: { inApp: readNotificationsConfig(this.configService).enabled },
         },
       },
     };

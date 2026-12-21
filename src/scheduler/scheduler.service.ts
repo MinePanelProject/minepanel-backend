@@ -808,7 +808,7 @@ export class SchedulerService {
             targetType: AUDIT_TARGET_TYPES.schedulerRun,
             targetId: run.id,
             actor: userActor(principal.id),
-            payload: { scheduleId, state: 'CANCELLED' },
+            payload: { scheduleId, state: 'CANCELLED', to: 'CANCELLED' },
           },
           tx,
         );
@@ -914,7 +914,7 @@ export class SchedulerService {
           targetType: AUDIT_TARGET_TYPES.schedulerRun,
           targetId: row.id,
           actor: userActor(actorId),
-          payload: { scheduleId, state: 'CANCELLED', reason },
+          payload: { scheduleId, state: 'CANCELLED', reason, to: 'CANCELLED' },
         },
         tx,
       );

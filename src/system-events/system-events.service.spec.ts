@@ -13,6 +13,7 @@ type SystemEventInsertValues = {
   targetId: string | null;
   requestId: string | null;
   payload: EventMetadata;
+  notificationXid: string | null;
 };
 
 const makeEvent = (overrides: Partial<SystemEventRow> = {}): SystemEventRow => ({
@@ -25,6 +26,7 @@ const makeEvent = (overrides: Partial<SystemEventRow> = {}): SystemEventRow => (
   targetType: 'server',
   targetId: 'server-1',
   requestId: null,
+  notificationXid: null,
   payload: {},
   ...overrides,
 });

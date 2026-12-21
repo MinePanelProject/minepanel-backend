@@ -343,7 +343,12 @@ export class SchedulerPlannerService
           targetType: AUDIT_TARGET_TYPES.schedulerRun,
           targetId: definition.id,
           actor: SYSTEM_ACTOR,
-          payload: { scheduleId: definition.id, state: 'QUEUED', origin: 'SCHEDULED' },
+          payload: {
+            scheduleId: definition.id,
+            state: 'QUEUED',
+            origin: 'SCHEDULED',
+            to: 'QUEUED',
+          },
         },
         tx,
       );
@@ -414,6 +419,7 @@ export class SchedulerPlannerService
               scheduleId: candidate.scheduleId,
               state: 'CANCELLED',
               reason: 'STALE_DEFINITION',
+              to: 'CANCELLED',
             },
           },
           tx,
@@ -539,7 +545,12 @@ export class SchedulerPlannerService
             targetType: AUDIT_TARGET_TYPES.schedulerRun,
             targetId: run.id,
             actor: SYSTEM_ACTOR,
-            payload: { scheduleId: run.scheduleId, state: 'RETRY_WAIT', result: result.code },
+            payload: {
+              scheduleId: run.scheduleId,
+              state: 'RETRY_WAIT',
+              result: result.code,
+              to: 'RETRY_WAIT',
+            },
           },
           tx,
         );
@@ -574,7 +585,11 @@ export class SchedulerPlannerService
           targetType: AUDIT_TARGET_TYPES.schedulerRun,
           targetId: run.id,
           actor: SYSTEM_ACTOR,
-          payload: { scheduleId: run.scheduleId, result: result.code },
+          payload: {
+            scheduleId: run.scheduleId,
+            result: result.code,
+            to: success ? 'SUCCEEDED' : 'FAILED',
+          },
         },
         tx,
       );
@@ -637,6 +652,7 @@ export class SchedulerPlannerService
               scheduleId: run.scheduleId,
               state: canRetry ? 'RETRY_WAIT' : 'FAILED',
               reason: 'LEASE_EXPIRED',
+              to: canRetry ? 'RETRY_WAIT' : 'FAILED',
             },
           },
           tx,

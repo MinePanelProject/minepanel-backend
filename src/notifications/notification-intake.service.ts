@@ -1,0 +1,295 @@
+import crypto from 'node:crypto';
+import {
+  Inject,
+  Injectable,
+  Logger,
+  type OnApplicationBootstrap,
+  type OnModuleDestroy,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { and, eq, inArray, sql } from 'drizzle-orm';
+import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
+import {
+  notificationControl,
+  notificationDedupe,
+  notificationInbox,
+  notificationPreferences,
+  notificationRules,
+  schedulerRuns,
+  serverAccess,
+  servers,
+  users,
+} from 'src/db/schema';
+import { mapSystemEvent } from './notification-taxonomy';
+
+const LEASE_MS = 30_000;
+const IDLE_MS = 5_000;
+const ACTIVE_MS = 2_000;
+const INBOX_TTL_MS = 30 * 24 * 60 * 60_000;
+
+interface SourceRow extends Record<string, unknown> {
+  id: string;
+  seq: number;
+  xid: string;
+  occurred_at: string;
+  type: string;
+  target_type: string;
+  target_id: string | null;
+  payload: import('src/db/schema').EventMetadata;
+}
+
+@Injectable()
+export class NotificationIntakeService implements OnApplicationBootstrap, OnModuleDestroy {
+  private readonly logger = new Logger(NotificationIntakeService.name);
+  private readonly owner = crypto.randomUUID();
+  private timer: NodeJS.Timeout | null = null;
+  private stopping = false;
+  private running = false;
+
+  constructor(
+    @Inject(DRIZZLE) private readonly db: DrizzleDB,
+    private readonly configService: ConfigService,
+  ) {}
+
+  onApplicationBootstrap(): void {
+    if (this.configService.get<string>('SERVER_NOTIFICATIONS_ENABLED') !== 'true') return;
+    this.schedule(0);
+  }
+
+  onModuleDestroy(): void {
+    this.stopping = true;
+    if (this.timer !== null) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  private schedule(delay: number): void {
+    if (this.stopping) return;
+    this.timer = setTimeout(() => void this.tick(), delay);
+    this.timer.unref?.();
+  }
+
+  private async tick(): Promise<void> {
+    if (this.stopping || this.running) return;
+    this.running = true;
+    let delay = IDLE_MS;
+    try {
+      const worked = await this.intake();
+      await this.cleanup();
+      delay = worked ? ACTIVE_MS : IDLE_MS;
+    } catch {
+      delay = IDLE_MS;
+      this.logger.warn('notification intake failed; will retry');
+    } finally {
+      this.running = false;
+      this.schedule(delay);
+    }
+  }
+
+  async runOnce(): Promise<boolean> {
+    return this.intake();
+  }
+
+  private async intake(): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      const [control] = await tx
+        .select()
+        .from(notificationControl)
+        .where(eq(notificationControl.id, 'singleton'))
+        .for('update');
+      if (control === undefined) return false;
+      const now = new Date();
+      const leaseHeld =
+        control.leaderOwner !== null &&
+        control.leaderOwner !== this.owner &&
+        control.leaseExpiresAt !== null &&
+        control.leaseExpiresAt.getTime() > now.getTime();
+      if (leaseHeld) return false;
+      await tx
+        .update(notificationControl)
+        .set({
+          leaderOwner: this.owner,
+          leaderGeneration: control.leaderGeneration + 1,
+          leaseExpiresAt: new Date(now.getTime() + LEASE_MS),
+          activationXid: sql`COALESCE(${notificationControl.activationXid}, pg_current_xact_id())`,
+          updatedAt: now,
+        })
+        .where(eq(notificationControl.id, 'singleton'));
+
+      const cursorXid = control.sourceXid;
+      const cursorSeq = control.sourceSeq;
+      const rows = await tx.execute<SourceRow>(sql`
+        SELECT id, seq, notification_xid::text AS xid, occurred_at, type, target_type, target_id, payload
+        FROM system_events
+        WHERE notification_xid IS NOT NULL
+          AND notification_xid < pg_snapshot_xmin(pg_current_snapshot())
+          AND (${control.activationXid === null} OR notification_xid >= ${control.activationXid ?? '0'}::xid8)
+          AND (${cursorXid === null} OR notification_xid > ${cursorXid ?? '0'}::xid8
+            OR (notification_xid = ${cursorXid ?? '0'}::xid8 AND seq > ${cursorSeq}))
+          AND occurred_at > clock_timestamp() - interval '1 hour'
+        ORDER BY notification_xid, seq
+        LIMIT 16
+      `);
+      if (rows.length === 0) return false;
+      let pairCount = 0;
+      let last: SourceRow | null = null;
+      for (const row of rows) {
+        last = row;
+        const mapped = mapSystemEvent({
+          id: row.id,
+          seq: row.seq,
+          occurredAt: new Date(row.occurred_at),
+          type: row.type,
+          targetType: row.target_type,
+          targetId: row.target_id,
+          payload: row.payload,
+        });
+        if (mapped === null) continue;
+        let serverId = mapped.serverId;
+        if (mapped.topic === 'SCHEDULER_OUTCOMES') {
+          const [run] = await tx
+            .select({ serverId: schedulerRuns.serverId, state: schedulerRuns.state })
+            .from(schedulerRuns)
+            .where(eq(schedulerRuns.id, row.target_id ?? ''))
+            .limit(1);
+          if (run === undefined || run.state !== mapped.outcome) continue;
+          serverId = run.serverId;
+        }
+        const recipients = await this.recipients(tx, mapped.topic, serverId, mapped.userId);
+        for (const userId of recipients) {
+          if (pairCount >= 64) break;
+          pairCount += 1;
+          const dedupeKey = `event:${row.id}:${userId}`;
+          const [dedupe] = await tx
+            .insert(notificationDedupe)
+            .values({ dedupeKey, expiresAt: new Date(Date.now() + 3_600_000) })
+            .onConflictDoNothing()
+            .returning({ key: notificationDedupe.dedupeKey });
+          if (dedupe === undefined) continue;
+          await tx
+            .insert(notificationInbox)
+            .values({
+              userId,
+              serverId,
+              sourceEventId: row.id,
+              topic: mapped.topic,
+              kind: mapped.kind,
+              outcome: mapped.outcome,
+              occurredAt: mapped.occurredAt,
+              coalesceKey: mapped.coalesceKey,
+              coalesceUntil:
+                mapped.coalesceKey === null ? null : new Date(Date.now() + 15 * 60_000),
+              expiresAt: new Date(mapped.occurredAt.getTime() + INBOX_TTL_MS),
+            })
+            .onConflictDoNothing();
+        }
+      }
+      if (last !== null) {
+        await tx
+          .update(notificationControl)
+          .set({
+            sourceXid: sql`${last.xid}::xid8`,
+            sourceSeq: last.seq,
+            lastPollAt: new Date(),
+          })
+          .where(eq(notificationControl.id, 'singleton'));
+      }
+      return true;
+    });
+  }
+
+  private async cleanup(): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await tx.execute(sql`
+        DELETE FROM notification_inbox WHERE id IN (
+          SELECT id FROM notification_inbox WHERE expires_at < clock_timestamp() LIMIT 200
+        )
+      `);
+      await tx.execute(sql`
+        DELETE FROM notification_dedupe WHERE dedupe_key IN (
+          SELECT dedupe_key FROM notification_dedupe WHERE expires_at < clock_timestamp() LIMIT 200
+        )
+      `);
+    });
+  }
+
+  private async recipients(
+    tx: Parameters<Parameters<DrizzleDB['transaction']>[0]>[0],
+    topic: string,
+    serverId: string | null,
+    directUserId: string | null,
+  ): Promise<string[]> {
+    if (topic === 'ACCOUNT_SECURITY') {
+      if (directUserId === null) return [];
+      const [user] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .innerJoin(notificationPreferences, eq(notificationPreferences.userId, users.id))
+        .innerJoin(
+          notificationRules,
+          and(
+            eq(notificationRules.userId, users.id),
+            eq(notificationRules.topic, topic),
+            eq(notificationRules.scopeKey, 'self'),
+            eq(notificationRules.inApp, true),
+          ),
+        )
+        .where(
+          and(
+            eq(users.id, directUserId),
+            eq(users.status, 'ACTIVE'),
+            eq(users.mustChangePassword, false),
+            eq(notificationPreferences.inAppEnabled, true),
+          ),
+        )
+        .limit(1);
+      return user === undefined ? [] : [user.id];
+    }
+    if (serverId === null) return [];
+    const rules = await tx
+      .select({ userId: notificationRules.userId, role: users.role })
+      .from(notificationRules)
+      .innerJoin(users, eq(users.id, notificationRules.userId))
+      .innerJoin(
+        notificationPreferences,
+        and(
+          eq(notificationPreferences.userId, notificationRules.userId),
+          eq(notificationPreferences.inAppEnabled, true),
+        ),
+      )
+      .where(
+        and(
+          eq(notificationRules.topic, topic),
+          eq(notificationRules.serverId, serverId),
+          eq(notificationRules.inApp, true),
+          eq(users.status, 'ACTIVE'),
+          eq(users.mustChangePassword, false),
+        ),
+      )
+      .limit(32);
+    const [server] = await tx
+      .select({ id: servers.id, status: servers.status, accessType: servers.accessType })
+      .from(servers)
+      .where(eq(servers.id, serverId))
+      .limit(1);
+    if (server === undefined || server.status === 'CREATING') return [];
+    const approved = await tx
+      .select({ userId: serverAccess.userId })
+      .from(serverAccess)
+      .where(
+        and(
+          eq(serverAccess.serverId, serverId),
+          inArray(
+            serverAccess.userId,
+            rules.map((rule) => rule.userId),
+          ),
+        ),
+      );
+    const approvedSet = new Set(approved.map((row) => row.userId));
+    return rules
+      .filter(
+        (rule) =>
+          rule.role === 'ADMIN' || server.accessType === 'OPEN' || approvedSet.has(rule.userId),
+      )
+      .map((rule) => rule.userId);
+  }
+}

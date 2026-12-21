@@ -17,6 +17,8 @@ import { fileWritesIngress } from './filesystem/file-writes.ingress';
 import { readFilesystemConfig } from './filesystem/filesystem-config';
 import { SocketIoAdapter } from './gateway/socket-io.adapter';
 import { SocketReservationService } from './gateway/socket-reservation.service';
+import { readNotificationsConfig } from './notifications/notification-config';
+import { notificationsIngress } from './notifications/notifications.ingress';
 import { playerTelemetryIngress } from './player-telemetry/player-telemetry-ingress';
 import { parseSchedulerFlag } from './scheduler/scheduler.config';
 import { schedulerIngress } from './scheduler/scheduler.ingress';
@@ -53,6 +55,13 @@ async function bootstrap() {
     );
   }
 
+  const notificationsFlags = readNotificationsConfig(configService);
+  if (notificationsFlags.invalidFlag) {
+    Logger.warn(
+      'SERVER_NOTIFICATIONS_ENABLED must be exactly "true" or "false"; notifications disabled',
+      'Bootstrap',
+    );
+  }
   const filesystemFlags = readFilesystemConfig(configService);
   if (filesystemFlags.writesInvalidFlag) {
     Logger.warn(
@@ -122,6 +131,7 @@ async function bootstrap() {
     ),
   );
   const filesystemConfig = readFilesystemConfig(configService);
+  app.use(notificationsIngress(readNotificationsConfig(configService).enabled));
   app.use(
     fileWritesIngress({
       writesEnabled: filesystemConfig.writesEnabled,

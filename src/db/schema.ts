@@ -4,6 +4,7 @@ import {
   bigserial,
   boolean,
   check,
+  customType,
   index,
   integer,
   jsonb,
@@ -16,6 +17,10 @@ import {
   uuid,
   varchar,
 } from 'drizzle-orm/pg-core';
+
+const xid8 = customType<{ data: string; driverData: string }>({
+  dataType: () => 'xid8',
+});
 
 // --- Enums ---
 
@@ -906,14 +911,136 @@ export const systemEvents = pgTable(
     targetType: text('target_type').notNull(),
     targetId: text('target_id'),
     requestId: text('request_id'),
+    notificationXid: xid8('notification_xid').default(sql`pg_current_xact_id()`),
     payload: jsonb('payload').$type<EventMetadata>().notNull(),
   },
   (table) => [
     index('system_events_occurred_at_seq_idx').on(table.occurredAt, table.seq),
     index('system_events_type_occurred_at_idx').on(table.type, table.occurredAt),
     index('system_events_target_idx').on(table.targetType, table.targetId, table.occurredAt),
+    index('system_events_notification_idx')
+      .on(table.notificationXid, table.seq)
+      .where(sql`${table.notificationXid} IS NOT NULL`),
     check('system_events_payload_object_check', sql`jsonb_typeof(${table.payload}) = 'object'`),
   ],
+);
+
+export const notificationControl = pgTable(
+  'notification_control',
+  {
+    id: text('id').primaryKey(),
+    epoch: integer('epoch').default(1).notNull(),
+    activationXid: xid8('activation_xid'),
+    sourceXid: xid8('source_xid'),
+    sourceSeq: bigint('source_seq', { mode: 'number' }).default(0).notNull(),
+    leaderOwner: text('leader_owner'),
+    leaderGeneration: bigint('leader_generation', { mode: 'number' }).default(0).notNull(),
+    leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+    lastPollAt: timestamp('last_poll_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    check(
+      'notification_control_singleton_check',
+      sql`${table.id} = 'singleton' AND ${table.epoch} >= 1 AND ${table.leaderGeneration} >= 0 AND ${table.sourceSeq} >= 0`,
+    ),
+  ],
+);
+
+export const notificationPreferences = pgTable(
+  'notification_preferences',
+  {
+    userId: text('user_id')
+      .primaryKey()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    version: integer('version').default(1).notNull(),
+    inAppEnabled: boolean('in_app_enabled').default(false).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [check('notification_preferences_version_check', sql`${table.version} >= 1`)],
+);
+
+export const notificationRules = pgTable(
+  'notification_rules',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    topic: text('topic').notNull(),
+    scopeKey: text('scope_key').notNull(),
+    serverId: text('server_id').references(() => servers.id, { onDelete: 'cascade' }),
+    inApp: boolean('in_app').default(false).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('notification_rules_user_topic_scope_unique').on(
+      table.userId,
+      table.topic,
+      table.scopeKey,
+    ),
+    index('notification_rules_fanout_idx').on(table.topic, table.serverId, table.userId),
+    check(
+      'notification_rules_topic_check',
+      sql`${table.topic} IN ('SERVER_LIFECYCLE','BACKUP_RESTORE','SCHEDULER_OUTCOMES','ACCOUNT_SECURITY')`,
+    ),
+    check(
+      'notification_rules_scope_check',
+      sql`(${table.topic} = 'ACCOUNT_SECURITY' AND ${table.serverId} IS NULL AND ${table.scopeKey} = 'self') OR (${table.topic} <> 'ACCOUNT_SECURITY' AND ${table.serverId} IS NOT NULL AND ${table.scopeKey} = 'server:' || ${table.serverId})`,
+    ),
+  ],
+);
+
+export const notificationInbox = pgTable(
+  'notification_inbox',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    serverId: text('server_id').references(() => servers.id, { onDelete: 'cascade' }),
+    sourceEventId: uuid('source_event_id').notNull(),
+    topic: text('topic').notNull(),
+    kind: text('kind').notNull(),
+    outcome: text('outcome').notNull(),
+    occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    readAt: timestamp('read_at', { withTimezone: true }),
+    coalesceKey: text('coalesce_key'),
+    coalesceUntil: timestamp('coalesce_until', { withTimezone: true }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    uniqueIndex('notification_inbox_user_source_unique').on(table.userId, table.sourceEventId),
+    uniqueIndex('notification_inbox_user_coalesce_unique')
+      .on(table.userId, table.coalesceKey)
+      .where(sql`${table.coalesceKey} IS NOT NULL`),
+    index('notification_inbox_page_idx').on(table.userId, table.createdAt, table.id),
+    index('notification_inbox_expiry_idx').on(table.expiresAt),
+    check(
+      'notification_inbox_topic_check',
+      sql`${table.topic} IN ('SERVER_LIFECYCLE','BACKUP_RESTORE','SCHEDULER_OUTCOMES','ACCOUNT_SECURITY')`,
+    ),
+    check('notification_inbox_expiry_check', sql`${table.expiresAt} > ${table.createdAt}`),
+  ],
+);
+
+export const notificationDedupe = pgTable(
+  'notification_dedupe',
+  {
+    dedupeKey: text('dedupe_key').primaryKey(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('notification_dedupe_expiry_idx').on(table.expiresAt)],
 );
 
 // --- Inferred types ---

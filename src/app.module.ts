@@ -16,6 +16,7 @@ import { DbModule } from './db/db.module';
 import { DockerModule } from './docker/docker.module';
 import { FilesystemModule } from './filesystem/filesystem.module';
 import { GatewayModule } from './gateway/gateway.module';
+import { NotificationsModule } from './notifications/notifications.module';
 import { PlayerTelemetryModule } from './player-telemetry/player-telemetry.module';
 import { RealtimeModule } from './realtime/realtime.module';
 import { SchedulerModule } from './scheduler/scheduler.module';
@@ -45,6 +46,7 @@ import { UsersModule } from './users/users.module';
     DockerModule,
     ServersModule,
     ConsoleModule,
+    NotificationsModule,
     FilesystemModule,
     GatewayModule,
     RealtimeModule,
