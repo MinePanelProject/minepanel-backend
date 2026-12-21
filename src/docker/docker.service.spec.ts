@@ -746,6 +746,24 @@ describe('DockerService', () => {
   });
 
   describe('inspectContainer', () => {
+    it('copies the exact nanosecond StartedAt byte-for-byte', async () => {
+      const startedAt = '2026-12-21T14:41:30.720886796Z';
+      fakeDocker.getContainer.mockReturnValue({
+        id: 'c1',
+        inspect: jest.fn().mockResolvedValue({
+          Id: 'cid-1',
+          Name: '/mc-abc',
+          Config: { Image: 'itzg/minecraft-server', Labels: {} },
+          HostConfig: { Binds: [] },
+          Mounts: [],
+          State: { Status: 'running', Running: true, StartedAt: startedAt, Pid: 123 },
+        }),
+      });
+
+      await expect(service.inspectContainer('c1')).resolves.toMatchObject({ startedAt });
+      await expect(service.inspectRestoreContainer('c1')).resolves.toMatchObject({ startedAt });
+    });
+
     it('returns the mapped inspect state', async () => {
       fakeDocker.getContainer.mockReturnValue({
         id: 'c1',

@@ -290,6 +290,7 @@ mod tests {
             started_at: "2026-12-20T00:00:00Z".into(),
         };
         let proof = verify(&request).expect("verify");
+        assert_eq!(proof.started_at, request.started_at);
         assert_eq!(proof.inode, meta.ino());
         assert_eq!(proof.sentinel_inode, sentinel_meta.ino());
     }

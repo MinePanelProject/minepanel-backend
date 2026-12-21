@@ -238,7 +238,11 @@ host-owned one-shot boot receipt. The host verifier is
 `minepanel-fs-helper host-verify <pid> <serverId> <restoreId> <attempt>
 <device> <inode> <sentinel> <sentinelInode>` with
 `FS_HOST_VERIFY_DATA_ROOT`, `FS_DEPLOYMENT_ID`, `FS_BOOT_ID`,
-`FS_HOST_VERIFY_STARTED_AT` and `FS_HOST_PROOF_DIR`. It pins the process with `pidfd_open`, inspects
+`FS_HOST_VERIFY_STARTED_AT` and `FS_HOST_PROOF_DIR`. `FS_HOST_VERIFY_STARTED_AT`
+must be the exact Docker `State.StartedAt` string (including nanosecond fraction);
+the helper writes it unchanged into `started_at`, and both backend inspect
+producers copy `State.StartedAt` unchanged. No `date`, truncation or rounding is
+permitted on this value. It pins the process with `pidfd_open`, inspects
 `/proc/<pid>/root`, checks the process start time before and after, and writes
 `boot-<restoreId>-<attempt>.json` atomically (temp file, fsync, rename, parent
 fsync) into the root-owned proof projection. The backend requires the strict

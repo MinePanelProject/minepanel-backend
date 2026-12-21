@@ -8,8 +8,8 @@ SERVER_FILESYSTEM_ENABLED=false
 SERVER_FILESYSTEM_RESTORE_ENABLED=false
 ```
 
-Status: **VERIFIED pending Argus re-review**. Not `CLOSED`. `roadmap.json` keeps
-`done:false` until merge.
+Status: **IMPLEMENTED — unit/e2e verified; final real-Docker rerun pending
+re-review**. Not `CLOSED`. `roadmap.json` keeps `done:false` until merge.
 
 Real-Pi evidence below was produced on `rpi-torino` on 2026-12-21 UTC with a
 disposable PostgreSQL 16, the pinned helper image, and the pinned game image.
@@ -121,6 +121,20 @@ workers=0
 ```
 
 The rejected proof was never accepted or re-consumed; no duplicate row/worker.
+
+## Test counts (final docs state)
+
+Full unit suite: **87 suites / 1,099 tests PASS** (`bun run test:ci`).
+Focused restore specs incl. readiness: **21/21 PASS** before this spec rewrite;
+the two readiness specs now assert exact-nanosecond semantics and add
+`zero/created → running` authority polling. E2E: `backups.e2e-spec.ts` **17
+tests PASS** (including the restore replay case). Rust helper: **84 tests PASS**.
+
+StartedAt producer invariant: `inspectRestoreContainer` and `inspectContainer`
+both copy Docker `State.StartedAt` unchanged; `FS_HOST_VERIFY_STARTED_AT` carries
+the same string into the helper, which writes it into `started_at` unchanged.
+A fixed fixture asserts byte equality in `docker.service.spec.ts` and
+`hostverify.rs`; real-Docker equality remains for the next rerun.
 
 ## Argus fixes on the branch
 
