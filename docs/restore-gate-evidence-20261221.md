@@ -43,14 +43,36 @@ The host verifier is run from the pinned helper image with `--pid=host`,
 The run did not produce an accepted `boot-<restoreId>-<attempt>.json`; no
 exchange rollback or happy-path boot proof assertion was reached.
 
-## Why this still blocks the gate
+## Helper-down create — resolved
 
-Items 2–5 (happy-path boot proof, crash/rollback fixture, failure paths, flag-off
-P2) remain unproven. Restore stays behind
-`SERVER_FILESYSTEM_RESTORE_ENABLED=false`; no enablement claim.
+Harness order was wrong: it stopped the helper and issued `create` against the
+already-restored server, whose managed container/state made the request fail
+before the helper-health branch. The product is correct: for a genuinely stopped
+server with no managed candidate, create returns:
 
-## Next diagnostic
+```text
+HTTP 503
+{"statusCode":503,"error":"BackupHelperUnavailable","message":"Backup helper unavailable","details":{},"requestId":"da8083e4-9ce7-4ec9-b7be-940c69a33d10"}
+```
 
-Capture the host-verifier stdout/stderr and the generated boot proof before
-cleanup, and compare `started_at`, pid, device/inode and boot id with the
-backend's expected receipt. Then re-run the happy/crash/failure/flag-off matrix.
+The harness now provisions a separate `STOPPED` server with no container for
+this probe. Exact response headers were not captured by the harness; the status
+and JSON body above are the recorded evidence.
+
+## Current evidence
+
+The 30-minute terminal run completed through the happy path:
+
+```text
+RUNNING/EXTRACTING -> STAGED -> START_INTENT -> BOOT_PROVED -> SUCCEEDED
+host-verify code=0
+restore full smoke passed (... bootProof=true)
+helper-down create 503
+backup smoke passed (...)
+```
+
+The remaining item-6 crash-during-restore, failed-proof rollback, failure-path
+matrix and flag-off 400-vs-404 gates are not represented by this harness run.
+Restore stays behind `SERVER_FILESYSTEM_RESTORE_ENABLED=false`; no enablement
+claim.
+
