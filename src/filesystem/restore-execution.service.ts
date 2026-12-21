@@ -130,7 +130,7 @@ export function verifyHostBootProof(
     proof.server_id === row.serverId &&
     proof.attempt === Math.max(1, row.attempts) &&
     proof.pid === pid &&
-    proof.started_at === startedAt &&
+    sameStartTime(proof.started_at, startedAt) &&
     proof.sentinel === `.minepanel-restore-sentinel-${row.id}` &&
     proof.deployment_id === config.deploymentId &&
     proof.boot_id === config.bootId &&
@@ -140,6 +140,13 @@ export function verifyHostBootProof(
     nowMs - checkedAt * 1000 <= HOST_PROOF_MAX_AGE_MS
   );
 }
+
+export const sameStartTime = (expected: string, observed: string): boolean => {
+  if (expected === observed) return true;
+  const expectedMs = Date.parse(expected);
+  const observedMs = Date.parse(observed);
+  return Number.isFinite(expectedMs) && Number.isFinite(observedMs) && expectedMs === observedMs;
+};
 
 export const isFreshReadinessLine = (line: string, startedMs: number): boolean => {
   const match = /^(\S+)\s+(.*)$/u.exec(line.trim());
@@ -662,7 +669,13 @@ export class RestoreExecutionService {
     const seen = new Set<string>();
     while (Date.now() < deadline) {
       const inspect = await this.dockerService.inspectContainer(containerId);
-      if (inspect.startedAt !== startedAt) return false;
+      if (!sameStartTime(startedAt, inspect.startedAt)) {
+        Logger.warn(
+          `restore readiness start-time mismatch id=${containerId} expected=${startedAt} observed=${inspect.startedAt}`,
+          'RestoreExecution',
+        );
+        return false;
+      }
       if (!inspect.running) {
         if (inspect.status === 'exited' || inspect.status === 'dead') return false;
         await new Promise((resolve) => setTimeout(resolve, 2_000));

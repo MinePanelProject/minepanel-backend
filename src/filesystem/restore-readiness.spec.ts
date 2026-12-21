@@ -1,8 +1,15 @@
-import { isFreshReadinessLine } from './restore-execution.service';
+import { isFreshReadinessLine, sameStartTime } from './restore-execution.service';
 
 const started = Date.parse('2026-12-21T14:41:30.720886796Z');
 
 describe('restore readiness matcher', () => {
+  it('normalizes Docker startedAt precision differences', () => {
+    expect(sameStartTime('2026-12-21T14:41:30.720886796Z', '2026-12-21T14:41:30.720886Z')).toBe(
+      true,
+    );
+    expect(sameStartTime('2026-12-21T14:41:30Z', '2026-12-21T14:41:31Z')).toBe(false);
+  });
+
   it('accepts a fresh Vanilla Done line with a Docker timestamp', () => {
     expect(
       isFreshReadinessLine(
