@@ -40,7 +40,7 @@ describe('notification taxonomy', () => {
       event({
         type: 'auth.session.revoked',
         targetType: 'user',
-        payload: { reason: 'admin_password_reset' },
+        payload: { scope: 'admin_password_reset' },
       }),
     );
     expect(mapped?.topic).toBe('ACCOUNT_SECURITY');

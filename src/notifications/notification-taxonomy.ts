@@ -27,6 +27,7 @@ export interface ProjectedNotification {
   userId: string | null;
   occurredAt: Date;
   coalesceKey: string | null;
+  coalesceUntil: Date | null;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -52,7 +53,7 @@ const serverTarget = (event: SourceEventInput): string | null =>
     ? event.targetId
     : null;
 
-const bucket = (ms: number): string => String(Math.floor(Date.now() / ms));
+const bucket = (at: Date, ms: number): string => String(Math.floor(at.getTime() / ms));
 
 export const mapSystemEvent = (event: SourceEventInput): ProjectedNotification | null => {
   const payload = event.payload;
@@ -70,13 +71,15 @@ export const mapSystemEvent = (event: SourceEventInput): ProjectedNotification |
         serverId,
         userId: null,
         occurredAt,
-        coalesceKey: `lifecycle:${serverId}:${to}:${bucket(5 * 60_000)}`,
+        coalesceKey: `lifecycle:${serverId}:${to}:${bucket(occurredAt, 5 * 60_000)}`,
+        coalesceUntil: new Date(occurredAt.getTime() + 5 * 60_000),
       };
     }
     case 'server.backup.status.changed': {
       const to = str(payload, 'to');
       const serverId = serverTarget(event);
       if (serverId === null || to === null || !TERMINAL_BACKUP.has(to)) return null;
+      if (str(payload, 'backupId') === null) return null;
       return {
         topic: 'BACKUP_RESTORE',
         kind: 'backup.status',
@@ -84,13 +87,15 @@ export const mapSystemEvent = (event: SourceEventInput): ProjectedNotification |
         serverId,
         userId: null,
         occurredAt,
-        coalesceKey: null,
+        coalesceKey: `backup:${String(payload.backupId ?? 'missing')}:${to}`,
+        coalesceUntil: new Date(occurredAt.getTime() + 60 * 60_000),
       };
     }
     case 'server.backup.restore.status.changed': {
       const to = str(payload, 'to');
       const serverId = serverTarget(event);
       if (serverId === null || to === null || !TERMINAL_RESTORE.has(to)) return null;
+      if (str(payload, 'restoreId') === null) return null;
       return {
         topic: 'BACKUP_RESTORE',
         kind: 'restore.status',
@@ -98,7 +103,8 @@ export const mapSystemEvent = (event: SourceEventInput): ProjectedNotification |
         serverId,
         userId: null,
         occurredAt,
-        coalesceKey: null,
+        coalesceKey: `restore:${String(payload.restoreId ?? 'missing')}:${to}`,
+        coalesceUntil: new Date(occurredAt.getTime() + 60 * 60_000),
       };
     }
     case 'scheduler.run.finished': {
@@ -112,7 +118,8 @@ export const mapSystemEvent = (event: SourceEventInput): ProjectedNotification |
         serverId: null,
         userId: null,
         occurredAt,
-        coalesceKey: null,
+        coalesceKey: `scheduler:${event.targetId}:${to}`,
+        coalesceUntil: new Date(occurredAt.getTime() + 60 * 60_000),
       };
     }
     case 'scheduler.run.changed': {
@@ -126,7 +133,8 @@ export const mapSystemEvent = (event: SourceEventInput): ProjectedNotification |
         serverId: null,
         userId: null,
         occurredAt,
-        coalesceKey: null,
+        coalesceKey: `scheduler:${event.targetId}:${to}`,
+        coalesceUntil: new Date(occurredAt.getTime() + 60 * 60_000),
       };
     }
     case 'user.two_factor.changed': {
@@ -139,21 +147,23 @@ export const mapSystemEvent = (event: SourceEventInput): ProjectedNotification |
         serverId: null,
         userId: event.targetId,
         occurredAt,
-        coalesceKey: `security:${event.targetId}:two_factor:${bucket(15 * 60_000)}`,
+        coalesceKey: `security:${event.targetId}:two_factor:${bucket(occurredAt, 15 * 60_000)}`,
+        coalesceUntil: new Date(occurredAt.getTime() + 15 * 60_000),
       };
     }
     case 'auth.session.revoked': {
       if (event.targetType !== 'user' || event.targetId === null) return null;
-      const reason = str(payload, 'reason');
-      if (reason !== 'admin_password_reset' && reason !== 'password_change') return null;
+      const scope = str(payload, 'scope');
+      if (scope !== 'admin_password_reset' && scope !== 'password_change') return null;
       return {
         topic: 'ACCOUNT_SECURITY',
         kind: 'session.revoked',
-        outcome: reason === 'admin_password_reset' ? 'ADMIN_RESET' : 'PASSWORD_CHANGED',
+        outcome: scope === 'admin_password_reset' ? 'ADMIN_RESET' : 'PASSWORD_CHANGED',
         serverId: null,
         userId: event.targetId,
         occurredAt,
-        coalesceKey: `security:${event.targetId}:session:${bucket(15 * 60_000)}`,
+        coalesceKey: `security:${event.targetId}:session:${bucket(occurredAt, 15 * 60_000)}`,
+        coalesceUntil: new Date(occurredAt.getTime() + 15 * 60_000),
       };
     }
     case 'user.role.changed': {
@@ -167,7 +177,8 @@ export const mapSystemEvent = (event: SourceEventInput): ProjectedNotification |
         serverId: null,
         userId: event.targetId,
         occurredAt,
-        coalesceKey: `security:${event.targetId}:role:${bucket(15 * 60_000)}`,
+        coalesceKey: `security:${event.targetId}:role:${bucket(occurredAt, 15 * 60_000)}`,
+        coalesceUntil: new Date(occurredAt.getTime() + 15 * 60_000),
       };
     }
     default:

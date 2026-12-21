@@ -59,6 +59,7 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
   let otherId: string;
   let serverId: string;
   let privateId: string;
+  let requestId: string;
   let cookie: string;
   let otherCookie: string;
   let notificationId: string;
@@ -75,6 +76,7 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
     otherId = crypto.randomUUID();
     serverId = crypto.randomUUID();
     privateId = crypto.randomUUID();
+    requestId = crypto.randomUUID();
     const suffix = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
     await db.insert(schema.users).values([
       {
@@ -104,6 +106,16 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
         accessType: 'OPEN',
       },
       {
+        id: requestId,
+        name: 'notify-request',
+        provider: 'VANILLA',
+        version: '1.21.1',
+        port: 47000 + Math.floor(Math.random() * 1000),
+        status: 'RUNNING',
+        ownerId: otherId,
+        accessType: 'REQUEST',
+      },
+      {
         id: privateId,
         name: 'notify-private',
         provider: 'VANILLA',
@@ -125,6 +137,11 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
       scopeKey: `server:${serverId}`,
       serverId,
       inApp: true,
+    });
+    await db.insert(schema.serverAccess).values({
+      userId,
+      serverId: requestId,
+      status: 'PENDING',
     });
     notificationId = crypto.randomUUID();
     await db.insert(schema.notificationInbox).values({
@@ -151,6 +168,7 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
     if (db !== undefined) {
       await db.delete(schema.servers).where(eq(schema.servers.id, serverId));
       await db.delete(schema.servers).where(eq(schema.servers.id, privateId));
+      await db.delete(schema.servers).where(eq(schema.servers.id, requestId));
       await db.delete(schema.users).where(eq(schema.users.id, userId));
       await db.delete(schema.users).where(eq(schema.users.id, otherId));
     }
@@ -247,6 +265,31 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
     expect(row?.readAt).not.toBeNull();
   });
 
+  it('rejects admin-only topics for a USER and PENDING access for a REQUEST server', async () => {
+    const current = await request(app.getHttpServer())
+      .get('/api/notifications/preferences')
+      .set('Cookie', cookie)
+      .expect(200);
+    await request(app.getHttpServer())
+      .put('/api/notifications/preferences')
+      .set('Cookie', cookie)
+      .set('If-Match', `"${current.body.version}"`)
+      .send({
+        inAppEnabled: true,
+        rules: [{ topic: 'BACKUP_RESTORE', serverId, inApp: true }],
+      })
+      .expect(400);
+    await request(app.getHttpServer())
+      .put('/api/notifications/preferences')
+      .set('Cookie', cookie)
+      .set('If-Match', `"${current.body.version}"`)
+      .send({
+        inAppEnabled: true,
+        rules: [{ topic: 'SERVER_LIFECYCLE', serverId: requestId, inApp: true }],
+      })
+      .expect(400);
+  });
+
   it('replaces preferences with a strong ETag and rejects hidden servers', async () => {
     const current = await request(app.getHttpServer())
       .get('/api/notifications/preferences')
@@ -261,6 +304,11 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
         rules: [{ topic: 'ACCOUNT_SECURITY', inApp: true }],
       })
       .expect(200);
+    await request(app.getHttpServer())
+      .put('/api/notifications/preferences')
+      .set('Cookie', cookie)
+      .send({ inAppEnabled: true, rules: [] })
+      .expect(428);
     await request(app.getHttpServer())
       .put('/api/notifications/preferences')
       .set('Cookie', cookie)

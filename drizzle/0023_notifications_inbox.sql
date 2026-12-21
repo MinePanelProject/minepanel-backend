@@ -58,7 +58,8 @@ CREATE TABLE "notification_rules" (
 	CONSTRAINT "notification_rules_scope_check" CHECK (("notification_rules"."topic" = 'ACCOUNT_SECURITY' AND "notification_rules"."server_id" IS NULL AND "notification_rules"."scope_key" = 'self') OR ("notification_rules"."topic" <> 'ACCOUNT_SECURITY' AND "notification_rules"."server_id" IS NOT NULL AND "notification_rules"."scope_key" = 'server:' || "notification_rules"."server_id"))
 );
 --> statement-breakpoint
-ALTER TABLE "system_events" ADD COLUMN "notification_xid" "xid8" DEFAULT pg_current_xact_id();--> statement-breakpoint
+ALTER TABLE "system_events" ADD COLUMN "notification_xid" "xid8";--> statement-breakpoint
+ALTER TABLE "system_events" ALTER COLUMN "notification_xid" SET DEFAULT pg_current_xact_id();--> statement-breakpoint
 INSERT INTO "notification_control" ("id") VALUES ('singleton') ON CONFLICT ("id") DO NOTHING;--> statement-breakpoint
 ALTER TABLE "notification_inbox" ADD CONSTRAINT "notification_inbox_user_id_users_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "notification_inbox" ADD CONSTRAINT "notification_inbox_server_id_servers_id_fk" FOREIGN KEY ("server_id") REFERENCES "public"."servers"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint

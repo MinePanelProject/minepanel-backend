@@ -920,7 +920,9 @@ export const systemEvents = pgTable(
     index('system_events_target_idx').on(table.targetType, table.targetId, table.occurredAt),
     index('system_events_notification_idx')
       .on(table.notificationXid, table.seq)
-      .where(sql`${table.notificationXid} IS NOT NULL`),
+      .where(
+        sql`${table.notificationXid} IS NOT NULL AND ${table.type} IN ('server.status.changed','server.backup.status.changed','server.backup.restore.status.changed','scheduler.run.finished','scheduler.run.changed','user.two_factor.changed','auth.session.revoked','user.role.changed')`,
+      ),
     check('system_events_payload_object_check', sql`jsonb_typeof(${table.payload}) = 'object'`),
   ],
 );
@@ -959,6 +961,7 @@ export const notificationPreferences = pgTable(
       .references(() => users.id, { onDelete: 'cascade' }),
     version: integer('version').default(1).notNull(),
     inAppEnabled: boolean('in_app_enabled').default(false).notNull(),
+    startXid: xid8('start_xid').default(sql`pg_current_xact_id()`).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true })
       .defaultNow()
@@ -979,6 +982,7 @@ export const notificationRules = pgTable(
     scopeKey: text('scope_key').notNull(),
     serverId: text('server_id').references(() => servers.id, { onDelete: 'cascade' }),
     inApp: boolean('in_app').default(false).notNull(),
+    startXid: xid8('start_xid').default(sql`pg_current_xact_id()`).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
@@ -1030,6 +1034,14 @@ export const notificationInbox = pgTable(
       sql`${table.topic} IN ('SERVER_LIFECYCLE','BACKUP_RESTORE','SCHEDULER_OUTCOMES','ACCOUNT_SECURITY')`,
     ),
     check('notification_inbox_expiry_check', sql`${table.expiresAt} > ${table.createdAt}`),
+    check(
+      'notification_inbox_coalesce_check',
+      sql`(${table.coalesceKey} IS NULL) = (${table.coalesceUntil} IS NULL)`,
+    ),
+    check(
+      'notification_inbox_server_topic_check',
+      sql`(${table.topic} = 'ACCOUNT_SECURITY' AND ${table.serverId} IS NULL) OR (${table.topic} <> 'ACCOUNT_SECURITY' AND ${table.serverId} IS NOT NULL)`,
+    ),
   ],
 );
 

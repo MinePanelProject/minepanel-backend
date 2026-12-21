@@ -22,7 +22,6 @@ import {
 } from 'src/db/schema';
 import { mapSystemEvent } from './notification-taxonomy';
 
-const LEASE_MS = 30_000;
 const IDLE_MS = 5_000;
 const ACTIVE_MS = 2_000;
 const INBOX_TTL_MS = 30 * 24 * 60 * 60_000;
@@ -45,6 +44,7 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
   private timer: NodeJS.Timeout | null = null;
   private stopping = false;
   private running = false;
+  private cleanupNext = 0;
 
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
@@ -74,7 +74,10 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
     let delay = IDLE_MS;
     try {
       const worked = await this.intake();
-      await this.cleanup();
+      if (Date.now() >= this.cleanupNext) {
+        this.cleanupNext = Date.now() + 3_600_000;
+        await this.cleanup();
+      }
       delay = worked ? ACTIVE_MS : IDLE_MS;
     } catch {
       delay = IDLE_MS;
@@ -97,21 +100,23 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
         .where(eq(notificationControl.id, 'singleton'))
         .for('update');
       if (control === undefined) return false;
-      const now = new Date();
-      const leaseHeld =
-        control.leaderOwner !== null &&
-        control.leaderOwner !== this.owner &&
+      const [clock] = await tx.execute<{ floor: string; now: string }>(sql`
+        SELECT pg_current_xact_id()::text AS floor, clock_timestamp()::text AS now
+      `);
+      const activationXid = control.activationXid ?? clock?.floor ?? null;
+      const leaseLive =
         control.leaseExpiresAt !== null &&
-        control.leaseExpiresAt.getTime() > now.getTime();
-      if (leaseHeld) return false;
+        new Date(clock?.now ?? 0).getTime() <= control.leaseExpiresAt.getTime();
+      const sameOwner = control.leaderOwner === this.owner && leaseLive;
+      if (leaseLive && control.leaderOwner !== null && !sameOwner) return false;
       await tx
         .update(notificationControl)
         .set({
           leaderOwner: this.owner,
-          leaderGeneration: control.leaderGeneration + 1,
-          leaseExpiresAt: new Date(now.getTime() + LEASE_MS),
-          activationXid: sql`COALESCE(${notificationControl.activationXid}, pg_current_xact_id())`,
-          updatedAt: now,
+          leaderGeneration: sameOwner ? control.leaderGeneration : control.leaderGeneration + 1,
+          leaseExpiresAt: sql`clock_timestamp() + interval '30 seconds'`,
+          activationXid: control.activationXid ?? sql`${activationXid}::xid8`,
+          updatedAt: sql`clock_timestamp()`,
         })
         .where(eq(notificationControl.id, 'singleton'));
 
@@ -122,7 +127,7 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
         FROM system_events
         WHERE notification_xid IS NOT NULL
           AND notification_xid < pg_snapshot_xmin(pg_current_snapshot())
-          AND (${control.activationXid === null} OR notification_xid >= ${control.activationXid ?? '0'}::xid8)
+          AND (${activationXid === null} OR notification_xid >= ${activationXid ?? '0'}::xid8)
           AND (${cursorXid === null} OR notification_xid > ${cursorXid ?? '0'}::xid8
             OR (notification_xid = ${cursorXid ?? '0'}::xid8 AND seq > ${cursorSeq}))
           AND occurred_at > clock_timestamp() - interval '1 hour'
@@ -133,7 +138,6 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
       let pairCount = 0;
       let last: SourceRow | null = null;
       for (const row of rows) {
-        last = row;
         const mapped = mapSystemEvent({
           id: row.id,
           seq: row.seq,
@@ -154,14 +158,20 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
           if (run === undefined || run.state !== mapped.outcome) continue;
           serverId = run.serverId;
         }
-        const recipients = await this.recipients(tx, mapped.topic, serverId, mapped.userId);
+        const recipients = await this.recipients(
+          tx,
+          mapped.topic,
+          serverId,
+          mapped.userId,
+          row.xid,
+        );
+        if (pairCount + recipients.length > 64) break;
         for (const userId of recipients) {
-          if (pairCount >= 64) break;
           pairCount += 1;
           const dedupeKey = `event:${row.id}:${userId}`;
           const [dedupe] = await tx
             .insert(notificationDedupe)
-            .values({ dedupeKey, expiresAt: new Date(Date.now() + 3_600_000) })
+            .values({ dedupeKey, expiresAt: new Date(mapped.occurredAt.getTime() + 3_600_000) })
             .onConflictDoNothing()
             .returning({ key: notificationDedupe.dedupeKey });
           if (dedupe === undefined) continue;
@@ -182,6 +192,7 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
             })
             .onConflictDoNothing();
         }
+        last = row;
       }
       if (last !== null) {
         await tx
@@ -199,6 +210,19 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
 
   private async cleanup(): Promise<void> {
     await this.db.transaction(async (tx) => {
+      const [control] = await tx
+        .select()
+        .from(notificationControl)
+        .where(eq(notificationControl.id, 'singleton'))
+        .for('update');
+      const [clock] = await tx.execute<{ now: string }>(sql`SELECT clock_timestamp()::text AS now`);
+      if (
+        control?.leaderOwner !== this.owner ||
+        control.leaseExpiresAt === null ||
+        control.leaseExpiresAt.getTime() <= new Date(clock?.now ?? 0).getTime()
+      ) {
+        return;
+      }
       await tx.execute(sql`
         DELETE FROM notification_inbox WHERE id IN (
           SELECT id FROM notification_inbox WHERE expires_at < clock_timestamp() LIMIT 200
@@ -217,6 +241,7 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
     topic: string,
     serverId: string | null,
     directUserId: string | null,
+    eventXid: string,
   ): Promise<string[]> {
     if (topic === 'ACCOUNT_SECURITY') {
       if (directUserId === null) return [];
@@ -239,6 +264,8 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
             eq(users.status, 'ACTIVE'),
             eq(users.mustChangePassword, false),
             eq(notificationPreferences.inAppEnabled, true),
+            sql`${notificationRules.startXid} < ${eventXid}::xid8`,
+            sql`${notificationPreferences.startXid} < ${eventXid}::xid8`,
           ),
         )
         .limit(1);
@@ -262,6 +289,8 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
           eq(notificationRules.serverId, serverId),
           eq(notificationRules.inApp, true),
           eq(users.status, 'ACTIVE'),
+          sql`${notificationRules.startXid} < ${eventXid}::xid8`,
+          sql`${notificationPreferences.startXid} < ${eventXid}::xid8`,
           eq(users.mustChangePassword, false),
         ),
       )
@@ -278,6 +307,7 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
       .where(
         and(
           eq(serverAccess.serverId, serverId),
+          eq(serverAccess.status, 'APPROVED'),
           inArray(
             serverAccess.userId,
             rules.map((rule) => rule.userId),
@@ -285,10 +315,12 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
         ),
       );
     const approvedSet = new Set(approved.map((row) => row.userId));
+    const adminOnly = topic === 'BACKUP_RESTORE' || topic === 'SCHEDULER_OUTCOMES';
     return rules
       .filter(
         (rule) =>
-          rule.role === 'ADMIN' || server.accessType === 'OPEN' || approvedSet.has(rule.userId),
+          (!adminOnly || rule.role === 'ADMIN') &&
+          (rule.role === 'ADMIN' || server.accessType === 'OPEN' || approvedSet.has(rule.userId)),
       )
       .map((rule) => rule.userId);
   }

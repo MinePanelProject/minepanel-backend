@@ -169,6 +169,13 @@
       "when": 1797811582216,
       "tag": "0023_notifications_inbox",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1797813923966,
+      "tag": "0024_notifications_hardening",
+      "breakpoints": true
     }
   ]
 }

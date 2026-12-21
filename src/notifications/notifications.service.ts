@@ -1,13 +1,17 @@
 import crypto from 'node:crypto';
 import {
   BadRequestException,
+  HttpException,
   Inject,
   Injectable,
   NotFoundException,
   PreconditionFailedException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, desc, eq, gt, isNull, lt, or, sql } from 'drizzle-orm';
+import { AuditService } from 'src/audit/audit.service';
+import { AUDIT_ACTIONS, AUDIT_TARGET_TYPES, userActor } from 'src/audit/audit-actions';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import {
   notificationInbox,
@@ -39,6 +43,7 @@ export class NotificationsService {
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly configService: ConfigService,
+    private readonly audit: AuditService,
   ) {}
 
   private async freshUser(principal: NotificationPrincipal) {
@@ -63,20 +68,24 @@ export class NotificationsService {
     return row;
   }
 
-  private secret(): string {
-    return this.configService.get<string>('JWT_SECRET') ?? '';
+  private secret(): Buffer {
+    const secret = this.configService.get<string>('JWT_SECRET') ?? '';
+    return crypto.createHmac('sha256', secret).update('notifications-cursor:v1').digest();
   }
 
   private encodeCursor(cursor: Cursor): string {
     const body = Buffer.from(JSON.stringify(cursor)).toString('base64url');
-    const mac = crypto.createHmac('sha256', this.secret()).update(body).digest('base64url');
+    const mac = crypto.createHmac('sha256', this.secret()).update(`v1:${body}`).digest('base64url');
     return `${body}.${mac}`;
   }
 
   private decodeCursor(raw: string, userId: string, unread: boolean): Cursor {
     const [body, mac] = raw.split('.');
     if (body === undefined || mac === undefined) throw new BadRequestException();
-    const expected = crypto.createHmac('sha256', this.secret()).update(body).digest('base64url');
+    const expected = crypto
+      .createHmac('sha256', this.secret())
+      .update(`v1:${body}`)
+      .digest('base64url');
     if (
       mac.length !== expected.length ||
       !crypto.timingSafeEqual(Buffer.from(mac), Buffer.from(expected))
@@ -96,7 +105,7 @@ export class NotificationsService {
     return sql`(${notificationInbox.serverId} IS NULL OR EXISTS (
       SELECT 1 FROM ${servers}
       LEFT JOIN ${serverAccess} ON ${serverAccess.serverId} = ${servers.id}
-        AND ${serverAccess.userId} = ${user.id}
+        AND ${serverAccess.userId} = ${user.id} AND ${serverAccess.status} = 'APPROVED'
       WHERE ${servers.id} = ${notificationInbox.serverId}
         AND ${servers.status} <> 'CREATING'
         AND (${servers.accessType} = 'OPEN' OR ${serverAccess.userId} IS NOT NULL)
@@ -117,6 +126,11 @@ export class NotificationsService {
       await this.visibleCondition(user),
     ];
     if (unread) conditions.push(isNull(notificationInbox.readAt));
+    if (user.role !== 'ADMIN') {
+      conditions.push(
+        sql`${notificationInbox.topic} NOT IN ('BACKUP_RESTORE','SCHEDULER_OUTCOMES')`,
+      );
+    }
     if (query.cursor !== undefined) {
       const cursor = this.decodeCursor(query.cursor, user.id, unread);
       const keyset = or(
@@ -170,6 +184,9 @@ export class NotificationsService {
           eq(notificationInbox.userId, user.id),
           gt(notificationInbox.expiresAt, new Date()),
           isNull(notificationInbox.readAt),
+          user.role === 'ADMIN'
+            ? sql`TRUE`
+            : sql`${notificationInbox.topic} NOT IN ('BACKUP_RESTORE','SCHEDULER_OUTCOMES')`,
           await this.visibleCondition(user),
         ),
       );
@@ -177,6 +194,9 @@ export class NotificationsService {
   }
 
   async markRead(principal: NotificationPrincipal, id: string): Promise<void> {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(id)) {
+      throw new NotFoundException();
+    }
     const user = await this.freshUser(principal);
     const updated = await this.db
       .update(notificationInbox)
@@ -187,6 +207,9 @@ export class NotificationsService {
           eq(notificationInbox.userId, user.id),
           gt(notificationInbox.expiresAt, new Date()),
           isNull(notificationInbox.readAt),
+          user.role === 'ADMIN'
+            ? sql`TRUE`
+            : sql`${notificationInbox.topic} NOT IN ('BACKUP_RESTORE','SCHEDULER_OUTCOMES')`,
           await this.visibleCondition(user),
         ),
       )
@@ -218,6 +241,10 @@ export class NotificationsService {
           eq(notificationInbox.userId, user.id),
           gt(notificationInbox.expiresAt, new Date()),
           isNull(notificationInbox.readAt),
+          await this.visibleCondition(user),
+          user.role === 'ADMIN'
+            ? sql`TRUE`
+            : sql`${notificationInbox.topic} NOT IN ('BACKUP_RESTORE','SCHEDULER_OUTCOMES')`,
         ),
       );
   }
@@ -233,7 +260,7 @@ export class NotificationsService {
       .from(notificationPreferences)
       .where(eq(notificationPreferences.userId, user.id))
       .limit(1);
-    const rules = await this.db
+    const allRules = await this.db
       .select({
         topic: notificationRules.topic,
         serverId: notificationRules.serverId,
@@ -241,6 +268,30 @@ export class NotificationsService {
       })
       .from(notificationRules)
       .where(eq(notificationRules.userId, user.id));
+    const rules: Array<{ topic: string; serverId: string | null; inApp: boolean }> = [];
+    for (const rule of allRules) {
+      if (
+        (rule.topic === 'BACKUP_RESTORE' || rule.topic === 'SCHEDULER_OUTCOMES') &&
+        user.role !== 'ADMIN'
+      ) {
+        continue;
+      }
+      if (rule.serverId === null || user.role === 'ADMIN') {
+        rules.push(rule);
+        continue;
+      }
+      const [visible] = await this.db
+        .select({ id: servers.id })
+        .from(servers)
+        .where(
+          and(
+            eq(servers.id, rule.serverId),
+            sql`((${servers.accessType} = 'OPEN') OR EXISTS (SELECT 1 FROM ${serverAccess} WHERE ${serverAccess.serverId} = ${servers.id} AND ${serverAccess.userId} = ${user.id} AND ${serverAccess.status} = 'APPROVED'))`,
+          ),
+        )
+        .limit(1);
+      if (visible !== undefined) rules.push(rule);
+    }
     return {
       version: prefs?.version ?? 0,
       inAppEnabled: prefs?.inAppEnabled ?? false,
@@ -254,41 +305,54 @@ export class NotificationsService {
     dto: PutPreferencesDto,
   ): Promise<{ version: number }> {
     const user = await this.freshUser(principal);
-    const [prefs] = await this.db
-      .select()
-      .from(notificationPreferences)
-      .where(eq(notificationPreferences.userId, user.id))
-      .limit(1);
-    const current = prefs?.version ?? 0;
-    if (ifMatch === undefined) throw new PreconditionFailedException();
-    if (ifMatch !== `"${current}"`) throw new PreconditionFailedException();
+    if (ifMatch === undefined) throw new HttpException('Precondition Required', 428);
     if (!dto.inAppEnabled && dto.rules.some((rule) => rule.inApp)) {
       throw new BadRequestException();
     }
     const seen = new Set<string>();
+    const serversSeen = new Set<string>();
     for (const rule of dto.rules) {
       const scope = rule.topic === 'ACCOUNT_SECURITY' ? 'self' : `server:${rule.serverId ?? ''}`;
       if (seen.has(`${rule.topic}:${scope}`)) throw new BadRequestException();
       seen.add(`${rule.topic}:${scope}`);
+      if (
+        (rule.topic === 'BACKUP_RESTORE' || rule.topic === 'SCHEDULER_OUTCOMES') &&
+        user.role !== 'ADMIN'
+      ) {
+        throw new BadRequestException();
+      }
       if (rule.topic === 'ACCOUNT_SECURITY') {
         if (rule.serverId !== undefined) throw new BadRequestException();
         continue;
       }
       if (rule.serverId === undefined) throw new BadRequestException();
-      const [visible] = await this.db
-        .select({ id: servers.id })
-        .from(servers)
-        .where(
-          and(
-            eq(servers.id, rule.serverId),
-            sql`(EXISTS (SELECT 1 FROM ${serverAccess} WHERE ${serverAccess.serverId} = ${servers.id} AND ${serverAccess.userId} = ${user.id})
-              OR ${servers.accessType} = 'OPEN' OR ${user.role} = 'ADMIN')`,
-          ),
-        )
-        .limit(1);
-      if (visible === undefined) throw new BadRequestException();
+      serversSeen.add(rule.serverId);
     }
+    if (serversSeen.size > 4) throw new UnprocessableEntityException();
+
     return this.db.transaction(async (tx) => {
+      const [prefs] = await tx
+        .select()
+        .from(notificationPreferences)
+        .where(eq(notificationPreferences.userId, user.id))
+        .for('update');
+      const current = prefs?.version ?? 0;
+      if (ifMatch !== `"${current}"`) throw new PreconditionFailedException();
+      for (const rule of dto.rules) {
+        if (rule.serverId === undefined) continue;
+        const [visible] = await tx
+          .select({ id: servers.id })
+          .from(servers)
+          .where(
+            and(
+              eq(servers.id, rule.serverId),
+              sql`(EXISTS (SELECT 1 FROM ${serverAccess} WHERE ${serverAccess.serverId} = ${servers.id} AND ${serverAccess.userId} = ${user.id} AND ${serverAccess.status} = 'APPROVED')
+                OR ${servers.accessType} = 'OPEN' OR ${user.role} = 'ADMIN')`,
+            ),
+          )
+          .limit(1);
+        if (visible === undefined) throw new BadRequestException();
+      }
       const [updated] = await tx
         .insert(notificationPreferences)
         .values({ userId: user.id, version: current + 1, inAppEnabled: dto.inAppEnabled })
@@ -309,6 +373,16 @@ export class NotificationsService {
           })),
         );
       }
+      await this.audit.record(
+        {
+          actor: userActor(user.id),
+          action: AUDIT_ACTIONS.notificationPreferencesChanged,
+          targetType: AUDIT_TARGET_TYPES.user,
+          targetId: user.id,
+          metadata: { version: updated?.version ?? current + 1, rules: dto.rules.length },
+        },
+        tx,
+      );
       return { version: updated?.version ?? current + 1 };
     });
   }
@@ -325,6 +399,16 @@ export class NotificationsService {
           set: { inAppEnabled: false, version: sql`${notificationPreferences.version} + 1` },
         });
       await tx.delete(notificationRules).where(eq(notificationRules.userId, user.id));
+      await this.audit.record(
+        {
+          actor: userActor(user.id),
+          action: AUDIT_ACTIONS.notificationUnsubscribed,
+          targetType: AUDIT_TARGET_TYPES.user,
+          targetId: user.id,
+          metadata: { channel },
+        },
+        tx,
+      );
     });
   }
 }

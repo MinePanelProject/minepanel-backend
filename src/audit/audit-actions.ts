@@ -37,6 +37,8 @@ export const AUDIT_ACTIONS = {
   serverFsDispatch: 'server.fs.dispatch',
   serverFsEnrollment: 'server.fs.enrollment',
   serverFsRetirement: 'server.fs.retirement',
+  notificationPreferencesChanged: 'notification.preferences.changed',
+  notificationUnsubscribed: 'notification.unsubscribed',
   serverBackupCreate: 'server.backup.create',
   serverBackupDownloadStarted: 'server.backup.download.started',
   serverBackupDownloadFinished: 'server.backup.download.finished',

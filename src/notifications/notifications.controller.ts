@@ -13,6 +13,7 @@ import {
   Req,
   Res,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import {
   ListNotificationsQueryDto,
@@ -38,6 +39,7 @@ export class NotificationsController {
     res.setHeader('Cache-Control', 'no-store');
   }
 
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @Get()
   async list(
     @Query() query: ListNotificationsQueryDto,
@@ -48,12 +50,14 @@ export class NotificationsController {
     return this.service.list(this.principal(req), query);
   }
 
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @Get('unread-count')
   async unread(@Req() req: Request, @Res({ passthrough: true }) res: Pick<Response, 'setHeader'>) {
     this.noStore(res);
     return this.service.unreadCount(this.principal(req));
   }
 
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @Get('preferences')
   async preferences(
     @Req() req: Request,
@@ -65,6 +69,7 @@ export class NotificationsController {
     return result;
   }
 
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Put('preferences')
   async putPreferences(
     @Body() dto: PutPreferencesDto,
@@ -78,6 +83,7 @@ export class NotificationsController {
     return result;
   }
 
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Patch('read-all')
   @HttpCode(HttpStatus.NO_CONTENT)
   async readAll(@Req() req: Request, @Res({ passthrough: true }) res: Pick<Response, 'setHeader'>) {
@@ -85,6 +91,7 @@ export class NotificationsController {
     await this.service.markAll(this.principal(req));
   }
 
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('unsubscribe')
   @HttpCode(HttpStatus.NO_CONTENT)
   async unsubscribe(
@@ -96,6 +103,7 @@ export class NotificationsController {
     await this.service.unsubscribe(this.principal(req), dto.channel);
   }
 
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Patch(':id')
   @HttpCode(HttpStatus.NO_CONTENT)
   async markRead(

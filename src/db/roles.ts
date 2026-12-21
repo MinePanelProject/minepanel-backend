@@ -496,6 +496,10 @@ export async function applyRuntimeGrants(
           ? 'SELECT, INSERT, UPDATE'
           : 'SELECT, INSERT, UPDATE, DELETE';
       await sql.unsafe(`GRANT ${verbs} ON public.${table} TO ${appIdent}`);
+      if (table === 'notification_inbox') {
+        await sql.unsafe(`REVOKE UPDATE ON public.notification_inbox FROM ${appIdent}`);
+        await sql.unsafe(`GRANT UPDATE (read_at) ON public.notification_inbox TO ${appIdent}`);
+      }
     }
     await sql.unsafe(
       `ALTER DEFAULT PRIVILEGES FOR ROLE ${ownerIdent} IN SCHEMA public ` +
