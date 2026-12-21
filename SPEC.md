@@ -857,9 +857,10 @@ The typed registry rejects unknown task/version/input and the API resolves
 create/preview/patch/run-now through it. `SERVER_SCHEDULER_BACKUP_ENABLED` is
 boot-only and effective only with `SERVER_SCHEDULER_ENABLED` and
 `SERVER_FILESYSTEM_ENABLED`; disabled-type operations return `409
-SchedulerTaskUnavailable`. No domain permit, PENDING backup reservation, helper
-dispatch, reaper/reconcile, authority detector, cooldown charge, ambiguous health
-gauge or real-Docker/Pi gate is implemented in this increment: keep it off. See
+SchedulerTaskUnavailable`. The B core adds DB-only `7332` admission, PENDING
+reservation, one-shot permit/`AWAITING_DOMAIN`, exact linked backup reconciliation
+and 23 h admission. Authority detector, PENDING seal, drain/health gauge/runbook
+and real-Docker/Pi gates remain pending: keep it off. See
 `docs/scheduled-tasks.md`.
 
 ### 17.3 Platform foundations — constraints
