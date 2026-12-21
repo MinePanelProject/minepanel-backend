@@ -663,12 +663,22 @@ export class RestoreExecutionService {
   }
 
   private async waitForBootProof(containerId: string, startedAt: string): Promise<boolean> {
+    Logger.warn(
+      `restore readiness enter id=${containerId} startedAt=${startedAt}`,
+      'RestoreExecution',
+    );
     if (containerId === '' || startedAt === '') return false;
     const deadline = Date.now() + BOOT_TIMEOUT_MS;
     let cumulative = 0;
     const seen = new Set<string>();
+    let attempt = 0;
     while (Date.now() < deadline) {
+      attempt += 1;
       const inspect = await this.dockerService.inspectContainer(containerId);
+      Logger.warn(
+        `restore readiness attempt=${String(attempt)} id=${containerId} running=${String(inspect.running)} status=${inspect.status} expected=${startedAt} observed=${inspect.startedAt}`,
+        'RestoreExecution',
+      );
       if (!sameStartTime(startedAt, inspect.startedAt)) {
         Logger.warn(
           `restore readiness start-time mismatch id=${containerId} expected=${startedAt} observed=${inspect.startedAt}`,
@@ -694,6 +704,10 @@ export class RestoreExecutionService {
       if (cumulative > 1024 * 1024) return false;
       const startedMs = Date.parse(startedAt);
       const fresh = logs.split('\n').some((line) => isFreshReadinessLine(line, startedMs));
+      Logger.warn(
+        `restore readiness logs bytes=${String(Buffer.byteLength(logs, 'utf8'))} fresh=${String(fresh)} tail=${JSON.stringify(logs.slice(-500))}`,
+        'RestoreExecution',
+      );
       if (!fresh && Math.floor((deadline - Date.now()) / 1000) % 10 === 0) {
         Logger.warn(
           `restore readiness waiting id=${containerId} startedAt=${startedAt} last=${logs.slice(-600)}`,
