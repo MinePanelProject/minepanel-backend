@@ -185,7 +185,7 @@ MUST NOT gate the core Minecraft management path.
 Item order is the published order in `roadmap.json`; it expresses dependency order, not a schedule.
 Six features are closed flag-gated behind their default-off flags: console command broker, read-only
 console log streaming, player telemetry, stopped-server backups, verified download and stopped-server
-restore. Restore passed the final real-Docker chain on code `8a02613` / helper `ed644854…` (happy path,
+restore. Restore passed the final real-Docker chain on `f940adb` / helper `ed644854…` (happy path,
 EXTRACTING/post-exchange/EXCHANGE_INTENT restarts, failed-proof rollback, flag-off and idempotency);
 `SERVER_FILESYSTEM_RESTORE_ENABLED=false` and activation restrictions remain documented. The remaining
 Phase 3 features are pending.
@@ -201,7 +201,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 3 | Player stats and events | `CLOSED` — flag-gated | Nine-item real Vanilla/Pi enable gate passed; `SERVER_PLAYER_TELEMETRY_ENABLED=false`; owner retention/read-audit/online-mode restrictions documented in `docs/player-telemetry.md` |
 | 4 | Stopped-server backups | `CLOSED` — flag-gated | Unit/e2e and trusted stopped-server backup smoke; `SERVER_FILE_MANAGER_ENABLED=false` |
 | 5 | Verified backup download | `CLOSED` — flag-gated | Unit/e2e and real-Docker download smoke |
-| 6 | Stopped-server restore | `CLOSED` — flag-gated | Final real-Docker chain on `8a02613`/helpers `ed644854…` passed: happy path `SUCCEEDED`, EXTRACTING/post-exchange/EXCHANGE_INTENT restarts, failed-proof `NEEDS_ROLLBACK→ROLLED_BACK`, flag-off 404 and idempotency; independent final review PASS. Restrictions: single-backend pilot (multi-instance requires owner sign-off), 422 proof/quota coarse, `0644` unsigned proof trust; `SERVER_FILESYSTEM_RESTORE_ENABLED=false` |
+| 6 | Stopped-server restore | `CLOSED` — flag-gated | Final real-Docker chain on `f940adb`/helper `ed644854…` passed: happy path `SUCCEEDED`, EXTRACTING/post-exchange/EXCHANGE_INTENT restarts, failed-proof `NEEDS_ROLLBACK→ROLLED_BACK`, flag-off 404 and idempotency; independent final review PASS. Restrictions: single-backend pilot (multi-instance requires owner sign-off), 422 proof/quota coarse, `0644` unsigned proof trust; `SERVER_FILESYSTEM_RESTORE_ENABLED=false` |
 | 7 | Controlled filesystem writes | `IMPLEMENTED` (A only) | PG boundary/schema/fences merged behind flags; writer/routes/host quota and real gate pending |
 | 8 | Scheduler foundation | `IMPLEMENTED` | Migrations/tests merged behind `SERVER_SCHEDULER_ENABLED=false`; real-clock/lease/SIGTERM gate pending |
 | 9 | Scheduled tasks | `IMPLEMENTED` (backup-only) | Backup dispatch/recovery/core safety merged behind `SERVER_SCHEDULER_BACKUP_ENABLED=false`; restart/start/stop/commands and real gate pending |
