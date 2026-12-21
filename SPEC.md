@@ -847,6 +847,21 @@ The accepted design is `plans/minepanel-phase3-filesystem-file-manager-design-20
 
 `SERVER_NOTIFICATIONS_ENABLED=false` gates an in-app-only vertical. Migration `0023` adds the leased singleton control/cursor, preferences/rules, inbox with 30-day expiry and immutable coalesce buckets, dedupe (1 h), and a future-only `system_events.notification_xid` stamped by DB default. Intake consumes committed events below the snapshot xmin in xid8/seq order with a 30 s leader lease, bounded 16-row/64-pair ticks, a 1 h horizon and a whole-batch cursor. The strict mapper covers terminal lifecycle, backup/restore, scheduler outcomes with an explicit `to` discriminator, and self-only security events; no raw payload is copied. Fan-out needs an explicit rule, fresh ACTIVE non-recovery user and current visibility; defaults are off. `/api/notifications` offers bounded HMAC-cursor list, unread count, first-read/all-read, ETag preferences and idempotent unsubscribe; the pre-body-parser ingress returns a uniform bodyless no-store 404 for the whole subtree while disabled and enabled responses are no-store. No SMTP, webhook, contact/egress code, transport worker or external I/O exists; design §9 owner decisions and B/C/D gates remain pending. See `docs/notifications.md`.
 
+### 17.2.7 Scheduled tasks — increment A `[FOUNDATION — flag off; backup dispatch pending]`
+
+The item-8 scheduler is extended additively for `SERVER_BACKUP` v1 only:
+migration `0025` adds the scheduled-backup run link, permit/domain deadline and
+admission columns, `AWAITING_DOMAIN`, reciprocal CHECKs, one panel-wide
+non-deleted backup definition, 1440-minute minimum and rolling-admission index.
+The typed registry rejects unknown task/version/input and the API resolves
+create/preview/patch/run-now through it. `SERVER_SCHEDULER_BACKUP_ENABLED` is
+boot-only and effective only with `SERVER_SCHEDULER_ENABLED` and
+`SERVER_FILESYSTEM_ENABLED`; disabled-type operations return `409
+SchedulerTaskUnavailable`. No domain permit, PENDING backup reservation, helper
+dispatch, reaper/reconcile, authority detector, cooldown charge, ambiguous health
+gauge or real-Docker/Pi gate is implemented in this increment: keep it off. See
+`docs/scheduled-tasks.md`.
+
 ### 17.3 Platform foundations — constraints
 
 The audit log MUST be append-only: application code never updates or deletes an entry. The system-event model MUST be framework-neutral — a service emits it without an HTTP request in flight, and it MUST NOT expose NestJS or HTTP types to consumers. API keys, webhooks and external integrations MUST NOT gate core Minecraft management.

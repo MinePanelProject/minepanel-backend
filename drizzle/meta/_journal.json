@@ -176,6 +176,13 @@
       "when": 1797813923966,
       "tag": "0024_notifications_hardening",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1797817353468,
+      "tag": "0025_scheduled_backup_foundation",
+      "breakpoints": true
     }
   ]
 }

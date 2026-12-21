@@ -366,7 +366,7 @@ export class SchedulerPlannerService
       const running = await tx
         .select({ id: schedulerRuns.id })
         .from(schedulerRuns)
-        .where(eq(schedulerRuns.state, 'RUNNING'))
+        .where(and(eq(schedulerRuns.state, 'RUNNING'), eq(schedulerRuns.taskType, 'SERVER_CHECK')))
         .limit(1);
       if (running.length > 0) return null;
       const candidates = await tx
@@ -375,6 +375,7 @@ export class SchedulerPlannerService
         .where(
           and(
             inArray(schedulerRuns.state, ['QUEUED', 'RETRY_WAIT']),
+            eq(schedulerRuns.taskType, 'SERVER_CHECK'),
             lte(schedulerRuns.readyAt, now),
             sql`${schedulerRuns.startBy} > ${now.toISOString()}::timestamptz`,
           ),
@@ -664,6 +665,7 @@ export class SchedulerPlannerService
         .where(
           and(
             inArray(schedulerRuns.state, ['QUEUED', 'RETRY_WAIT']),
+            eq(schedulerRuns.taskType, 'SERVER_CHECK'),
             lte(schedulerRuns.startBy, now),
           ),
         )

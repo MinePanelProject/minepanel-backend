@@ -223,6 +223,12 @@ const envFields = {
     })
     .default('false')
     .catch('false'),
+  SERVER_SCHEDULER_BACKUP_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'SERVER_SCHEDULER_BACKUP_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
   SERVER_SCHEDULER_ENABLED: z
     .enum(['true', 'false'], {
       message: 'SERVER_SCHEDULER_ENABLED must be exactly "true" or "false"',
@@ -334,6 +340,7 @@ export const CONSUMED_ENV_KEYS = [
   'SERVER_CONSOLE_STREAM_ENABLED',
   'SERVER_PLAYER_TELEMETRY_ENABLED',
   'SERVER_SCHEDULER_ENABLED',
+  'SERVER_SCHEDULER_BACKUP_ENABLED',
   'SERVER_FILESYSTEM_ENABLED',
   'SERVER_FILESYSTEM_RESTORE_ENABLED',
   'SERVER_FILESYSTEM_WRITES_ENABLED',

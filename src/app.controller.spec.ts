@@ -64,6 +64,7 @@ describe('AppController', () => {
           scheduler: false,
           filesystemWrites: false,
           fileManager: false,
+          schedulerBackup: false,
           notifications: { inApp: false },
         },
       },

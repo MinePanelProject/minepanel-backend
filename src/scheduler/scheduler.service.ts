@@ -10,6 +10,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { and, asc, desc, eq, gte, inArray, lt, or, sql } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
 import {
@@ -30,6 +31,7 @@ import {
 } from 'src/db/schema';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
+import { backupAdmissionEnabled, taskDefinition } from './scheduler-task-registry';
 import {
   firstNominalAfter,
   isSupportedInterval,
@@ -90,12 +92,17 @@ const parseRevision = (header: string | undefined): number => {
 
 const parseCadence = (
   value: unknown,
+  minimum = 60,
 ): { minutes: number; anchorAt: Date | null; timeZone: string } => {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return validation();
   const cadence = value as Record<string, unknown>;
   for (const key of Object.keys(cadence)) if (!CADENCE_KEYS.has(key)) return validation();
   if (cadence.kind !== undefined && cadence.kind !== 'INTERVAL') return validation();
-  if (!Number.isInteger(cadence.minutes) || !isSupportedInterval(Number(cadence.minutes))) {
+  if (
+    !Number.isInteger(cadence.minutes) ||
+    !isSupportedInterval(Number(cadence.minutes)) ||
+    Number(cadence.minutes) < minimum
+  ) {
     return validation();
   }
   const timeZone = cadence.timeZone === undefined ? 'UTC' : cadence.timeZone;
@@ -153,6 +160,7 @@ export class SchedulerService {
     private readonly serversService: ServersService,
     private readonly audit: AuditService,
     private readonly events: SystemEventsService,
+    private readonly configService: ConfigService,
   ) {}
 
   async create(
@@ -164,19 +172,27 @@ export class SchedulerService {
     await this.requireAdmin(principal.id, serverId);
     if (body === null || typeof body !== 'object' || Array.isArray(body)) return validation();
     for (const key of Object.keys(body)) if (!CREATE_KEYS.has(key)) return validation();
-    if (body.type !== 'SERVER_CHECK') return validation();
-    if (body.input === undefined) return validation();
+    const taskType = body.type === undefined ? 'SERVER_CHECK' : body.type;
+    if (taskType !== 'SERVER_CHECK' && taskType !== 'SERVER_BACKUP') return validation();
+    const task = taskDefinition(taskType, 1);
+    if (task === null || body.input === undefined) return validation();
     if (typeof body.input !== 'object' || body.input === null || Array.isArray(body.input)) {
       return validation();
     }
     if (Object.keys(body.input).length > 0) return validation();
-    const cadence = parseCadence(body.cadence);
+    if (task.type === 'SERVER_BACKUP' && !backupAdmissionEnabled(this.configService)) {
+      throw new ConflictException({
+        error: 'SchedulerTaskUnavailable',
+        message: 'Scheduled backup is not available',
+      });
+    }
+    const cadence = parseCadence(body.cadence, task.minimumIntervalMinutes);
     const key = this.parseIdempotencyKey(idempotencyKey);
     const now = new Date();
     const anchorAt = cadence.anchorAt ?? now;
     const nextNominalAt = firstNominalAfter(anchorAt, cadence.minutes, now);
     const canonical = JSON.stringify({
-      type: 'SERVER_CHECK',
+      type: task.type,
       input: {},
       cadence: {
         kind: 'INTERVAL',
@@ -247,7 +263,7 @@ export class SchedulerService {
         .insert(schedulerDefinitions)
         .values({
           serverId,
-          taskType: 'SERVER_CHECK',
+          taskType: task.type,
           handlerVersion: 1,
           input: {},
           revision: 1,
@@ -337,6 +353,7 @@ export class SchedulerService {
     return this.db.transaction(async (tx) => {
       const row = await this.getScheduleTx(tx, serverId, scheduleId, false);
       if (row.revision !== expected) return revisionMismatch();
+      const patchTask = taskDefinition(row.taskType, row.handlerVersion);
       const cadence = parseCadence(
         patch.cadence ?? {
           kind: 'INTERVAL',
@@ -344,6 +361,7 @@ export class SchedulerService {
           anchorAt: row.anchorAt.toISOString(),
           timeZone: row.timeZone,
         },
+        patchTask?.minimumIntervalMinutes ?? 60,
       );
       if (patch.timeZone !== undefined) {
         if (typeof patch.timeZone !== 'string' || !isSupportedTimeZone(patch.timeZone)) {
@@ -514,7 +532,20 @@ export class SchedulerService {
   async preview(principal: SchedulerPrincipal, serverId: string, body: unknown) {
     await this.requireAdmin(principal.id, serverId);
     if (body === null || typeof body !== 'object' || Array.isArray(body)) return validation();
-    const cadence = parseCadence((body as { cadence?: unknown }).cadence);
+    const taskType = (body as { type?: unknown }).type ?? 'SERVER_CHECK';
+    if (taskType !== 'SERVER_CHECK' && taskType !== 'SERVER_BACKUP') return validation();
+    const task = taskDefinition(String(taskType), 1);
+    if (task === null) return validation();
+    if (task.type === 'SERVER_BACKUP' && !backupAdmissionEnabled(this.configService)) {
+      throw new ConflictException({
+        error: 'SchedulerTaskUnavailable',
+        message: 'Scheduled backup is not available',
+      });
+    }
+    const cadence = parseCadence(
+      (body as { cadence?: unknown }).cadence,
+      task.minimumIntervalMinutes,
+    );
     const asOf = new Date();
     const first = firstNominalAfter(cadence.anchorAt ?? asOf, cadence.minutes, asOf);
     const nominalTimes: string[] = [];
@@ -568,6 +599,12 @@ export class SchedulerService {
       const schedule = await this.getScheduleTx(tx, serverId, scheduleId, false);
       if (schedule.revision !== expected) return revisionMismatch();
       if (schedule.state !== 'ACTIVE') return inactive();
+      if (schedule.taskType === 'SERVER_BACKUP' && !backupAdmissionEnabled(this.configService)) {
+        throw new ConflictException({
+          error: 'SchedulerTaskUnavailable',
+          message: 'Scheduled backup is not available',
+        });
+      }
       const eligibility = await this.serversService.schedulerEligibility(
         serverId,
         schedule.authorityUserId,

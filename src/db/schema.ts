@@ -675,7 +675,7 @@ export const schedulerDefinitions = pgTable(
   (table) => [
     check(
       'scheduler_definitions_task_check',
-      sql`${table.taskType} = 'SERVER_CHECK' AND ${table.handlerVersion} = 1`,
+      sql`((${table.taskType} = 'SERVER_CHECK' AND ${table.intervalMinutes} BETWEEN 60 AND 10080) OR (${table.taskType} = 'SERVER_BACKUP' AND ${table.intervalMinutes} BETWEEN 1440 AND 10080)) AND ${table.handlerVersion} = 1`,
     ),
     check(
       'scheduler_definitions_state_check',
@@ -688,6 +688,9 @@ export const schedulerDefinitions = pgTable(
     check('scheduler_definitions_revision_check', sql`${table.revision} >= 1`),
     index('scheduler_definitions_due_idx').on(table.state, table.nextNominalAt),
     index('scheduler_definitions_server_idx').on(table.serverId, table.createdAt, table.id),
+    uniqueIndex('scheduler_definitions_one_backup')
+      .on(table.taskType)
+      .where(sql`${table.taskType} = 'SERVER_BACKUP' AND ${table.state} <> 'DELETED'`),
   ],
 );
 
@@ -716,6 +719,12 @@ export const schedulerRuns = pgTable(
     generation: bigint('generation', { mode: 'number' }).default(0).notNull(),
     leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
     deadlineAt: timestamp('deadline_at', { withTimezone: true }),
+    scheduledBackupId: uuid('scheduled_backup_id').references(() => serverBackups.id, {
+      onDelete: 'restrict',
+    }),
+    dispatchPermitAt: timestamp('dispatch_permit_at', { withTimezone: true }),
+    domainDeadlineAt: timestamp('domain_deadline_at', { withTimezone: true }),
+    backupAdmittedAt: timestamp('backup_admitted_at', { withTimezone: true }),
     firstNominalAt: timestamp('first_nominal_at', { withTimezone: true }),
     lastNominalAt: timestamp('last_nominal_at', { withTimezone: true }),
     missedCount: integer('missed_count').default(0).notNull(),
@@ -730,7 +739,7 @@ export const schedulerRuns = pgTable(
     ),
     check(
       'scheduler_runs_state_check',
-      sql`${table.state} IN ('QUEUED','RUNNING','RETRY_WAIT','SUCCEEDED','FAILED','SKIPPED','CANCELLED','AMBIGUOUS','EXPIRED')`,
+      sql`${table.state} IN ('QUEUED','RUNNING','AWAITING_DOMAIN','RETRY_WAIT','SUCCEEDED','FAILED','SKIPPED','CANCELLED','AMBIGUOUS','EXPIRED')`,
     ),
     check(
       'scheduler_runs_attempts_check',
@@ -745,20 +754,31 @@ export const schedulerRuns = pgTable(
     uniqueIndex('scheduler_runs_one_scheduled_outstanding')
       .on(table.scheduleId)
       .where(
-        sql`${table.origin} = 'SCHEDULED' AND ${table.state} IN ('QUEUED','RETRY_WAIT','RUNNING')`,
+        sql`${table.origin} = 'SCHEDULED' AND ${table.state} IN ('QUEUED','RETRY_WAIT','RUNNING','AWAITING_DOMAIN')`,
       ),
     uniqueIndex('scheduler_runs_one_manual_outstanding')
       .on(table.scheduleId)
       .where(
-        sql`${table.origin} = 'MANUAL' AND ${table.state} IN ('QUEUED','RETRY_WAIT','RUNNING')`,
+        sql`${table.origin} = 'MANUAL' AND ${table.state} IN ('QUEUED','RETRY_WAIT','RUNNING','AWAITING_DOMAIN')`,
       ),
     uniqueIndex('scheduler_runs_one_running_per_server')
       .on(table.serverId)
-      .where(sql`${table.state} = 'RUNNING'`),
+      .where(sql`${table.state} IN ('RUNNING','AWAITING_DOMAIN')`),
     index('scheduler_runs_ready_idx').on(table.readyAt, table.nominalAt, table.id),
     index('scheduler_runs_lease_idx').on(table.leaseExpiresAt),
     index('scheduler_runs_history_idx').on(table.scheduleId, table.createdAt, table.id),
     index('scheduler_runs_finished_idx').on(table.finishedAt),
+    index('scheduler_runs_backup_admission_idx')
+      .on(table.serverId, table.backupAdmittedAt)
+      .where(sql`${table.taskType} = 'SERVER_BACKUP' AND ${table.backupAdmittedAt} IS NOT NULL`),
+    check(
+      'scheduler_runs_permit_state_check',
+      sql`(${table.dispatchPermitAt} IS NULL) = (${table.state} <> 'AWAITING_DOMAIN')`,
+    ),
+    check(
+      'scheduler_runs_backup_link_check',
+      sql`(${table.scheduledBackupId} IS NOT NULL) = (${table.state} = 'AWAITING_DOMAIN')`,
+    ),
   ],
 );
 

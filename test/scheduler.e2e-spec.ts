@@ -412,6 +412,20 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       .where(eq(schema.schedulerDefinitions.id, definition.id));
   });
 
+  it('rejects scheduled backup while the backup flag is off', async () => {
+    await request(app.getHttpServer())
+      .post(`/api/servers/${serverId}/schedules`)
+      .set('Cookie', cookie)
+      .set('Idempotency-Key', crypto.randomUUID())
+      .set('X-Forwarded-For', '10.20.0.7')
+      .send({
+        type: 'SERVER_BACKUP',
+        input: {},
+        cadence: { kind: 'INTERVAL', minutes: 1440 },
+      })
+      .expect(409);
+  });
+
   it('returns a uniform no-store 404 for the whole subtree when disabled', async () => {
     for (const pending of [
       request(offApp.getHttpServer()).get(`/api/servers/${serverId}/schedules`),

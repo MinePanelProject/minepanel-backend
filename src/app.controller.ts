@@ -12,6 +12,7 @@ import { parseConsoleFlag } from './console/console-config';
 import { DockerService } from './docker/docker.service';
 import { parsePlayerTelemetryFlag } from './player-telemetry/player-telemetry.config';
 import { parseSchedulerFlag } from './scheduler/scheduler.config';
+import { backupAdmissionEnabled } from './scheduler/scheduler-task-registry';
 
 export const PANEL_PROTOCOL_VERSION = 1;
 
@@ -36,6 +37,7 @@ export interface PanelCapabilities {
     scheduler: boolean;
     filesystemWrites: boolean;
     fileManager: boolean;
+    schedulerBackup: boolean;
     notifications: { inApp: boolean };
   };
 }
@@ -101,6 +103,7 @@ export class AppController {
             .enabled,
           filesystemWrites: filesystem.writesEnabled,
           fileManager: filesystem.fileManagerEnabled,
+          schedulerBackup: backupAdmissionEnabled(this.configService),
           notifications: { inApp: readNotificationsConfig(this.configService).enabled },
         },
       },
