@@ -555,6 +555,23 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .expect(202);
     if (replay.body.backupId !== backupId) throw new Error('idempotent replay changed the id');
 
+    await db
+      .update(schema.servers)
+      .set({ status: 'RUNNING' })
+      .where(eq(schema.servers.id, stoppedServerId));
+    const replayWhileRunning = await adminAgent
+      .post(`/api/servers/${stoppedServerId}/backups`)
+      .set('Idempotency-Key', key)
+      .send({})
+      .expect(202);
+    if (replayWhileRunning.body.backupId !== backupId) {
+      throw new Error('idempotent replay while running changed the id');
+    }
+    await db
+      .update(schema.servers)
+      .set({ status: 'STOPPED' })
+      .where(eq(schema.servers.id, stoppedServerId));
+
     const rows = await db
       .select()
       .from(schema.serverBackups)

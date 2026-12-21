@@ -266,6 +266,24 @@ export class BackupsService implements OnModuleInit {
         message: 'The server is enrolled for filesystem writes',
       });
     }
+
+    const replayed = await this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      const [existing] = await tx
+        .select()
+        .from(serverBackups)
+        .where(
+          and(
+            eq(serverBackups.serverId, serverId),
+            eq(serverBackups.actorId, principal.id),
+            eq(serverBackups.idempotencyKey, idempotencyKey),
+          ),
+        )
+        .limit(1);
+      return existing;
+    });
+    if (replayed !== undefined) return toSummary(replayed);
+
     if (server.status !== 'STOPPED') throw new BackupNotStoppedError();
 
     const quiescence = await this.dockerService.checkBackupQuiescence(serverId, server.containerId);
