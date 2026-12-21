@@ -84,6 +84,11 @@ states. A flag-gated feature may be `CLOSED` only when its intended enabled beha
 and any remaining activation restrictions are documented. Partially delivered functionality is never
 `CLOSED`.
 
+Verification depth is proportional to feature risk. Once acceptance criteria are demonstrably
+satisfied, do not add review loops or documentation overhead. The Elysia parity baseline grows
+incrementally with each feature closure, reusing existing behavioural tests; it is not a separate
+large-scale testing or refactoring initiative.
+
 ### 1.4 Development sequence (owner directive, 2026-12-21)
 
 1. Complete the committed NestJS backend scope.
@@ -255,6 +260,8 @@ Every start gate is required:
 4. Stable API and error contracts exist — satisfied (SPEC §12).
 5. Trusted real-Docker lifecycle coverage exists — satisfied (SPEC §14.2).
 6. Framework-neutral black-box HTTP and WebSocket conformance coverage exists.
+   This baseline grows incrementally with each closed backend feature, reusing existing behavioural
+   tests; it is not a separate large-scale testing or refactoring initiative.
 7. The final Nest baseline is tagged and frozen.
 8. Elysia 2 is stable enough for the required deployment.
 9. The required Elysia ecosystem works reliably on the selected Bun runtime.
