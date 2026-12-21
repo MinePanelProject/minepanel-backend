@@ -1,5 +1,5 @@
 {
-  "updatedAt": "2026-12-19",
+  "updatedAt": "2026-12-21",
   "phases": [
     {
       "id": "1",
@@ -10,26 +10,86 @@
       "progress": 100,
       "progressLabel": "100% complete",
       "items": [
-        { "text": "JWT auth via HttpOnly cookies", "done": true },
-        { "text": "Register & login endpoints", "done": true },
-        { "text": "Token refresh & logout", "done": true },
-        { "text": "Session management (list & revoke)", "done": true },
-        { "text": "Password change and forced recovery", "done": true },
-        { "text": "Rate limiting and security validation", "done": true },
-        { "text": "Health and protocol-1 capability endpoints", "done": true },
-        { "text": "Transactional first-admin bootstrap", "done": true },
-        { "text": "Roles, account status, and MOD PBAC", "done": true },
-        { "text": "2FA — TOTP with backup codes", "done": true },
-        { "text": "Admin user management and last-admin protection", "done": true },
-        { "text": "Docker service and managed-container guardrails", "done": true },
-        { "text": "Server lifecycle and graceful RCON stop", "done": true },
-        { "text": "Resource admission and startup reconciliation", "done": true },
-        { "text": "Server visibility and access request workflow", "done": true },
-        { "text": "Requestable server discovery", "done": true },
-        { "text": "Host metrics via WebSocket", "done": true },
-        { "text": "Unit + PostgreSQL e2e tests", "done": true },
-        { "text": "CI/CD pipeline + GHCR edge/stable release channels", "done": true },
-        { "text": "Docker deployment (Compose + Caddy + boot migrations)", "done": true }
+        {
+          "text": "JWT auth via HttpOnly cookies",
+          "done": true
+        },
+        {
+          "text": "Register & login endpoints",
+          "done": true
+        },
+        {
+          "text": "Token refresh & logout",
+          "done": true
+        },
+        {
+          "text": "Session management (list & revoke)",
+          "done": true
+        },
+        {
+          "text": "Password change and forced recovery",
+          "done": true
+        },
+        {
+          "text": "Rate limiting and security validation",
+          "done": true
+        },
+        {
+          "text": "Health and protocol-1 capability endpoints",
+          "done": true
+        },
+        {
+          "text": "Transactional first-admin bootstrap",
+          "done": true
+        },
+        {
+          "text": "Roles, account status, and MOD PBAC",
+          "done": true
+        },
+        {
+          "text": "2FA — TOTP with backup codes",
+          "done": true
+        },
+        {
+          "text": "Admin user management and last-admin protection",
+          "done": true
+        },
+        {
+          "text": "Docker service and managed-container guardrails",
+          "done": true
+        },
+        {
+          "text": "Server lifecycle and graceful RCON stop",
+          "done": true
+        },
+        {
+          "text": "Resource admission and startup reconciliation",
+          "done": true
+        },
+        {
+          "text": "Server visibility and access request workflow",
+          "done": true
+        },
+        {
+          "text": "Requestable server discovery",
+          "done": true
+        },
+        {
+          "text": "Host metrics via WebSocket",
+          "done": true
+        },
+        {
+          "text": "Unit + PostgreSQL e2e tests",
+          "done": true
+        },
+        {
+          "text": "CI/CD pipeline + GHCR edge/stable release channels",
+          "done": true
+        },
+        {
+          "text": "Docker deployment (Compose + Caddy + boot migrations)",
+          "done": true
+        }
       ]
     },
     {
@@ -41,13 +101,34 @@
       "progress": 100,
       "progressLabel": "100% complete (7/7 required items)",
       "items": [
-        { "text": "Stable API error envelope, machine codes, and request IDs", "done": true },
-        { "text": "Resolve password semantics and bcrypt UTF-8 byte limits", "done": true },
-        { "text": "Delete or wire dead login-throttle environment variables", "done": true },
-        { "text": "Progressive login-abuse throttling using account + source context", "done": true },
-        { "text": "Minecraft CPU quota and PIDs limit", "done": true },
-        { "text": "Reproducible Minecraft image strategy", "done": true },
-        { "text": "Trusted real-Docker lifecycle CI", "done": true }
+        {
+          "text": "Stable API error envelope, machine codes, and request IDs",
+          "done": true
+        },
+        {
+          "text": "Resolve password semantics and bcrypt UTF-8 byte limits",
+          "done": true
+        },
+        {
+          "text": "Delete or wire dead login-throttle environment variables",
+          "done": true
+        },
+        {
+          "text": "Progressive login-abuse throttling using account + source context",
+          "done": true
+        },
+        {
+          "text": "Minecraft CPU quota and PIDs limit",
+          "done": true
+        },
+        {
+          "text": "Reproducible Minecraft image strategy",
+          "done": true
+        },
+        {
+          "text": "Trusted real-Docker lifecycle CI",
+          "done": true
+        }
       ]
     },
     {
@@ -59,12 +140,30 @@
       "progress": 100,
       "progressLabel": "100% complete",
       "items": [
-        { "text": "Google OAuth with challenge-bound local verification", "done": true },
-        { "text": "Google account linking with explicit confirmation", "done": true },
-        { "text": "Server visibility: OPEN / REQUEST / PRIVATE", "done": true },
-        { "text": "Access request and approval workflow", "done": true },
-        { "text": "Requestable server discovery", "done": true },
-        { "text": "MOD granular permissions (PBAC per server)", "done": true }
+        {
+          "text": "Google OAuth with challenge-bound local verification",
+          "done": true
+        },
+        {
+          "text": "Google account linking with explicit confirmation",
+          "done": true
+        },
+        {
+          "text": "Server visibility: OPEN / REQUEST / PRIVATE",
+          "done": true
+        },
+        {
+          "text": "Access request and approval workflow",
+          "done": true
+        },
+        {
+          "text": "Requestable server discovery",
+          "done": true
+        },
+        {
+          "text": "MOD granular permissions (PBAC per server)",
+          "done": true
+        }
       ]
     },
     {
@@ -76,8 +175,14 @@
       "progress": 100,
       "progressLabel": "100% complete",
       "items": [
-        { "text": "Append-only audit log", "done": true },
-        { "text": "Framework-neutral system-event model", "done": true }
+        {
+          "text": "Append-only audit log",
+          "done": true
+        },
+        {
+          "text": "Framework-neutral system-event model",
+          "done": true
+        }
       ]
     },
     {
@@ -86,24 +191,69 @@
       "name": "Core Operations",
       "status": "wip",
       "description": "Core Minecraft operations, built in dependency order on the stable backend and Phase 2A foundations.",
-      "progress": 27,
-      "progressLabel": "4/15 features complete",
+      "progress": 33,
+      "progressLabel": "5/15 features complete",
       "items": [
-        { "text": "Console command broker", "done": true },
-        { "text": "Read-only console log streaming", "done": true },
-        { "text": "Player stats and events", "done": false },
-        { "text": "Stopped-server backups", "done": true },
-        { "text": "Verified backup download", "done": true },
-        { "text": "Stopped-server restore", "done": false },
-        { "text": "Controlled filesystem writes", "done": false },
-        { "text": "Scheduler foundation", "done": false },
-        { "text": "Scheduled tasks", "done": false },
-        { "text": "File manager", "done": false },
-        { "text": "Player management", "done": false },
-        { "text": "Microsoft Minecraft account linking", "done": false },
-        { "text": "Offline player UUID linking", "done": false },
-        { "text": "Plugin and mod management", "done": false },
-        { "text": "Notifications", "done": false }
+        {
+          "text": "Console command broker",
+          "done": true
+        },
+        {
+          "text": "Read-only console log streaming",
+          "done": true
+        },
+        {
+          "text": "Player stats and events",
+          "done": true
+        },
+        {
+          "text": "Stopped-server backups",
+          "done": true
+        },
+        {
+          "text": "Verified backup download",
+          "done": true
+        },
+        {
+          "text": "Stopped-server restore",
+          "done": false
+        },
+        {
+          "text": "Controlled filesystem writes",
+          "done": false
+        },
+        {
+          "text": "Scheduler foundation",
+          "done": false
+        },
+        {
+          "text": "Scheduled tasks",
+          "done": false
+        },
+        {
+          "text": "File manager",
+          "done": false
+        },
+        {
+          "text": "Player management",
+          "done": false
+        },
+        {
+          "text": "Microsoft Minecraft account linking",
+          "done": false
+        },
+        {
+          "text": "Offline player UUID linking",
+          "done": false
+        },
+        {
+          "text": "Plugin and mod management",
+          "done": false
+        },
+        {
+          "text": "Notifications",
+          "done": false
+        }
       ]
     },
     {
@@ -113,10 +263,22 @@
       "status": "future",
       "description": "External consumers of the platform foundations. These remain secondary to the core Minecraft management path.",
       "items": [
-        { "text": "API keys", "done": false },
-        { "text": "Outbound webhooks", "done": false },
-        { "text": "External integrations", "done": false },
-        { "text": "System-event consumers", "done": false }
+        {
+          "text": "API keys",
+          "done": false
+        },
+        {
+          "text": "Outbound webhooks",
+          "done": false
+        },
+        {
+          "text": "External integrations",
+          "done": false
+        },
+        {
+          "text": "System-event consumers",
+          "done": false
+        }
       ]
     },
     {
@@ -126,9 +288,18 @@
       "status": "future",
       "description": "Optional account-access features that may be added after the core management experience is established.",
       "items": [
-        { "text": "[Optional] GitHub OAuth", "done": false },
-        { "text": "[Optional] Invitation and alternate registration modes", "done": false },
-        { "text": "[Optional] Magic-link authentication when SMTP is deliberately enabled", "done": false }
+        {
+          "text": "[Optional] GitHub OAuth",
+          "done": false
+        },
+        {
+          "text": "[Optional] Invitation and alternate registration modes",
+          "done": false
+        },
+        {
+          "text": "[Optional] Magic-link authentication when SMTP is deliberately enabled",
+          "done": false
+        }
       ]
     },
     {
@@ -138,11 +309,26 @@
       "status": "future",
       "description": "Later product capabilities whose detailed architecture will be defined only when they become active development targets.",
       "items": [
-        { "text": "Creation presets and server wizard", "done": false },
-        { "text": "Mod-loader and mod selection", "done": false },
-        { "text": "Velocity networking", "done": false },
-        { "text": "Geyser / Bedrock support", "done": false },
-        { "text": "Mobile app and player portal", "done": false }
+        {
+          "text": "Creation presets and server wizard",
+          "done": false
+        },
+        {
+          "text": "Mod-loader and mod selection",
+          "done": false
+        },
+        {
+          "text": "Velocity networking",
+          "done": false
+        },
+        {
+          "text": "Geyser / Bedrock support",
+          "done": false
+        },
+        {
+          "text": "Mobile app and player portal",
+          "done": false
+        }
       ]
     },
     {
@@ -152,13 +338,34 @@
       "status": "future",
       "description": "Post-feature-completion, parity-first migration from NestJS when the final feature baseline is frozen and Elysia 2 with its required Bun ecosystem is production-ready.",
       "items": [
-        { "text": "Complete and freeze the final NestJS feature baseline", "done": false },
-        { "text": "Document deferred functionality and synchronize all docs", "done": false },
-        { "text": "Establish stable API/error contracts", "done": true },
-        { "text": "Establish black-box HTTP/WS conformance", "done": false },
-        { "text": "Add trusted real-Docker lifecycle coverage", "done": true },
-        { "text": "Verify Elysia 2 ecosystem reliability on the selected Bun runtime", "done": false },
-        { "text": "Port with route, status, body, auth, cookie, DB, Docker, and WS parity", "done": false }
+        {
+          "text": "Complete and freeze the final NestJS feature baseline",
+          "done": false
+        },
+        {
+          "text": "Document deferred functionality and synchronize all docs",
+          "done": false
+        },
+        {
+          "text": "Establish stable API/error contracts",
+          "done": true
+        },
+        {
+          "text": "Establish black-box HTTP/WS conformance",
+          "done": false
+        },
+        {
+          "text": "Add trusted real-Docker lifecycle coverage",
+          "done": true
+        },
+        {
+          "text": "Verify Elysia 2 ecosystem reliability on the selected Bun runtime",
+          "done": false
+        },
+        {
+          "text": "Port with route, status, body, auth, cookie, DB, Docker, and WS parity",
+          "done": false
+        }
       ]
     },
     {
@@ -168,14 +375,38 @@
       "status": "future",
       "description": "Post-Elysia, thin client-agnostic MCP server adapter over MinePanel's application/domain layer — never direct Docker, filesystem, or database access.",
       "items": [
-        { "text": "Shared contracts and schemas where appropriate", "done": false },
-        { "text": "Scoped MCP auth, including per-server restrictions", "done": false },
-        { "text": "Read / control / destructive permission separation", "done": false },
-        { "text": "Server state, logs, metrics, players, backups, and node resources", "done": false },
-        { "text": "Lifecycle and console operations through existing MinePanel authorization and orchestration", "done": false },
-        { "text": "Structured diagnostics and higher-level tools (diagnose_server, safe_restart)", "done": false },
-        { "text": "Audit attribution for agent-triggered mutations", "done": false },
-        { "text": "Generic MCP clients — Hermes as an example integration", "done": false }
+        {
+          "text": "Shared contracts and schemas where appropriate",
+          "done": false
+        },
+        {
+          "text": "Scoped MCP auth, including per-server restrictions",
+          "done": false
+        },
+        {
+          "text": "Read / control / destructive permission separation",
+          "done": false
+        },
+        {
+          "text": "Server state, logs, metrics, players, backups, and node resources",
+          "done": false
+        },
+        {
+          "text": "Lifecycle and console operations through existing MinePanel authorization and orchestration",
+          "done": false
+        },
+        {
+          "text": "Structured diagnostics and higher-level tools (diagnose_server, safe_restart)",
+          "done": false
+        },
+        {
+          "text": "Audit attribution for agent-triggered mutations",
+          "done": false
+        },
+        {
+          "text": "Generic MCP clients — Hermes as an example integration",
+          "done": false
+        }
       ]
     }
   ],

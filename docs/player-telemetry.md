@@ -1,8 +1,10 @@
 # Player telemetry (Slice 1 + Slice 2 statistics)
 
-Status: storage/flag/read API, the flag-gated collector, bounded retention and
-partial-aware sessions plus windowed statistics. The flag remains default-off;
-there is **no WebSocket, PWA or enablement claim**. Statistics cover only the
+Status: **Done — flag-gated; not enabled.** Storage/flag/read API, the flag-gated
+collector, bounded retention and partial-aware sessions plus windowed statistics;
+the nine-item real Vanilla/Pi enable gate passed. The flag remains default-off and
+owner retention/read-audit/online-mode decisions plus P2 residuals must be closed
+before enabling. There is **no WebSocket or PWA claim**. Statistics cover only the
 period from the first Slice-2 segment; Slice-1 events are never projected into
 sessions or durations. Empty responses do not mean that no player was active.
 
