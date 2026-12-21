@@ -356,8 +356,21 @@ export class RestoreExecutionService {
     const name = `boot-${row.id}-${Math.max(1, row.attempts)}.json`;
     try {
       const bytes = await fs.readFile(path.join(config.hostProofDir, name), 'utf8');
-      return verifyHostBootProof(bytes, row, config, startedAt, pid);
-    } catch {
+      const accepted = verifyHostBootProof(bytes, row, config, startedAt, pid);
+      if (!accepted) {
+        Logger.warn(
+          `restore boot proof rejected dir=${config.hostProofDir} name=${name} expectedStartedAt=${startedAt} expectedPid=${String(pid)} attempts=${String(row.attempts)} deployment=${String(config.deploymentId)} boot=${String(config.bootId)} proof=${bytes.slice(0, 1200)}`,
+          'RestoreExecution',
+        );
+      }
+      return accepted;
+    } catch (error) {
+      Logger.warn(
+        `restore boot proof load failed dir=${config.hostProofDir} name=${name}: ${
+          error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+        }`,
+        'RestoreExecution',
+      );
       return false;
     }
   }
