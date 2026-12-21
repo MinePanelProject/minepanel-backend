@@ -324,4 +324,44 @@ describe('RestoreExecutionService failure classification', () => {
     expect(internals.runAgent).not.toHaveBeenCalled();
     expect(classify).not.toHaveBeenCalled();
   });
+
+  it('marks pre-exchange restores FAILED and post-exchange restores NEEDS_ROLLBACK on restart', async () => {
+    type RestoreUpdate = Partial<Pick<RestoreRow, 'status' | 'phase' | 'errorCode' | 'finishedAt'>>;
+    const updates: RestoreUpdate[] = [];
+    const db = {
+      select: () => ({
+        from: () => ({
+          where: async () => [
+            { id: 'extract', phase: 'EXTRACTING' },
+            { id: 'swap', phase: 'START_INTENT' },
+          ],
+        }),
+      }),
+      update: () => ({
+        set: (value: RestoreUpdate) => ({
+          where: async () => {
+            updates.push(value);
+          },
+        }),
+      }),
+    };
+    const service = new RestoreExecutionService(
+      // SAFETY: test-only fake of the Drizzle boundary; onModuleInit only uses select/update.
+      db as never,
+      undefined!,
+      undefined!,
+      undefined!,
+      undefined!,
+      undefined!,
+    );
+    await service.onModuleInit();
+    expect(updates).toEqual([
+      expect.objectContaining({ status: 'FAILED', phase: 'FAILED', errorCode: 'RESTORE_ABORTED' }),
+      expect.objectContaining({
+        status: 'NEEDS_ROLLBACK',
+        phase: 'NEEDS_ROLLBACK',
+        errorCode: 'RESTORE_ABORTED',
+      }),
+    ]);
+  });
 });

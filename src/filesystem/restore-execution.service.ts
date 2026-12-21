@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
+import { HttpException, Inject, Injectable, Logger, type OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
 import {
   AUDIT_ACTIONS,
@@ -162,7 +162,7 @@ export const isFreshReadinessLine = (line: string, startedMs: number): boolean =
 };
 
 @Injectable()
-export class RestoreExecutionService {
+export class RestoreExecutionService implements OnModuleInit {
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly configService: ConfigService,
@@ -171,6 +171,31 @@ export class RestoreExecutionService {
     private readonly audit: AuditService,
     private readonly systemEvents: SystemEventsService,
   ) {}
+
+  async onModuleInit(): Promise<void> {
+    const rows = await this.db
+      .select({ id: serverRestores.id, phase: serverRestores.phase })
+      .from(serverRestores)
+      .where(inArray(serverRestores.status, ['PENDING', 'RUNNING']));
+    for (const row of rows) {
+      const exchanged = !['ADMITTED', 'EXTRACTING', 'STAGED'].includes(row.phase);
+      await this.db
+        .update(serverRestores)
+        .set({
+          status: exchanged ? 'NEEDS_ROLLBACK' : 'FAILED',
+          phase: exchanged ? 'NEEDS_ROLLBACK' : 'FAILED',
+          errorCode: 'RESTORE_ABORTED',
+          finishedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(serverRestores.id, row.id),
+            inArray(serverRestores.status, ['PENDING', 'RUNNING']),
+          ),
+        );
+      Logger.warn(`restore ${row.id} aborted by restart at ${row.phase}`, 'RestoreExecution');
+    }
+  }
 
   async dispatch(restoreId: string): Promise<void> {
     const config = readFilesystemConfig(this.configService);
