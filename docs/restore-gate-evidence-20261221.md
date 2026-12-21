@@ -204,6 +204,19 @@ resource/capability fields. Unauthenticated stays `401` from the global guard.
 No restore row is added by any rejected admission. Status/rollback routes are
 unchanged.
 
+## Argus P1.4 — restore replay contract verified
+
+Focused e2e covers restore admission idempotency:
+- same actor/server/backup/key replay after proof removal and backup status drift
+  returns `202` with the same `restoreId`; no second row;
+- same key with a different backup returns `409 IdempotencyConflict`;
+- two concurrent same-key requests both return `202` for one row (no `500`,
+  no duplicate effect);
+- same key on a different server creates an independent restore, not a
+  cross-tenant replay.
+
+No product change required; contract already held.
+
 ## Failure matrix — coverage
 
 | Row | Evidence | State |
@@ -218,11 +231,10 @@ unchanged.
 | Failed proof -> rollback | real-Pi `NEEDS_ROLLBACK` -> 202 `ROLLED_BACK` | covered |
 | Worker crash pre/post exchange | real-Pi restart evidence | covered |
 | Flag off admission/status/rollback | e2e 401/404/200/404/409 | covered |
-| Restore idempotency replay | backup replay covered; restore same-key replay not separately exercised | UNTESTED — deferred, unique idempotency index enforces one row; low incremental evidence |
+| Restore idempotency replay | e2e same key/backup pre-proof/after proof removal; different backup 409; concurrent same key one row; cross-server independent | covered |
 | Stale/expired proof | host-proof unit validation | covered |
 
-Remaining UNTESTED row is restore idempotency replay; no corruption/false-success
-path is known, and the DB unique index constrains duplicates.
+All high-risk matrix rows now have evidence.
 
 
 The rejected failed-proof was never accepted or re-consumed; no duplicate row or

@@ -430,8 +430,12 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     process.env.SERVER_FILESYSTEM_RESTORE_ENABLED = enabled ? 'true' : 'false';
   };
 
-  const writeRestoreProof = async (proofId: string): Promise<void> => {
-    const stageSlot = path.join(restoreStageRoot, restoreServerId, proofId);
+  const writeRestoreProof = async (
+    proofId: string,
+    serverId = restoreServerId,
+    backupId = restoreBackupId,
+  ): Promise<void> => {
+    const stageSlot = path.join(restoreStageRoot, serverId, proofId);
     await fs.mkdir(stageSlot, { recursive: true });
     const now = Date.now();
     await fs.writeFile(
@@ -443,8 +447,8 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         issuedAt: new Date(now - 60_000).toISOString(),
         expiresAt: new Date(now + 10 * 60_000).toISOString(),
         restoreId: proofId,
-        serverId: restoreServerId,
-        backupId: restoreBackupId,
+        serverId,
+        backupId,
         backupManifestSha256: 'b'.repeat(64),
         backupArchiveSha256: 'a'.repeat(64),
         backupArchiveBytes: 1234,
@@ -456,15 +460,15 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         stageSlot: { path: stageSlot, device: '1', inode: '2', empty: true },
         mounts: [
           {
-            source: path.join(restoreBackupRoot, 'v1', restoreServerId, restoreBackupId),
-            destination: `/backups/v1/${restoreServerId}/${restoreBackupId}`,
+            source: path.join(restoreBackupRoot, 'v1', serverId, backupId),
+            destination: `/backups/v1/${serverId}/${backupId}`,
             mode: 'ro',
             device: '1',
             inode: '3',
           },
           {
             source: stageSlot,
-            destination: `/restore-stage/${restoreServerId}/${proofId}`,
+            destination: `/restore-stage/${serverId}/${proofId}`,
             mode: 'rw',
             device: '1',
             inode: '4',
@@ -923,6 +927,122 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .update(schema.serverBackups)
       .set({ status: 'SUCCEEDED' })
       .where(eq(schema.serverBackups.id, restoreBackupId));
+  });
+
+  it('replays restore admission by actor/server/backup key without duplicate effects', async () => {
+    await setFlag(true);
+    setRestoreFlag(true);
+    const replayBackupId = crypto.randomUUID();
+    const otherBackupId = crypto.randomUUID();
+    const insertBackup = async (id: string, serverId: string): Promise<void> => {
+      await db.insert(schema.serverBackups).values({
+        id,
+        serverId,
+        actorId: adminId,
+        idempotencyKey: crypto.randomUUID(),
+        minecraftVersionAtClaim: '1.21.1',
+        archiveBudgetBytes: 10_000,
+        status: 'SUCCEEDED',
+        deadlineAt: new Date(Date.now() + 60_000),
+        archiveBytes: 1234,
+        sourceBytes: 2345,
+        largestFileBytes: 100,
+        entryCount: 7,
+        archiveSha256: 'a'.repeat(64),
+        manifestSha256: 'b'.repeat(64),
+      });
+    };
+    await insertBackup(replayBackupId, restoreServerId);
+    await insertBackup(otherBackupId, restoreServerId);
+    const key = crypto.randomUUID();
+    const replayRestoreId = crypto.randomUUID();
+    await writeRestoreProof(replayRestoreId, restoreServerId, replayBackupId);
+    const first = await adminAgent
+      .post(`/api/servers/${restoreServerId}/backups/${replayBackupId}/restore`)
+      .set('Idempotency-Key', key)
+      .send({})
+      .expect(202);
+    expect(first.body.restoreId).toBe(replayRestoreId);
+
+    // Replay must survive proof removal and target/backup drift.
+    await fs.unlink(path.join(restoreProofDir, 'proof.json'));
+    await db
+      .update(schema.serverBackups)
+      .set({ status: 'FAILED' })
+      .where(eq(schema.serverBackups.id, replayBackupId));
+    const replay = await adminAgent
+      .post(`/api/servers/${restoreServerId}/backups/${replayBackupId}/restore`)
+      .set('Idempotency-Key', key)
+      .send({})
+      .expect(202);
+    expect(replay.body.restoreId).toBe(replayRestoreId);
+    await db
+      .update(schema.serverBackups)
+      .set({ status: 'SUCCEEDED' })
+      .where(eq(schema.serverBackups.id, replayBackupId));
+
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/backups/${otherBackupId}/restore`)
+      .set('Idempotency-Key', key)
+      .send({})
+      .expect(409)
+      .expect((response) => {
+        if (response.body?.error !== 'IdempotencyConflict') {
+          throw new Error(`unexpected replay conflict ${response.body?.error}`);
+        }
+      });
+
+    await db.delete(schema.serverRestores).where(eq(schema.serverRestores.id, replayRestoreId));
+    const concurrentKey = crypto.randomUUID();
+    const concurrentRestoreId = crypto.randomUUID();
+    await writeRestoreProof(concurrentRestoreId, restoreServerId, replayBackupId);
+    const [left, right] = await Promise.all([
+      adminAgent
+        .post(`/api/servers/${restoreServerId}/backups/${replayBackupId}/restore`)
+        .set('Idempotency-Key', concurrentKey)
+        .send({}),
+      adminAgent
+        .post(`/api/servers/${restoreServerId}/backups/${replayBackupId}/restore`)
+        .set('Idempotency-Key', concurrentKey)
+        .send({}),
+    ]);
+    expect([left.status, right.status].sort()).toEqual([202, 202].sort());
+    expect([left.status, right.status]).not.toContain(500);
+    const concurrentRows = await db
+      .select()
+      .from(schema.serverRestores)
+      .where(eq(schema.serverRestores.serverId, restoreServerId));
+    expect(concurrentRows.filter((row) => row.id === concurrentRestoreId)).toHaveLength(1);
+    await db.delete(schema.serverRestores).where(eq(schema.serverRestores.id, concurrentRestoreId));
+
+    const secondServerId = crypto.randomUUID();
+    await db.insert(schema.servers).values({
+      id: secondServerId,
+      name: `restore-replay-${crypto.randomUUID()}`,
+      port: 25591,
+      status: 'STOPPED',
+      containerId: 'replay-container',
+      provider: 'VANILLA',
+      version: '1.21.1',
+      accessType: 'PRIVATE',
+      ownerId: adminId,
+    });
+    trackedServerIds.add(secondServerId);
+    const secondBackupId = crypto.randomUUID();
+    await insertBackup(secondBackupId, secondServerId);
+    const secondRestoreId = crypto.randomUUID();
+    await writeRestoreProof(secondRestoreId, secondServerId, secondBackupId);
+    const cross = await adminAgent
+      .post(`/api/servers/${secondServerId}/backups/${secondBackupId}/restore`)
+      .set('Idempotency-Key', key)
+      .send({})
+      .expect(202);
+    expect(cross.body.restoreId).toBe(secondRestoreId);
+    expect(cross.body.restoreId).not.toBe(replayRestoreId);
+    await db.delete(schema.serverRestores).where(eq(schema.serverRestores.id, secondRestoreId));
+    await db.delete(schema.serverBackups).where(eq(schema.serverBackups.id, secondBackupId));
+    await db.delete(schema.serverBackups).where(eq(schema.serverBackups.id, replayBackupId));
+    await db.delete(schema.serverBackups).where(eq(schema.serverBackups.id, otherBackupId));
   });
 
   it('keeps exact-op status readable and fails closed for recovery/approve without a profile', async () => {
