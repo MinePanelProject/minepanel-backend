@@ -386,6 +386,12 @@ export class SchedulerBackupService {
   }
 
   private async finishNoEffect(runId: string, reason: string): Promise<void> {
+    const [current] = await this.db
+      .select({ linked: schedulerRuns.scheduledBackupId })
+      .from(schedulerRuns)
+      .where(eq(schedulerRuns.id, runId))
+      .limit(1);
+    if (current?.linked !== null && current?.linked !== undefined) return;
     await this.finish(runId, 'SKIPPED', reason);
   }
 

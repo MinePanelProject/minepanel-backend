@@ -734,6 +734,10 @@ export const schedulerRuns = pgTable(
   },
   (table) => [
     check(
+      'scheduler_runs_task_check',
+      sql`${table.taskType} IN ('SERVER_CHECK','SERVER_BACKUP') AND ${table.handlerVersion} = 1`,
+    ),
+    check(
       'scheduler_runs_origin_check',
       sql`${table.origin} IN ('SCHEDULED','MANUAL','MISSED_RANGE')`,
     ),
@@ -754,16 +758,16 @@ export const schedulerRuns = pgTable(
     uniqueIndex('scheduler_runs_one_scheduled_outstanding')
       .on(table.scheduleId)
       .where(
-        sql`${table.origin} = 'SCHEDULED' AND ${table.state} IN ('QUEUED','RETRY_WAIT','RUNNING','AWAITING_DOMAIN')`,
+        sql`${table.origin} = 'SCHEDULED' AND ${table.state} IN ('QUEUED','RETRY_WAIT','RUNNING','AWAITING_DOMAIN','AMBIGUOUS')`,
       ),
     uniqueIndex('scheduler_runs_one_manual_outstanding')
       .on(table.scheduleId)
       .where(
-        sql`${table.origin} = 'MANUAL' AND ${table.state} IN ('QUEUED','RETRY_WAIT','RUNNING','AWAITING_DOMAIN')`,
+        sql`${table.origin} = 'MANUAL' AND ${table.state} IN ('QUEUED','RETRY_WAIT','RUNNING','AWAITING_DOMAIN','AMBIGUOUS')`,
       ),
     uniqueIndex('scheduler_runs_one_running_per_server')
       .on(table.serverId)
-      .where(sql`${table.state} IN ('RUNNING','AWAITING_DOMAIN')`),
+      .where(sql`${table.state} IN ('RUNNING','AWAITING_DOMAIN','AMBIGUOUS')`),
     index('scheduler_runs_ready_idx').on(table.readyAt, table.nominalAt, table.id),
     index('scheduler_runs_lease_idx').on(table.leaseExpiresAt),
     index('scheduler_runs_history_idx').on(table.scheduleId, table.createdAt, table.id),
@@ -773,11 +777,11 @@ export const schedulerRuns = pgTable(
       .where(sql`${table.taskType} = 'SERVER_BACKUP' AND ${table.backupAdmittedAt} IS NOT NULL`),
     check(
       'scheduler_runs_permit_state_check',
-      sql`(${table.dispatchPermitAt} IS NULL) = (${table.state} <> 'AWAITING_DOMAIN')`,
+      sql`(${table.state} = 'AWAITING_DOMAIN' AND ${table.dispatchPermitAt} IS NOT NULL) OR (${table.state} <> 'AWAITING_DOMAIN' AND (${table.dispatchPermitAt} IS NULL OR ${table.state} IN ('AMBIGUOUS','SUCCEEDED','FAILED','SKIPPED','CANCELLED')))`,
     ),
     check(
       'scheduler_runs_backup_link_check',
-      sql`(${table.scheduledBackupId} IS NOT NULL) = (${table.state} = 'AWAITING_DOMAIN')`,
+      sql`${table.state} <> 'AWAITING_DOMAIN' OR ${table.scheduledBackupId} IS NOT NULL`,
     ),
   ],
 );

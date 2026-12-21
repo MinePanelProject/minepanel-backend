@@ -1,0 +1,367 @@
+import crypto from 'node:crypto';
+import { ConfigService } from '@nestjs/config';
+import { eq, inArray } from 'drizzle-orm';
+import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import postgres from 'postgres';
+import { AuditService } from '../src/audit/audit.service';
+import * as schema from '../src/db/schema';
+import type { DockerService } from '../src/docker/docker.service';
+import type { HelperClient } from '../src/filesystem/helper-client';
+import { detectAuthorityLoss } from '../src/scheduler/scheduler-authority';
+import { SchedulerBackupService } from '../src/scheduler/scheduler-backup.service';
+import { SystemEventsService } from '../src/system-events/system-events.service';
+
+describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
+  let sql: postgres.Sql;
+  let db: PostgresJsDatabase<typeof schema>;
+  let service: SchedulerBackupService;
+  const docker = { checkBackupQuiescence: jest.fn() };
+  const helper = { capacity: jest.fn(), create: jest.fn() };
+  let adminId: string;
+  let serverId: string;
+  let scheduleId: string;
+  let definition: typeof schema.schedulerDefinitions.$inferSelect;
+
+  beforeAll(async () => {
+    const url = process.env.TEST_DATABASE_URL;
+    if (url === undefined) throw new Error('TEST_DATABASE_URL missing');
+    sql = postgres(url, { max: 4 });
+    db = drizzle(sql, { schema });
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.FS_HELPER_URL = 'http://helper.invalid';
+    process.env.FS_HELPER_TOKEN_FILE = '/tmp/helper-token';
+    process.env.FS_BACKUP_QUOTA_BYTES = '1000000000';
+    adminId = crypto.randomUUID();
+    serverId = crypto.randomUUID();
+    const suffix = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+    await db.insert(schema.users).values({
+      id: adminId,
+      email: `sched-b-${suffix}@example.com`,
+      username: `sched-b-${suffix}`,
+      role: 'ADMIN',
+      status: 'ACTIVE',
+    });
+    await db.insert(schema.servers).values({
+      id: serverId,
+      name: 'sched-backup',
+      provider: 'VANILLA',
+      version: '1.21.1',
+      port: 48000 + Math.floor(Math.random() * 1000),
+      status: 'STOPPED',
+      containerId: 'sched-backup-container',
+      ownerId: adminId,
+      accessType: 'PRIVATE',
+    });
+    docker.checkBackupQuiescence.mockResolvedValue({ ok: true });
+    helper.capacity.mockResolvedValue({ quotaBytes: 1_000_000_000, archiveBudgetBytes: 500 });
+    helper.create.mockResolvedValue({ state: 'RUNNING' });
+    // SAFETY: test doubles implement only the adapter methods exercised here.
+    service = new SchedulerBackupService(
+      db,
+      new ConfigService(process.env),
+      // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
+      docker as unknown as DockerService,
+      // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
+      helper as unknown as HelperClient,
+      new AuditService(db),
+      new SystemEventsService(db),
+    );
+  }, 60_000);
+
+  beforeEach(async () => {
+    await sql`DELETE FROM scheduler_runs`;
+    await sql`DELETE FROM scheduler_definitions`;
+    await sql`DELETE FROM server_backups`;
+    [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_BACKUP',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 1440,
+        timeZone: 'UTC',
+        anchorAt: new Date(),
+        nextNominalAt: new Date(Date.now() + 86_400_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    scheduleId = definition.id;
+    docker.checkBackupQuiescence.mockResolvedValue({ ok: true });
+    helper.capacity.mockResolvedValue({ quotaBytes: 1_000_000_000, archiveBudgetBytes: 500 });
+    helper.create.mockClear();
+  });
+
+  afterAll(async () => {
+    await sql`DELETE FROM scheduler_runs`;
+    await sql`DELETE FROM scheduler_definitions`;
+    await sql`DELETE FROM server_backups`;
+    await db.delete(schema.servers).where(eq(schema.servers.id, serverId));
+    await db.delete(schema.servers).where(eq(schema.servers.name, 'sched-fail'));
+    await db.delete(schema.users).where(eq(schema.users.id, adminId));
+    await sql.end({ timeout: 5 });
+  });
+
+  const runRow = async (overrides: Partial<typeof schema.schedulerRuns.$inferInsert> = {}) => {
+    const [row] = await db
+      .insert(schema.schedulerRuns)
+      .values({
+        scheduleId,
+        serverId,
+        origin: 'MISSED_RANGE',
+        definitionRevision: definition.revision,
+        taskType: 'SERVER_BACKUP',
+        handlerVersion: 1,
+        inputSnapshot: {},
+        authorityUserId: adminId,
+        nominalAt: new Date(),
+        readyAt: new Date(),
+        startBy: new Date(Date.now() + 300_000),
+        state: 'RUNNING',
+        workerId: crypto.randomUUID(),
+        generation: 1,
+        leaseExpiresAt: new Date(Date.now() + 30_000),
+        ...overrides,
+      })
+      .returning();
+    if (row === undefined) throw new Error('run missing');
+    return row;
+  };
+
+  const backupRow = async (status: 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED') => {
+    const id = crypto.randomUUID();
+    await db.insert(schema.serverBackups).values({
+      id,
+      serverId,
+      actorId: adminId,
+      idempotencyKey: crypto.randomUUID(),
+      minecraftVersionAtClaim: '1.21.1',
+      archiveBudgetBytes: 500,
+      status,
+      deadlineAt: new Date(Date.now() + 1_800_000),
+    });
+    return id;
+  };
+
+  it('rolls back joint admission on a failed precondition', async () => {
+    await db
+      .update(schema.servers)
+      .set({ status: 'RUNNING' })
+      .where(eq(schema.servers.id, serverId));
+    const run = await runRow();
+    await service.execute(run);
+    const backups = await db.select().from(schema.serverBackups);
+    expect(backups).toHaveLength(0);
+    expect(helper.create).not.toHaveBeenCalled();
+    await db
+      .update(schema.servers)
+      .set({ status: 'STOPPED' })
+      .where(eq(schema.servers.id, serverId));
+  });
+
+  it('grants exactly one permit and one helper create under concurrent workers', async () => {
+    const run = await runRow();
+    await Promise.all([service.execute(run), service.execute(run)]);
+    const [current] = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.id, run.id));
+    expect(current?.dispatchPermitAt).not.toBeNull();
+    expect(current?.state).toBe('AWAITING_DOMAIN');
+    expect(helper.create).toHaveBeenCalledTimes(1);
+    const backups = await db.select().from(schema.serverBackups);
+    expect(backups).toHaveLength(1);
+  });
+
+  it('seals PENDING without permit and blocks a late permit', async () => {
+    const backupId = await backupRow('PENDING');
+    const run = await runRow({
+      scheduledBackupId: backupId,
+      leaseExpiresAt: new Date(Date.now() - 1000),
+    });
+    await service.sealPendingWithoutPermit();
+    const [backup] = await db
+      .select()
+      .from(schema.serverBackups)
+      .where(eq(schema.serverBackups.id, backupId));
+    const [sealed] = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.id, run.id));
+    expect(backup?.status).toBe('FAILED');
+    expect(sealed?.state).toBe('SKIPPED');
+    await service.execute(run);
+    expect(helper.create).not.toHaveBeenCalled();
+  });
+
+  it('keeps AWAITING_DOMAIN after worker lease expiry without retry', async () => {
+    const backupId = await backupRow('RUNNING');
+    const run = await runRow({
+      state: 'AWAITING_DOMAIN',
+      scheduledBackupId: backupId,
+      dispatchPermitAt: new Date(),
+      domainDeadlineAt: new Date(Date.now() + 300_000),
+      leaseExpiresAt: new Date(Date.now() - 1000),
+    });
+    await service.reconcile();
+    const [current] = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.id, run.id));
+    expect(current?.state).toBe('AWAITING_DOMAIN');
+    expect(helper.create).not.toHaveBeenCalled();
+  });
+
+  it('marks domain deadline ambiguous and retains evidence', async () => {
+    const backupId = await backupRow('RUNNING');
+    const run = await runRow({
+      state: 'AWAITING_DOMAIN',
+      scheduledBackupId: backupId,
+      dispatchPermitAt: new Date(Date.now() - 1_900_000),
+      domainDeadlineAt: new Date(Date.now() - 1000),
+    });
+    await service.reconcile();
+    const [current] = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.id, run.id));
+    const [backup] = await db
+      .select()
+      .from(schema.serverBackups)
+      .where(eq(schema.serverBackups.id, backupId));
+    expect(current?.state).toBe('AMBIGUOUS');
+    expect(backup?.status).toBe('AMBIGUOUS');
+    expect(await service.ambiguousCount()).toBe(1);
+  });
+
+  it('settles only the exact linked backup success or failure', async () => {
+    const successId = await backupRow('SUCCEEDED');
+    const successRun = await runRow({
+      state: 'AWAITING_DOMAIN',
+      scheduledBackupId: successId,
+      dispatchPermitAt: new Date(),
+      domainDeadlineAt: new Date(Date.now() + 300_000),
+    });
+    const failServerId = crypto.randomUUID();
+    await db.insert(schema.servers).values({
+      id: failServerId,
+      name: 'sched-fail',
+      provider: 'VANILLA',
+      version: '1.21.1',
+      port: 50000 + Math.floor(Math.random() * 1000),
+      status: 'STOPPED',
+      ownerId: adminId,
+      accessType: 'PRIVATE',
+    });
+    const failId = await backupRow('FAILED');
+    const failRun = await runRow({
+      serverId: failServerId,
+      state: 'AWAITING_DOMAIN',
+      scheduledBackupId: failId,
+      dispatchPermitAt: new Date(),
+      domainDeadlineAt: new Date(Date.now() + 300_000),
+    });
+    const unrelated = await backupRow('SUCCEEDED');
+    await service.reconcile();
+    const rows = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(inArray(schema.schedulerRuns.id, [successRun.id, failRun.id]));
+    expect(rows.find((row) => row.id === successRun.id)?.state).toBe('SUCCEEDED');
+    expect(rows.find((row) => row.id === failRun.id)?.state).toBe('FAILED');
+    const [other] = await db
+      .select()
+      .from(schema.serverBackups)
+      .where(eq(schema.serverBackups.id, unrelated));
+    expect(other?.status).toBe('SUCCEEDED');
+  });
+
+  it('refuses the second admission inside the 23 h cooldown', async () => {
+    await runRow({ state: 'SUCCEEDED', backupAdmittedAt: new Date(), finishedAt: new Date() });
+    const run = await runRow();
+    await service.execute(run);
+    expect(helper.create).not.toHaveBeenCalled();
+    const backups = await db.select().from(schema.serverBackups);
+    expect(backups).toHaveLength(0);
+  });
+
+  it('refuses when another server holds the shared backup slot', async () => {
+    const otherServerId = crypto.randomUUID();
+    await db.insert(schema.servers).values({
+      id: otherServerId,
+      name: 'other-slot',
+      provider: 'VANILLA',
+      version: '1.21.1',
+      port: 49000 + Math.floor(Math.random() * 1000),
+      status: 'STOPPED',
+      ownerId: adminId,
+      accessType: 'PRIVATE',
+    });
+    await db.insert(schema.serverBackups).values({
+      id: crypto.randomUUID(),
+      serverId: otherServerId,
+      actorId: adminId,
+      idempotencyKey: crypto.randomUUID(),
+      minecraftVersionAtClaim: '1.21.1',
+      archiveBudgetBytes: 500,
+      status: 'PENDING',
+      deadlineAt: new Date(Date.now() + 300_000),
+    });
+    const run = await runRow();
+    await service.execute(run);
+    expect(helper.create).not.toHaveBeenCalled();
+    await db.delete(schema.servers).where(eq(schema.servers.id, otherServerId));
+  });
+
+  it('suspends on authority loss, cancels only queued work and leaves admitted work', async () => {
+    await db
+      .update(schema.schedulerControl)
+      .set({ plannerOwnerId: 'test-owner', plannerLeaseExpiresAt: new Date(Date.now() + 60_000) })
+      .where(eq(schema.schedulerControl.id, 'singleton'));
+    await db.update(schema.users).set({ status: 'BANNED' }).where(eq(schema.users.id, adminId));
+    const queued = await runRow({ state: 'QUEUED' });
+    const backupId = await backupRow('RUNNING');
+    const admitted = await runRow({
+      state: 'AWAITING_DOMAIN',
+      scheduledBackupId: backupId,
+      dispatchPermitAt: new Date(),
+      domainDeadlineAt: new Date(Date.now() + 300_000),
+    });
+    await detectAuthorityLoss(db, 'test-owner', new AuditService(db), new SystemEventsService(db));
+    const [def] = await db
+      .select()
+      .from(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, scheduleId));
+    const rows = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(inArray(schema.schedulerRuns.id, [queued.id, admitted.id]));
+    expect(def?.state).toBe('SUSPENDED');
+    expect(def?.revision).toBe(2);
+    expect(rows.find((row) => row.id === queued.id)?.state).toBe('CANCELLED');
+    expect(rows.find((row) => row.id === admitted.id)?.state).toBe('AWAITING_DOMAIN');
+    await db.update(schema.users).set({ status: 'ACTIVE' }).where(eq(schema.users.id, adminId));
+  });
+
+  it('blocks new permits after drain and reports the unresolved gauge', async () => {
+    service.stopPermits();
+    const backupId = await backupRow('RUNNING');
+    const run = await runRow({
+      state: 'AWAITING_DOMAIN',
+      scheduledBackupId: backupId,
+      dispatchPermitAt: new Date(),
+      domainDeadlineAt: new Date(Date.now() - 1000),
+    });
+    await service.reconcile();
+    expect(await service.ambiguousCount()).toBe(1);
+    expect(
+      (await db.select().from(schema.schedulerRuns).where(eq(schema.schedulerRuns.id, run.id)))[0]
+        ?.state,
+    ).toBe('AMBIGUOUS');
+  });
+});

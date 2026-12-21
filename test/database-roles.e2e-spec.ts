@@ -561,7 +561,8 @@ describe('Database role separation (PostgreSQL e2e)', () => {
         entry.tag !== '0022_file_writes_constraints' &&
         entry.tag !== '0023_notifications_inbox' &&
         entry.tag !== '0024_notifications_hardening' &&
-        entry.tag !== '0025_scheduled_backup_foundation',
+        entry.tag !== '0025_scheduled_backup_foundation' &&
+        entry.tag !== '0026_scheduler_ambiguity_slot',
     );
     await fs.mkdir(path.join(folder, 'meta'), { recursive: true });
     await fs.writeFile(path.join(folder, 'meta', '_journal.json'), JSON.stringify(journal));

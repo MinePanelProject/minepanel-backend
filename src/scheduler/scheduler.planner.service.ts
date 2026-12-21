@@ -377,7 +377,7 @@ export class SchedulerPlannerService
       const running = await tx
         .select({ id: schedulerRuns.id })
         .from(schedulerRuns)
-        .where(inArray(schedulerRuns.state, ['RUNNING', 'AWAITING_DOMAIN']))
+        .where(inArray(schedulerRuns.state, ['RUNNING', 'AWAITING_DOMAIN', 'AMBIGUOUS']))
         .limit(1);
       if (running.length > 0) return null;
       const candidates = await tx
