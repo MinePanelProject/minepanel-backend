@@ -214,6 +214,48 @@ than returning partial counts labelled exact. Completed/closed sessions are
 deleted with the 30-day cleanup; stale open sessions are censored while a live
 current segment with an unexpired collector lease is preserved.
 
-## Real Debian/Pi Docker gate (2026-12-21)
+## Real Debian/Pi final enable gate (2026-12-21)
 
-Gate evidence was collected on the Pi with the pinned itzg/minecraft-server 2026.8.2 digest, VANILLA 1.21.1, ONLINE_MODE=false, EULA/RCON, and a real mineflayer/minecraft-protocol offline client. Two join/chat/leave cycles produced 8 real events (4 join, 4 leave), 4 complete observed sessions (durations 5.5 s to 59 s), fresh summary at count 0 after leave, and statistics joins/leaves/complete sessions consistent with the DB. A JVM restart kept events/sessions at 8/4, closed segments with restart evidence and opened one new segment without duplicate rows; RCON list via the API returned the real zero-player roster. One prerequisite boot bug was fixed in DockerPlayerTelemetrySource with an @Inject(DockerService) token, and the first create attempt was blocked by a missing minepanel_network. The flag remains default-off; this is gate evidence, not an enablement decision.
+Status: **all nine evidence items exercised; no enablement decision**. Pinned
+`itzg/minecraft-server:2026.8.2@sha256:efa878dd...1d2ce4`, VANILLA 1.21.1,
+`ONLINE_MODE=false`, EULA/RCON, `mineflayer`/`minecraft-protocol` 1.68.0, four
+512 MiB JVMs on a 4-core/7.8 GiB Pi.
+
+1. Quiet start: collector restarted with zero players; `summary` returned
+   `count=0,state=fresh`, `events=[]`, and no event/session rows were created.
+2. Pre-open player: a player joined before the collector was enabled; after
+   enable, RCON reported `count=1` while `player_events` stayed empty. No backfill
+   join was fabricated. Pausing the container made summary `notRunning`; after
+   resume it settled to `unavailable` with `count=null`, then fresh, with no
+   invented count.
+3. Controlled disconnect/interruption: a held player was killed while the backend
+   was down; on re-enable the open session became `right_censored`, no duplicate
+   or corrupt session was inserted. A later same-name reconnect produced exactly
+   2 complete sessions (4.9 s, 4.3 s) and 4 ordered events. Restart kept counts
+   stable. Recreate is destructive: deleting a server cascaded its telemetry rows
+   (8 events/6 sessions -> 6/5), a product finding for owner retention policy.
+4. RCON grammar on the real server: `list` returned
+   `There are 0 of a max of 20 players online:`; `whitelist list` returned
+   `There are no whitelisted players`; `bogus_command` returned
+   `Unknown or incomplete command`, classified as an error reply.
+5. No-writes/network/leak checks: console/stream false, no `SERVER_RESTORE`
+   override; container not privileged, bridge network `minepanel_network`, only
+   data bind and host port 25581; no external bun/node sockets. A 35 s idle
+   `pg_stat_user_tables` delta showed only `player_collection_state` and
+   `player_collector_lease` updates, no non-telemetry writes.
+6. Four-server capped run: NanoCpus=1e9, PidsLimit=512 per server; four VANILLA
+   servers/players; summary sampled every 30 s (<=45 s); join log-to-DB visibility
+   under 1 s (<=5 s); backend 28.3% CPU/181,732 KiB busy vs 23.3%/170,948 KiB with
+   telemetry off (<=10 pp core, <=64 MiB RSS); restart 191 s enabled vs 187 s
+   baseline (2.1%, <=10%).
+7. Disable/expiry drill: telemetry-off backend returned 404 for `/players/*`;
+   expiring the lease then re-enabling incremented generation 4->5, kept
+   events/sessions unchanged, and returned fresh summary with no skeleton rows.
+8. DI regression test: `docker-player-telemetry-source.di.spec.ts` compiles the
+   provider with the real `DockerService` token; it fails if `@Inject` regresses.
+9. Harness: `scripts/telemetry-final-gate-observe.sh` replays the sanitized
+   API/DB/RCON/network/image reads. Client emitted the known `PartialReadError`
+   slot-decode noise while still spawning; this is recorded as harness noise.
+
+No push, flag remains default-off; item 3 recreate retention and owner enable
+decisions remain open.
