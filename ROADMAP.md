@@ -155,7 +155,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 |---|---------|--------|
 | 1 | Console command broker | Done — flag-gated |
 | 2 | Read-only console log streaming | Done — flag-gated |
-| 3 | Player stats and events | Increment C storage/flag/read API + lease-gated collector and bounded retention implemented behind flag; statistics and enable gate pending (`docs/player-telemetry.md`) |
+| 3 | Player stats and events | Implemented behind flag — storage/read API, lease-gated collector, bounded retention, observed sessions and windowed statistics merged; real-Docker/Vanilla enable gate pending (`docs/player-telemetry.md`) |
 | 4 | Stopped-server backups | Done — flag-gated |
 | 5 | Verified backup download | Done — flag-gated |
 | 6 | Stopped-server restore | Implemented behind flag — full backend real-Docker boot/rollback enable gate pending |
