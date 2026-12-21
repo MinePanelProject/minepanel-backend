@@ -349,11 +349,16 @@ export class RestoreExecutionService {
     startedAt: string,
     pid: number,
   ): Promise<boolean> {
+    Logger.warn(
+      `restore boot proof wait starting row=${row.id} startedAt=${startedAt} pid=${String(pid)}`,
+      'RestoreExecution',
+    );
     const deadline = Date.now() + BOOT_TIMEOUT_MS;
     while (Date.now() < deadline) {
       if (await this.hasHostBootProof(row, config, startedAt, pid)) return true;
       await new Promise((resolve) => setTimeout(resolve, 2_000));
     }
+    Logger.warn(`restore boot proof wait timed out row=${row.id}`, 'RestoreExecution');
     return false;
   }
 
@@ -371,19 +376,26 @@ export class RestoreExecutionService {
       return false;
     }
     const name = `boot-${row.id}-${Math.max(1, row.attempts)}.json`;
+    const proofPath = path.join(config.hostProofDir, name);
+    Logger.warn(
+      `restore boot proof reading dir=${config.hostProofDir} name=${name} path=${proofPath} expectedStartedAt=${startedAt} expectedPid=${String(pid)} attempts=${String(row.attempts)}`,
+      'RestoreExecution',
+    );
     try {
-      const bytes = await fs.readFile(path.join(config.hostProofDir, name), 'utf8');
+      const bytes = await fs.readFile(proofPath, 'utf8');
       const accepted = verifyHostBootProof(bytes, row, config, startedAt, pid);
       if (!accepted) {
         Logger.warn(
-          `restore boot proof rejected dir=${config.hostProofDir} name=${name} expectedStartedAt=${startedAt} expectedPid=${String(pid)} attempts=${String(row.attempts)} deployment=${String(config.deploymentId)} boot=${String(config.bootId)} proof=${bytes.slice(0, 1200)}`,
+          `restore boot proof rejected path=${proofPath} bytes=${String(bytes.length)} expectedStartedAt=${startedAt} expectedPid=${String(pid)} attempts=${String(row.attempts)} deployment=${String(config.deploymentId)} boot=${String(config.bootId)} proof=${bytes.slice(0, 1200)}`,
           'RestoreExecution',
         );
       }
       return accepted;
     } catch (error) {
+      const code = error instanceof Error && 'code' in error ? String(error.code) : '';
+      const errno = error instanceof Error && 'errno' in error ? String(error.errno) : '';
       Logger.warn(
-        `restore boot proof load failed dir=${config.hostProofDir} name=${name}: ${
+        `restore boot proof load failed dir=${config.hostProofDir} name=${name} path=${proofPath} code=${code} errno=${errno}: ${
           error instanceof Error ? `${error.name}: ${error.message}` : String(error)
         }`,
         'RestoreExecution',
