@@ -393,6 +393,60 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
     await expect(runRow({ scheduledBackupId: backupId })).rejects.toThrow();
   });
 
+  it('does not overwrite a terminal backup when marked ambiguous', async () => {
+    const backupId = await backupRow('SUCCEEDED');
+    const run = await runRow({
+      state: 'AWAITING_DOMAIN',
+      scheduledBackupId: backupId,
+      dispatchPermitAt: new Date(),
+      domainDeadlineAt: new Date(Date.now() + 300_000),
+    });
+    await service.markAmbiguous(run.id, 'RACE');
+    const [current] = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.id, run.id));
+    const [backup] = await db
+      .select()
+      .from(schema.serverBackups)
+      .where(eq(schema.serverBackups.id, backupId));
+    expect(current?.state).toBe('AMBIGUOUS');
+    expect(backup?.status).toBe('SUCCEEDED');
+  });
+
+  it('refuses a permit after the target container identity changes', async () => {
+    const backupId = await backupRow('PENDING');
+    await db
+      .update(schema.serverBackups)
+      .set({ containerIdAtClaim: 'old-container' })
+      .where(eq(schema.serverBackups.id, backupId));
+    const run = await runRow({ scheduledBackupId: backupId });
+    expect(await service.permit(run.id, backupId, run.workerId, run.generation)).toBe(false);
+  });
+
+  it('refuses a permit when the definition creator loses authority', async () => {
+    const creatorId = crypto.randomUUID();
+    await db.insert(schema.users).values({
+      id: creatorId,
+      email: `creator-${creatorId.slice(0, 8)}@example.com`,
+      username: `creator-${creatorId.slice(0, 8)}`,
+      role: 'ADMIN',
+      status: 'BANNED',
+    });
+    await db
+      .update(schema.schedulerDefinitions)
+      .set({ createdBy: creatorId, authorityUserId: creatorId })
+      .where(eq(schema.schedulerDefinitions.id, scheduleId));
+    const backupId = await backupRow('PENDING');
+    await db
+      .update(schema.serverBackups)
+      .set({ containerIdAtClaim: 'sched-backup-container' })
+      .where(eq(schema.serverBackups.id, backupId));
+    const run = await runRow({ scheduledBackupId: backupId });
+    expect(await service.permit(run.id, backupId, run.workerId, run.generation)).toBe(false);
+    await db.delete(schema.users).where(eq(schema.users.id, creatorId));
+  });
+
   it('blocks new permits after drain and reports the unresolved gauge', async () => {
     service.stopPermits();
     const backupId = await backupRow('RUNNING');

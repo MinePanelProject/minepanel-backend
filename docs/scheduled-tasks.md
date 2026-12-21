@@ -72,6 +72,16 @@ tests, including flag-off dispatch, unsupported provider, wrong source, unique
 link, concurrent permit, seal, lease/deadline, reconcile, cooldown, shared slot,
 authority and drain/permit refusal.
 
+## F review fixes
+
+`markAmbiguous` now CASes the run first and only touches the linked backup when
+PENDING/RUNNING, so terminal receipts are never overwritten. The permit cut-off
+adds creator authority, task/version, exact backup container/version identity,
+any-host backup slots and restore checks. Reconcile uses DB clock/order; a refused
+permit seals PENDING/RUNNING promptly; `send` checks DB deadline. The PG suite
+now has 17 tests, including terminal-evidence race, container-identity and
+creator-loss permit refusals.
+
 ## Gaps
 
 The authority-loss detector, `PENDING`-without-permit seal path, >23 h edit/
