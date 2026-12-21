@@ -807,6 +807,28 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .set('Idempotency-Key', nextKey())
       .send({})
       .expect(409);
+
+    await setFlag(false);
+    await request(app.getHttpServer())
+      .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(401);
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/backups/${restoreBackupId}/restore`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(404);
+    await adminAgent.get(`/api/servers/${restoreServerId}/restores/${restoreId}`).expect(200);
+    await adminAgent
+      .get(`/api/servers/${restoreServerId}/restores/${crypto.randomUUID()}`)
+      .expect(404);
+    await adminAgent
+      .post(`/api/servers/${restoreServerId}/restores/${restoreId}/rollback`)
+      .set('Idempotency-Key', nextKey())
+      .send({})
+      .expect(409);
+    await setFlag(true);
     setRestoreFlag(true);
   });
 
