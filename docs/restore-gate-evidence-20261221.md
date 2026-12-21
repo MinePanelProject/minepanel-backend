@@ -122,10 +122,28 @@ after crash:
  DB: NEEDS_ROLLBACK/NEEDS_ROLLBACK/1/RESTORE_ABORTED, workers=0
 ```
 
-So the original live tree is preserved in `candidate`, the backed-up world is in
-`stage`/live, and the journal orientation matches the inode swap. This was a
-harness assertion bug (marker outside the restored world), not a product bug.
-No exchange/rollback code was changed.
+## Failed host proof — terminal state verified, rollback blocked by harness auth
+
+The valid proof was removed immediately after the host verifier succeeded. The
+backend correctly rejected every read and reached:
+
+```text
+RUNNING/EXTRACTING -> STAGED -> EXCHANGE_INTENT -> START_INTENT
+BAD_PROOF removed <proofDir>/boot-<restoreId>-1.json
+NEEDS_ROLLBACK/NEEDS_ROLLBACK/1/Error
+workers=0
+live world/level.dat size=1502 sha256=384763c9...
+```
+
+It did **not** reach `SUCCEEDED`/`BOOT_PROVED`; no duplicate worker or restore
+row was observed. The rollback request then returned `401 UNAUTHORIZED` because
+the harness's JWT cookie had expired during the 10-minute host-proof wait. The
+harness now re-authenticates before rollback, but the rerun was blocked by
+unattended approval restrictions.
+
+So failed-proof fail-closed is verified; rollback restoration remains
+unverified pending the re-auth rerun.
+
 
 
 
