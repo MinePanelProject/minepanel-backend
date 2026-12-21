@@ -71,8 +71,33 @@ helper-down create 503
 backup smoke passed (...)
 ```
 
-The remaining item-6 crash-during-restore, failed-proof rollback, failure-path
-matrix and flag-off 400-vs-404 gates are not represented by this harness run.
-Restore stays behind `SERVER_FILESYSTEM_RESTORE_ENABLED=false`; no enablement
-claim.
+## Crash during EXTRACTING — verified
+
+A backend restart during `EXTRACTING` (worker already exited and was removed
+before the kill request) previously left the row stuck at
+`RUNNING/EXTRACTING`. `RestoreExecutionService.onModuleInit` now fails closed on
+abandoned rows: pre-exchange phases become `FAILED/FAILED`, post-exchange
+phases become `NEEDS_ROLLBACK/NEEDS_ROLLBACK`, both with `RESTORE_ABORTED`
+(commit `6997bfb`, focused unit test).
+
+Real run evidence:
+
+```text
+restore transition RUNNING/EXTRACTING/1/null
+CRASH kill failed ... worker ... no such container
+CRASH backend restarted
+restore transition FAILED/FAILED/1/RESTORE_ABORTED
+CRASH EXTRACTING evidence
+{"db":{"status":"FAILED","phase":"FAILED","attempts":1,"error_code":"RESTORE_ABORTED"},
+ "marker":"restore-marker-original\n","workers":0}
+crash EXTRACTING passed (FAILED/FAILED)
+```
+
+The live tree marker remained unchanged, no worker containers remained, and no
+duplicate restore row was created. The restart no longer leaves an in-flight
+row indefinitely.
+
+The remaining failed-proof rollback, failure-path matrix and flag-off 400-vs-404
+are not represented by this bounded run.
+
 
