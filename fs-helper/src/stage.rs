@@ -101,9 +101,8 @@ pub fn inspect_stage(
     if slot_stat.dev() != path_stat.dev() || slot_stat.ino() != path_stat.ino() {
         return Err(StageError::IdentityMismatch);
     }
-    if slot_stat.dev() != root_stat.dev() {
-        return Err(StageError::IdentityMismatch);
-    }
+    // The stage root is the container filesystem when only the exact slot is
+    // bind-mounted; the slot itself is the quota-backed identity that matters.
     let mut entries = fs::read_dir(&slot_path).map_err(|_| StageError::IoFailed)?;
     if entries.next().is_some() {
         return Err(StageError::NotEmpty);

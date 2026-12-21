@@ -122,6 +122,47 @@ workers=0
 
 The rejected proof was never accepted or re-consumed; no duplicate row/worker.
 
+## Final real-Docker rerun — chunk 1 (happy path)
+
+Final helper built from HEAD `2f2dd27` after the P1.2 stage/pair open fixes:
+
+```text
+minepanel-fs-helper@sha256:adb1d35f07454d8f6d1d2cc417a14be5d80204253ff1a82427ef9edc7392e4c8
+```
+
+The run reached the full happy path on the final code:
+
+```text
+RUNNING/EXTRACTING -> STAGED -> EXCHANGE_INTENT -> START_INTENT
+START inspect running=true pid=749686 startedAt=2026-12-21T21:18:38.031126626Z
+host-verify code=0 out=/proof/boot-6a8f2cbd-12dc-4d88-977f-06c531d45341-1.json
+SUCCEEDED/SUCCEEDED/1/null
+```
+
+Real container mounts captured by the watcher:
+
+```text
+worker: /srv/.../stage/restore-gate-2dEocO/<server>/<restore> -> /restore-stage/<server>/<restore>:rw
+        (no stage-root bind)
+agent:  same source -> /stage:ro  (prepare, exchange, inspect, cleanup-sentinel)
+```
+
+The worker had exactly two binds: backup pair `:ro` and the exact stage slot
+`:rw`. The agent had `/data`, journal, and the exact slot `/stage:ro`.
+
+Two P1.2-blocking open paths were found and fixed during the rerun:
+`inspect_stage` must not require the container stage root and slot to share a
+device when only the exact slot is mounted, and `extract_pair` must open the
+backup pair as the final mount before opening archive/manifest beneath it with
+`NO_XDEV`. The stage slot write open also uses the final-mount exception.
+
+Harness note: the product reached `SUCCEEDED`, but the harness then failed on its
+own stale `restore-marker.txt` assertion (the marker is outside the restored
+`world/` tree). The assertion was corrected to the pre-restore live copy, but the
+confirming rerun was blocked because scratch cleanup needs approval in the
+unattended turn. No product failure. Proof file was removed with the harness
+scratch root before its digest could be recorded.
+
 ## Test counts (final docs state)
 
 Full unit suite: **87 suites / 1,099 tests PASS** (`bun run test:ci`).

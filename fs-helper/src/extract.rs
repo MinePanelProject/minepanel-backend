@@ -268,11 +268,12 @@ pub fn extract_pair(
     }
     check_deadline(deadline)?;
 
-    let stage_fd = open_beneath(
+    let stage_fd = open_beneath_with(
         stage_root.as_fd(),
         &stage_relative,
         libc::O_RDONLY | libc::O_DIRECTORY,
         0,
+        true,
     )
     .map_err(|_| ExtractError::Stage(StageError::IoFailed))?;
     let stage_slot = File::from(stage_fd);
@@ -335,22 +336,26 @@ fn open_pair(
     backup_id: &str,
 ) -> Result<(File, File), ExtractError> {
     let base = format!("v1/{server_id}/{backup_id}");
-    let archive = open_beneath_with(
+    let pair = open_beneath_with(
         backup_root.as_fd(),
-        &RelativePath::parse(&format!("{base}/archive.tar.gz"))
-            .map_err(|_| ExtractError::ArchiveMissing)?,
-        libc::O_RDONLY,
+        &RelativePath::parse(&base).map_err(|_| ExtractError::ArchiveMissing)?,
+        libc::O_RDONLY | libc::O_DIRECTORY,
         0,
-        false,
+        true,
     )
     .map_err(map_pair_error)?;
-    let manifest = open_beneath_with(
-        backup_root.as_fd(),
-        &RelativePath::parse(&format!("{base}/manifest.json"))
-            .map_err(|_| ExtractError::ManifestMissing)?,
+    let archive = open_beneath(
+        pair.as_fd(),
+        &RelativePath::parse("archive.tar.gz").map_err(|_| ExtractError::ArchiveMissing)?,
         libc::O_RDONLY,
         0,
-        false,
+    )
+    .map_err(map_pair_error)?;
+    let manifest = open_beneath(
+        pair.as_fd(),
+        &RelativePath::parse("manifest.json").map_err(|_| ExtractError::ManifestMissing)?,
+        libc::O_RDONLY,
+        0,
     )
     .map_err(map_pair_error)?;
     Ok((File::from(archive), File::from(manifest)))
