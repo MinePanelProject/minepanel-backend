@@ -1,4 +1,4 @@
-import { ConflictException, Inject, Injectable } from '@nestjs/common';
+import { ConflictException, Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, eq } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
@@ -440,6 +440,10 @@ export class RestoresService {
         backupArchiveSha256: backup.archiveSha256,
         backupArchiveBytes: backup.archiveBytes,
       });
+      Logger.warn(
+        `restore preflight proof quotaBytes=${String(proof.quota.bytes)} quotaInodes=${String(proof.quota.inodes)} headroomBytes=${String(proof.quota.headroomBytes)} headroomInodes=${String(proof.quota.headroomInodes)} archiveBytes=${String(backup.archiveBytes)}`,
+        'RestoresService',
+      );
       if (
         proof.quota.headroomBytes < backup.archiveBytes ||
         proof.quota.headroomInodes < MIN_HEADROOM_INODES
