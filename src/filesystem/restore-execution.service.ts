@@ -364,6 +364,10 @@ export class RestoreExecutionService {
     pid: number,
   ): Promise<boolean> {
     if (config.hostProofDir === null || config.deploymentId === null || config.bootId === null) {
+      Logger.warn(
+        `restore boot proof config missing hostProofDir=${String(config.hostProofDir)} deploymentId=${String(config.deploymentId)} bootId=${String(config.bootId)}`,
+        'RestoreExecution',
+      );
       return false;
     }
     const name = `boot-${row.id}-${Math.max(1, row.attempts)}.json`;
