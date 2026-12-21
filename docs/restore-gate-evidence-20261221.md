@@ -242,9 +242,9 @@ candidate and live is the swapped-in staged world.
 
 The `PREPARED` orientation is covered by the focused startup-reconciliation test
 (`EXCHANGE_INTENT` + `PREPARED` receipt → `FAILED`), not by a second real run.
-Startup orientation also takes `pg_try_advisory_xact_lock(7334)` and re-reads
-row/attempt before inspecting; the lock and bumped-attempt skip are covered by
-focused unit tests.
+Startup orientation inspects outside any DB transaction, then applies a short
+CAS on phase/status/attempts; duplicate read-only inspect across instances is
+accepted and documented.
 
 ## Final real-Docker crash after exchange — current HEAD
 
@@ -310,21 +310,20 @@ StartedAt producer invariant: `inspectRestoreContainer` and `inspectContainer`
 both copy Docker `State.StartedAt` unchanged; `FS_HOST_VERIFY_STARTED_AT` carries
 the same string into the helper, which writes it into `started_at` unchanged.
 A fixed fixture asserts byte equality in `docker.service.spec.ts` and
-`hostverify.rs`; real-Docker equality remains for the next rerun.
+`hostverify.rs`; the final real-Docker run used the same `ed644…` helper.
 
 ## Re-review P2.1/P2.2 — startup receipt and ownership
 
 `startupExchangeOutcome` now validates the inspect receipt through
 `assertAgentReceipt(receipt,'inspect',['EXCHANGED','PREPARED'],row)` before
 mapping; malformed/truncated/invalid receipts become `AMBIGUOUS`, never an
-assumed orientation. It acquires `pg_try_advisory_xact_lock(7334)` before
-running the inspect agent and re-reads the row under the lock; if another
-startup owns the lock or the row/attempt changed it skips without Docker
-inspect. `applyStartupAbort` CAS now includes `attempts` in addition to
-phase/status.
+assumed orientation. The inspect agent runs **outside any DB transaction**; the
+result is applied in a short transaction with `SELECT ... FOR UPDATE` and CAS on
+phase/status/attempts. Duplicate read-only inspect across startup instances is
+accepted; only one CAS can win.
 
-Focused tests cover malformed receipt → `AMBIGUOUS`, lock-not-acquired → no
-agent/no update, and a bumped-attempt row → no update/audit. Full unit remains
+Focused tests cover malformed receipt → `AMBIGUOUS`, inspect with no open
+transaction, and a bumped-attempt row → no update/audit. Full unit remains
 87 suites / 1,099 tests; typecheck/lint/build pass.
 
 ## Argus fixes on the branch
@@ -384,13 +383,12 @@ no row/worker/lease. Status and safe rollback remain reachable.
 
 ## Residual limitations
 
-- **Multi-instance startup is not owner-approved.** Startup orientation now
-  acquires `pg_try_advisory_xact_lock(7334)` before the inspect agent and skips
-  the row if another startup holds it; the CAS includes phase/status/attempts.
-  This prevents concurrent startup inspects and stale-attempt overwrite, but it
-  is not a full owner/lease protocol and is not approved for multi-instance
-  activation. Single-backend remains the recommended pilot; multi-instance
-  requires explicit owner sign-off.
+- **Multi-instance startup is not owner-approved.** Startup orientation runs
+  read-only inspect outside any DB transaction, then applies a short CAS on
+  phase/status/attempts; duplicate inspect across instances is possible and
+  accepted. It is not a full owner/lease protocol and is not approved for
+  multi-instance activation. Single-backend remains the recommended pilot;
+  multi-instance requires explicit owner sign-off.
 - **422 proof/quota mapping is intentional but coarse.** Admission maps every
   `loadHostProof` failure (missing, unreadable, stale, mismatched) to
   `RestoreInsufficientResourcesError`/422, matching `docs/backups.md`; operators

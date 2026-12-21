@@ -462,7 +462,7 @@ describe('RestoreExecutionService failure classification', () => {
       RestoreRow,
       'id' | 'serverId' | 'backupId' | 'actorId' | 'phase' | 'status' | 'attempts'
     >;
-    const makeHarness = (initial: StartupRow[], inspectStatus?: string, lock = true) => {
+    const makeHarness = (initial: StartupRow[], inspectStatus?: string) => {
       const rows = new Map(initial.map((value) => [value.id, { ...value }]));
       const updates: RestoreUpdate[] = [];
       const events = jest.fn().mockResolvedValue(undefined);
@@ -476,7 +476,6 @@ describe('RestoreExecutionService failure classification', () => {
             }),
           }),
         }),
-        execute: async () => [{ locked: lock }],
         update: () => ({
           set: (value: RestoreUpdate) => ({
             where: () => ({
@@ -497,9 +496,18 @@ describe('RestoreExecutionService failure classification', () => {
         }),
         transaction: async (callback: (value: typeof tx) => Promise<void>) => callback(tx),
       };
+      let transactionOpen = false;
+      let inspectSawOpenTransaction = false;
       let txQueue = Promise.resolve();
       db.transaction = async (callback: (value: typeof tx) => Promise<void>) => {
-        const run = txQueue.then(() => callback(tx));
+        const run = txQueue.then(async () => {
+          transactionOpen = true;
+          try {
+            return await callback(tx);
+          } finally {
+            transactionOpen = false;
+          }
+        });
         txQueue = run.catch(() => undefined);
         return run;
       };
@@ -518,19 +526,30 @@ describe('RestoreExecutionService failure classification', () => {
       const internals = service as unknown as Internals & {
         runAgent: jest.Mock;
       };
-      internals.runAgent = jest.fn().mockResolvedValue({
-        version: 1,
-        verb: 'inspect',
-        server_id: initial[0]?.serverId,
-        restore_id: initial[0]?.id,
-        attempt: initial[0]?.attempts,
-        status: inspectStatus,
-        live_inode: 1,
-        candidate_inode: 2,
-        live_sentinel: '.minepanel-restore-sentinel-live',
-        candidate_sentinel: '.minepanel-restore-sentinel-candidate',
+      internals.runAgent = jest.fn().mockImplementation(async () => {
+        if (transactionOpen) inspectSawOpenTransaction = true;
+        return {
+          version: 1,
+          verb: 'inspect',
+          server_id: initial[0]?.serverId,
+          restore_id: initial[0]?.id,
+          attempt: initial[0]?.attempts,
+          status: inspectStatus,
+          live_inode: 1,
+          candidate_inode: 2,
+          live_sentinel: '.minepanel-restore-sentinel-live',
+          candidate_sentinel: '.minepanel-restore-sentinel-candidate',
+        };
       });
-      return { service, internals, updates, events, audit, rows };
+      return {
+        service,
+        internals,
+        updates,
+        events,
+        audit,
+        rows,
+        inspectSawOpenTransaction: () => inspectSawOpenTransaction,
+      };
     };
     const base = {
       id: 'r1',
@@ -550,17 +569,14 @@ describe('RestoreExecutionService failure classification', () => {
     const prepared = makeHarness([{ ...base, phase: 'EXCHANGE_INTENT' }], 'PREPARED');
     await prepared.service.onModuleInit();
     expect(prepared.updates[0]).toEqual(expect.objectContaining({ status: 'FAILED' }));
-
-    const lockedOut = makeHarness([{ ...base, phase: 'EXCHANGE_INTENT' }], 'PREPARED', false);
-    await lockedOut.service.onModuleInit();
-    expect(lockedOut.internals.runAgent).not.toHaveBeenCalled();
-    expect(lockedOut.updates).toHaveLength(0);
+    expect(prepared.inspectSawOpenTransaction()).toBe(false);
 
     const exchanged = makeHarness([{ ...base, phase: 'EXCHANGE_INTENT' }], 'EXCHANGED');
     await exchanged.service.onModuleInit();
     expect(exchanged.updates[0]).toEqual(
       expect.objectContaining({ status: 'NEEDS_ROLLBACK', phase: 'NEEDS_ROLLBACK' }),
     );
+    expect(exchanged.inspectSawOpenTransaction()).toBe(false);
 
     const unknown = makeHarness([{ ...base, phase: 'EXCHANGE_INTENT' }]);
     unknown.internals.runAgent.mockResolvedValue({ status: 'PREPARED' });
