@@ -97,37 +97,36 @@ The live tree marker remained unchanged, no worker containers remained, and no
 duplicate restore row was created. The restart no longer leaves an in-flight
 row indefinitely.
 
-## Crash after exchange — blocked
+## Crash after exchange — harness assertion corrected
 
-Backend restart at `START_INTENT` correctly maps the row to
-`NEEDS_ROLLBACK/NEEDS_ROLLBACK` with `RESTORE_ABORTED` (commit `6997bfb`), but
-the recoverability assertion fails: the live tree marker is still
-`restore-marker-mutated` and the candidate marker is also
-`restore-marker-mutated`, not the backed-up original.
+The post-exchange crash state is correct. The `restore-marker.txt` probe was
+invalid because the restore payload is the **world tree**, not the whole server
+directory: `prepare` copies the live server tree to the candidate, overlays the
+staged `world/`, and `exchange` swaps them. Non-world files such as the marker
+remain the pre-restore live copy on both sides by design.
 
-Observed:
+Evidence from the preserved run:
 
 ```text
-restore transition RUNNING/STAGED
-restore transition RUNNING/START_INTENT
-CRASH backend restarted at START_INTENT
-restore transition NEEDS_ROLLBACK/NEEDS_ROLLBACK/1/RESTORE_ABORTED
-{"db":{"status":"NEEDS_ROLLBACK","phase":"NEEDS_ROLLBACK","attempts":1,
-       "error_code":"RESTORE_ABORTED"},
- "marker":"restore-marker-mutated\n",
- "candidateMarker":"restore-marker-mutated\n",
- "workers":0,"afterExchange":true}
+journal: phase=EXCHANGED
+ live_device=1792 live_inode=38
+ candidate_device=1792 candidate_inode=239
+ live_sentinel=.minepanel-restore-sentinel-aac5...
+ candidate_sentinel=.minepanel-restore-sentinel-a5fa...
+
+after crash:
+ live dir ino=239  candidate dir ino=38   (exact swap)
+ live world/level.dat     sha256 500c7488...  (equals staged original)
+ candidate world/level.dat sha256 1a3f58d8... (old live, 14 bytes mutated)
+ stage world/level.dat     sha256 500c7488...
+ DB: NEEDS_ROLLBACK/NEEDS_ROLLBACK/1/RESTORE_ABORTED, workers=0
 ```
 
-So the row state and duplicate/worker cleanup are correct, but the exact
-original tree is not demonstrated as recoverable by this fixture. This needs a
-product exchange/rollback investigation: either the exchange did not install the
-extracted tree before `START_INTENT`, or the candidate/live path observed by the
-harness is not the intended one. No fix was made for this symptom.
+So the original live tree is preserved in `candidate`, the backed-up world is in
+`stage`/live, and the journal orientation matches the inode swap. This was a
+harness assertion bug (marker outside the restored world), not a product bug.
+No exchange/rollback code was changed.
 
-The happy path, helper-down 503 and pre-exchange EXTRACTING restart remain
-verified. Failed-proof rollback, the remaining failure matrix and flag-off
-400-vs-404 remain pending.
 
 
 
