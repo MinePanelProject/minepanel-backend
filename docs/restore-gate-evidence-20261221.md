@@ -1,28 +1,30 @@
 # Restore enable gate — final evidence (2026-12-21)
 
-Branch `feat/restore-gate`, base `ec64ee3`, code HEAD `44efa19` before this docs
-commit. Flags stay off by default:
+Branch `feat/restore-gate`, base `ec64ee3`, code HEAD `8a02613`; docs HEAD is
+this commit. Flags stay off by default:
 
 ```text
 SERVER_FILESYSTEM_ENABLED=false
 SERVER_FILESYSTEM_RESTORE_ENABLED=false
 ```
 
-Status: **IMPLEMENTED — unit/e2e verified; final real-Docker rerun pending
-re-review**. Not `CLOSED`. `roadmap.json` keeps `done:false` until merge.
+Status: **VERIFIED pending re-review, not CLOSED.** The full real-Docker chain on
+the current helper is green; flags stay off and `roadmap.json` keeps
+`done:false` until merge.
 
 Real-Pi evidence below was produced on `rpi-torino` on 2026-12-21 UTC with a
-disposable PostgreSQL 16, the pinned helper image, and the pinned game image.
-The later Argus P1/P2 fixes are unit/e2e-verified; no new real-Docker run was
-made after `e2e2a14`/`44efa19`.
+disposable PostgreSQL 16 and the pinned game image. The final happy path,
+crash/restart and failed-proof rollback runs used helper
+`ed6448542826b8b87d64d6f34b201b501ddc0ee32434b45145b90af76ffb162a` built from
+code HEAD `8a02613`.
 
 ## Environment and exact pins
 
 - `/srv/minepanel-quota` loop ext4 with `prjquota`, project `#42`; quota raised
   for the run and restored afterwards.
-- Helper image used by the real chain:
-  `minepanel-fs-helper@sha256:f3099c398ac9ad1a71ded9104225ecbd220b712d138c9000a5093397fae97886`
-  (earlier diagnostics build `531d7358a4693ea91e5322acf965e01b995596ecf0f3624d637a89e667f5a164`).
+- Helper image used by the final chain:
+  `minepanel-fs-helper@sha256:ed6448542826b8b87d64d6f34b201b501ddc0ee32434b45145b90af76ffb162a`
+  (earlier diagnostics builds `adb1d35f…`, `f3099c39…`).
 - Pinned game image:
   `itzg/minecraft-server:2026.8.2@sha256:efa878ddb49cf5251b2e5f2ad71b08fd2f7236c1f7907433f6697258b31d2ce4`
   (VANILLA 1.21.1).
@@ -299,10 +301,10 @@ the designed pre-exchange outcome.
 ## Test counts (final docs state)
 
 Full unit suite: **87 suites / 1,099 tests PASS** (`bun run test:ci`).
-Focused restore specs incl. readiness: **21/21 PASS** before this spec rewrite;
-the two readiness specs now assert exact-nanosecond semantics and add
-`zero/created → running` authority polling. E2E: `backups.e2e-spec.ts` **17
-tests PASS** (including the restore replay case). Rust helper: **84 tests PASS**.
+Focused restore specs incl. readiness: **21/21 PASS**. E2E:
+`backups.e2e-spec.ts` **17 tests PASS** using the PG16 `TEST_DATABASE_URL`
+command with `--runInBand --testTimeout=60000 --forceExit`. Rust helper:
+**84 tests PASS** (`cargo test`), fmt/clippy clean.
 
 StartedAt producer invariant: `inspectRestoreContainer` and `inspectContainer`
 both copy Docker `State.StartedAt` unchanged; `FS_HOST_VERIFY_STARTED_AT` carries
@@ -335,6 +337,11 @@ agent/no update, and a bumped-attempt row → no update/audit. Full unit remains
 | `fa8491f` | P1.4 restore idempotency replay e2e |
 | `d934116` | P2.3/P2.4 typed error names/codes and redacted readiness logs |
 | `44efa19` | P2.1 authoritative StartedAt polling and nanosecond canonical comparison |
+| `8a02613` | exact stage slot + final backup mount helper fixes |
+| `4522f12` | current-head EXTRACTING crash evidence |
+| `860fb9d` | current-head post-exchange crash evidence |
+| `835dc1a` | current-head EXCHANGE_INTENT restart evidence |
+| `7be31e6` | current-head failed-proof rollback evidence |
 
 Supporting gate commits: `852fb7b` (post-exchange evidence correction), `3c7dc9a`,
 `f4ede5e`, `8bc862a`, `205afbc`, `6e6996`, `ecdc66c`, `bdced19`, `55812d5`,
@@ -395,10 +402,10 @@ no row/worker/lease. Status and safe rollback remain reachable.
   cryptographic signature. The directory must remain root/backend-controlled.
 - **`error_code` still has a fallback.** Known custom errors persist stable
   names; a genuinely unnamed `Error` persists `RESTORE_EXECUTION_FAILED`.
-- **Final-mount/stage/pair behavior is happy-path verified; crash chain pending.**
-  The current HEAD helper `ed644…` opened the exact stage slot and backup pair as
-  final mounts and completed `SUCCEEDED`; crash/restart/failure paths still need
-  the next real-Docker chunk.
+- **Real-Docker chain is green on the current helper; flag still off.** Happy
+  path, EXTRACTING crash, post-exchange/EXCHANGE_INTENT restart, failed-proof
+  rollback and flag-off e2e are covered; enablement still requires owner
+  decisions and re-review.
 - **No enablement.** Passing this gate is not permission to turn either flag on;
   owner decisions and re-review remain.
 
