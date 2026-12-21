@@ -26,3 +26,12 @@ export class RestoreNotRollbackReadyError extends Error {}
 export class RestoreValidationError extends Error {}
 export class RestoreAuthorizationLostError extends Error {}
 export class RestoreOrientationUnknownError extends Error {}
+export class RestoreWorkerExitError extends Error {
+  constructor(
+    readonly exitCode: number,
+    readonly detail: string,
+  ) {
+    super(`worker exit ${exitCode}: ${detail.slice(-500)}`);
+    this.name = `RESTORE_WORKER_EXIT_${exitCode}`;
+  }
+}

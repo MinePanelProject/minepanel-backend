@@ -23,6 +23,7 @@ import {
   RestoreOrientationUnknownError,
   RestoreRecoveryUnavailableError,
   RestoreStateUnavailableError,
+  RestoreWorkerExitError,
 } from './backup.errors';
 import type { FilesystemConfig } from './filesystem-config';
 import { isCanonicalUuidV4, readFilesystemConfig } from './filesystem-config';
@@ -37,6 +38,25 @@ const AGENT_TIMEOUT_MS = 14 * 60 * 1000;
 const HOST_PROOF_MAX_AGE_MS = 15 * 60 * 1000;
 const WORKER_TIMEOUT_MS = 31 * 60 * 1000;
 const BOOT_TIMEOUT_MS = 10 * 60 * 1000;
+
+export const sanitizeRestoreContainerLog = (detail: string): string =>
+  detail
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu, '<id>')
+    .replace(/Bearer\s+[A-Za-z0-9._~-]+/giu, 'Bearer <redacted>')
+    .slice(-4000);
+
+export const parseRestoreBind = (bind: string) => {
+  const first = bind.indexOf(':');
+  const last = bind.lastIndexOf(':');
+  if (first <= 0 || last <= first) throw new RestoreStateUnavailableError();
+  const source = bind.slice(0, first);
+  const destination = bind.slice(first + 1, last);
+  const mode = bind.slice(last + 1);
+  if (destination.length === 0 || (mode !== 'ro' && mode !== 'rw')) {
+    throw new RestoreStateUnavailableError();
+  }
+  return { source, destination, rw: mode === 'rw' };
+};
 
 type RestoreRow = typeof serverRestores.$inferSelect;
 type Phase = RestoreRow['phase'];
@@ -267,6 +287,12 @@ export class RestoreExecutionService {
         );
         return;
       }
+      Logger.warn(
+        `restore ${restoreId} failed at ${durablePhase}: ${
+          error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+        }`,
+        'RestoreExecution',
+      );
       await this.classifyFailure(restoreId, durablePhase, config, error);
       throw error;
     }
@@ -342,6 +368,10 @@ export class RestoreExecutionService {
       config.backupPathHost === null ||
       config.restoreStagePathHost === null
     ) {
+      Logger.warn(
+        `restore worker profile incomplete for ${row.id}: image=${String(config.workerImage)} backup=${String(config.backupPathHost)} stage=${String(config.restoreStagePathHost)}`,
+        'RestoreExecution',
+      );
       throw new RestoreStateUnavailableError();
     }
     const [backup] = await this.db
@@ -355,40 +385,59 @@ export class RestoreExecutionService {
       backup.largestFileBytes === null ||
       backup.entryCount === null
     ) {
+      Logger.warn(
+        `restore worker backup metadata incomplete for ${row.id}: ${JSON.stringify({
+          present: backup !== undefined,
+          sourceBytes: backup?.sourceBytes ?? null,
+          largestFileBytes: backup?.largestFileBytes ?? null,
+          entryCount: backup?.entryCount ?? null,
+        })}`,
+        'RestoreExecution',
+      );
       throw new RestoreStateUnavailableError();
     }
     const pair = `${config.backupPathHost}/v1/${row.serverId}/${row.backupId}`;
-    const stage = `${config.restoreStagePathHost}/${row.serverId}/${row.id}`;
     const labels = {
       'minepanel.ops': `restore:${row.id}`,
       'minepanel.restore-server': row.serverId,
       'minepanel.restore-attempt': String(row.attempts),
       'minepanel.restore-verb': 'extract',
     };
-    const id = await this.dockerService.createRestoreContainer({
-      name: `minepanel-restore-worker-${row.id}-${row.attempts}`,
-      image: config.workerImage,
-      cmd: ['extract', row.serverId, row.backupId, row.id],
-      env: {
-        FS_EXTRACT_BACKUP_ROOT: '/backups',
-        FS_EXTRACT_STAGE_ROOT: '/restore-stage',
-        FS_EXTRACT_ARCHIVE_SHA256: row.backupArchiveSha256,
-        FS_EXTRACT_MANIFEST_SHA256: row.backupManifestSha256,
-        FS_EXTRACT_ARCHIVE_BYTES: String(row.backupArchiveBytes),
-        FS_EXTRACT_SOURCE_BYTES: String(backup.sourceBytes),
-        FS_EXTRACT_LARGEST_FILE_BYTES: String(backup.largestFileBytes),
-        FS_EXTRACT_ENTRIES: String(backup.entryCount),
-        FS_EXTRACT_MINECRAFT_VERSION: backup.minecraftVersionAtClaim,
-      },
-      labels,
-      binds: [
-        `${pair}:/backups/v1/${row.serverId}/${row.backupId}:ro`,
-        `${stage}:/restore-stage/${row.serverId}/${row.id}:rw`,
-      ],
-      memoryBytes: WORKER_MEMORY_BYTES,
-      nanoCpus: WORKER_NANO_CPUS,
-      pidsLimit: WORKER_PIDS,
-    });
+    let id: string;
+    try {
+      id = await this.dockerService.createRestoreContainer({
+        name: `minepanel-restore-worker-${row.id}-${row.attempts}`,
+        image: config.workerImage,
+        cmd: ['extract', row.serverId, row.backupId, row.id],
+        env: {
+          FS_EXTRACT_BACKUP_ROOT: '/backups',
+          FS_EXTRACT_STAGE_ROOT: '/restore-stage',
+          FS_EXTRACT_ARCHIVE_SHA256: row.backupArchiveSha256,
+          FS_EXTRACT_MANIFEST_SHA256: row.backupManifestSha256,
+          FS_EXTRACT_ARCHIVE_BYTES: String(row.backupArchiveBytes),
+          FS_EXTRACT_SOURCE_BYTES: String(backup.sourceBytes),
+          FS_EXTRACT_LARGEST_FILE_BYTES: String(backup.largestFileBytes),
+          FS_EXTRACT_ENTRIES: String(backup.entryCount),
+          FS_EXTRACT_MINECRAFT_VERSION: backup.minecraftVersionAtClaim,
+        },
+        labels,
+        binds: [
+          `${pair}:/backups/v1/${row.serverId}/${row.backupId}:ro`,
+          `${config.restoreStagePathHost}:/restore-stage:rw`,
+        ],
+        memoryBytes: WORKER_MEMORY_BYTES,
+        nanoCpus: WORKER_NANO_CPUS,
+        pidsLimit: WORKER_PIDS,
+      });
+    } catch (error) {
+      Logger.warn(
+        `restore worker create failed for ${row.id}: ${
+          error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+        }`,
+        'RestoreExecution',
+      );
+      throw error;
+    }
     try {
       await this.dockerService.startContainer(id);
       await this.waitAndVerify(
@@ -396,12 +445,21 @@ export class RestoreExecutionService {
         labels,
         [
           `${pair}:/backups/v1/${row.serverId}/${row.backupId}:ro`,
-          `${stage}:/restore-stage/${row.serverId}/${row.id}:rw`,
+          `${config.restoreStagePathHost}:/restore-stage:rw`,
         ],
         WORKER_TIMEOUT_MS,
         config.workerImage,
       );
       return await this.readContainerJson<WorkerReceipt>(id, 64 * 1024);
+    } catch (error) {
+      try {
+        const inspect = await this.dockerService.inspectRestoreContainer(id);
+        Logger.warn(
+          `restore worker verify failed for ${row.id}: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)} expectedImage=${String(config.workerImage)} running=${inspect.running} image=${inspect.image} labels=${JSON.stringify(inspect.labels)} mounts=${JSON.stringify(inspect.mounts)} exit=${inspect.exitCode} pair=${pair} stage=${config.restoreStagePathHost} attempt=${row.attempts}`,
+          'RestoreExecution',
+        );
+      } catch {}
+      throw error;
     } finally {
       await this.removeEphemeral(id);
     }
@@ -432,7 +490,6 @@ export class RestoreExecutionService {
       throw new RestoreStateUnavailableError();
     }
     const journal = `${config.backupPathHost}/.ops/v1/${row.serverId}`;
-    const stage = `${config.restoreStagePathHost}/${row.serverId}/${row.id}`;
     const labels = {
       'minepanel.ops': `restore:${row.id}`,
       'minepanel.restore-server': row.serverId,
@@ -450,7 +507,11 @@ export class RestoreExecutionService {
         FS_RESTORE_AGENT_DEADLINE_SECONDS: '1800',
       },
       labels,
-      binds: [`${config.dataPathHost}:/data:rw`, `${journal}:/journal:rw`, `${stage}:/stage:ro`],
+      binds: [
+        `${config.dataPathHost}:/data:rw`,
+        `${journal}:/journal:rw`,
+        `${config.restoreStagePathHost}:/stage:ro`,
+      ],
       memoryBytes: AGENT_MEMORY_BYTES,
       nanoCpus: AGENT_NANO_CPUS,
       pidsLimit: AGENT_PIDS,
@@ -460,7 +521,11 @@ export class RestoreExecutionService {
       await this.waitAndVerify(
         id,
         labels,
-        [`${config.dataPathHost}:/data:rw`, `${journal}:/journal:rw`, `${stage}:/stage:ro`],
+        [
+          `${config.dataPathHost}:/data:rw`,
+          `${journal}:/journal:rw`,
+          `${config.restoreStagePathHost}:/stage:ro`,
+        ],
         AGENT_TIMEOUT_MS,
         config.workerImage,
       );
@@ -480,7 +545,22 @@ export class RestoreExecutionService {
     const wait = await this.dockerService.waitRestoreContainer(id, timeoutMs);
     const inspect = await this.dockerService.inspectRestoreContainer(id);
     this.verifyContainer(inspect, labels, binds, expectedImage);
-    if (wait.exitCode !== 0) throw new RestoreStateUnavailableError();
+    if (wait.exitCode !== 0) {
+      let detail = '';
+      try {
+        detail = await this.dockerService.readRestoreContainerLogs(
+          id,
+          inspect.startedAt === '' ? new Date(0).toISOString() : inspect.startedAt,
+          8 * 1024,
+        );
+      } catch {}
+      const sanitized = sanitizeRestoreContainerLog(detail);
+      Logger.error(
+        `restore container ${id} exit=${wait.exitCode} detail=${sanitized}`,
+        'RestoreExecution',
+      );
+      throw new RestoreWorkerExitError(wait.exitCode, sanitized);
+    }
   }
 
   private verifyContainer(
@@ -496,13 +576,7 @@ export class RestoreExecutionService {
     for (const [key, value] of Object.entries(labels)) {
       if (inspect.labels[key] !== value) throw new RestoreStateUnavailableError();
     }
-    const expected = binds.map((bind) => {
-      const separator = bind.lastIndexOf(':');
-      const source = bind.slice(0, separator);
-      const suffix = bind.slice(separator + 1);
-      const [destination, mode] = suffix.split(':');
-      return { source, destination, rw: mode === 'rw' };
-    });
+    const expected = binds.map(parseRestoreBind);
     if (expected.length !== inspect.mounts.length) throw new RestoreStateUnavailableError();
     for (const mount of expected) {
       if (

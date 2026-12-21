@@ -122,11 +122,28 @@ pub fn open_beneath(
     flags: i32,
     mode: u32,
 ) -> Result<OwnedFd, PathError> {
+    open_beneath_with(root, relative, flags, mode, false)
+}
+
+/// Same as open_beneath, but the caller may explicitly allow crossing a bind
+/// mount at the final component. Used only for the pre-provisioned restore
+/// stage slot, which is itself a Docker bind mount; archive paths keep NO_XDEV.
+pub fn open_beneath_with(
+    root: BorrowedFd<'_>,
+    relative: &RelativePath,
+    flags: i32,
+    mode: u32,
+    allow_final_mount: bool,
+) -> Result<OwnedFd, PathError> {
     let name = relative.as_cstring()?;
+    let mut resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+    if !allow_final_mount {
+        resolve |= RESOLVE_NO_XDEV;
+    }
     let how = OpenHow {
         flags: (flags as u32 as u64) | libc::O_CLOEXEC as u64,
         mode: mode as u64,
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV,
+        resolve,
     };
     // SAFETY: openat2 receives a valid root dirfd, a NUL-terminated relative
     // path produced above, and a fully initialized OpenHow. The returned fd is

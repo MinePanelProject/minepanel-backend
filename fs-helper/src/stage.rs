@@ -4,7 +4,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::paths::{open_beneath, RelativePath};
+use crate::paths::{open_beneath, open_beneath_with, RelativePath};
 
 const FS_IOC_FSGETXATTR: libc::c_ulong = 0x801c_581f;
 
@@ -88,11 +88,12 @@ pub fn inspect_stage(
     if !path_stat.is_dir() {
         return Err(StageError::NotDirectory);
     }
-    let fd = open_beneath(
+    let fd = open_beneath_with(
         stage_root.as_fd(),
         relative,
         libc::O_RDONLY | libc::O_DIRECTORY,
         0,
+        true,
     )
     .map_err(|_| StageError::IoFailed)?;
     let slot = File::from(fd);

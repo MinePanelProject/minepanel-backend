@@ -7,66 +7,50 @@ enablement.
 
 - Pi loop-backed ext4 `/srv/minepanel-quota` mounted `prjquota`; project `#42`
   soft/hard 100/200 MiB and 5,000/6,000 inodes.
-- `minepanel-fs-helper:restore-smoke` digest
-  `minepanel-fs-helper@sha256:7252b6d9082cef8b6480b2c90ae66a7c0bd54f2e09b789a620799c0fbb3ef294`.
+- Helper image rebuilt with diagnostics: `minepanel-fs-helper@sha256:531d7358a4693ea91e5322acf965e01b995596ecf0f3624d637a89e667f5a164`.
 - Pinned `itzg/minecraft-server:2026.8.2@sha256:efa878dd...1d2ce4` (VANILLA 1.21.1).
 - Disposable PostgreSQL 16 and a real helper on an internal Docker network.
 
-## Passed before the blocker
+## Fixes applied after the first blocker
 
-- Real backup of a stopped VANILLA server: `POST /backups` -> 202, terminal
-  `SUCCEEDED`; archive `world/level.dat` present, excluded top-level paths absent,
-  archive/manifest SHA-256 recomputed and matched the DB.
-- Download was not exercised in this run.
-- `scripts/restore-agent-smoke.mjs` with the restore image passed:
-  `restore-agent real Docker exchange/sentinel/rollback smoke passed`
-  (prepare, exchange, old-tree retention, rollback, sentinel cleanup).
+- Worker/agent failure diagnostics now read container logs before removal,
+  redact UUIDs/Bearer values, log bounded stderr/stdout and surface
+  `RESTORE_WORKER_EXIT_<code>`; test added in
+  `restore-worker-diagnostics.spec.ts`.
+- Fixed bind parsing: the old `source:dest:rw` parser took the last colon as the
+  source separator, so verification always failed. Covered by the same test.
+- The helper's `openat2(... RESOLVE_NO_XDEV)` rejected the intentional
+  Docker bind mounts for the backup pair and stage slot. Added
+  `open_beneath_with(...allow mount)` used only for the pre-provisioned restore
+  pair/stage; archive paths keep `NO_XDEV`.
+- Worker now mounts the quota stage root read-write (the slot subdirectory is
+  opened beneath it), and the agent mounts the stage root read-only. These
+  changes let the real worker reach `STAGED` and the agent reach exchange/start.
 
-## Blocker
+## Progress after the fixes
 
-A real backend restore was admitted (`POST .../restore` -> 202) after generating
-the exact host proof. Execution failed at the extraction phase:
-
-```
-WARN [RestoreExecution] restore <redacted> failed at EXTRACTING:
-restore ended FAILED phase FAILED; detail={"status":"FAILED","phase":"FAILED","error_code":"Error","attempts":1}
-```
-
-The backend swallowed the worker failure message (empty `Error`), and the
-ephemeral worker container was removed in the finally path, so the worker stderr
-was not preserved. No boot proof, exchange, rollback or failure-path assertions
-were reached. This is an exact blocker, not a pass.
-
-Reproduction command shape:
+A real backend restore now proceeds through admission, **extract**, `STAGED`,
+`prepare`, `exchange`, and `START_INTENT`; it starts the restored Vanilla
+container and then fails the host boot proof:
 
 ```
-DATABASE_URL=postgresql://...:15437/minepanel \
-FS_HELPER_IMAGE=minepanel-fs-helper:restore-smoke \
-FS_RESTORE_WORKER_IMAGE=minepanel-fs-helper@sha256:7252... \
-MINECRAFT_IMAGE=itzg/minecraft-server:2026.8.2@sha256:efa878... \
-HOST_BOOT_ID=$(cat /proc/sys/kernel/random/boot_id) \
-bun /home/okazakee/restore-full.mjs
+WARN [RestoreExecution] restore <redacted> failed at START_INTENT: Error:
+restore ended NEEDS_ROLLBACK phase NEEDS_ROLLBACK; hostVerified=false
 ```
 
-Harness source was a sanitized adaptation of `scripts/backup-smoke.mjs` plus
-host-proof generation and a host-verify call; it was not committed because the
-gate stopped at its first real failure. No credentials or IDs are retained here.
+The host verifier is run from the pinned helper image with `--pid=host`,
+`--user 0:0`, privileged/seccomp-unconfined/SYS_PTRACE and the proof projection.
+The run did not produce an accepted `boot-<restoreId>-<attempt>.json`; no
+exchange rollback or happy-path boot proof assertion was reached.
 
-## Why this blocks the gate
+## Why this still blocks the gate
 
-Required items 2–5 (happy path boot proof, crash/rollback fixture, failure
-paths, flag-off P2) were not reached. Per the work order, the run stops here:
-restore remains behind `SERVER_FILESYSTEM_RESTORE_ENABLED=false`; no enablement
-claim and no completion of item 6.
+Items 2–5 (happy-path boot proof, crash/rollback fixture, failure paths, flag-off
+P2) remain unproven. Restore stays behind
+`SERVER_FILESYSTEM_RESTORE_ENABLED=false`; no enablement claim.
 
 ## Next diagnostic
 
-Re-run with the worker container retained (or log its stderr/stdout before
-removal) and the extract receipt printed, to distinguish:
-- stage project-quota/identity failure,
-- archive/manifest manifest mismatch,
-- unsupported archive member, or
-- worker image `extract` invocation/profile failure.
-
-Only after a real extraction receipt and boot proof should the happy, crash,
-failure and flag-off items be re-attempted.
+Capture the host-verifier stdout/stderr and the generated boot proof before
+cleanup, and compare `started_at`, pid, device/inode and boot id with the
+backend's expected receipt. Then re-run the happy/crash/failure/flag-off matrix.

@@ -11,7 +11,7 @@ use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 
 use crate::manifest::{parse_manifest_bytes, ManifestV1, EXCLUSION_POLICY, MANIFEST_VERSION};
-use crate::paths::{open_beneath, PathError, RelativePath};
+use crate::paths::{open_beneath, open_beneath_with, PathError, RelativePath};
 use crate::protocol::{is_canonical_uuid_v4, HARD_ARCHIVE_BYTES, HARD_ENTRIES, HARD_FILE_BYTES};
 use crate::stage::{self, StageError};
 use crate::verify::MANIFEST_MAX_BYTES;
@@ -335,20 +335,22 @@ fn open_pair(
     backup_id: &str,
 ) -> Result<(File, File), ExtractError> {
     let base = format!("v1/{server_id}/{backup_id}");
-    let archive = open_beneath(
+    let archive = open_beneath_with(
         backup_root.as_fd(),
         &RelativePath::parse(&format!("{base}/archive.tar.gz"))
             .map_err(|_| ExtractError::ArchiveMissing)?,
         libc::O_RDONLY,
         0,
+        true,
     )
     .map_err(map_pair_error)?;
-    let manifest = open_beneath(
+    let manifest = open_beneath_with(
         backup_root.as_fd(),
         &RelativePath::parse(&format!("{base}/manifest.json"))
             .map_err(|_| ExtractError::ManifestMissing)?,
         libc::O_RDONLY,
         0,
+        true,
     )
     .map_err(map_pair_error)?;
     Ok((File::from(archive), File::from(manifest)))
