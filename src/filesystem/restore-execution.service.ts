@@ -702,7 +702,7 @@ export class RestoreExecutionService {
       }
       if (fresh) {
         const after = await this.dockerService.inspectContainer(containerId);
-        return after.running && after.startedAt === startedAt;
+        return after.running && sameStartTime(startedAt, after.startedAt);
       }
       await new Promise((resolve) => setTimeout(resolve, 2_000));
     }

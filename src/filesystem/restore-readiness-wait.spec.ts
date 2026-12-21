@@ -12,7 +12,11 @@ const make = (inspects: unknown[], logs = '') => {
       .fn()
       .mockResolvedValueOnce(inspects[0])
       .mockResolvedValueOnce(inspects[1] ?? inspects[0])
-      .mockResolvedValue({ running: true, status: 'running', startedAt }),
+      .mockResolvedValue({
+        running: true,
+        status: 'running',
+        startedAt: '2026-12-21T14:41:30.720Z',
+      }),
     readRestoreContainerLogs: jest.fn().mockResolvedValue(logs),
   };
   const service = new RestoreExecutionService(
