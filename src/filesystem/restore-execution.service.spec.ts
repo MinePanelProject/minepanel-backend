@@ -13,6 +13,7 @@ import {
   RestoreExecutionService,
   restoreAgentStageBind,
   restoreWorkerStageBind,
+  sameStartTime,
   verifyHostBootProof,
 } from './restore-execution.service';
 
@@ -34,6 +35,7 @@ type Internals = {
   startAndFinish: jest.Mock;
   rollback: (restoreId: string, actorId: string) => Promise<{ status: string }>;
   assertExecutionAllowed: jest.Mock;
+  waitForStartAuthority(containerId: string): Promise<{ startedAt: string; pid: number }>;
 };
 
 // SAFETY: this fixture supplies every serverRestores field the private run()
@@ -99,6 +101,54 @@ describe('restore stage binds', () => {
     );
     expect(restoreWorkerStageBind('/stage', 'server', 'restore')).not.toContain('/stage:/');
     expect(restoreAgentStageBind('/stage', 'server', 'restore')).not.toContain('/stage:/');
+  });
+});
+
+describe('restore start authority', () => {
+  it('polls a zero/created inspect until a non-zero running StartedAt appears', async () => {
+    const inspectRestoreContainer = jest
+      .fn()
+      .mockResolvedValueOnce({ startedAt: '', pid: 0, running: false, status: 'created' })
+      .mockResolvedValueOnce({
+        startedAt: '2026-12-21T16:49:41.053801108Z',
+        pid: 593663,
+        running: true,
+        status: 'running',
+      });
+    const service = new RestoreExecutionService(
+      undefined!,
+      configService,
+      // SAFETY: test double supplies the only Docker member waitForStartAuthority reads.
+      { inspectRestoreContainer } as never,
+      undefined!,
+      undefined!,
+      undefined!,
+    );
+    // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion -- test-only runtime view of private timer method
+    const internals = service as unknown as Internals;
+    await expect(internals.waitForStartAuthority('container')).resolves.toEqual({
+      startedAt: '2026-12-21T16:49:41.053801108Z',
+      pid: 593663,
+    });
+    expect(inspectRestoreContainer).toHaveBeenCalledTimes(2);
+  });
+
+  it('compares canonical nanoseconds and rejects stale or non-equal timestamps', () => {
+    expect(sameStartTime('2026-12-21T16:49:41.053801108Z', '2026-12-21T16:49:41.053801108Z')).toBe(
+      true,
+    );
+    expect(sameStartTime('2026-12-21T16:49:41.053801100Z', '2026-12-21T16:49:41.0538011Z')).toBe(
+      true,
+    );
+    expect(sameStartTime('2026-12-21T16:49:41.053801100Z', '2026-12-21T16:49:41.053801200Z')).toBe(
+      false,
+    );
+    expect(sameStartTime('2026-12-21T16:49:41.053801108Z', '2026-12-21T16:49:40.053801108Z')).toBe(
+      false,
+    );
+    expect(sameStartTime('2026-12-21T16:49:41.053801108Z', '2026-12-21T16:49:41.053801109Z')).toBe(
+      false,
+    );
   });
 });
 

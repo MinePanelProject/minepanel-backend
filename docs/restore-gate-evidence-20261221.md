@@ -155,6 +155,21 @@ workers=0
 `RestoreStateUnavailableError` (P2.3); it is no longer the generic literal
 `Error`. This is observability only, not a rollback behavior change.
 
+## Argus P2.1 — readiness StartedAt race fixed
+
+`startAndFinish` now polls `inspectRestoreContainer` after `startRestoreOwned`
+until Docker reports a non-zero `StartedAt` and `Pid` in `running`/`restarting`
+state, bounded by `BOOT_TIMEOUT_MS`; `created`/empty/zero keeps waiting, any
+exited/dead state fails closed. Readiness and host-proof checks use the resolved
+authoritative value.
+
+`sameStartTime` now canonicalizes second precision plus a 9-digit nanosecond
+fraction, so distinct nanoseconds in the same millisecond are not accepted;
+trailing-zero precision differences remain equal. Tests cover zero/created →
+running, canonical ns, same-ms distinct ns, stale and non-equal rejection.
+
+Focused unit 21/21; typecheck/lint/build pass.
+
 ## Argus P2.3/P2.4 — typed codes and redacted logs
 
 All custom restore errors now set stable `name` values; `errorCode()` falls back

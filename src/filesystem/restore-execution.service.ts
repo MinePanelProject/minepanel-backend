@@ -170,9 +170,17 @@ export function verifyHostBootProof(
 
 export const sameStartTime = (expected: string, observed: string): boolean => {
   if (expected === observed) return true;
-  const expectedMs = Date.parse(expected);
-  const observedMs = Date.parse(observed);
-  return Number.isFinite(expectedMs) && Number.isFinite(observedMs) && expectedMs === observedMs;
+  const canonical = (value: string): string | null => {
+    const match =
+      /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/u.exec(value);
+    if (match === null) return null;
+    const base = Date.parse(`${match[1]}${match[3]}`);
+    if (!Number.isFinite(base)) return null;
+    return `${base}:${(match[2] ?? '').padEnd(9, '0')}`;
+  };
+  const left = canonical(expected);
+  const right = canonical(observed);
+  return left !== null && right !== null && left === right;
 };
 
 export const isFreshReadinessLine = (line: string, startedMs: number): boolean => {
@@ -465,11 +473,11 @@ export class RestoreExecutionService implements OnModuleInit {
       Math.max(1, row.attempts),
       approveActorId,
     );
-    const started = await this.dockerService.inspectRestoreContainer(row.capturedContainerId ?? '');
-    const booted = await this.waitForBootProof(row.capturedContainerId ?? '', started.startedAt);
+    const authority = await this.waitForStartAuthority(row.capturedContainerId ?? '');
+    const booted = await this.waitForBootProof(row.capturedContainerId ?? '', authority.startedAt);
     if (
       !booted ||
-      !(await this.waitForHostBootProof(row, config, started.startedAt, started.pid))
+      !(await this.waitForHostBootProof(row, config, authority.startedAt, authority.pid))
     ) {
       throw new RestoreStateUnavailableError();
     }
@@ -796,6 +804,29 @@ export class RestoreExecutionService implements OnModuleInit {
     } catch {
       throw new RestoreStateUnavailableError();
     }
+  }
+
+  private async waitForStartAuthority(
+    containerId: string,
+  ): Promise<{ startedAt: string; pid: number }> {
+    const deadline = Date.now() + BOOT_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      const inspect = await this.dockerService.inspectRestoreContainer(containerId);
+      const startedMs = Date.parse(inspect.startedAt ?? '');
+      if (
+        Number.isFinite(startedMs) &&
+        startedMs > 0 &&
+        inspect.pid > 0 &&
+        (inspect.running || inspect.status === 'restarting')
+      ) {
+        return { startedAt: inspect.startedAt, pid: inspect.pid };
+      }
+      if (!inspect.running && inspect.status !== 'created' && inspect.status !== 'restarting') {
+        throw new RestoreStateUnavailableError();
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    throw new RestoreStateUnavailableError();
   }
 
   private async waitForBootProof(containerId: string, startedAt: string): Promise<boolean> {
