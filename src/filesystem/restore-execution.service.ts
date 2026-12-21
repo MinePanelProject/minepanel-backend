@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { HttpException, Inject, Injectable, Logger, type OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
 import {
   AUDIT_ACTIONS,
@@ -173,28 +173,112 @@ export class RestoreExecutionService implements OnModuleInit {
   ) {}
 
   async onModuleInit(): Promise<void> {
+    const config = readFilesystemConfig(this.configService);
     const rows = await this.db
-      .select({ id: serverRestores.id, phase: serverRestores.phase })
+      .select()
       .from(serverRestores)
       .where(inArray(serverRestores.status, ['PENDING', 'RUNNING']));
     for (const row of rows) {
-      const exchanged = !['ADMITTED', 'EXTRACTING', 'STAGED'].includes(row.phase);
-      await this.db
+      let to: 'FAILED' | 'NEEDS_ROLLBACK' | 'AMBIGUOUS';
+      if (row.phase === 'ADMITTED' || row.phase === 'EXTRACTING' || row.phase === 'STAGED') {
+        to = 'FAILED';
+      } else if (row.phase === 'EXCHANGE_INTENT') {
+        to = await this.startupExchangeOutcome(row, config);
+      } else if (
+        row.phase === 'SWAPPED' ||
+        row.phase === 'START_INTENT' ||
+        row.phase === 'VERIFYING'
+      ) {
+        to = 'NEEDS_ROLLBACK';
+      } else {
+        to = 'AMBIGUOUS';
+      }
+      await this.applyStartupAbort(row, to);
+    }
+  }
+
+  private async startupExchangeOutcome(
+    row: RestoreRow,
+    config: FilesystemConfig,
+  ): Promise<'FAILED' | 'NEEDS_ROLLBACK' | 'AMBIGUOUS'> {
+    if (config.workerImage === null || config.restoreStagePathHost === null) return 'AMBIGUOUS';
+    try {
+      const receipt = await this.runAgent(row, config, 'inspect');
+      if (receipt.status === 'EXCHANGED') return 'NEEDS_ROLLBACK';
+      if (receipt.status === 'PREPARED') return 'FAILED';
+      return 'AMBIGUOUS';
+    } catch {
+      return 'AMBIGUOUS';
+    }
+  }
+
+  private async applyStartupAbort(
+    row: RestoreRow,
+    to: 'FAILED' | 'NEEDS_ROLLBACK' | 'AMBIGUOUS',
+  ): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const [locked] = await tx
+        .select()
+        .from(serverRestores)
+        .where(eq(serverRestores.id, row.id))
+        .for('update');
+      if (
+        locked === undefined ||
+        (locked.status !== 'PENDING' && locked.status !== 'RUNNING') ||
+        locked.phase !== row.phase
+      ) {
+        return;
+      }
+      const [updated] = await tx
         .update(serverRestores)
         .set({
-          status: exchanged ? 'NEEDS_ROLLBACK' : 'FAILED',
-          phase: exchanged ? 'NEEDS_ROLLBACK' : 'FAILED',
+          status: to,
+          phase: to,
           errorCode: 'RESTORE_ABORTED',
-          finishedAt: new Date(),
+          updatedAt: sql`clock_timestamp()`,
+          finishedAt: sql`clock_timestamp()`,
         })
         .where(
           and(
             eq(serverRestores.id, row.id),
+            eq(serverRestores.phase, row.phase),
             inArray(serverRestores.status, ['PENDING', 'RUNNING']),
           ),
-        );
-      Logger.warn(`restore ${row.id} aborted by restart at ${row.phase}`, 'RestoreExecution');
-    }
+        )
+        .returning();
+      if (updated === undefined) return;
+      await this.systemEvents.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.serverBackupRestoreStatusChanged,
+          actor: userActor(locked.actorId),
+          targetType: AUDIT_TARGET_TYPES.server,
+          targetId: locked.serverId,
+          payload: {
+            restoreId: locked.id,
+            backupId: locked.backupId,
+            from: locked.phase,
+            to,
+            reason: 'STARTUP_ABORTED',
+          },
+        },
+        tx,
+      );
+      await this.audit.record(
+        {
+          actor: userActor(locked.actorId),
+          action: AUDIT_ACTIONS.serverBackupRestore,
+          targetType: AUDIT_TARGET_TYPES.server,
+          targetId: locked.serverId,
+          outcome: to === 'NEEDS_ROLLBACK' ? 'SUCCESS' : 'FAILURE',
+          metadata: { restoreId: locked.id, phase: locked.phase, status: to },
+        },
+        tx,
+      );
+      Logger.warn(
+        `restore ${locked.id} aborted by restart at ${locked.phase} -> ${to}`,
+        'RestoreExecution',
+      );
+    });
   }
 
   async dispatch(restoreId: string): Promise<void> {

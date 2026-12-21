@@ -354,43 +354,107 @@ describe('RestoreExecutionService failure classification', () => {
     expect(classify).not.toHaveBeenCalled();
   });
 
-  it('marks pre-exchange restores FAILED and post-exchange restores NEEDS_ROLLBACK on restart', async () => {
+  it('reconciles abandoned phases with canonical orientation and audited row locks', async () => {
     type RestoreUpdate = Partial<Pick<RestoreRow, 'status' | 'phase' | 'errorCode' | 'finishedAt'>>;
-    const updates: RestoreUpdate[] = [];
-    const db = {
-      select: () => ({
-        from: () => ({
-          where: async () => [
-            { id: 'extract', phase: 'EXTRACTING' },
-            { id: 'swap', phase: 'START_INTENT' },
-          ],
+    type StartupRow = Pick<
+      RestoreRow,
+      'id' | 'serverId' | 'backupId' | 'actorId' | 'phase' | 'status' | 'attempts'
+    >;
+    const makeHarness = (initial: StartupRow[], inspectStatus?: string) => {
+      const rows = new Map(initial.map((value) => [value.id, { ...value }]));
+      const updates: RestoreUpdate[] = [];
+      const events = jest.fn().mockResolvedValue(undefined);
+      const audit = jest.fn().mockResolvedValue(undefined);
+      const tx = {
+        select: () => ({
+          from: () => ({
+            where: () => ({
+              for: async () => [rows.get('r1')].filter((value) => value !== undefined),
+            }),
+          }),
         }),
-      }),
-      update: () => ({
-        set: (value: RestoreUpdate) => ({
-          where: async () => {
-            updates.push(value);
-          },
+        update: () => ({
+          set: (value: RestoreUpdate) => ({
+            where: () => ({
+              returning: async () => {
+                const current = rows.get('r1');
+                if (current === undefined) return [];
+                updates.push(value);
+                rows.set('r1', { ...current, ...value });
+                return [rows.get('r1')];
+              },
+            }),
+          }),
         }),
-      }),
+      };
+      const db = {
+        select: () => ({
+          from: () => ({ where: async () => [...rows.values()] }),
+        }),
+        transaction: async (callback: (value: typeof tx) => Promise<void>) => callback(tx),
+      };
+      let txQueue = Promise.resolve();
+      db.transaction = async (callback: (value: typeof tx) => Promise<void>) => {
+        const run = txQueue.then(() => callback(tx));
+        txQueue = run.catch(() => undefined);
+        return run;
+      };
+      const service = new RestoreExecutionService(
+        // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- test-only Drizzle double
+        db as never,
+        configService,
+        undefined!,
+        undefined!,
+        // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- test-only AuditService double
+        { record: audit } as never,
+        // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- test-only SystemEventsService double
+        { emit: events } as never,
+      );
+      // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion -- test-only view of the private runAgent
+      const internals = service as unknown as Internals & {
+        runAgent: jest.Mock;
+      };
+      internals.runAgent = jest.fn().mockResolvedValue({ status: inspectStatus });
+      return { service, internals, updates, events, audit };
     };
-    const service = new RestoreExecutionService(
-      // SAFETY: test-only fake of the Drizzle boundary; onModuleInit only uses select/update.
-      db as never,
-      undefined!,
-      undefined!,
-      undefined!,
-      undefined!,
-      undefined!,
-    );
-    await service.onModuleInit();
-    expect(updates).toEqual([
+    const base = {
+      id: 'r1',
+      serverId: row.serverId,
+      backupId: row.backupId,
+      actorId: row.actorId,
+      status: 'RUNNING' as const,
+      attempts: 1,
+    };
+
+    const extract = makeHarness([{ ...base, phase: 'EXTRACTING' }]);
+    await extract.service.onModuleInit();
+    expect(extract.updates[0]).toEqual(
       expect.objectContaining({ status: 'FAILED', phase: 'FAILED', errorCode: 'RESTORE_ABORTED' }),
-      expect.objectContaining({
-        status: 'NEEDS_ROLLBACK',
-        phase: 'NEEDS_ROLLBACK',
-        errorCode: 'RESTORE_ABORTED',
-      }),
-    ]);
+    );
+
+    const prepared = makeHarness([{ ...base, phase: 'EXCHANGE_INTENT' }], 'PREPARED');
+    await prepared.service.onModuleInit();
+    expect(prepared.updates[0]).toEqual(expect.objectContaining({ status: 'FAILED' }));
+
+    const exchanged = makeHarness([{ ...base, phase: 'EXCHANGE_INTENT' }], 'EXCHANGED');
+    await exchanged.service.onModuleInit();
+    expect(exchanged.updates[0]).toEqual(
+      expect.objectContaining({ status: 'NEEDS_ROLLBACK', phase: 'NEEDS_ROLLBACK' }),
+    );
+
+    const unknown = makeHarness([{ ...base, phase: 'EXCHANGE_INTENT' }]);
+    unknown.internals.runAgent.mockRejectedValue(new Error('unknown'));
+    await unknown.service.onModuleInit();
+    expect(unknown.updates[0]).toEqual(expect.objectContaining({ status: 'AMBIGUOUS' }));
+
+    const swapped = makeHarness([{ ...base, phase: 'SWAPPED' }]);
+    await swapped.service.onModuleInit();
+    expect(swapped.updates[0]).toEqual(expect.objectContaining({ status: 'NEEDS_ROLLBACK' }));
+
+    const zero = makeHarness([{ ...base, phase: 'STAGED' }]);
+    // Two startups race the same row: row lock + terminal re-read allow one update/audit.
+    await Promise.all([zero.service.onModuleInit(), zero.service.onModuleInit()]);
+    expect(zero.updates).toHaveLength(1);
+    expect(zero.audit).toHaveBeenCalledTimes(1);
   });
 });
