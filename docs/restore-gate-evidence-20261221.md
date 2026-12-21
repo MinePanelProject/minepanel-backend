@@ -177,6 +177,27 @@ predated the stage/pair fix commit; this `ed644…` run is on current HEAD and
 includes the corrected harness marker assertion. No earlier-helper limitation
 remains for the happy path.
 
+## Final real-Docker crash during EXTRACTING — current HEAD
+
+Helper:
+`minepanel-fs-helper@sha256:ed6448542826b8b87d64d6f34b201b501ddc0ee32434b45145b90af76ffb162a`.
+
+The restore entered `RUNNING/EXTRACTING`. The harness attempted to kill the
+worker, but it had already exited/removed (`no such container`); it then stopped
+and restarted the backend at `EXTRACTING`. On restart the row was reconciled:
+
+```text
+FAILED/FAILED/1/RESTORE_ABORTED
+workers=0
+live marker=restore-marker-mutated (unchanged pre-crash live copy)
+candidate entries=[]  stage entries=[]  journal=MISSING
+crash EXTRACTING passed (FAILED/FAILED)
+```
+
+The live server tree was unchanged, no worker remained and no duplicate restore
+row was observed. Journal missing is expected before exchange; FAILED/ABORTED is
+the designed pre-exchange outcome.
+
 ## Test counts (final docs state)
 
 Full unit suite: **87 suites / 1,099 tests PASS** (`bun run test:ci`).
