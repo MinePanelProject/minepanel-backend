@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, eq, inArray, ne } from 'drizzle-orm';
@@ -35,6 +37,8 @@ import { SystemEventsService } from 'src/system-events/system-events.service';
 import { readFilesystemConfig } from './filesystem-config';
 
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
+const PAYLOAD_IDLE_MS = process.env.NODE_ENV === 'test' ? 250 : 5000;
+const PAYLOAD_TOTAL_MS = process.env.NODE_ENV === 'test' ? 1500 : 30000;
 const FILE_NAME = /^[a-z0-9][a-z0-9_-]{0,62}\.(txt|json)$/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
@@ -379,24 +383,24 @@ export class FileCreateService implements OnModuleInit {
         length,
         checkSession,
       );
-      if (payloadResponse === null) {
-        await this.sealAndRecord(
+      if (payloadResponse.kind === 'aborted' || payloadResponse.kind === 'refused') {
+        const reason =
+          payloadResponse.kind === 'refused'
+            ? `HELPER_${payloadResponse.code}`
+            : payloadResponse.reason;
+        const confirmed = await this.sealAndRecord(
           helper,
           helperOperationId,
           helperEpoch,
           operation,
-          'HELPER_TRANSPORT',
+          reason.slice(0, 64),
         );
+        if (!confirmed) throw new FileHelperUnavailableError();
+        if (reason === 'PAYLOAD_TOO_LARGE') throw new FileTooLargeError();
         throw new FileHelperUnavailableError();
       }
-      if (!payloadResponse.ok) {
-        await this.sealAndRecord(
-          helper,
-          helperOperationId,
-          helperEpoch,
-          operation,
-          'HELPER_REFUSED',
-        );
+      if (payloadResponse.kind === 'uncertain') {
+        await this.ambiguousOperation(operation, 'HELPER_TRANSPORT');
         throw new FileHelperUnavailableError();
       }
       if (!(await this.sessionStillValid(refreshToken, principal.id, refreshRowId))) {
@@ -805,6 +809,55 @@ export class FileCreateService implements OnModuleInit {
   }
 }
 
+type PayloadOutcome =
+  | { kind: 'staged' }
+  | { kind: 'refused'; code: string }
+  | { kind: 'aborted'; reason: string }
+  | { kind: 'uncertain' };
+
+async function readBoundedResponse(
+  response: http.IncomingMessage,
+  limit: number,
+  timeoutMs: number,
+): Promise<{ error?: string } | null> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const timer = setTimeout(() => {
+      response.destroy();
+      resolve(null);
+    }, timeoutMs);
+    response.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > limit) {
+        clearTimeout(timer);
+        response.destroy();
+        resolve(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    response.on('end', () => {
+      clearTimeout(timer);
+      try {
+        const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (parsed !== null && !Array.isArray(parsed)) {
+          // SAFETY: bounded helper error body is parsed as the error-code shape.
+          resolve(parsed as { error?: string });
+        } else {
+          resolve(null);
+        }
+      } catch {
+        resolve(null);
+      }
+    });
+    response.on('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+  });
+}
+
 type HelperCapabilities = {
   profile: string;
   epoch: string;
@@ -924,41 +977,133 @@ export class HelperApi {
     req: Request,
     length: number,
     checkSession?: () => Promise<void>,
-  ): Promise<Response | null> {
-    let sent = 0;
-    const body = new ReadableStream<Uint8Array>({
-      start: async (controller) => {
+  ): Promise<PayloadOutcome> {
+    const url = new URL(`${this.baseUrl}/v1/files/ops/${operationId}/payload`);
+    const transport = url.protocol === 'https:' ? https : http;
+    const headers: HelperHeaders & { 'content-type': string; 'content-length': string } = {
+      ...this.headers(epoch),
+      'content-type': 'application/octet-stream',
+      'content-length': String(length),
+    };
+    return new Promise<PayloadOutcome>((resolve, reject) => {
+      let settled = false;
+      let idleTimer: NodeJS.Timeout | null = null;
+      let totalTimer: NodeJS.Timeout | null = null;
+      let lastSessionCheck = Date.now();
+      let bytes = 0;
+      let ended = false;
+      const finish = (outcome: PayloadOutcome): void => {
+        if (settled) return;
+        settled = true;
+        if (idleTimer !== null) clearTimeout(idleTimer);
+        if (totalTimer !== null) clearTimeout(totalTimer);
+        resolve(outcome);
+      };
+      const outbound = transport.request(
+        {
+          protocol: url.protocol,
+          hostname: url.hostname,
+          port: url.port,
+          path: `${url.pathname}${url.search}`,
+          method: 'PUT',
+          headers,
+        },
+        (response) => {
+          void (async () => {
+            const body = await readBoundedResponse(response, 4096, 5000);
+            const status = response.statusCode ?? 0;
+            if (status >= 200 && status < 300) {
+              finish({ kind: 'staged' });
+              return;
+            }
+            if (status >= 400 && status < 500) {
+              const code =
+                body?.error !== undefined && /^[A-Z0-9_]{1,64}$/u.test(body.error)
+                  ? body.error
+                  : `HTTP_${status}`;
+              finish({ kind: 'refused', code });
+              return;
+            }
+            finish({ kind: 'uncertain' });
+          })();
+        },
+      );
+      const abortLocal = (reason: string): void => {
+        if (settled) return;
+        outbound.destroy();
+        finish({ kind: 'aborted', reason });
+      };
+      const resetIdle = (): void => {
+        if (idleTimer !== null) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => abortLocal('UPLOAD_IDLE_TIMEOUT'), PAYLOAD_IDLE_MS);
+      };
+      totalTimer = setTimeout(() => abortLocal('UPLOAD_TOTAL_TIMEOUT'), PAYLOAD_TOTAL_MS);
+      resetIdle();
+      outbound.on('error', () => finish({ kind: 'uncertain' }));
+      // SAFETY: Express IncomingMessage exposes complete as a boolean after the message ends.
+      const source = req as Request & { complete?: boolean };
+      source.on('aborted', () => abortLocal('CLIENT_ABORTED'));
+      void (async () => {
         try {
           for await (const chunk of req) {
-            if (checkSession !== undefined) await checkSession();
-            // SAFETY: Express request chunks are Buffer or Uint8Array by Node stream contract.
-            const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-            sent += buffer.length;
-            if (sent > MAX_FILE_BYTES) throw new Error('payload too large');
-            controller.enqueue(buffer);
+            resetIdle();
+            if (checkSession !== undefined && Date.now() - lastSessionCheck >= 4500) {
+              lastSessionCheck = Date.now();
+              await checkSession();
+            }
+            const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            bytes += buffer.length;
+            if (bytes > MAX_FILE_BYTES || bytes > length) {
+              abortLocal('PAYLOAD_TOO_LARGE');
+              return;
+            }
+            for (let offset = 0; offset < buffer.length; offset += 65536) {
+              const slice = buffer.subarray(offset, offset + 65536);
+              const ok = outbound.write(slice);
+              if (!ok) {
+                await new Promise<void>((resolveDrain) => {
+                  const onDrain = (): void => {
+                    outbound.off('close', onClose);
+                    resolveDrain();
+                  };
+                  const onClose = (): void => {
+                    outbound.off('drain', onDrain);
+                    resolveDrain();
+                  };
+                  outbound.once('drain', onDrain);
+                  outbound.once('close', onClose);
+                });
+              }
+              if (settled) return;
+            }
           }
-          controller.close();
+          ended = true;
+          if (source.complete === false || bytes !== length) {
+            abortLocal('CLIENT_ABORTED');
+            return;
+          }
+          outbound.end();
         } catch (error) {
-          controller.error(error);
+          if (error instanceof SessionRevokedError) {
+            if (!settled) {
+              settled = true;
+              if (idleTimer !== null) clearTimeout(idleTimer);
+              if (totalTimer !== null) clearTimeout(totalTimer);
+              outbound.destroy();
+              reject(error);
+            }
+            return;
+          }
+          abortLocal('CLIENT_ABORTED');
         }
-      },
+      })().catch((error) => {
+        if (error instanceof SessionRevokedError) {
+          reject(error);
+          return;
+        }
+        abortLocal('CLIENT_ABORTED');
+      });
     });
-    try {
-      const init: RequestInit & { duplex: 'half' } = {
-        method: 'PUT',
-        headers: {
-          ...this.headers(epoch),
-          'content-type': 'application/octet-stream',
-          'content-length': String(length),
-        },
-        body,
-        duplex: 'half',
-        signal: AbortSignal.timeout(30_000),
-      };
-      return await fetch(`${this.baseUrl}/v1/files/ops/${operationId}/payload`, init);
-    } catch {
-      return null;
-    }
   }
 
   async commit(operationId: string, epoch: string): Promise<Response | null> {

@@ -1,3 +1,5 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
 import { HttpException } from '@nestjs/common';
 import {
@@ -65,27 +67,39 @@ describe('files create B2 guards', () => {
     expect((mapError(new FileExistsConflictError()) as HttpException).getStatus()).toBe(412);
   });
 
-  it('sends the helper epoch on payload requests', async () => {
-    const calls: Array<{ url: string; headers: Record<string, string> }> = [];
-    const originalFetch = global.fetch;
-    const stub = async (url: string, init?: RequestInit) => {
-      const headers = init?.headers ?? {};
-      // SAFETY: the stub receives the plain header object constructed by HelperApi.
-      calls.push({ url: String(url), headers: headers as Record<string, string> });
-      return new Response(JSON.stringify({ state: 'STAGED' }), { status: 200 });
-    };
-    Object.assign(globalThis, { fetch: stub });
+  it('streams payload with epoch header, idle timeout and hard cap', async () => {
+    const headers: Record<string, string> = {};
+    const server = http.createServer((req, res) => {
+      for (const [key, value] of Object.entries(req.headers)) {
+        if (value !== undefined) headers[key] = Array.isArray(value) ? value.join(',') : value;
+      }
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ state: 'STAGED' }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    // SAFETY: the server was just bound to a TCP loopback port, so address() is AddressInfo.
+    const port = (server.address() as AddressInfo).port;
+    const helper = new HelperApi(`http://127.0.0.1:${port}`, 'token');
     try {
-      const helper = new HelperApi('http://helper.local', 'token');
-      // SAFETY: Readable is an AsyncIterable body accepted by the payload handler in tests.
-      const req = Readable.from([Buffer.from('hello')]);
       // SAFETY: Readable is an AsyncIterable accepted by the payload handler in this test.
-      const payloadReq = req as never;
-      await helper.payload('op-1', 'epoch-1', payloadReq, 5);
-      expect(calls[0]?.url).toContain('/v1/files/ops/op-1/payload');
-      expect(calls[0]?.headers['x-minepanel-files-epoch']).toBe('epoch-1');
+      // SAFETY: Readable is an AsyncIterable accepted by the payload handler in this test.
+      const okReq = Readable.from([Buffer.from('hello')]) as never;
+      const outcome = await helper.payload('op-1', 'epoch-1', okReq, 5);
+      expect(outcome).toEqual({ kind: 'staged' });
+      expect(headers['x-minepanel-files-epoch']).toBe('epoch-1');
+      const idle = new Readable({ read() {} });
+      // SAFETY: Readable is an AsyncIterable accepted by the payload handler in this test.
+      const idleOutcome = await helper.payload('op-2', 'epoch-1', idle as never, 5);
+      expect(idleOutcome).toEqual({ kind: 'aborted', reason: 'UPLOAD_IDLE_TIMEOUT' });
+      const tooMany = Readable.from([Buffer.alloc(8)]);
+      // SAFETY: Readable is an AsyncIterable accepted by the payload handler in this test.
+      const overOutcome = await helper.payload('op-3', 'epoch-1', tooMany as never, 4);
+      expect(overOutcome).toEqual({ kind: 'aborted', reason: 'PAYLOAD_TOO_LARGE' });
     } finally {
-      global.fetch = originalFetch;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
