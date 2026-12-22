@@ -153,6 +153,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
             profile: 'files-v1',
             epoch: 'epoch-1',
             workspace: { device: '1', inode: '2' },
+            probes: { nodev: true },
             limits: { maxFileBytes: 4194304 },
           }),
         );
@@ -1353,11 +1354,21 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         profile: 'files-v1',
         state: 'ACTIVE',
         epoch: 1,
+        helperEpoch: 'epoch-1',
+        workspaceDevice: '1',
+        workspaceInode: '2',
         enrolledBy: adminId,
       })
       .onConflictDoUpdate({
         target: schema.serverFileEnrollment.id,
-        set: { serverId: filesServerId, state: 'ACTIVE', retiredAt: null },
+        set: {
+          serverId: filesServerId,
+          state: 'ACTIVE',
+          retiredAt: null,
+          helperEpoch: 'epoch-1',
+          workspaceDevice: '1',
+          workspaceInode: '2',
+        },
       });
     process.env.SERVER_FILESYSTEM_ENABLED = 'true';
     process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';

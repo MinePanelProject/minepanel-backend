@@ -263,7 +263,7 @@ export class FileCreateService implements OnModuleInit {
           capturedServerId: serverId,
           capturedContainerId: current.containerId,
           capturedWorkspace: enrollment.workspaceIdentity,
-          capturedProof: `files-v1:${enrollment.epoch}`,
+          capturedProof: `files-v1:${enrollment.helperEpoch ?? ''}:${enrollment.workspaceDevice ?? ''}:${enrollment.workspaceInode ?? ''}`,
           epoch: enrollment.epoch,
           state: 'ADMITTED',
           deadlineAt: new Date(now.getTime() + 30 * 60 * 1000),
@@ -308,8 +308,21 @@ export class FileCreateService implements OnModuleInit {
     }
     const helper = new HelperApi(config.fsFilesHelperUrl, token);
     const caps = await helper.capabilities();
-    if (caps === null || caps.profile !== 'files-v1') {
-      await this.failOperation(operation, 'HELPER_UNAVAILABLE');
+    const proofParts = operation.capturedProof?.split(':') ?? [];
+    const expected = {
+      epoch: proofParts[1] ?? '',
+      device: proofParts[2] ?? '',
+      inode: proofParts[3] ?? '',
+    };
+    const proofOk =
+      caps !== null &&
+      caps.profile === 'files-v1' &&
+      caps.epoch === expected.epoch &&
+      caps.workspace?.device === expected.device &&
+      caps.workspace?.inode === expected.inode &&
+      caps.probes?.nodev === true;
+    if (!proofOk) {
+      await this.failOperation(operation, 'HELPER_PROOF_MISMATCH');
       throw new FileHelperUnavailableError();
     }
     const helperEpoch = caps.epoch;
@@ -724,6 +737,13 @@ export class FileCreateService implements OnModuleInit {
   }
 }
 
+type HelperCapabilities = {
+  profile: string;
+  epoch: string;
+  workspace?: { device?: string; inode?: string };
+  probes?: { nodev?: boolean };
+};
+
 type HelperBody = {
   error?: string;
   state?: string;
@@ -789,7 +809,7 @@ export class HelperApi {
     return headers;
   }
 
-  async capabilities(): Promise<{ profile: string; epoch: string } | null> {
+  async capabilities(): Promise<HelperCapabilities | null> {
     try {
       const response = await fetch(`${this.baseUrl}/v1/files/capabilities`, {
         headers: this.headers(),
@@ -797,7 +817,7 @@ export class HelperApi {
       });
       if (!response.ok) return null;
       // SAFETY: helper capabilities JSON is validated by the caller before use.
-      return (await response.json()) as { profile: string; epoch: string };
+      return (await response.json()) as HelperCapabilities;
     } catch {
       return null;
     }

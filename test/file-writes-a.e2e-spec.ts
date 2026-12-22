@@ -19,6 +19,8 @@ import type { ServerPrincipal } from '../src/servers/server-access';
 import type { ServersService } from '../src/servers/servers.service';
 import { SystemEventsService } from '../src/system-events/system-events.service';
 
+const proof = { helperEpoch: 'epoch-1', workspaceDevice: '1', workspaceInode: '2' };
+
 describe('Filesystem writes increment A (PostgreSQL e2e)', () => {
   let sql: postgres.Sql;
   let db: PostgresJsDatabase<typeof schema>;
@@ -96,16 +98,16 @@ describe('Filesystem writes increment A (PostgreSQL e2e)', () => {
       .update(schema.servers)
       .set({ status: 'RUNNING' })
       .where(eq(schema.servers.id, serverId));
-    await expect(service.enroll(adminId, serverId, crypto.randomUUID())).rejects.toThrow();
+    await expect(service.enroll(adminId, serverId, crypto.randomUUID(), proof)).rejects.toThrow();
     await db
       .update(schema.servers)
       .set({ status: 'STOPPED' })
       .where(eq(schema.servers.id, serverId));
     await expect(
-      service.enroll(adminId, serverId, '00000000-0000-1000-8000-000000000000'),
+      service.enroll(adminId, serverId, '00000000-0000-1000-8000-000000000000', proof),
     ).rejects.toThrow();
     const workspaceIdentity = crypto.randomUUID();
-    const row = await service.enroll(adminId, serverId, workspaceIdentity);
+    const row = await service.enroll(adminId, serverId, workspaceIdentity, proof);
     expect(row.state).toBe('ACTIVE');
     expect(row.epoch).toBe(1);
     const audits = await db
@@ -124,7 +126,7 @@ describe('Filesystem writes increment A (PostgreSQL e2e)', () => {
       lifecycleBlocked: false,
       enrollmentBlocked: true,
     });
-    await expect(service.enroll(adminId, serverId, crypto.randomUUID())).rejects.toThrow();
+    await expect(service.enroll(adminId, serverId, crypto.randomUUID(), proof)).rejects.toThrow();
   });
 
   it('keeps restore flag-off 404s uniform for an enrolled server without auth', async () => {
@@ -235,7 +237,7 @@ describe('Filesystem writes increment A (PostgreSQL e2e)', () => {
       .from(schema.auditLog)
       .where(eq(schema.auditLog.action, 'server.fs.retirement'));
     expect(retirement.length).toBeGreaterThanOrEqual(1);
-    const reenrolled = await service.enroll(adminId, serverId, crypto.randomUUID());
+    const reenrolled = await service.enroll(adminId, serverId, crypto.randomUUID(), proof);
     expect(reenrolled.epoch).toBe(2);
     await service.retire(adminId, serverId);
   });
