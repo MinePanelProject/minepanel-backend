@@ -15,7 +15,6 @@ import {
   FileExistsConflictError,
   FileHelperUnavailableError,
   FilePreconditionRequiredError,
-  FileTargetDriftError,
   FileUnsupportedMediaError,
   HelperApi,
   rateLimitRetrySeconds,
@@ -300,7 +299,6 @@ describe('FileCreateService session and pre-commit drift', () => {
           updates.push(patch);
           return value;
         },
-        then: (resolve: (rows: object[]) => void) => resolve(rowsFor(table)),
       };
       return value;
     };
@@ -489,7 +487,7 @@ describe('FileCreateService session and pre-commit drift', () => {
       ).rejects.toBeInstanceOf(FileHelperUnavailableError);
       expect(verify).toHaveBeenCalledTimes(3);
       const verifyIdx = timeline.map((v, i) => (v === 'verify' ? i : -1)).filter((i) => i >= 0);
-      const reserveIdx = timeline.findIndex((v) => v === 'POST /v1/files/ops');
+      const reserveIdx = timeline.indexOf('POST /v1/files/ops');
       const commitIdx = timeline.findIndex((v) => v.endsWith('/commit'));
       expect(verifyIdx[0]).toBeLessThan(reserveIdx);
       expect(verifyIdx[1]).toBeLessThan(commitIdx);

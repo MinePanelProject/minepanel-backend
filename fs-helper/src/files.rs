@@ -104,6 +104,30 @@ pub struct FilesConfig {
     _lock: Arc<File>,
 }
 
+fn cleanup_stale_probes(tmp_file: &File) -> Result<(), FilesConfigError> {
+    for stale_name in ["probe", "probe2"] {
+        let c_name = CString::new(stale_name).map_err(|_| FilesConfigError::WorkspaceBoundary)?;
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                tmp_file.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            continue;
+        }
+        let regular = (stat.st_mode & libc::S_IFMT) == libc::S_IFREG;
+        if !regular || stat.st_uid != 1000 || stat.st_gid != 1000 || stat.st_nlink != 1 {
+            return Err(FilesConfigError::WorkspaceBoundary);
+        }
+        unlinkat(tmp_file, stale_name).map_err(|_| FilesConfigError::WorkspaceBoundary)?;
+    }
+    Ok(())
+}
+
 impl FilesConfig {
     pub fn from_env() -> Result<Self, FilesConfigError> {
         let bind = std::env::var("FS_HELPER_BIND")
@@ -235,6 +259,8 @@ impl FilesConfig {
         )
         .map_err(|_| FilesConfigError::Openat2Unsupported)?;
         let tmp_file = File::from(tmp);
+        cleanup_stale_probes(&tmp_file)?;
+        let _ = fsync_fd(tmp_file.as_fd());
         let probe = openat_create(
             &tmp_file,
             "probe",
@@ -619,6 +645,18 @@ pub struct FilesState {
 impl FilesState {
     pub fn new(config: FilesConfig) -> Result<Self, FilesConfigError> {
         check_workspace_boundary(&config)?;
+        let tmp = open_beneath(
+            File::open(&config.workspace_path)
+                .map_err(|_| FilesConfigError::WorkspaceBoundary)?
+                .as_fd(),
+            &RelativePath::parse(TMP_DIR).map_err(|_| FilesConfigError::WorkspaceBoundary)?,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        )
+        .map_err(|_| FilesConfigError::WorkspaceBoundary)?;
+        let tmp_file = File::from(tmp);
+        cleanup_stale_probes(&tmp_file)?;
+        let _ = fsync_fd(tmp_file.as_fd());
         let loaded = load_operations(&config)?;
         let mut ops = HashMap::new();
         let mut active = None;
@@ -750,7 +788,10 @@ impl FilesState {
         digest: String,
         size_bytes: u64,
     ) -> Result<OperationView, FilesError> {
-        file.sync_all().map_err(|_| FilesError::Io)?;
+        if file.sync_all().is_err() {
+            self.abort_payload(id, "IO").await;
+            return Err(FilesError::Io);
+        }
         let mut inner = self.inner.lock().await;
         let op = inner.ops.get_mut(id).ok_or(FilesError::NotFound)?;
         if op.journal.state != OperationState::Reserved {
@@ -1518,6 +1559,7 @@ async fn payload(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            state.abort_payload(&id, "PAYLOAD_TOTAL_TIMEOUT").await;
             return error_response(FilesError::PayloadMismatch);
         }
         let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx));
@@ -2495,5 +2537,54 @@ mod tests {
             files_capacity(&fixture.config).unwrap_err(),
             FilesConfigError::CapacityUnavailable
         );
+    }
+
+    #[test]
+    fn stale_probe_regular_file_is_replaced_on_startup() {
+        let fixture = Fixture::new();
+        let tmp = fixture.config.workspace_path.join(".minepanel-tmp");
+        fs::create_dir_all(&tmp).expect("tmp");
+        fs::write(tmp.join("probe"), b"stale").expect("stale probe");
+        let state = FilesState::new(fixture.config.clone());
+        let entries: Vec<String> = fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(state.is_ok(), "{:?} entries {:?}", state.err(), entries);
+        assert!(!tmp.join("probe").exists());
+        assert!(!tmp.join("probe2").exists());
+    }
+
+    #[test]
+    fn unknown_tmp_probe_object_still_fails_closed() {
+        let fixture = Fixture::new();
+        let tmp = fixture.config.workspace_path.join(".minepanel-tmp");
+        fs::create_dir_all(&tmp).expect("tmp");
+        fs::create_dir(tmp.join("probe")).expect("probe dir");
+        assert_eq!(
+            FilesState::new(fixture.config.clone()).err(),
+            Some(FilesConfigError::WorkspaceBoundary)
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_payload_releases_inflight_flag_and_slot() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let op = state
+            .reserve(intent("notes.txt"), "epoch-1")
+            .await
+            .expect("reserve");
+        let (file, _) = state.begin_payload(&op.operation_id).await.expect("begin");
+        drop(file);
+        state.abort_payload(&op.operation_id, "IO").await;
+        let sealed = state
+            .seal(&op.operation_id, "epoch-1")
+            .await
+            .expect("seal after abort");
+        assert_eq!(sealed.state, OperationState::Sealed);
+        let view = state.status(&op.operation_id).await.expect("status");
+        assert_eq!(view.state, OperationState::Sealed);
     }
 }

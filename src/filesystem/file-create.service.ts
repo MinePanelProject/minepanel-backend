@@ -119,8 +119,54 @@ export const rateLimitRetrySeconds = (oldestMs: number, windowMs: number, nowMs:
 
 export const validateFileName = (value: string): boolean => FILE_NAME.test(value);
 
+const READ_RATE_LIMIT = 30;
+const ADMISSION_IP_RATE_LIMIT = 6;
+const RATE_WINDOW_MS = 60_000;
+const MAX_RATE_KEYS = 1000;
+
 @Injectable()
 export class FileCreateService implements OnModuleInit {
+  private readonly memoryRates = new Map<string, number[]>();
+
+  public resetRateBuckets(): void {
+    this.memoryRates.clear();
+  }
+
+  private rateRetry(key: string, limit: number, record: boolean): number | null {
+    const now = Date.now();
+    const cutoff = now - RATE_WINDOW_MS;
+    const existing = this.memoryRates.get(key) ?? [];
+    const fresh = existing.filter((stamp) => stamp > cutoff);
+    if (fresh.length >= limit) {
+      this.memoryRates.set(key, fresh);
+      const oldest = fresh[0] ?? now;
+      return Math.max(1, Math.ceil((oldest + RATE_WINDOW_MS - now) / 1000));
+    }
+    if (record) {
+      fresh.push(now);
+      if (!this.memoryRates.has(key) && this.memoryRates.size >= MAX_RATE_KEYS) {
+        const first = this.memoryRates.keys().next().value;
+        if (first !== undefined) this.memoryRates.delete(first);
+      }
+      this.memoryRates.set(key, fresh);
+    }
+    return null;
+  }
+
+  private enforceReadRate(actorId: string): void {
+    const retry = this.rateRetry(`read:${actorId}`, READ_RATE_LIMIT, true);
+    if (retry !== null) throw new FileRateLimitedError(retry);
+  }
+
+  private checkAdmissionIp(ip: string): void {
+    const retry = this.rateRetry(`admit:${ip}`, ADMISSION_IP_RATE_LIMIT, false);
+    if (retry !== null) throw new FileRateLimitedError(retry);
+  }
+
+  private recordAdmissionIp(ip: string): void {
+    this.rateRetry(`admit:${ip}`, ADMISSION_IP_RATE_LIMIT, true);
+  }
+
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly configService: ConfigService,
@@ -317,7 +363,10 @@ export class FileCreateService implements OnModuleInit {
     if (length > MAX_FILE_BYTES) throw new FileTooLargeError();
 
     const replayRow = await this.findReplay(serverId, operatorId, key ?? '');
-    if (replayRow !== undefined) return this.replayResponse(replayRow, name ?? '', serverId);
+    if (replayRow !== undefined) {
+      this.enforceReadRate(operatorId);
+      return this.replayResponse(replayRow, name ?? '', serverId);
+    }
 
     const config = readFilesystemConfig(this.configService);
     const [serverRow] = await this.db
@@ -371,6 +420,7 @@ export class FileCreateService implements OnModuleInit {
         )
         .limit(1);
       if (raced !== undefined) {
+        this.enforceReadRate(operatorId);
         if (
           raced.name !== name ||
           raced.kind !== 'CREATE' ||
@@ -407,6 +457,7 @@ export class FileCreateService implements OnModuleInit {
         throw new FileBusyError();
       }
       await this.enforceActorRateLimit(tx, operatorId);
+      this.checkAdmissionIp(req.ip ?? 'unknown');
       const now = new Date();
       const [row] = await tx
         .insert(serverFileOperations)
@@ -453,6 +504,7 @@ export class FileCreateService implements OnModuleInit {
     });
 
     if (!admission.created) return this.replayResponse(admission.replay, name ?? '', serverId);
+    this.recordAdmissionIp(req.ip ?? 'unknown');
     const operation = admission.replay;
     let preReserveSession: boolean;
     try {
@@ -540,12 +592,7 @@ export class FileCreateService implements OnModuleInit {
         if (!confirmed) throw new FileHelperUnavailableError();
         throw new ConsoleSessionInvalidError();
       }
-      const preCommitReason = await this.revalidateBeforeCommit(
-        config,
-        helper,
-        operation,
-        helperEpoch,
-      );
+      const preCommitReason = await this.revalidateBeforeCommit(config, helper, operation);
       if (preCommitReason !== null) {
         const confirmed = await this.sealAndRecord(
           helper,
@@ -578,18 +625,18 @@ export class FileCreateService implements OnModuleInit {
       }
       if (receipt.status === 409 || receipt.status === 400 || receipt.status === 403) {
         const body = await readHelperJson(receipt);
-        const code = String(body?.error ?? 'HTTP_' + String(receipt.status)).slice(0, 64);
+        const code = String(body?.error ?? `HTTP_${String(receipt.status)}`).slice(0, 64);
         await this.sealAndRecord(
           helper,
           helperOperationId,
           helperEpoch,
           operation,
-          'HELPER_' + code,
+          `HELPER_${code}`,
         );
         throw new FileHelperUnavailableError();
       }
       if (!receipt.ok) {
-        await this.ambiguousOperation(operation, 'HELPER_HTTP_' + String(receipt.status));
+        await this.ambiguousOperation(operation, `HELPER_HTTP_${String(receipt.status)}`);
         throw new FileHelperUnavailableError();
       }
       const body = await readHelperJson(receipt);
@@ -661,6 +708,7 @@ export class FileCreateService implements OnModuleInit {
     entry?: { name: string; sizeBytes: number; etag: string };
   }> {
     if (!UUID.test(operationId)) throw new FileNotFoundError();
+    this.enforceReadRate(operatorId);
     const principal = await this.loadPrincipal(operatorId);
     if (!principal) throw new FileNotFoundError();
     const visible = await this.serverVisible(principal, serverId);
@@ -785,7 +833,6 @@ export class FileCreateService implements OnModuleInit {
     config: FilesystemConfig,
     helper: HelperApi,
     operation: OperationRow,
-    helperEpoch: string,
   ): Promise<string | null> {
     const cas = await this.db
       .update(serverFileOperations)
@@ -1026,7 +1073,7 @@ export class FileCreateService implements OnModuleInit {
     reason: string,
   ): Promise<boolean> {
     const response = await helper.seal(helperOperationId, epoch);
-    const view = response !== null && response.ok ? await readHelperJson(response) : null;
+    const view = response?.ok ? await readHelperJson(response) : null;
     if (view === null) {
       await this.ambiguousOperation(operation, 'HELPER_SEAL_FAILED');
       return false;
@@ -1374,7 +1421,6 @@ export class HelperApi {
       let totalTimer: NodeJS.Timeout | null = null;
       let lastSessionCheck = Date.now();
       let bytes = 0;
-      let ended = false;
       const finish = (outcome: PayloadOutcome): void => {
         if (settled) return;
         settled = true;
@@ -1460,7 +1506,6 @@ export class HelperApi {
               if (settled) return;
             }
           }
-          ended = true;
           if (source.complete === false || bytes !== length) {
             abortLocal('CLIENT_ABORTED');
             return;

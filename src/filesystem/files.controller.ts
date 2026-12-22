@@ -117,7 +117,6 @@ export class FilesController {
   constructor(private readonly service: FileCreateService) {}
 
   @Put('content')
-  @Throttle({ default: { limit: 6, ttl: 60_000 } })
   async create(
     @Param('serverId') serverId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,

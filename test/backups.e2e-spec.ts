@@ -1498,6 +1498,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     await db
       .delete(schema.serverFileOperations)
       .where(eq(schema.serverFileOperations.actorId, adminId));
+    app.get(FileCreateService).resetRateBuckets();
     await adminAgent
       .post('/api/auth/login')
       .send({ identifier: adminUsername, password: 'AdminPassword123!' })
@@ -1984,7 +1985,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         .expect(409)
         .expect((r) => {
           if (r.body?.error !== 'FileOperationBusy')
-            throw new Error('unexpected ' + String(r.body?.error));
+            throw new Error(`unexpected ${String(r.body?.error)}`);
         });
     } finally {
       await db.delete(schema.serverBackups).where(eq(schema.serverBackups.id, backupId));
