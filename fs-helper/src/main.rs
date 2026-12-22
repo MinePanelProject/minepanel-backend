@@ -44,6 +44,11 @@ async fn main() {
     if mode.as_deref() == Some("host-verify") {
         std::process::exit(run_host_verify(args.collect()));
     }
+    if mode.as_deref() == Some("files")
+        || std::env::var("FS_HELPER_MODE").ok().as_deref() == Some("files")
+    {
+        std::process::exit(minepanel_fs_helper::files::run_files_server().await);
+    }
     let config = match Config::from_env() {
         Ok(config) => config,
         Err(error) => {

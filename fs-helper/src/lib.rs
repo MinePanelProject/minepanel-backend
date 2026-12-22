@@ -5,6 +5,7 @@ pub mod backup;
 pub mod config;
 pub mod download;
 pub mod extract;
+pub mod files;
 pub mod hostverify;
 pub mod manifest;
 pub mod paths;

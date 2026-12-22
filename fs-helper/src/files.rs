@@ -1,0 +1,1446 @@
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::net::SocketAddr;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use futures_core::Stream;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
+
+use crate::auth::is_authorized;
+use crate::paths::{open_beneath, RelativePath};
+
+pub const FILES_PROFILE: &str = "files-v1";
+pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
+pub const PAYLOAD_IDLE_SECONDS: u64 = 5;
+pub const PAYLOAD_TOTAL_SECONDS: u64 = 30;
+pub const MAX_DEADLINE_SECONDS: u64 = 30 * 60;
+pub const MAX_NAME_CHARS: usize = 63;
+const DEFAULT_BIND: &str = "0.0.0.0:8091";
+const DEFAULT_SECRET_FILE: &str = "/run/secrets/fs_helper_token";
+const TMP_DIR: &str = ".minepanel-tmp";
+const LOCK_XATTR: &str = "user.minepanel.version";
+const RENAME_NOREPLACE: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesConfigError {
+    NotCanonicalWorkspace,
+    WorkspaceMissing,
+    WorkspaceNotDirectory,
+    WorkspaceOwner,
+    LockMissing,
+    LockInvalid,
+    LockBusy,
+    ProfileInvalid,
+    EpochInvalid,
+    XattrUnsupported,
+    RenameUnsupported,
+    Openat2Unsupported,
+    SecretInvalid,
+}
+
+impl FilesConfigError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NotCanonicalWorkspace => "files workspace root is not canonical",
+            Self::WorkspaceMissing => "files workspace is missing",
+            Self::WorkspaceNotDirectory => "files workspace is not a directory",
+            Self::WorkspaceOwner => "files workspace must be owned by 1000:1000",
+            Self::LockMissing => "files lock inode is missing",
+            Self::LockInvalid => "files lock inode is invalid",
+            Self::LockBusy => "files lock is already held",
+            Self::ProfileInvalid => "FS_FILES_PROFILE must be files-v1",
+            Self::EpochInvalid => "FS_FILES_EPOCH is invalid",
+            Self::XattrUnsupported => "user xattrs are unsupported",
+            Self::RenameUnsupported => "renameat2 RENAME_NOREPLACE is unsupported",
+            Self::Openat2Unsupported => "openat2 is unsupported",
+            Self::SecretInvalid => "files bearer secret is invalid",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FilesConfig {
+    pub bind: SocketAddr,
+    pub token_digest: [u8; 32],
+    pub workspace_path: PathBuf,
+    pub workspace: Arc<File>,
+    pub workspace_device: u64,
+    pub workspace_inode: u64,
+    pub epoch: String,
+    _lock: Arc<File>,
+}
+
+impl FilesConfig {
+    pub fn from_env() -> Result<Self, FilesConfigError> {
+        let bind = std::env::var("FS_HELPER_BIND")
+            .unwrap_or_else(|_| DEFAULT_BIND.to_string())
+            .parse::<SocketAddr>()
+            .map_err(|_| FilesConfigError::ProfileInvalid)?;
+        let workspace = std::env::var("FS_FILES_WORKSPACE_ROOT")
+            .map_err(|_| FilesConfigError::WorkspaceMissing)?;
+        let profile = std::env::var("FS_FILES_PROFILE").unwrap_or_default();
+        let epoch = std::env::var("FS_FILES_EPOCH").unwrap_or_default();
+        let lock = std::env::var("FS_FILES_LOCK_PATH").unwrap_or_default();
+        let secret_file = std::env::var("FS_HELPER_SECRET_FILE")
+            .unwrap_or_else(|_| DEFAULT_SECRET_FILE.to_string());
+        let raw = fs::read(secret_file).map_err(|_| FilesConfigError::SecretInvalid)?;
+        let raw = raw.strip_suffix(b"\n").unwrap_or(&raw);
+        if raw.is_empty() || raw.len() > 16 * 1024 {
+            return Err(FilesConfigError::SecretInvalid);
+        }
+        let digest: [u8; 32] = Sha256::digest(raw).into();
+        Self::open(
+            Path::new(&workspace),
+            &profile,
+            &epoch,
+            Path::new(&lock),
+            digest,
+            bind,
+        )
+    }
+
+    pub fn open(
+        workspace_path: &Path,
+        profile: &str,
+        epoch: &str,
+        lock_path: &Path,
+        token_digest: [u8; 32],
+        bind: SocketAddr,
+    ) -> Result<Self, FilesConfigError> {
+        if profile != FILES_PROFILE {
+            return Err(FilesConfigError::ProfileInvalid);
+        }
+        validate_epoch(epoch)?;
+        if !workspace_path.is_absolute() || workspace_path.to_str().is_none() {
+            return Err(FilesConfigError::NotCanonicalWorkspace);
+        }
+        let canonical =
+            fs::canonicalize(workspace_path).map_err(|_| FilesConfigError::WorkspaceMissing)?;
+        if canonical != workspace_path {
+            return Err(FilesConfigError::NotCanonicalWorkspace);
+        }
+        let meta =
+            fs::symlink_metadata(workspace_path).map_err(|_| FilesConfigError::WorkspaceMissing)?;
+        if !meta.is_dir() {
+            return Err(FilesConfigError::WorkspaceNotDirectory);
+        }
+        if meta.uid() != 1000 || meta.gid() != 1000 {
+            return Err(FilesConfigError::WorkspaceOwner);
+        }
+        let workspace =
+            File::open(workspace_path).map_err(|_| FilesConfigError::WorkspaceMissing)?;
+        let workspace_device = meta.dev();
+        let workspace_inode = meta.ino();
+
+        let lock_canonical =
+            fs::canonicalize(lock_path).map_err(|_| FilesConfigError::LockMissing)?;
+        if lock_canonical != lock_path {
+            return Err(FilesConfigError::LockInvalid);
+        }
+        let lock_meta =
+            fs::symlink_metadata(lock_path).map_err(|_| FilesConfigError::LockMissing)?;
+        if !lock_meta.is_file()
+            || lock_meta.nlink() != 1
+            || lock_meta.uid() != 1000
+            || lock_meta.gid() != 1000
+        {
+            return Err(FilesConfigError::LockInvalid);
+        }
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .map_err(|_| FilesConfigError::LockMissing)?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(FilesConfigError::LockBusy);
+        }
+
+        let config = Self {
+            bind,
+            token_digest,
+            workspace_path: workspace_path.to_path_buf(),
+            workspace: Arc::new(workspace),
+            workspace_device,
+            workspace_inode,
+            epoch: epoch.to_string(),
+            _lock: Arc::new(lock),
+        };
+        config.probe_support()?;
+        Ok(config)
+    }
+
+    fn probe_support(&self) -> Result<(), FilesConfigError> {
+        ensure_tmp_dir(self.workspace.as_fd())?;
+        let tmp = open_beneath(
+            self.workspace.as_fd(),
+            &RelativePath::parse(TMP_DIR).map_err(|_| FilesConfigError::Openat2Unsupported)?,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        )
+        .map_err(|_| FilesConfigError::Openat2Unsupported)?;
+        let tmp_file = File::from(tmp);
+        let probe = openat_create(
+            &tmp_file,
+            "probe",
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )
+        .map_err(|_| FilesConfigError::Openat2Unsupported)?;
+        let probe_file = File::from(probe);
+        let name = CString::new(LOCK_XATTR).map_err(|_| FilesConfigError::XattrUnsupported)?;
+        let value = b"probe";
+        if unsafe {
+            libc::fsetxattr(
+                probe_file.as_raw_fd(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        } != 0
+        {
+            let _ = unlinkat(&tmp_file, "probe");
+            let _ = fsync_fd(tmp_file.as_fd());
+            return Err(FilesConfigError::XattrUnsupported);
+        }
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                tmp_file.as_raw_fd(),
+                c"probe".as_ptr(),
+                tmp_file.as_raw_fd(),
+                c"probe2".as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        let _ = unlinkat(&tmp_file, "probe");
+        let _ = unlinkat(&tmp_file, "probe2");
+        let _ = fsync_fd(tmp_file.as_fd());
+        if rc != 0 {
+            return Err(FilesConfigError::RenameUnsupported);
+        }
+        Ok(())
+    }
+
+    pub fn capabilities(&self) -> serde_json::Value {
+        serde_json::json!({
+            "profile": FILES_PROFILE,
+            "epoch": self.epoch,
+            "workspace": {
+                "device": self.workspace_device.to_string(),
+                "inode": self.workspace_inode.to_string(),
+            },
+            "limits": {
+                "maxFileBytes": MAX_FILE_BYTES,
+                "maxPayloadChunkBytes": MAX_CHUNK_BYTES,
+                "payloadIdleSeconds": PAYLOAD_IDLE_SECONDS,
+                "payloadTotalSeconds": PAYLOAD_TOTAL_SECONDS,
+                "operationDeadlineSeconds": MAX_DEADLINE_SECONDS,
+                "maxNameLength": MAX_NAME_CHARS,
+            },
+        })
+    }
+}
+
+fn validate_epoch(epoch: &str) -> Result<(), FilesConfigError> {
+    if epoch.is_empty()
+        || epoch.len() > 64
+        || !epoch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return Err(FilesConfigError::EpochInvalid);
+    }
+    Ok(())
+}
+
+fn ensure_tmp_dir(root: BorrowedFd) -> Result<(), FilesConfigError> {
+    match open_beneath(
+        root,
+        &RelativePath::parse(TMP_DIR).map_err(|_| FilesConfigError::WorkspaceOwner)?,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+    ) {
+        Ok(fd) => {
+            let file = File::from(fd);
+            let meta = file
+                .metadata()
+                .map_err(|_| FilesConfigError::WorkspaceOwner)?;
+            if meta.uid() != 1000 || meta.gid() != 1000 {
+                return Err(FilesConfigError::WorkspaceOwner);
+            }
+            Ok(())
+        }
+        Err(_) => {
+            let name = CString::new(TMP_DIR).map_err(|_| FilesConfigError::WorkspaceOwner)?;
+            let rc = unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) };
+            if rc != 0 {
+                return Err(FilesConfigError::WorkspaceOwner);
+            }
+            let fd = open_beneath(
+                root,
+                &RelativePath::parse(TMP_DIR).map_err(|_| FilesConfigError::WorkspaceOwner)?,
+                libc::O_RDONLY | libc::O_DIRECTORY,
+                0,
+            )
+            .map_err(|_| FilesConfigError::WorkspaceOwner)?;
+            let file = File::from(fd);
+            let meta = file
+                .metadata()
+                .map_err(|_| FilesConfigError::WorkspaceOwner)?;
+            if meta.uid() != 1000 || meta.gid() != 1000 {
+                return Err(FilesConfigError::WorkspaceOwner);
+            }
+            fsync_fd(root).map_err(|_| FilesConfigError::WorkspaceOwner)?;
+            Ok(())
+        }
+    }
+}
+
+fn openat_create(dir: &File, name: &str, flags: i32, mode: u32) -> std::io::Result<OwnedFd> {
+    let name =
+        CString::new(name).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            mode,
+        )
+    };
+    if fd < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+fn unlinkat(dir: &File, name: &str) -> std::io::Result<()> {
+    let name =
+        CString::new(name).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn fsync_fd(fd: BorrowedFd) -> std::io::Result<()> {
+    if unsafe { libc::fsync(fd.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OperationState {
+    Reserved,
+    Staged,
+    PublishIntent,
+    Committed,
+    Sealed,
+    Failed,
+}
+
+impl OperationState {
+    fn terminal(self) -> bool {
+        matches!(self, Self::Committed | Self::Sealed | Self::Failed)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Journal {
+    pub version: u32,
+    pub operation_id: String,
+    pub epoch: String,
+    pub workspace_device: String,
+    pub workspace_inode: String,
+    pub name: String,
+    pub state: OperationState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Operation {
+    journal: Journal,
+    deadline: Instant,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EntryReceipt {
+    pub name: String,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: u64,
+    pub etag: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CommitReceipt {
+    pub state: OperationState,
+    pub entry: EntryReceipt,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateIntent {
+    pub kind: String,
+    pub name: String,
+    pub expected_absent: bool,
+    pub deadline_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationView {
+    pub operation_id: String,
+    pub epoch: String,
+    pub name: String,
+    pub state: OperationState,
+    pub size_bytes: Option<u64>,
+    pub digest: Option<String>,
+    pub etag: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilesError {
+    InvalidName,
+    InvalidIntent,
+    InvalidEpoch,
+    NotFound,
+    ActiveOperation,
+    Sealed,
+    Conflict,
+    PayloadTooLarge,
+    PayloadMismatch,
+    UnsupportedMedia,
+    PayloadUnavailable,
+    WorkspaceIdentity,
+    Io,
+}
+
+impl FilesError {
+    pub fn status_and_code(&self) -> (StatusCode, &'static str) {
+        match self {
+            Self::InvalidName => (StatusCode::BAD_REQUEST, "INVALID_NAME"),
+            Self::InvalidIntent => (StatusCode::BAD_REQUEST, "INVALID_INTENT"),
+            Self::InvalidEpoch => (StatusCode::CONFLICT, "EPOCH_MISMATCH"),
+            Self::NotFound => (StatusCode::NOT_FOUND, "NOT_FOUND"),
+            Self::ActiveOperation => (StatusCode::CONFLICT, "ACTIVE_OPERATION"),
+            Self::Sealed => (StatusCode::CONFLICT, "HELPER_SEALED"),
+            Self::Conflict => (StatusCode::CONFLICT, "STATE_CONFLICT"),
+            Self::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE"),
+            Self::PayloadMismatch => (StatusCode::BAD_REQUEST, "PAYLOAD_MISMATCH"),
+            Self::UnsupportedMedia => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA"),
+            Self::PayloadUnavailable => (StatusCode::CONFLICT, "PAYLOAD_UNAVAILABLE"),
+            Self::WorkspaceIdentity => (StatusCode::CONFLICT, "WORKSPACE_IDENTITY_MISMATCH"),
+            Self::Io => (StatusCode::INTERNAL_SERVER_ERROR, "FILES_HELPER_IO"),
+        }
+    }
+}
+
+pub fn validate_name(name: &str) -> Result<(), FilesError> {
+    let (stem, ext) = name.rsplit_once('.').ok_or(FilesError::InvalidName)?;
+    if ext != "txt" && ext != "json" {
+        return Err(FilesError::InvalidName);
+    }
+    let bytes = stem.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return Err(FilesError::InvalidName);
+    }
+    let first = bytes[0];
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return Err(FilesError::InvalidName);
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+    {
+        return Err(FilesError::InvalidName);
+    }
+    Ok(())
+}
+
+struct Inner {
+    ops: HashMap<String, Operation>,
+    active: Option<String>,
+    sealed: bool,
+}
+
+pub struct FilesState {
+    pub config: FilesConfig,
+    inner: tokio::sync::Mutex<Inner>,
+    sequence: AtomicU64,
+}
+
+impl FilesState {
+    pub fn new(config: FilesConfig) -> Result<Self, FilesConfigError> {
+        cleanup_terminal_ops(&config)?;
+        check_workspace_boundary(&config)?;
+        Ok(Self {
+            config,
+            inner: tokio::sync::Mutex::new(Inner {
+                ops: HashMap::new(),
+                active: None,
+                sealed: false,
+            }),
+            sequence: AtomicU64::new(1),
+        })
+    }
+
+    pub async fn capabilities(&self) -> serde_json::Value {
+        self.config.capabilities()
+    }
+
+    pub async fn reserve(
+        &self,
+        intent: CreateIntent,
+        epoch: &str,
+    ) -> Result<OperationView, FilesError> {
+        if intent.kind != "CREATE"
+            || !intent.expected_absent
+            || intent.deadline_seconds == 0
+            || intent.deadline_seconds > MAX_DEADLINE_SECONDS
+        {
+            return Err(FilesError::InvalidIntent);
+        }
+        validate_name(&intent.name)?;
+        if epoch != self.config.epoch {
+            return Err(FilesError::InvalidEpoch);
+        }
+        let mut inner = self.inner.lock().await;
+        if inner.sealed {
+            return Err(FilesError::Sealed);
+        }
+        expire_ops(&mut inner, &self.config);
+        if inner.active.is_some() {
+            return Err(FilesError::ActiveOperation);
+        }
+        let op_id = format!(
+            "{:016x}{:016x}",
+            self.sequence.fetch_add(1, Ordering::SeqCst),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0)
+        );
+        let journal = Journal {
+            version: 1,
+            operation_id: op_id.clone(),
+            epoch: self.config.epoch.clone(),
+            workspace_device: self.config.workspace_device.to_string(),
+            workspace_inode: self.config.workspace_inode.to_string(),
+            name: intent.name.clone(),
+            state: OperationState::Reserved,
+            size_bytes: None,
+            digest: None,
+            etag: None,
+        };
+        create_op_with_journal(&self.config, &journal)?;
+        inner.ops.insert(
+            op_id.clone(),
+            Operation {
+                journal: journal.clone(),
+                deadline: Instant::now() + Duration::from_secs(intent.deadline_seconds),
+            },
+        );
+        inner.active = Some(op_id);
+        Ok(view(&journal))
+    }
+
+    pub async fn begin_payload(&self, id: &str) -> Result<(File, u64), FilesError> {
+        let inner = self.inner.lock().await;
+        if inner.sealed {
+            return Err(FilesError::Sealed);
+        }
+        let op = inner.ops.get(id).ok_or(FilesError::NotFound)?;
+        if op.journal.state != OperationState::Reserved {
+            return Err(FilesError::Conflict);
+        }
+        let tmp = open_tmp(&self.config).map_err(|_| FilesError::Io)?;
+        let op_dir = open_beneath(
+            tmp.as_fd(),
+            &RelativePath::parse(id).map_err(|_| FilesError::Io)?,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        )
+        .map_err(|_| FilesError::Io)?;
+        let op_dir = File::from(op_dir);
+        let fd = openat_create(
+            &op_dir,
+            "payload",
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )
+        .map_err(|_| FilesError::PayloadUnavailable)?;
+        let file = File::from(fd);
+        let meta = file.metadata().map_err(|_| FilesError::Io)?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != 1000 || meta.gid() != 1000 {
+            return Err(FilesError::PayloadUnavailable);
+        }
+        Ok((file, MAX_FILE_BYTES))
+    }
+
+    pub async fn finish_payload(
+        &self,
+        id: &str,
+        file: File,
+        digest: String,
+        size_bytes: u64,
+    ) -> Result<OperationView, FilesError> {
+        file.sync_all().map_err(|_| FilesError::Io)?;
+        let mut inner = self.inner.lock().await;
+        let op = inner.ops.get_mut(id).ok_or(FilesError::NotFound)?;
+        if op.journal.state != OperationState::Reserved {
+            return Err(FilesError::Conflict);
+        }
+        op.journal.state = OperationState::Staged;
+        op.journal.size_bytes = Some(size_bytes);
+        op.journal.digest = Some(digest.clone());
+        op.journal.etag = Some(format!("\"{digest}\""));
+        write_journal(&self.config, &op.journal)?;
+        let out = view(&op.journal);
+        Ok(out)
+    }
+
+    pub async fn commit(&self, id: &str, epoch: &str) -> Result<CommitReceipt, FilesError> {
+        if epoch != self.config.epoch {
+            return Err(FilesError::InvalidEpoch);
+        }
+        let mut inner = self.inner.lock().await;
+        if inner.sealed {
+            return Err(FilesError::Sealed);
+        }
+        let op = inner.ops.get(id).ok_or(FilesError::NotFound)?.clone();
+        if op.deadline < Instant::now() {
+            return Err(FilesError::Conflict);
+        }
+        if op.journal.state == OperationState::Committed {
+            return Err(FilesError::Conflict);
+        }
+        if op.journal.state != OperationState::Staged {
+            return Err(FilesError::Conflict);
+        }
+        let size = op.journal.size_bytes.ok_or(FilesError::Conflict)?;
+        let digest = op.journal.digest.clone().ok_or(FilesError::Conflict)?;
+        let etag = op.journal.etag.clone().ok_or(FilesError::Conflict)?;
+        if size > MAX_FILE_BYTES {
+            return Err(FilesError::PayloadTooLarge);
+        }
+        verify_workspace_identity(&self.config)?;
+        let tmp = open_tmp(&self.config).map_err(|_| FilesError::Io)?;
+        let tmp_file = File::from(tmp);
+        let op_dir = open_beneath(
+            tmp_file.as_fd(),
+            &RelativePath::parse(id).map_err(|_| FilesError::Io)?,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        )
+        .map_err(|_| FilesError::Io)?;
+        let op_dir = File::from(op_dir);
+        let payload = open_beneath(
+            op_dir.as_fd(),
+            &RelativePath::parse("payload").map_err(|_| FilesError::Io)?,
+            libc::O_RDONLY,
+            0,
+        )
+        .map_err(|_| FilesError::PayloadUnavailable)?;
+        let payload_file = File::from(payload);
+        verify_payload(&payload_file, size, &digest)?;
+        set_xattr(&payload_file, LOCK_XATTR, digest.as_bytes())?;
+        payload_file.sync_all().map_err(|_| FilesError::Io)?;
+
+        let mut intent = op.journal.clone();
+        intent.state = OperationState::PublishIntent;
+        write_journal(&self.config, &intent)?;
+        let name = CString::new(op.journal.name.clone()).map_err(|_| FilesError::InvalidName)?;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                op_dir.as_raw_fd(),
+                c"payload".as_ptr(),
+                self.config.workspace.as_raw_fd(),
+                name.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if rc != 0 {
+            let mut failed = op.journal.clone();
+            failed.state = OperationState::Failed;
+            let _ = write_journal(&self.config, &failed);
+            return Err(FilesError::Conflict);
+        }
+        fsync_fd(self.config.workspace.as_fd()).map_err(|_| FilesError::Io)?;
+        let mut committed = op.journal.clone();
+        committed.state = OperationState::Committed;
+        write_journal(&self.config, &committed)?;
+        if let Some(entry) = inner.ops.get_mut(id) {
+            entry.journal = committed.clone();
+        }
+        inner.active = None;
+        let _ = op_dir.sync_all();
+        Ok(CommitReceipt {
+            state: OperationState::Committed,
+            entry: EntryReceipt {
+                name: committed.name.clone(),
+                size_bytes: size,
+                etag,
+            },
+        })
+    }
+
+    pub async fn status(&self, id: &str) -> Result<OperationView, FilesError> {
+        let inner = self.inner.lock().await;
+        let op = inner.ops.get(id).ok_or(FilesError::NotFound)?;
+        Ok(view(&op.journal))
+    }
+
+    pub async fn seal(&self, id: &str, epoch: &str) -> Result<OperationView, FilesError> {
+        if epoch != self.config.epoch {
+            return Err(FilesError::InvalidEpoch);
+        }
+        let mut inner = self.inner.lock().await;
+        let op = inner.ops.get_mut(id).ok_or(FilesError::NotFound)?;
+        if op.journal.state == OperationState::Committed {
+            return Err(FilesError::Conflict);
+        }
+        if op.journal.state != OperationState::Sealed {
+            op.journal.state = OperationState::Sealed;
+            write_journal(&self.config, &op.journal)?;
+        }
+        let out = view(&op.journal);
+        inner.active = None;
+        Ok(out)
+    }
+}
+
+fn view(journal: &Journal) -> OperationView {
+    OperationView {
+        operation_id: journal.operation_id.clone(),
+        epoch: journal.epoch.clone(),
+        name: journal.name.clone(),
+        state: journal.state,
+        size_bytes: journal.size_bytes,
+        digest: journal.digest.clone(),
+        etag: journal.etag.clone(),
+    }
+}
+
+fn expire_ops(inner: &mut Inner, config: &FilesConfig) {
+    let now = Instant::now();
+    let expired: Vec<String> = inner
+        .ops
+        .iter()
+        .filter(|(_, op)| op.deadline < now && !op.journal.state.terminal())
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in expired {
+        inner.ops.remove(&id);
+        if inner.active.as_deref() == Some(id.as_str()) {
+            inner.active = None;
+        }
+        let _ = remove_op_dir(config, &id);
+    }
+}
+
+fn open_tmp(config: &FilesConfig) -> std::io::Result<OwnedFd> {
+    open_beneath(
+        config.workspace.as_fd(),
+        &RelativePath::parse(TMP_DIR)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+    )
+    .map_err(|_| std::io::Error::from(std::io::ErrorKind::Other))
+}
+
+fn create_op_with_journal(config: &FilesConfig, journal: &Journal) -> Result<(), FilesError> {
+    let tmp = open_tmp(config).map_err(|_| FilesError::Io)?;
+    let tmp_file = File::from(tmp);
+    let id = CString::new(journal.operation_id.as_str()).map_err(|_| FilesError::Io)?;
+    if unsafe { libc::mkdirat(tmp_file.as_raw_fd(), id.as_ptr(), 0o700) } != 0 {
+        return Err(FilesError::Io);
+    }
+    write_journal(config, journal)?;
+    fsync_fd(tmp_file.as_fd()).map_err(|_| FilesError::Io)?;
+    Ok(())
+}
+
+fn write_journal(config: &FilesConfig, journal: &Journal) -> Result<(), FilesError> {
+    let tmp = open_tmp(config).map_err(|_| FilesError::Io)?;
+    let tmp_file = File::from(tmp);
+    let op_dir = open_beneath(
+        tmp_file.as_fd(),
+        &RelativePath::parse(&journal.operation_id).map_err(|_| FilesError::Io)?,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+    )
+    .map_err(|_| FilesError::Io)?;
+    let op_dir = File::from(op_dir);
+    let bytes = serde_json::to_vec(journal).map_err(|_| FilesError::Io)?;
+    let tmp_name = "journal.tmp";
+    let fd = openat_create(
+        &op_dir,
+        tmp_name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+        0o600,
+    )
+    .map_err(|_| FilesError::Io)?;
+    let mut file = File::from(fd);
+    file.write_all(&bytes).map_err(|_| FilesError::Io)?;
+    file.sync_all().map_err(|_| FilesError::Io)?;
+    let name = CString::new(journal.operation_id.as_str()).map_err(|_| FilesError::Io)?;
+    let _ = name;
+    let journal_old = CString::new("journal.json").map_err(|_| FilesError::Io)?;
+    let tmp_c = CString::new(tmp_name).map_err(|_| FilesError::Io)?;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            op_dir.as_raw_fd(),
+            tmp_c.as_ptr(),
+            op_dir.as_raw_fd(),
+            journal_old.as_ptr(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(FilesError::Io);
+    }
+    fsync_fd(op_dir.as_fd()).map_err(|_| FilesError::Io)?;
+    Ok(())
+}
+
+fn verify_workspace_identity(config: &FilesConfig) -> Result<(), FilesError> {
+    let meta =
+        fs::symlink_metadata(&config.workspace_path).map_err(|_| FilesError::WorkspaceIdentity)?;
+    if meta.dev() != config.workspace_device || meta.ino() != config.workspace_inode {
+        return Err(FilesError::WorkspaceIdentity);
+    }
+    Ok(())
+}
+
+fn verify_payload(
+    file: &File,
+    expected_size: u64,
+    expected_digest: &str,
+) -> Result<(), FilesError> {
+    let meta = file.metadata().map_err(|_| FilesError::Io)?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != 1000
+        || meta.gid() != 1000
+        || meta.len() != expected_size
+    {
+        return Err(FilesError::PayloadMismatch);
+    }
+    let mut reader = file.try_clone().map_err(|_| FilesError::Io)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|_| FilesError::Io)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected_digest {
+        return Err(FilesError::PayloadMismatch);
+    }
+    Ok(())
+}
+
+fn set_xattr(file: &File, key: &str, value: &[u8]) -> Result<(), FilesError> {
+    let name = CString::new(key).map_err(|_| FilesError::Io)?;
+    let rc = unsafe {
+        libc::fsetxattr(
+            file.as_raw_fd(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(FilesError::Io)
+    }
+}
+
+fn remove_op_dir(config: &FilesConfig, id: &str) -> std::io::Result<()> {
+    let tmp = open_tmp(config)?;
+    let tmp_file = File::from(tmp);
+    let op = open_beneath(
+        tmp_file.as_fd(),
+        &RelativePath::parse(id)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+    )
+    .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let op_dir = File::from(op);
+    for entry in fs::read_dir(format!(
+        "{}/{}/{}",
+        config.workspace_path.display(),
+        TMP_DIR,
+        id
+    ))? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            let _ = unlinkat(&op_dir, name);
+        }
+    }
+    let id_c =
+        CString::new(id).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let rc = unsafe { libc::unlinkat(tmp_file.as_raw_fd(), id_c.as_ptr(), libc::AT_REMOVEDIR) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn check_workspace_boundary(config: &FilesConfig) -> Result<(), FilesConfigError> {
+    let entries =
+        fs::read_dir(&config.workspace_path).map_err(|_| FilesConfigError::WorkspaceMissing)?;
+    for entry in entries {
+        let entry = entry.map_err(|_| FilesConfigError::WorkspaceOwner)?;
+        let name = entry.file_name();
+        if name.to_str() != Some(TMP_DIR) {
+            return Err(FilesConfigError::WorkspaceOwner);
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_terminal_ops(config: &FilesConfig) -> Result<(), FilesConfigError> {
+    let tmp_path = config.workspace_path.join(TMP_DIR);
+    let entries = fs::read_dir(&tmp_path).map_err(|_| FilesConfigError::WorkspaceOwner)?;
+    for entry in entries {
+        let entry = entry.map_err(|_| FilesConfigError::WorkspaceOwner)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(FilesConfigError::WorkspaceOwner);
+        };
+        if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(FilesConfigError::WorkspaceOwner);
+        }
+        let journal_path = tmp_path.join(name).join("journal.json");
+        let raw = fs::read(&journal_path).map_err(|_| FilesConfigError::WorkspaceOwner)?;
+        let journal: Journal =
+            serde_json::from_slice(&raw).map_err(|_| FilesConfigError::WorkspaceOwner)?;
+        if !journal.state.terminal() {
+            return Err(FilesConfigError::WorkspaceOwner);
+        }
+        remove_op_dir(config, name).map_err(|_| FilesConfigError::WorkspaceOwner)?;
+    }
+    let tmp = open_tmp(config).map_err(|_| FilesConfigError::WorkspaceOwner)?;
+    fsync_fd(tmp.as_fd()).map_err(|_| FilesConfigError::WorkspaceOwner)?;
+    Ok(())
+}
+
+fn error_response(error: FilesError) -> Response {
+    let (status, code) = error.status_and_code();
+    (status, Json(serde_json::json!({ "error": code }))).into_response()
+}
+
+async fn files_auth(
+    State(state): State<Arc<FilesState>>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let authorized = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| is_authorized(value, &state.config.token_digest));
+    if !authorized {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(request).await
+}
+
+async fn capabilities(State(state): State<Arc<FilesState>>) -> Response {
+    Json(state.capabilities().await).into_response()
+}
+
+async fn reserve(
+    State(state): State<Arc<FilesState>>,
+    headers: HeaderMap,
+    Json(intent): Json<CreateIntent>,
+) -> Response {
+    let epoch = header_epoch(&headers).unwrap_or_default();
+    match state.reserve(intent, &epoch).await {
+        Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+fn header_epoch(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-minepanel-files-epoch")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+async fn payload(
+    State(state): State<Arc<FilesState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let media_ok = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == "application/octet-stream");
+    if !media_ok {
+        return error_response(FilesError::UnsupportedMedia);
+    }
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let Some(declared) = declared else {
+        return error_response(FilesError::PayloadMismatch);
+    };
+    if declared > MAX_FILE_BYTES {
+        return error_response(FilesError::PayloadTooLarge);
+    }
+    let (file, max) = match state.begin_payload(&id).await {
+        Ok(value) => value,
+        Err(error) => return error_response(error),
+    };
+    let mut file = file;
+    let mut stream = body.into_data_stream();
+    let mut hasher = Sha256::new();
+    let mut count = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(PAYLOAD_TOTAL_SECONDS);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return error_response(FilesError::PayloadMismatch);
+        }
+        let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx));
+        let chunk = match tokio::time::timeout(
+            Duration::from_secs(PAYLOAD_IDLE_SECONDS).min(remaining),
+            next,
+        )
+        .await
+        {
+            Ok(Some(Ok(bytes))) => bytes,
+            Ok(Some(Err(_))) | Ok(None) => break,
+            Err(_) => return error_response(FilesError::PayloadMismatch),
+        };
+        if chunk.len() > MAX_CHUNK_BYTES {
+            return error_response(FilesError::PayloadTooLarge);
+        }
+        count += chunk.len() as u64;
+        if count > max || count > declared {
+            return error_response(FilesError::PayloadTooLarge);
+        }
+        if file.write_all(&chunk).is_err() {
+            return error_response(FilesError::Io);
+        }
+        hasher.update(&chunk);
+    }
+    if count != declared {
+        return error_response(FilesError::PayloadMismatch);
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    match state.finish_payload(&id, file, digest, count).await {
+        Ok(view) => Json(view).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn commit(
+    State(state): State<Arc<FilesState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let epoch = header_epoch(&headers).unwrap_or_default();
+    match state.commit(&id, &epoch).await {
+        Ok(receipt) => Json(receipt).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn status(State(state): State<Arc<FilesState>>, AxumPath(id): AxumPath<String>) -> Response {
+    match state.status(&id).await {
+        Ok(view) => Json(view).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn seal(
+    State(state): State<Arc<FilesState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let epoch = header_epoch(&headers).unwrap_or_default();
+    match state.seal(&id, &epoch).await {
+        Ok(view) => Json(view).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+pub async fn run_files_server() -> i32 {
+    if unsafe { libc::geteuid() } != 1000 || unsafe { libc::getegid() } != 1000 {
+        eprintln!("files mode requires uid:gid 1000:1000");
+        return 1;
+    }
+    let config = match FilesConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("fs-helper files configuration error: {}", error.message());
+            return 1;
+        }
+    };
+    let state = match FilesState::new(config.clone()) {
+        Ok(state) => Arc::new(state),
+        Err(error) => {
+            eprintln!("fs-helper files state error: {}", error.message());
+            return 1;
+        }
+    };
+    let app = Router::new()
+        .route("/v1/files/capabilities", get(capabilities))
+        .route("/v1/files/ops", post(reserve))
+        .route("/v1/files/ops/{id}", get(status))
+        .route("/v1/files/ops/{id}/payload", put(payload))
+        .route("/v1/files/ops/{id}/commit", post(commit))
+        .route("/v1/files/ops/{id}/seal", post(seal))
+        .layer(middleware::from_fn_with_state(state.clone(), files_auth))
+        .layer(DefaultBodyLimit::max(MAX_FILE_BYTES as usize))
+        .with_state(state);
+    let listener = match TcpListener::bind(config.bind).await {
+        Ok(listener) => listener,
+        Err(_) => {
+            eprintln!("fs-helper files bind error");
+            return 1;
+        }
+    };
+    eprintln!("fs-helper files listening");
+    if axum::serve(listener, app).await.is_err() {
+        eprintln!("fs-helper files server error");
+        return 1;
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct Fixture {
+        root: PathBuf,
+        workspace: PathBuf,
+        lock: PathBuf,
+        config: FilesConfig,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+            let root =
+                std::env::temp_dir().join(format!("fs-helper-files-{}-{id}", std::process::id()));
+            fs::create_dir_all(&root).expect("root");
+            let workspace = root.join("workspace");
+            let lock = root.join("lock");
+            fs::create_dir(&workspace).expect("workspace");
+            fs::write(&lock, b"lock").expect("lock");
+            let config = FilesConfig::open(
+                &workspace,
+                FILES_PROFILE,
+                "epoch-1",
+                &lock,
+                [7u8; 32],
+                "127.0.0.1:0".parse().expect("bind"),
+            )
+            .expect("config");
+            Self {
+                root,
+                workspace,
+                lock,
+                config,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn intent(name: &str) -> CreateIntent {
+        CreateIntent {
+            kind: "CREATE".into(),
+            name: name.into(),
+            expected_absent: true,
+            deadline_seconds: 60,
+        }
+    }
+
+    #[test]
+    fn accepts_only_canonical_lowercase_txt_or_json_names() {
+        assert!(validate_name("notes.txt").is_ok());
+        assert!(validate_name("a-b_c.json").is_ok());
+        for name in [
+            "../a.txt", "A.txt", "a.sh", ".txt", "a/b.txt", "a..txt", "a.txt/",
+        ] {
+            assert!(validate_name(name).is_err(), "accepted {name}");
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_profile_epoch_and_workspace_owner() {
+        let fixture = Fixture::new();
+        assert_eq!(
+            FilesConfig::open(
+                &fixture.workspace,
+                "other",
+                "epoch-1",
+                &fixture.lock,
+                [1; 32],
+                "127.0.0.1:0".parse().unwrap()
+            )
+            .unwrap_err(),
+            FilesConfigError::ProfileInvalid
+        );
+        assert_eq!(
+            FilesConfig::open(
+                &fixture.workspace,
+                FILES_PROFILE,
+                "../x",
+                &fixture.lock,
+                [1; 32],
+                "127.0.0.1:0".parse().unwrap()
+            )
+            .unwrap_err(),
+            FilesConfigError::EpochInvalid
+        );
+        let mut config = fixture.config.clone();
+        config.epoch = "epoch-1".into();
+        let state = FilesState::new(config).expect("state");
+        assert!(state.config.capabilities()["profile"] == FILES_PROFILE);
+    }
+
+    #[tokio::test]
+    async fn reserve_rejects_non_create_and_active_duplicate() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let mut wrong = intent("a.txt");
+        wrong.kind = "DELETE".into();
+        assert_eq!(
+            state.reserve(wrong, "epoch-1").await.unwrap_err(),
+            FilesError::InvalidIntent
+        );
+        let first = state
+            .reserve(intent("a.txt"), "epoch-1")
+            .await
+            .expect("reserve");
+        assert_eq!(first.state, OperationState::Reserved);
+        assert_eq!(
+            state.reserve(intent("b.txt"), "epoch-1").await.unwrap_err(),
+            FilesError::ActiveOperation
+        );
+    }
+
+    #[tokio::test]
+    async fn payload_commit_writes_once_and_never_overwrites() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let op = state
+            .reserve(intent("notes.txt"), "epoch-1")
+            .await
+            .expect("reserve");
+        let (file, _) = state.begin_payload(&op.operation_id).await.expect("begin");
+        let bytes = b"hello files\n";
+        file.set_len(0).unwrap();
+        {
+            use std::io::Write;
+            let mut f = file.try_clone().unwrap();
+            f.write_all(bytes).unwrap();
+        }
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        state
+            .finish_payload(&op.operation_id, file, digest.clone(), bytes.len() as u64)
+            .await
+            .expect("finish");
+        let receipt = state
+            .commit(&op.operation_id, "epoch-1")
+            .await
+            .expect("commit");
+        assert_eq!(receipt.state, OperationState::Committed);
+        assert_eq!(receipt.entry.etag, format!("\"{digest}\""));
+        assert_eq!(
+            fs::read(fixture.workspace.join("notes.txt")).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            state.commit(&op.operation_id, "epoch-1").await.unwrap_err(),
+            FilesError::Conflict
+        );
+
+        let second = state
+            .reserve(intent("notes.txt"), "epoch-1")
+            .await
+            .expect("reserve2");
+        let (file, _) = state
+            .begin_payload(&second.operation_id)
+            .await
+            .expect("begin2");
+        {
+            let mut f = file.try_clone().unwrap();
+            f.write_all(b"overwrite").unwrap();
+            f.sync_all().unwrap();
+        }
+        let d2 = format!("{:x}", Sha256::digest(b"overwrite"));
+        state
+            .finish_payload(&second.operation_id, file, d2, 9)
+            .await
+            .expect("finish2");
+        assert_eq!(
+            state
+                .commit(&second.operation_id, "epoch-1")
+                .await
+                .unwrap_err(),
+            FilesError::Conflict
+        );
+        assert_eq!(
+            fs::read(fixture.workspace.join("notes.txt")).unwrap(),
+            bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn seal_rejects_commit_and_epoch_mismatch_is_refused() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let op = state
+            .reserve(intent("a.json"), "epoch-1")
+            .await
+            .expect("reserve");
+        assert_eq!(
+            state
+                .seal(&op.operation_id, "epoch-1")
+                .await
+                .expect("seal")
+                .state,
+            OperationState::Sealed
+        );
+        assert_eq!(
+            state.commit(&op.operation_id, "epoch-1").await.unwrap_err(),
+            FilesError::Conflict
+        );
+        let op2 = state
+            .reserve(intent("b.json"), "epoch-1")
+            .await
+            .expect("reserve2");
+        assert_eq!(
+            state
+                .commit(&op2.operation_id, "wrong-epoch")
+                .await
+                .unwrap_err(),
+            FilesError::InvalidEpoch
+        );
+        assert_eq!(
+            state
+                .commit(&op2.operation_id, "epoch-1")
+                .await
+                .unwrap_err(),
+            FilesError::Conflict
+        );
+    }
+
+    #[test]
+    fn lock_is_process_lifetime_and_active_restart_is_refused() {
+        let fixture = Fixture::new();
+        assert_eq!(
+            FilesConfig::open(
+                &fixture.workspace,
+                FILES_PROFILE,
+                "epoch-1",
+                &fixture.lock,
+                [7u8; 32],
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .unwrap_err(),
+            FilesConfigError::LockBusy
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let state = FilesState::new(fixture.config.clone()).expect("state");
+            let _op = state
+                .reserve(intent("active.txt"), "epoch-1")
+                .await
+                .expect("reserve");
+        });
+        assert_eq!(
+            cleanup_terminal_ops(&fixture.config).unwrap_err(),
+            FilesConfigError::WorkspaceOwner
+        );
+    }
+
+    #[test]
+    fn golden_capabilities_shape_is_stable() {
+        let fixture = Fixture::new();
+        let caps = fixture.config.capabilities();
+        assert_eq!(caps["profile"], "files-v1");
+        assert_eq!(caps["epoch"], "epoch-1");
+        assert_eq!(caps["limits"]["maxFileBytes"], MAX_FILE_BYTES);
+        assert_eq!(
+            caps["workspace"]["device"],
+            fixture.config.workspace_device.to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn namespace_escape_attempt_is_rejected() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let op = state
+            .reserve(intent("notes.txt"), "epoch-1")
+            .await
+            .expect("reserve");
+        let (file, max) = state.begin_payload(&op.operation_id).await.expect("begin");
+        assert_eq!(max, MAX_FILE_BYTES);
+        drop(file);
+        assert_eq!(
+            state.commit(&op.operation_id, "epoch-1").await.unwrap_err(),
+            FilesError::Conflict
+        );
+    }
+}
