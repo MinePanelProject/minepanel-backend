@@ -9,7 +9,7 @@ import {
   type OnModuleDestroy,
   Optional,
 } from '@nestjs/common';
-import { and, asc, eq, inArray, lte, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, lte, or, sql } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
 import { AUDIT_ACTIONS, AUDIT_TARGET_TYPES, SYSTEM_EVENT_TYPES } from 'src/audit/audit-actions';
 import { SYSTEM_ACTOR } from 'src/common/event-record';
@@ -17,6 +17,7 @@ import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { schedulerControl, schedulerDefinitions, schedulerRuns, users } from 'src/db/schema';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
+import { detectAuthorityLoss } from './scheduler-authority';
 import { SchedulerBackupService } from './scheduler-backup.service';
 import {
   jitterMs,
@@ -46,6 +47,8 @@ export class SchedulerPlannerService
   private readonly logger = new Logger(SchedulerPlannerService.name);
   private readonly bootId = randomUUID();
   private timer: NodeJS.Timeout | null = null;
+  private nextTickAt = 0;
+  private consecutiveFailures = 0;
   private planning = false;
   private stopping = false;
   private tickPromise: Promise<void> | null = null;
@@ -60,7 +63,9 @@ export class SchedulerPlannerService
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
-    this.timer = setInterval(() => void this.tick(), 2_000);
+    this.timer = setInterval(() => {
+      if (Date.now() >= this.nextTickAt - 250) void this.tick();
+    }, 2_000);
     this.timer.unref();
     setImmediate(() => void this.tick());
   }
@@ -102,7 +107,12 @@ export class SchedulerPlannerService
         }
         await this.authorityDetector();
         await this.work();
+        this.consecutiveFailures = 0;
+        this.nextTickAt = Date.now() + 2_000;
       } catch {
+        this.consecutiveFailures += 1;
+        const capped = Math.min(30_000, 2_000 * 2 ** Math.min(this.consecutiveFailures, 4));
+        this.nextTickAt = Date.now() + Math.floor(Math.random() * (capped + 1));
         this.logger.warn('scheduler tick failed');
       } finally {
         this.planning = false;
@@ -114,6 +124,8 @@ export class SchedulerPlannerService
 
   private async cleanup(): Promise<void> {
     await this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
       const [control] = await tx
         .select()
         .from(schedulerControl)
@@ -180,11 +192,26 @@ export class SchedulerPlannerService
           LIMIT 100
         )
       `);
+      await tx.execute(sql`
+        DELETE FROM scheduler_definitions d
+        WHERE d.id IN (
+          SELECT d.id FROM scheduler_definitions d
+          WHERE d.state = 'DELETED'
+            AND d.deleted_at IS NOT NULL
+            AND d.deleted_at < clock_timestamp() - interval '30 days'
+            AND NOT EXISTS (SELECT 1 FROM scheduler_runs r WHERE r.schedule_id = d.id)
+            AND NOT EXISTS (SELECT 1 FROM scheduler_requests q WHERE q.target_id = d.id)
+          ORDER BY d.deleted_at, d.id
+          LIMIT 100
+        )
+      `);
     });
   }
 
   private async plan(): Promise<void> {
     await this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
       const [control] = await tx
         .select()
         .from(schedulerControl)
@@ -228,8 +255,6 @@ export class SchedulerPlannerService
             ),
           );
         this.lastRenewAt = now.getTime();
-      } else {
-        return;
       }
       const due = await tx
         .select()
@@ -438,8 +463,10 @@ export class SchedulerPlannerService
 
   private async work(): Promise<void> {
     const run = await this.db.transaction(async (tx) => {
-      await tx
-        .select({ id: schedulerControl.id })
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
+      const [control] = await tx
+        .select()
         .from(schedulerControl)
         .where(eq(schedulerControl.id, 'singleton'))
         .for('update');
@@ -464,7 +491,15 @@ export class SchedulerPlannerService
             sql`${schedulerRuns.startBy} > ${now.toISOString()}::timestamptz`,
           ),
         )
-        .orderBy(asc(schedulerRuns.readyAt), asc(schedulerRuns.nominalAt), asc(schedulerRuns.id))
+        .orderBy(
+          control?.fairnessCursor
+            ? sql`CASE WHEN ${schedulerRuns.serverId} > ${control.fairnessCursor} THEN 0 ELSE 1 END`
+            : asc(schedulerRuns.serverId),
+          asc(schedulerRuns.serverId),
+          asc(schedulerRuns.readyAt),
+          asc(schedulerRuns.nominalAt),
+          asc(schedulerRuns.id),
+        )
         .limit(1)
         .for('update', { skipLocked: true });
       const candidate = candidates[0];
@@ -526,6 +561,10 @@ export class SchedulerPlannerService
         .where(and(eq(schedulerRuns.id, candidate.id), eq(schedulerRuns.state, candidate.state)))
         .returning();
       if (claimed !== null) {
+        await tx
+          .update(schedulerControl)
+          .set({ fairnessCursor: claimed.serverId })
+          .where(eq(schedulerControl.id, 'singleton'));
         await this.audit.record(
           {
             actor: SYSTEM_ACTOR,
@@ -570,83 +609,7 @@ export class SchedulerPlannerService
   }
 
   private async authorityDetector(): Promise<void> {
-    await this.db.transaction(async (tx) => {
-      const [control] = await tx
-        .select()
-        .from(schedulerControl)
-        .where(eq(schedulerControl.id, 'singleton'))
-        .for('update');
-      const now = await dbNow(tx);
-      if (
-        control?.plannerOwnerId !== this.bootId ||
-        control.plannerLeaseExpiresAt === null ||
-        control.plannerLeaseExpiresAt.getTime() <= now.getTime()
-      ) {
-        return;
-      }
-      const definitions = await tx
-        .select()
-        .from(schedulerDefinitions)
-        .where(eq(schedulerDefinitions.state, 'ACTIVE'))
-        .limit(100);
-      for (const definition of definitions) {
-        const [creator] = await tx
-          .select({ role: users.role, status: users.status, must: users.mustChangePassword })
-          .from(users)
-          .where(eq(users.id, definition.createdBy))
-          .limit(1);
-        const [authority] = await tx
-          .select({ role: users.role, status: users.status, must: users.mustChangePassword })
-          .from(users)
-          .where(eq(users.id, definition.authorityUserId))
-          .limit(1);
-        const valid = (row: typeof creator): boolean =>
-          row !== undefined && row.role === 'ADMIN' && row.status === 'ACTIVE' && !row.must;
-        if (valid(creator) && valid(authority)) continue;
-        await tx
-          .update(schedulerDefinitions)
-          .set({ state: 'SUSPENDED', revision: definition.revision + 1 })
-          .where(
-            and(
-              eq(schedulerDefinitions.id, definition.id),
-              eq(schedulerDefinitions.revision, definition.revision),
-            ),
-          );
-        await tx
-          .update(schedulerRuns)
-          .set({ state: 'CANCELLED', reason: 'AUTHORITY_LOST', finishedAt: now })
-          .where(
-            and(
-              eq(schedulerRuns.scheduleId, definition.id),
-              inArray(schedulerRuns.state, ['QUEUED', 'RETRY_WAIT']),
-              inArray(
-                schedulerRuns.taskType,
-                this.backupEnabled() ? ['SERVER_CHECK', 'SERVER_BACKUP'] : ['SERVER_CHECK'],
-              ),
-            ),
-          );
-        await this.audit.record(
-          {
-            actor: SYSTEM_ACTOR,
-            action: AUDIT_ACTIONS.schedulerRunCancel,
-            targetType: AUDIT_TARGET_TYPES.schedulerSchedule,
-            targetId: definition.id,
-            metadata: { reason: 'AUTHORITY_LOST', revision: definition.revision + 1 },
-          },
-          tx,
-        );
-        await this.events.emit(
-          {
-            type: SYSTEM_EVENT_TYPES.schedulerDefinitionChanged,
-            targetType: AUDIT_TARGET_TYPES.schedulerSchedule,
-            targetId: definition.id,
-            actor: SYSTEM_ACTOR,
-            payload: { to: 'SUSPENDED', reason: 'AUTHORITY_LOST' },
-          },
-          tx,
-        );
-      }
-    });
+    await detectAuthorityLoss(this.db, this.bootId, this.audit, this.events);
   }
 
   private async execute(run: RunRow): Promise<void> {
@@ -659,6 +622,14 @@ export class SchedulerPlannerService
       return;
     }
     let result: { code: string; reason?: string };
+    const renew = setInterval(() => {
+      void this.db
+        .execute(
+          sql`UPDATE scheduler_runs SET lease_expires_at = clock_timestamp() + interval '30 seconds' WHERE id = ${run.id} AND state = 'RUNNING' AND worker_id = ${run.workerId ?? ''} AND generation = ${run.generation} AND lease_expires_at > clock_timestamp()`,
+        )
+        .catch(() => undefined);
+    }, 10_000);
+    renew.unref();
     try {
       const eligibility = await this.servers.schedulerEligibility(
         run.serverId,
@@ -671,6 +642,8 @@ export class SchedulerPlannerService
       } else result = { code: 'SERVER_ELIGIBLE' };
     } catch {
       result = { code: 'SERVER_NOT_ELIGIBLE', reason: 'STATUS' };
+    } finally {
+      clearInterval(renew);
     }
     await this.db.transaction(async (tx) => {
       const now = await dbNow(tx);
@@ -792,6 +765,8 @@ export class SchedulerPlannerService
 
   private async reap(): Promise<void> {
     await this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
       const [control] = await tx
         .select()
         .from(schedulerControl)
@@ -808,7 +783,12 @@ export class SchedulerPlannerService
       const expired = await tx
         .select()
         .from(schedulerRuns)
-        .where(and(eq(schedulerRuns.state, 'RUNNING'), lte(schedulerRuns.leaseExpiresAt, now)))
+        .where(
+          and(
+            eq(schedulerRuns.state, 'RUNNING'),
+            or(lte(schedulerRuns.leaseExpiresAt, now), lte(schedulerRuns.deadlineAt, now)),
+          ),
+        )
         .for('update', { skipLocked: true })
         .limit(8);
       for (const run of expired) {

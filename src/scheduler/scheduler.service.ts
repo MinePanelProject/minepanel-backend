@@ -155,6 +155,13 @@ const runView = (row: RunRow) => ({
 
 @Injectable()
 export class SchedulerService {
+  private async sampleDbNow(
+    tx: Parameters<Parameters<DrizzleDB['transaction']>[0]>[0],
+  ): Promise<Date> {
+    const [row] = await tx.execute<{ now: string }>(sql`SELECT clock_timestamp()::text AS now`);
+    return new Date(row?.now ?? 0);
+  }
+
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly serversService: ServersService,
@@ -188,9 +195,6 @@ export class SchedulerService {
     }
     const cadence = parseCadence(body.cadence, task.minimumIntervalMinutes);
     const key = this.parseIdempotencyKey(idempotencyKey);
-    const now = new Date();
-    const anchorAt = cadence.anchorAt ?? now;
-    const nextNominalAt = firstNominalAfter(anchorAt, cadence.minutes, now);
     const canonical = JSON.stringify({
       type: task.type,
       input: {},
@@ -208,6 +212,9 @@ export class SchedulerService {
         .from(schedulerControl)
         .where(eq(schedulerControl.id, 'singleton'))
         .for('update');
+      const now = await this.sampleDbNow(tx);
+      const anchorAt = cadence.anchorAt ?? now;
+      const nextNominalAt = firstNominalAfter(anchorAt, cadence.minutes, now);
       const existing = await tx
         .select()
         .from(schedulerRequests)
@@ -368,7 +375,7 @@ export class SchedulerService {
           return validation();
         }
       }
-      const now = new Date();
+      const now = await this.sampleDbNow(tx);
       const changedCadence =
         cadence.minutes !== row.intervalMinutes ||
         (cadence.anchorAt !== null && cadence.anchorAt.getTime() !== row.anchorAt.getTime());
@@ -448,7 +455,7 @@ export class SchedulerService {
           message: 'Authority or server is not eligible',
         });
       }
-      const now = new Date();
+      const now = await this.sampleDbNow(tx);
       const [updated] = await tx
         .update(schedulerDefinitions)
         .set({
@@ -494,7 +501,7 @@ export class SchedulerService {
     await this.db.transaction(async (tx) => {
       const row = await this.getScheduleTx(tx, serverId, scheduleId, false);
       if (row.revision !== expected) return revisionMismatch();
-      const now = new Date();
+      const now = await this.sampleDbNow(tx);
       await tx
         .update(schedulerDefinitions)
         .set({
@@ -549,15 +556,22 @@ export class SchedulerService {
       (body as { cadence?: unknown }).cadence,
       task.minimumIntervalMinutes,
     );
-    const asOf = new Date();
-    const first = firstNominalAfter(cadence.anchorAt ?? asOf, cadence.minutes, asOf);
-    const nominalTimes: string[] = [];
-    let cursor = first;
-    for (let index = 0; index < 5; index += 1) {
-      nominalTimes.push(cursor.toISOString());
-      cursor = nextNominalAfter(cursor, cadence.minutes);
-    }
-    return { asOf: asOf.toISOString(), nominalTimes };
+    return this.db.transaction(async (tx) => {
+      await tx
+        .select({ id: schedulerControl.id })
+        .from(schedulerControl)
+        .where(eq(schedulerControl.id, 'singleton'))
+        .for('update');
+      const asOf = await this.sampleDbNow(tx);
+      const first = firstNominalAfter(cadence.anchorAt ?? asOf, cadence.minutes, asOf);
+      const nominalTimes: string[] = [];
+      let cursor = first;
+      for (let index = 0; index < 5; index += 1) {
+        nominalTimes.push(cursor.toISOString());
+        cursor = nextNominalAfter(cursor, cadence.minutes);
+      }
+      return { asOf: asOf.toISOString(), nominalTimes };
+    });
   }
 
   async runNow(
@@ -573,13 +587,13 @@ export class SchedulerService {
     const hash = createHash('sha256')
       .update(JSON.stringify({ operation: 'RUN_NOW', serverId, scheduleId, revision: expected }))
       .digest('hex');
-    const now = new Date();
     return this.db.transaction(async (tx) => {
       await tx
         .select({ id: schedulerControl.id })
         .from(schedulerControl)
         .where(eq(schedulerControl.id, 'singleton'))
         .for('update');
+      const now = await this.sampleDbNow(tx);
       const existing = await tx
         .select()
         .from(schedulerRequests)
@@ -821,7 +835,7 @@ export class SchedulerService {
         });
       }
       if (run.state === 'QUEUED' || run.state === 'RETRY_WAIT') {
-        const now = new Date();
+        const now = await this.sampleDbNow(tx);
         const [updated] = await tx
           .update(schedulerRuns)
           .set({
@@ -872,7 +886,7 @@ export class SchedulerService {
       const row = await this.getScheduleTx(tx, serverId, scheduleId, false);
       if (row.revision !== expected) return revisionMismatch();
       if (row.state === state) return view(row);
-      const now = new Date();
+      const now = await this.sampleDbNow(tx);
       const [updated] = await tx
         .update(schedulerDefinitions)
         .set({
@@ -928,7 +942,7 @@ export class SchedulerService {
       )
       .for('update');
     if (rows.length === 0) return;
-    const now = new Date();
+    const now = await this.sampleDbNow(tx);
     await tx
       .update(schedulerRuns)
       .set({ state: 'CANCELLED', reason, finishedAt: now })

@@ -6,7 +6,7 @@ import { JwtService } from '@nestjs/jwt';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import cookieParser from 'cookie-parser';
-import { sql as drizzleSql, eq, inArray } from 'drizzle-orm';
+import { and, sql as drizzleSql, eq, inArray } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import request from 'supertest';
@@ -396,6 +396,8 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       state: 'QUEUED',
     });
     await db.delete(schema.servers).where(eq(schema.servers.id, cascadeServerId));
+    const planner = app.get(SchedulerPlannerService);
+    await planner.tick();
     const definitions = await db
       .select()
       .from(schema.schedulerDefinitions)
@@ -405,7 +407,173 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       .from(schema.schedulerRuns)
       .where(eq(schema.schedulerRuns.scheduleId, definition.id));
     expect(definitions).toHaveLength(1);
+    expect(definitions[0]?.state).toBe('DELETED');
     expect(runs).toHaveLength(1);
+    expect(runs[0]?.state).toBe('CANCELLED');
+    expect(runs[0]?.reason).toBe('SERVER_ABSENT');
+    await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+  });
+
+  it('summarizes stale occurrences and still enqueues the newest fresh occurrence', async () => {
+    const now = Date.now();
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(now - 121 * 60_000),
+        nextNominalAt: new Date(now - 121 * 60_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const planner = app.get(SchedulerPlannerService);
+    await planner.tick();
+    const runs = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    const missed = runs.find((run) => run.origin === 'MISSED_RANGE');
+    expect(missed?.state).toBe('SKIPPED');
+    expect(missed?.missedCount).toBe(2);
+    expect(runs.some((run) => run.origin === 'SCHEDULED')).toBe(true);
+    await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+  });
+
+  it('records truthful overlap evidence without phantom enqueue evidence', async () => {
+    const now = Date.now();
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(now - 64 * 60_000),
+        nextNominalAt: new Date(now - 64 * 60_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const [outstanding] = await db
+      .insert(schema.schedulerRuns)
+      .values({
+        scheduleId: definition.id,
+        serverId,
+        origin: 'SCHEDULED',
+        definitionRevision: 1,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        inputSnapshot: {},
+        authorityUserId: adminId,
+        nominalAt: new Date(now - 124 * 60_000),
+        readyAt: new Date(now + 3600_000),
+        startBy: new Date(now + 3600_000),
+        state: 'QUEUED',
+      })
+      .returning();
+    if (outstanding === undefined) throw new Error('run missing');
+    const planner = app.get(SchedulerPlannerService);
+    await planner.tick();
+    const runs = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    const overlap = runs.find((run) => run.reason === 'OVERLAP');
+    expect(overlap?.state).toBe('SKIPPED');
+    expect(overlap?.id).toBeTruthy();
+    const overlapAudits = await db
+      .select()
+      .from(schema.auditLog)
+      .where(
+        and(
+          eq(schema.auditLog.action, 'scheduler.run.skip'),
+          eq(schema.auditLog.targetId, overlap?.id ?? ''),
+        ),
+      );
+    expect(overlapAudits).toHaveLength(1);
+    const enqueueAudits = await db
+      .select()
+      .from(schema.auditLog)
+      .where(
+        and(
+          eq(schema.auditLog.action, 'scheduler.run.enqueue'),
+          eq(schema.auditLog.targetId, overlap?.id ?? ''),
+        ),
+      );
+    expect(enqueueAudits).toHaveLength(0);
+    await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+  });
+
+  it('keeps AMBIGUOUS runs through history cleanup', async () => {
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(Date.now() + 3600_000),
+        nextNominalAt: new Date(Date.now() + 3600_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const [ambiguous] = await db
+      .insert(schema.schedulerRuns)
+      .values({
+        scheduleId: definition.id,
+        serverId,
+        origin: 'MANUAL',
+        definitionRevision: 1,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        inputSnapshot: {},
+        authorityUserId: adminId,
+        nominalAt: new Date(Date.now() - 40 * 24 * 3600_000),
+        readyAt: new Date(Date.now() - 40 * 24 * 3600_000),
+        startBy: new Date(Date.now() - 39 * 24 * 3600_000),
+        state: 'AMBIGUOUS',
+        finishedAt: new Date(Date.now() - 40 * 24 * 3600_000),
+      })
+      .returning();
+    if (ambiguous === undefined) throw new Error('run missing');
+    const planner = app.get(SchedulerPlannerService);
+    await planner.tick();
+    const rows = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.id, ambiguous.id));
+    expect(rows).toHaveLength(1);
     await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.scheduleId, definition.id));
     await db
       .delete(schema.schedulerDefinitions)

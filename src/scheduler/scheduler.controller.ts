@@ -6,6 +6,7 @@ import {
   Get,
   Headers,
   HttpCode,
+  HttpException,
   HttpStatus,
   Param,
   Patch,
@@ -163,7 +164,20 @@ export class SchedulerController {
     @Res({ passthrough: true }) res: Pick<Response, 'setHeader'>,
   ) {
     noStore(res);
-    return this.service.runNow(principal(req), serverId, scheduleId, ifMatch, idempotencyKey);
+    try {
+      return await this.service.runNow(
+        principal(req),
+        serverId,
+        scheduleId,
+        ifMatch,
+        idempotencyKey,
+      );
+    } catch (error) {
+      if (error instanceof HttpException && error.getStatus() === 429) {
+        res.setHeader('Retry-After', '60');
+      }
+      throw error;
+    }
   }
 
   @Get(':scheduleId/runs')
