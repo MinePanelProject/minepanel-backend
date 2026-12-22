@@ -48,3 +48,7 @@ and recovery ownership, terminal metadata retention choice, workspace export/
 backup policy, and the real-Docker/Pi enable gates remain open. No quota is
 provisioned, no helper instance or overlay is added, and no file-manager claim is
 made.
+
+## B2 NestJS create-only (flag off)
+
+Routes are guarded by SERVER_FILESYSTEM_WRITES_ENABLED and implemented in FilesController/FileCreateService: PUT /api/servers/:serverId/files/content and GET /api/servers/:serverId/files/operations/:operationId. Admission runs under lifecycle lock 7332 with enrollment/server/container/busy/idempotency checks; payload streams to files-v1 helper; success requires a valid helper receipt. Startup reconcile marks ADMITTED/RUNNING rows AMBIGUOUS; no replay. Item 10 routes remain 404. B2 unit tests pass; full fake-helper PG e2e remains an open B2 gate.

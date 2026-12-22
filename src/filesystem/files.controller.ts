@@ -1,0 +1,111 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Controller,
+  ForbiddenException,
+  Get,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  NotFoundException,
+  Param,
+  Put,
+  Query,
+  Req,
+  ServiceUnavailableException,
+  UseGuards,
+} from '@nestjs/common';
+
+type OperationView = {
+  operationId: string;
+  kind: string;
+  status: string;
+  reason: string | null;
+  createdAt: Date;
+  finishedAt: Date | null;
+  entry?: { name: string; sizeBytes: number; etag: string };
+};
+
+import type { Request } from 'express';
+import {
+  FileBusyError,
+  FileCreateService,
+  FileForbiddenError,
+  FileHelperUnavailableError,
+  FileIdempotencyConflictError,
+  FileNotFoundError,
+  FileValidationError,
+} from './file-create.service';
+import { FileWritesEnabledGuard } from './file-writes-enabled.guard';
+
+type UserPayload = { id: string; username: string; role: string };
+
+const mapError = (error: Error): Error => {
+  if (error instanceof FileValidationError) {
+    return new BadRequestException({ error: 'ValidationError', message: 'Validation failed' });
+  }
+  if (error instanceof FileForbiddenError) return new ForbiddenException();
+  if (error instanceof FileNotFoundError) return new NotFoundException();
+  if (error instanceof FileBusyError) {
+    return new ConflictException({ error: 'FileOperationBusy', message: 'File operation busy' });
+  }
+  if (error instanceof FileIdempotencyConflictError) {
+    return new ConflictException({
+      error: 'IdempotencyConflict',
+      message: 'Idempotency key was reused for another intent',
+    });
+  }
+  if (error instanceof FileHelperUnavailableError) {
+    return new ServiceUnavailableException({
+      error: 'FileHelperUnavailable',
+      message: 'Files helper is unavailable',
+    });
+  }
+  return new ServiceUnavailableException({
+    error: 'FileOperationUnavailable',
+    message: 'File operation unavailable',
+  });
+};
+
+@Controller('servers/:serverId/files')
+@UseGuards(FileWritesEnabledGuard)
+export class FilesController {
+  constructor(private readonly service: FileCreateService) {}
+
+  @Put('content')
+  @HttpCode(HttpStatus.ACCEPTED)
+  async create(
+    @Param('serverId') serverId: string,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Query() query: Record<string, string>,
+    @Req() req: Request,
+  ): Promise<{ operationId: string; status: string }> {
+    const user = this.extractUser(req);
+    try {
+      return await this.service.create(user.id, serverId, headers, query, req);
+    } catch (error) {
+      throw mapError(error instanceof Error ? error : new Error('file operation failed'));
+    }
+  }
+
+  @Get('operations/:operationId')
+  async get(
+    @Param('serverId') serverId: string,
+    @Param('operationId') operationId: string,
+    @Req() req: Request,
+  ): Promise<OperationView> {
+    const user = this.extractUser(req);
+    try {
+      return await this.service.get(user.id, serverId, operationId);
+    } catch (error) {
+      throw mapError(error instanceof Error ? error : new Error('file operation failed'));
+    }
+  }
+
+  private extractUser(req: Request): UserPayload {
+    // SAFETY: JwtAuthGuard guarantees the authenticated user payload attached by the token strategy.
+    const user = (req as Request & { user?: UserPayload }).user;
+    if (user === undefined) throw new ForbiddenException();
+    return user;
+  }
+}

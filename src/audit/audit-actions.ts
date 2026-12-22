@@ -37,6 +37,8 @@ export const AUDIT_ACTIONS = {
   serverFsDispatch: 'server.fs.dispatch',
   serverFsEnrollment: 'server.fs.enrollment',
   serverFsRetirement: 'server.fs.retirement',
+  serverFsFileCreate: 'server.fs.file.create',
+  serverFsFileReconcile: 'server.fs.file.reconcile',
   notificationPreferencesChanged: 'notification.preferences.changed',
   notificationUnsubscribed: 'notification.unsubscribed',
   serverBackupCreate: 'server.backup.create',
@@ -79,6 +81,7 @@ export const AUDIT_TARGET_TYPES = {
   schedulerSchedule: 'scheduler_schedule',
   schedulerRun: 'scheduler_run',
   serverFileEnrollment: 'server_file_enrollment',
+  serverFileOperation: 'server_file_operation',
 } as const;
 
 export const SYSTEM_EVENT_TYPES = {
@@ -100,6 +103,8 @@ export const SYSTEM_EVENT_TYPES = {
   schedulerRunChanged: 'scheduler.run.changed',
   schedulerRunFinished: 'scheduler.run.finished',
   serverFileEnrollmentChanged: 'server.fs.enrollment.changed',
+  serverFsFileCreated: 'server.fs.file.created',
+  serverFsFileReconciled: 'server.fs.file.reconciled',
   authSessionRevoked: 'auth.session.revoked',
   serverBackupStatusChanged: 'server.backup.status.changed',
   serverBackupRestoreStatusChanged: 'server.backup.restore.status.changed',

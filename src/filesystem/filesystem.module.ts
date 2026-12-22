@@ -10,7 +10,10 @@ import { BackupNoStoreMiddleware } from './backup-no-store.middleware';
 import { BackupsController } from './backups.controller';
 import { BackupsService } from './backups.service';
 import { BackupsDownloadService } from './download.service';
+import { FileCreateService } from './file-create.service';
 import { FileEnrollmentService } from './file-enrollment.service';
+import { FileWritesEnabledGuard } from './file-writes-enabled.guard';
+import { FilesController } from './files.controller';
 import { FilesystemsEnabledGuard } from './filesystems-enabled.guard';
 import { HelperClient } from './helper-client';
 import { RestoreCreateFlagGuard } from './restore-create-flag.guard';
@@ -20,7 +23,7 @@ import { RestoresService } from './restores.service';
 
 @Module({
   imports: [DockerModule, ServersModule, DbModule, AuditModule, SystemEventsModule, AuthModule],
-  controllers: [BackupsController, RestoresController],
+  controllers: [BackupsController, RestoresController, FilesController],
   providers: [
     BackupsService,
     BackupsDownloadService,
@@ -30,6 +33,8 @@ import { RestoresService } from './restores.service';
     HelperClient,
     FilesystemsEnabledGuard,
     RestoreCreateFlagGuard,
+    FileWritesEnabledGuard,
+    FileCreateService,
     FileEnrollmentService,
     BackupNoStoreMiddleware,
   ],
