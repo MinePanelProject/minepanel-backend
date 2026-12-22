@@ -14,7 +14,14 @@ import { AuditService } from 'src/audit/audit.service';
 import { AUDIT_ACTIONS, AUDIT_TARGET_TYPES, SYSTEM_EVENT_TYPES } from 'src/audit/audit-actions';
 import { SYSTEM_ACTOR } from 'src/common/event-record';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
-import { schedulerControl, schedulerDefinitions, schedulerRuns, users } from 'src/db/schema';
+import {
+  schedulerControl,
+  schedulerDefinitions,
+  schedulerRuns,
+  serverBackups,
+  users,
+} from 'src/db/schema';
+import { lockLifecycle } from 'src/servers/lifecycle-fence';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { detectAuthorityLoss } from './scheduler-authority';
@@ -993,6 +1000,136 @@ export class SchedulerPlannerService
     });
   }
 
+  private async settleExpiredBackupRun(
+    tx: Tx,
+    run: RunRow,
+    now: Date,
+    allowRetry: boolean,
+  ): Promise<boolean> {
+    if (
+      run.taskType !== 'SERVER_BACKUP' ||
+      run.scheduledBackupId === null ||
+      run.dispatchPermitAt !== null
+    ) {
+      return false;
+    }
+    await lockLifecycle(tx);
+    const [backup] = await tx
+      .select()
+      .from(serverBackups)
+      .where(eq(serverBackups.id, run.scheduledBackupId))
+      .for('update');
+    if (backup === undefined || backup.status !== 'PENDING') return false;
+    if (allowRetry) {
+      const retryDelay = RETRY_DELAYS[run.attempts - 1] ?? 60_000;
+      const canRetry = run.attempts < 3 && run.startBy.getTime() > now.getTime() + retryDelay;
+      if (canRetry) {
+        await tx
+          .update(schedulerRuns)
+          .set({
+            state: 'RETRY_WAIT',
+            reason: 'BACKUP_NOT_DISPATCHED',
+            readyAt: new Date(now.getTime() + retryDelay),
+            leaseExpiresAt: null,
+            workerId: null,
+            deadlineAt: null,
+          })
+          .where(eq(schedulerRuns.id, run.id));
+        await this.audit.record(
+          {
+            actor: SYSTEM_ACTOR,
+            action: AUDIT_ACTIONS.schedulerRunRetry,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            metadata: {
+              scheduleId: run.scheduleId,
+              backupId: run.scheduledBackupId,
+              reason: 'BACKUP_NOT_DISPATCHED',
+              from: 'RUNNING',
+              to: 'RETRY_WAIT',
+            },
+          },
+          tx,
+        );
+        await this.events.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            actor: SYSTEM_ACTOR,
+            payload: {
+              scheduleId: run.scheduleId,
+              backupId: run.scheduledBackupId,
+              state: 'RETRY_WAIT',
+              reason: 'BACKUP_NOT_DISPATCHED',
+              to: 'RETRY_WAIT',
+            },
+          },
+          tx,
+        );
+        return true;
+      }
+    }
+    const backupUpdated = await tx
+      .update(serverBackups)
+      .set({
+        status: 'FAILED',
+        errorCode: 'BACKUP_NOT_DISPATCHED',
+        finishedAt: sql`clock_timestamp()`,
+      })
+      .where(and(eq(serverBackups.id, run.scheduledBackupId), eq(serverBackups.status, 'PENDING')))
+      .returning({ id: serverBackups.id });
+    if (backupUpdated.length === 0) return true;
+    const runUpdated = await tx
+      .update(schedulerRuns)
+      .set({
+        state: 'FAILED',
+        reason: 'BACKUP_NOT_DISPATCHED',
+        finishedAt: now,
+        leaseExpiresAt: null,
+        workerId: null,
+        deadlineAt: null,
+      })
+      .where(and(eq(schedulerRuns.id, run.id), eq(schedulerRuns.state, run.state)))
+      .returning({ id: schedulerRuns.id });
+    if (runUpdated.length === 0) throw new Error('run state changed during backup expiry');
+    await this.audit.record(
+      {
+        actor: SYSTEM_ACTOR,
+        action: AUDIT_ACTIONS.schedulerBackupState,
+        targetType: AUDIT_TARGET_TYPES.schedulerRun,
+        targetId: run.id,
+        metadata: {
+          scheduleId: run.scheduleId,
+          backupId: run.scheduledBackupId,
+          from: run.state,
+          to: 'FAILED',
+          backupFrom: 'PENDING',
+          backupTo: 'FAILED',
+          reason: 'BACKUP_NOT_DISPATCHED',
+        },
+      },
+      tx,
+    );
+    await this.events.emit(
+      {
+        type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+        targetType: AUDIT_TARGET_TYPES.schedulerRun,
+        targetId: run.id,
+        actor: SYSTEM_ACTOR,
+        payload: {
+          scheduleId: run.scheduleId,
+          backupId: run.scheduledBackupId,
+          state: 'FAILED',
+          reason: 'BACKUP_NOT_DISPATCHED',
+          to: 'FAILED',
+        },
+      },
+      tx,
+    );
+    return true;
+  }
+
   private async reap(): Promise<void> {
     await this.db.transaction(async (tx) => {
       await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
@@ -1023,6 +1160,7 @@ export class SchedulerPlannerService
         .limit(8);
       if (expired.length > 0) this.hadWork = true;
       for (const run of expired) {
+        if (await this.settleExpiredBackupRun(tx, run, now, true)) continue;
         const deadlineExpired =
           run.deadlineAt !== null && run.deadlineAt.getTime() <= now.getTime();
         const expireReason = deadlineExpired ? 'DEADLINE_EXPIRED' : 'LEASE_EXPIRED';
@@ -1083,6 +1221,7 @@ export class SchedulerPlannerService
         .for('update', { skipLocked: true })
         .limit(8);
       for (const run of expiredQueued) {
+        if (await this.settleExpiredBackupRun(tx, run, now, false)) continue;
         await tx
           .update(schedulerRuns)
           .set({ state: 'SKIPPED', reason: 'START_BY_EXPIRED', finishedAt: now })

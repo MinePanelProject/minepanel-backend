@@ -67,8 +67,18 @@ export class SchedulerBackupService {
     await this.emitAmbiguousGauge('boot');
   }
 
+  private lastGaugeCount: number | null = null;
+
   private async emitAmbiguousGauge(context: string): Promise<void> {
     const count = await this.ambiguousCount();
+    if (count === 0) {
+      if (this.lastGaugeCount !== 0) {
+        this.logger.debug(`scheduler_backup_ambiguous_unresolved count=0 context=${context}`);
+      }
+      this.lastGaugeCount = 0;
+      return;
+    }
+    this.lastGaugeCount = count;
     this.logger.warn(`scheduler_backup_ambiguous_unresolved count=${count} context=${context}`);
   }
 
@@ -473,7 +483,7 @@ export class SchedulerBackupService {
   }
 
   private async handlePreEffectFailure(run: RunRow, reason: string): Promise<void> {
-    const retried = await this.db.transaction(async (tx) => {
+    await this.db.transaction(async (tx) => {
       await tx
         .select({ id: schedulerControl.id })
         .from(schedulerControl)
@@ -503,7 +513,7 @@ export class SchedulerBackupService {
         current.workerId !== (run.workerId ?? '') ||
         current.generation !== run.generation
       ) {
-        return true;
+        return;
       }
       const [clock] = await tx.execute<{ now: string }>(sql`SELECT clock_timestamp()::text AS now`);
       const now = new Date(clock?.now ?? 0);
@@ -541,22 +551,111 @@ export class SchedulerBackupService {
           },
           tx,
         );
-        return true;
+        return;
       }
-      return false;
-    });
-    if (retried) return;
-    if (run.scheduledBackupId !== null) {
-      await this.sealPermitRefused(
-        run.id,
-        run.scheduledBackupId,
-        run.workerId,
-        run.generation,
-        reason,
+      if (current.scheduledBackupId !== null) {
+        const [backup] = await tx
+          .select()
+          .from(serverBackups)
+          .where(eq(serverBackups.id, current.scheduledBackupId))
+          .for('update');
+        if (backup === undefined || backup.status !== 'PENDING') return;
+        const backupUpdated = await tx
+          .update(serverBackups)
+          .set({ status: 'FAILED', errorCode: reason, finishedAt: sql`clock_timestamp()` })
+          .where(and(eq(serverBackups.id, backup.id), eq(serverBackups.status, 'PENDING')))
+          .returning({ id: serverBackups.id });
+        if (backupUpdated.length === 0) return;
+        const updated = await tx
+          .update(schedulerRuns)
+          .set({
+            state: 'SKIPPED',
+            reason,
+            finishedAt: sql`clock_timestamp()`,
+            leaseExpiresAt: null,
+            workerId: null,
+            deadlineAt: null,
+          })
+          .where(
+            and(
+              eq(schedulerRuns.id, run.id),
+              eq(schedulerRuns.state, 'RUNNING'),
+              eq(schedulerRuns.workerId, run.workerId ?? ''),
+              eq(schedulerRuns.generation, run.generation),
+            ),
+          )
+          .returning({ id: schedulerRuns.id });
+        if (updated.length === 0) throw new Error('run state changed during pre-effect seal');
+        await this.audit.record(
+          {
+            actor: SYSTEM_ACTOR,
+            action: AUDIT_ACTIONS.schedulerBackupState,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            metadata: {
+              backupId: backup.id,
+              from: 'RUNNING',
+              to: 'SKIPPED',
+              backupFrom: 'PENDING',
+              backupTo: 'FAILED',
+              reason,
+            },
+          },
+          tx,
+        );
+        await this.events.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            actor: SYSTEM_ACTOR,
+            payload: { from: 'RUNNING', to: 'SKIPPED', backupId: backup.id, reason },
+          },
+          tx,
+        );
+        return;
+      }
+      const updated = await tx
+        .update(schedulerRuns)
+        .set({
+          state: 'SKIPPED',
+          reason,
+          finishedAt: sql`clock_timestamp()`,
+          leaseExpiresAt: null,
+          workerId: null,
+          deadlineAt: null,
+        })
+        .where(
+          and(
+            eq(schedulerRuns.id, run.id),
+            eq(schedulerRuns.state, 'RUNNING'),
+            eq(schedulerRuns.workerId, run.workerId ?? ''),
+            eq(schedulerRuns.generation, run.generation),
+          ),
+        )
+        .returning({ id: schedulerRuns.id });
+      if (updated.length === 0) return;
+      await this.audit.record(
+        {
+          actor: SYSTEM_ACTOR,
+          action: AUDIT_ACTIONS.schedulerBackupState,
+          targetType: AUDIT_TARGET_TYPES.schedulerRun,
+          targetId: run.id,
+          metadata: { from: 'RUNNING', to: 'SKIPPED', state: 'SKIPPED', reason },
+        },
+        tx,
       );
-      return;
-    }
-    await this.skipRun(run.id, reason);
+      await this.events.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+          targetType: AUDIT_TARGET_TYPES.schedulerRun,
+          targetId: run.id,
+          actor: SYSTEM_ACTOR,
+          payload: { from: 'RUNNING', to: 'SKIPPED', reason },
+        },
+        tx,
+      );
+    });
   }
 
   private async sealPermitRefused(
