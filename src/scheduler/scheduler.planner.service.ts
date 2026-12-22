@@ -98,29 +98,64 @@ export class SchedulerPlannerService
     return Date.now();
   }
 
-  async tick(): Promise<void> {
-    if (this.stopping) return;
-    const dbWall = await this.db
-      .execute<{ now: string }>(sql`SELECT clock_timestamp()::text AS now`)
-      .then((rows) => {
+  private readonly monotonicBase = { wall: 0, mono: 0 };
+
+  private async probeDbWall(): Promise<number | null> {
+    try {
+      return await this.db.transaction(async (tx) => {
+        await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+        await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
+        const rows = await tx.execute<{ now: string }>(sql`SELECT clock_timestamp()::text AS now`);
         const first = rows[0];
         return first?.now === undefined ? null : Date.parse(first.now);
-      })
-      .catch(() => null);
-    if (dbWall !== null && Math.abs(this.nodeNow() - dbWall) > 5_000) {
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  private wallMonotonicDivergence(): number {
+    if (this.monotonicBase.wall === 0) {
+      this.monotonicBase.wall = this.nodeNow();
+      this.monotonicBase.mono = performance.now();
+      return 0;
+    }
+    const wallElapsed = this.nodeNow() - this.monotonicBase.wall;
+    const monoElapsed = performance.now() - this.monotonicBase.mono;
+    return wallElapsed - monoElapsed;
+  }
+
+  protected async checkClockAlignment(): Promise<boolean> {
+    const dbWall = await this.probeDbWall();
+    const wall = this.nodeNow();
+    const dbDivergence = dbWall === null ? 0 : Math.abs(wall - dbWall);
+    let monoDivergence = this.wallMonotonicDivergence();
+    if (dbDivergence <= 5_000 && Math.abs(monoDivergence) > 5_000) {
+      this.monotonicBase.wall = wall;
+      this.monotonicBase.mono = performance.now();
+      monoDivergence = 0;
+    }
+    const aligned = dbDivergence <= 5_000 && Math.abs(monoDivergence) <= 5_000;
+    if (!aligned) {
       if (this.clockAligned) {
         this.clockAligned = false;
-        this.logger.warn('scheduler wall/DB clock divergence over 5s; halting dispatch');
+        this.logger.warn('scheduler wall/DB/monotonic clock divergence over 5s; halting dispatch');
       }
-      return;
+      return false;
     }
     this.clockAligned = true;
+    return true;
+  }
+
+  async tick(): Promise<void> {
+    if (this.stopping) return;
     while (this.planning && this.tickPromise !== null) await this.tickPromise;
     if (this.stopping) return;
     this.planning = true;
     this.hadWork = false;
     this.tickPromise = (async () => {
       try {
+        if (!(await this.checkClockAlignment())) return;
         await this.plan();
         await this.reap();
         await this.cleanup();
@@ -701,6 +736,31 @@ export class SchedulerPlannerService
       await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
       await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
       const now = await dbNow(tx);
+      const [currentDef] = await tx
+        .select()
+        .from(schedulerDefinitions)
+        .where(eq(schedulerDefinitions.id, run.scheduleId))
+        .for('share');
+      const currentStale =
+        currentDef === undefined ||
+        currentDef.state !== 'ACTIVE' ||
+        currentDef.revision !== run.definitionRevision;
+      const ids = currentStale
+        ? [run.authorityUserId]
+        : [
+            ...new Set([run.authorityUserId, currentDef.createdBy, currentDef.authorityUserId]),
+          ].sort();
+      const currentUsers = await tx
+        .select({
+          id: users.id,
+          role: users.role,
+          status: users.status,
+          must: users.mustChangePassword,
+        })
+        .from(users)
+        .where(inArray(users.id, ids))
+        .orderBy(asc(users.id))
+        .for('share');
       const [current] = await tx
         .select()
         .from(schedulerRuns)
@@ -715,29 +775,6 @@ export class SchedulerPlannerService
         )
         .for('update');
       if (current === undefined || current.leaseExpiresAt === null) return;
-      const [currentDef] = await tx
-        .select()
-        .from(schedulerDefinitions)
-        .where(eq(schedulerDefinitions.id, run.scheduleId))
-        .limit(1);
-      const currentStale =
-        currentDef === undefined ||
-        currentDef.state !== 'ACTIVE' ||
-        currentDef.revision !== run.definitionRevision;
-      const ids = currentStale
-        ? []
-        : [run.authorityUserId, currentDef.createdBy, currentDef.authorityUserId];
-      const currentUsers = currentStale
-        ? []
-        : await tx
-            .select({
-              id: users.id,
-              role: users.role,
-              status: users.status,
-              must: users.mustChangePassword,
-            })
-            .from(users)
-            .where(inArray(users.id, ids));
       const currentAuthValid =
         !currentStale &&
         ids.every((id) => {
@@ -781,10 +818,14 @@ export class SchedulerPlannerService
       }
       const deadlineExpired =
         current.deadlineAt !== null && current.deadlineAt.getTime() <= now.getTime();
+      const clockDiverged = Math.abs(this.nodeNow() - now.getTime()) > 5_000 || !this.clockAligned;
+      if (clockDiverged && result.code === 'SERVER_ELIGIBLE') {
+        result = { code: 'CLOCK_DIVERGENCE', reason: 'CLOCK_DIVERGENCE' };
+      }
       if (deadlineExpired && result.code === 'SERVER_ELIGIBLE') {
         result = { code: 'ATTEMPT_DEADLINE', reason: 'ATTEMPT_DEADLINE' };
       }
-      const success = result.code === 'SERVER_ELIGIBLE' && !deadlineExpired;
+      const success = result.code === 'SERVER_ELIGIBLE' && !deadlineExpired && !clockDiverged;
       const retryable =
         !success &&
         !deadlineExpired &&
@@ -890,6 +931,7 @@ export class SchedulerPlannerService
   }
 
   protected async renewLease(run: RunRow): Promise<void> {
+    if (!(await this.checkClockAlignment())) return;
     await this.db.execute(
       sql`UPDATE scheduler_runs SET lease_expires_at = clock_timestamp() + interval '30 seconds' WHERE id = ${run.id} AND state = 'RUNNING' AND worker_id = ${run.workerId ?? ''} AND generation = ${run.generation} AND lease_expires_at > clock_timestamp() AND deadline_at > clock_timestamp()`,
     );

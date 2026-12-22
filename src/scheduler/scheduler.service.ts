@@ -393,11 +393,15 @@ export class SchedulerService {
       const changedCadence =
         cadence.minutes !== row.intervalMinutes ||
         (cadence.anchorAt !== null && cadence.anchorAt.getTime() !== row.anchorAt.getTime());
+      const cursorBase =
+        row.highWaterAt !== null && row.highWaterAt.getTime() > now.getTime()
+          ? row.highWaterAt
+          : now;
       const nextNominalAt =
         row.state !== 'ACTIVE'
           ? null
           : changedCadence
-            ? firstNominalAfter(cadence.anchorAt ?? row.anchorAt, cadence.minutes, now)
+            ? firstNominalAfter(cadence.anchorAt ?? row.anchorAt, cadence.minutes, cursorBase)
             : row.nextNominalAt;
       const [updated] = await tx
         .update(schedulerDefinitions)
@@ -477,7 +481,13 @@ export class SchedulerService {
         .set({
           state: 'ACTIVE',
           revision: row.revision + 1,
-          nextNominalAt: firstNominalAfter(row.anchorAt, row.intervalMinutes, now),
+          nextNominalAt: firstNominalAfter(
+            row.anchorAt,
+            row.intervalMinutes,
+            row.highWaterAt !== null && row.highWaterAt.getTime() > now.getTime()
+              ? row.highWaterAt
+              : now,
+          ),
           updatedAt: now,
         })
         .where(eq(schedulerDefinitions.id, row.id))

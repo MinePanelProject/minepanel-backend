@@ -1743,6 +1743,263 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       .where(eq(schema.schedulerDefinitions.id, definition.id));
   });
 
+  it('serializes finalization against an uncommitted pause and never records SUCCEEDED', async () => {
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(Date.now() + 3600_000),
+        nextNominalAt: new Date(Date.now() + 3600_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const worker = crypto.randomUUID();
+    const [run] = await db
+      .insert(schema.schedulerRuns)
+      .values({
+        scheduleId: definition.id,
+        serverId,
+        origin: 'MANUAL',
+        definitionRevision: 1,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        inputSnapshot: {},
+        authorityUserId: adminId,
+        nominalAt: new Date(),
+        readyAt: new Date(),
+        startBy: new Date(Date.now() + 300_000),
+        state: 'RUNNING',
+        workerId: worker,
+        generation: 1,
+        attempts: 1,
+        leaseExpiresAt: new Date(Date.now() + 30_000),
+        deadlineAt: new Date(Date.now() + 10_000),
+        startedAt: new Date(),
+      })
+      .returning();
+    if (run === undefined) throw new Error('run missing');
+    const reserved = await sql.reserve();
+    await reserved.unsafe('BEGIN');
+    await reserved.unsafe(
+      `UPDATE scheduler_definitions SET state = 'PAUSED', revision = 2 WHERE id = $1`,
+      [definition.id],
+    );
+    const planner = app.get(SchedulerPlannerService);
+    const call = planner as unknown as { execute(value: typeof run): Promise<void> };
+    const pending = call.execute(run);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await reserved.unsafe('COMMIT');
+    reserved.release();
+    await pending;
+    const [row] = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.id, run.id));
+    expect(row?.state).toBe('CANCELLED');
+    expect(row?.reason).toBe('STALE_DEFINITION');
+    expect(row?.resultCode).toBeNull();
+    await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.id, run.id));
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+  });
+
+  it('does not succeed when only the definition creator loses authority mid-execute', async () => {
+    const creatorId = crypto.randomUUID();
+    const suffix = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+    await db.insert(schema.users).values({
+      id: creatorId,
+      email: `creator-${suffix}@example.com`,
+      username: `creator-${suffix}`,
+      role: 'ADMIN',
+      status: 'ACTIVE',
+    });
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: creatorId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(Date.now() + 3600_000),
+        nextNominalAt: new Date(Date.now() + 3600_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const [run] = await db
+      .insert(schema.schedulerRuns)
+      .values({
+        scheduleId: definition.id,
+        serverId,
+        origin: 'MANUAL',
+        definitionRevision: 1,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        inputSnapshot: {},
+        authorityUserId: adminId,
+        nominalAt: new Date(),
+        readyAt: new Date(Date.now() - 1000),
+        startBy: new Date(Date.now() + 300_000),
+        state: 'QUEUED',
+      })
+      .returning();
+    if (run === undefined) throw new Error('run missing');
+    const servers = app.get(ServersService);
+    const reserved = await sql.reserve();
+    const spy = jest.spyOn(servers, 'schedulerEligibility').mockImplementation(async () => {
+      await reserved.unsafe('BEGIN');
+      await reserved.unsafe(`UPDATE users SET status = 'BANNED' WHERE id = $1`, [creatorId]);
+      await reserved.unsafe('COMMIT');
+      return { kind: 'ELIGIBLE', status: 'RUNNING' };
+    });
+    try {
+      const planner = app.get(SchedulerPlannerService);
+      await planner.tick();
+      const [row] = await db
+        .select()
+        .from(schema.schedulerRuns)
+        .where(eq(schema.schedulerRuns.id, run.id));
+      expect(row?.state).toBe('CANCELLED');
+      expect(row?.reason).toBe('AUTHORITY_LOST');
+    } finally {
+      spy.mockRestore();
+      reserved.release();
+      await db.update(schema.users).set({ status: 'ACTIVE' }).where(eq(schema.users.id, creatorId));
+      await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.id, run.id));
+      await db
+        .delete(schema.schedulerDefinitions)
+        .where(eq(schema.schedulerDefinitions.id, definition.id));
+      await db.delete(schema.users).where(eq(schema.users.id, creatorId));
+    }
+  });
+
+  it('never regresses the cursor below highWaterAt after a backward-clock cadence edit', async () => {
+    const high = new Date(Date.now() + 2 * 3600_000);
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(Date.now() - 60_000),
+        nextNominalAt: high,
+        highWaterAt: high,
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const service = app.get(SchedulerService);
+    const view = await service.patch(
+      { id: adminId, role: 'ADMIN' },
+      serverId,
+      definition.id,
+      { cadence: { kind: 'INTERVAL', minutes: 120 } },
+      '"1"',
+    );
+    expect(view.nextNominalAt).not.toBeNull();
+    expect(new Date(String(view.nextNominalAt)).getTime()).toBeGreaterThan(high.getTime());
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+  });
+
+  it('renews the lease through the 10 second timer while a handler is active', async () => {
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(Date.now() + 3600_000),
+        nextNominalAt: new Date(Date.now() + 3600_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const initialLease = new Date(Date.now() + 15_000);
+    const [run] = await db
+      .insert(schema.schedulerRuns)
+      .values({
+        scheduleId: definition.id,
+        serverId,
+        origin: 'MANUAL',
+        definitionRevision: 1,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        inputSnapshot: {},
+        authorityUserId: adminId,
+        nominalAt: new Date(),
+        readyAt: new Date(),
+        startBy: new Date(Date.now() + 300_000),
+        state: 'RUNNING',
+        workerId: crypto.randomUUID(),
+        generation: 1,
+        attempts: 1,
+        leaseExpiresAt: initialLease,
+        deadlineAt: new Date(Date.now() + 60_000),
+        startedAt: new Date(),
+      })
+      .returning();
+    if (run === undefined) throw new Error('run missing');
+    const planner = app.get(SchedulerPlannerService);
+    const call = planner as unknown as { startLeaseRenewal(value: typeof run): NodeJS.Timeout };
+    const timer = call.startLeaseRenewal(run);
+    const startedAt = Date.now();
+    let extended = false;
+    try {
+      while (Date.now() - startedAt < 12_000) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const [row] = await db
+          .select()
+          .from(schema.schedulerRuns)
+          .where(eq(schema.schedulerRuns.id, run.id));
+        if ((row?.leaseExpiresAt?.getTime() ?? 0) > initialLease.getTime()) {
+          extended = true;
+          break;
+        }
+      }
+    } finally {
+      clearInterval(timer);
+    }
+    expect(extended).toBe(true);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(9_000);
+    await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.id, run.id));
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+  }, 30_000);
+
   it('rejects scheduled backup while the backup flag is off', async () => {
     await request(app.getHttpServer())
       .post(`/api/servers/${serverId}/schedules`)
