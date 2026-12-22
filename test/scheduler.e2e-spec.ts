@@ -1,3 +1,4 @@
+/* eslint-disable anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion */
 import crypto from 'node:crypto';
 import { type INestApplication } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
@@ -10,6 +11,7 @@ import { and, sql as drizzleSql, eq, inArray } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import request from 'supertest';
+import { AuditService } from '../src/audit/audit.service';
 import { AuthModule } from '../src/auth/auth.module';
 import { JwtAuthGuard } from '../src/auth/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../src/auth/guards/permissions.guard';
@@ -23,6 +25,8 @@ import { schedulerIngress } from '../src/scheduler/scheduler.ingress';
 import { SchedulerModule } from '../src/scheduler/scheduler.module';
 import { SchedulerPlannerService } from '../src/scheduler/scheduler.planner.service';
 import { ServersModule } from '../src/servers/servers.module';
+import { ServersService } from '../src/servers/servers.service';
+import { SystemEventsService } from '../src/system-events/system-events.service';
 
 const buildApp = async (enabled: boolean): Promise<INestApplication> => {
   const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -746,6 +750,140 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('second planner does not plan while first lease is valid and takes over after expiry', async () => {
+    const now = Date.now();
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(now - 60_000),
+        nextNominalAt: new Date(now - 60_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const first = app.get(SchedulerPlannerService);
+    await first.tick();
+    const [controlBefore] = await db
+      .select()
+      .from(schema.schedulerControl)
+      .where(eq(schema.schedulerControl.id, 'singleton'));
+    const epochBefore = controlBefore?.plannerEpoch ?? 0;
+    await db
+      .update(schema.schedulerDefinitions)
+      .set({ nextNominalAt: new Date(now - 60_000) })
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+    const second = new SchedulerPlannerService(
+      db,
+      app.get(ServersService),
+      app.get(AuditService),
+      app.get(SystemEventsService),
+    );
+    await second.tick();
+    const [controlAfterBlocked] = await db
+      .select()
+      .from(schema.schedulerControl)
+      .where(eq(schema.schedulerControl.id, 'singleton'));
+    expect(controlAfterBlocked?.plannerEpoch).toBe(epochBefore);
+    await db
+      .update(schema.schedulerControl)
+      .set({ plannerLeaseExpiresAt: new Date(Date.now() - 1000) })
+      .where(eq(schema.schedulerControl.id, 'singleton'));
+    await second.tick();
+    const [controlAfterTakeover] = await db
+      .select()
+      .from(schema.schedulerControl)
+      .where(eq(schema.schedulerControl.id, 'singleton'));
+    expect(controlAfterTakeover?.plannerEpoch).toBeGreaterThan(epochBefore);
+    await second.drain();
+    await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+  });
+
+  it('stale generation finalize is rejected without overwrite or evidence', async () => {
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(Date.now() + 3600_000),
+        nextNominalAt: new Date(Date.now() + 3600_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const worker = crypto.randomUUID();
+    const [run] = await db
+      .insert(schema.schedulerRuns)
+      .values({
+        scheduleId: definition.id,
+        serverId,
+        origin: 'MANUAL',
+        definitionRevision: 1,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        inputSnapshot: {},
+        authorityUserId: adminId,
+        nominalAt: new Date(),
+        readyAt: new Date(),
+        startBy: new Date(Date.now() + 300_000),
+        state: 'RUNNING',
+        workerId: worker,
+        generation: 3,
+        attempts: 1,
+        leaseExpiresAt: new Date(Date.now() + 30_000),
+        deadlineAt: new Date(Date.now() + 10_000),
+        startedAt: new Date(),
+      })
+      .returning();
+    if (run === undefined) throw new Error('run missing');
+    const planner = app.get(SchedulerPlannerService);
+    const execute = (
+      planner as unknown as { execute(value: typeof run): Promise<void> }
+    ).execute.bind(planner);
+    // SAFETY: test reaches the private worker finalize path to prove stale CAS rejection.
+    await execute({ ...run, generation: 2 });
+    const rows = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.id, run.id));
+    expect(rows[0]?.state).toBe('RUNNING');
+    expect(rows[0]?.resultCode).toBeNull();
+    const finishes = await db
+      .select()
+      .from(schema.auditLog)
+      .where(
+        and(
+          eq(schema.auditLog.action, 'scheduler.run.finish'),
+          eq(schema.auditLog.targetId, run.id),
+        ),
+      );
+    expect(finishes).toHaveLength(0);
+    await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.id, run.id));
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
   });
 
   it('rejects scheduled backup while the backup flag is off', async () => {
