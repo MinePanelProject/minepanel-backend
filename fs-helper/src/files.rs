@@ -6,7 +6,9 @@ use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+static FAIL_WORKSPACE_FSYNC: AtomicBool = AtomicBool::new(false);
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -347,6 +349,14 @@ fn unlinkat(dir: &File, name: &str) -> std::io::Result<()> {
     } else {
         Err(std::io::Error::last_os_error())
     }
+}
+
+fn workspace_fsync(fd: BorrowedFd) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_WORKSPACE_FSYNC.swap(false, Ordering::SeqCst) {
+        return Err(std::io::Error::from(std::io::ErrorKind::Other));
+    }
+    fsync_fd(fd)
 }
 
 fn fsync_fd(fd: BorrowedFd) -> std::io::Result<()> {
@@ -758,7 +768,7 @@ impl FilesState {
             }
             return Err(FilesError::Io);
         }
-        if fsync_fd(self.config.workspace.as_fd()).is_err() {
+        if workspace_fsync(self.config.workspace.as_fd()).is_err() {
             let mut next = op.journal.clone();
             next.state = OperationState::Ambiguous;
             let _ = write_journal(&self.config, &next);
@@ -1197,10 +1207,7 @@ async fn payload(
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    let Some(declared) = declared else {
-        return error_response(FilesError::PayloadMismatch);
-    };
-    if declared > MAX_FILE_BYTES {
+    if declared.is_some_and(|length| length > MAX_FILE_BYTES) {
         return error_response(FilesError::PayloadTooLarge);
     }
     let (file, max) = match state.begin_payload(&id).await {
@@ -1232,7 +1239,7 @@ async fn payload(
             }
         };
         count += chunk.len() as u64;
-        if count > max || count > declared {
+        if count > max || declared.is_some_and(|length| count > length) {
             state.abort_payload(&id, "PAYLOAD_TOO_LARGE").await;
             return error_response(FilesError::PayloadTooLarge);
         }
@@ -1242,7 +1249,7 @@ async fn payload(
         }
         hasher.update(&chunk);
     }
-    if count != declared {
+    if declared.is_some_and(|length| count != length) {
         state.abort_payload(&id, "PAYLOAD_MISMATCH").await;
         return error_response(FilesError::PayloadMismatch);
     }
@@ -1265,7 +1272,14 @@ async fn commit(
     }
 }
 
-async fn status(State(state): State<Arc<FilesState>>, AxumPath(id): AxumPath<String>) -> Response {
+async fn status(
+    State(state): State<Arc<FilesState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if header_epoch(&headers).as_deref() != Some(state.config.epoch.as_str()) {
+        return error_response(FilesError::InvalidEpoch);
+    }
     match state.status(&id).await {
         Ok(view) => Json(view).into_response(),
         Err(error) => error_response(error),
@@ -1282,6 +1296,19 @@ async fn seal(
         Ok(view) => Json(view).into_response(),
         Err(error) => error_response(error),
     }
+}
+
+pub fn files_router(state: Arc<FilesState>) -> Router {
+    Router::new()
+        .route("/v1/files/capabilities", get(capabilities))
+        .route("/v1/files/ops", post(reserve))
+        .route("/v1/files/ops/{id}", get(status))
+        .route("/v1/files/ops/{id}/payload", put(payload))
+        .route("/v1/files/ops/{id}/commit", post(commit))
+        .route("/v1/files/ops/{id}/seal", post(seal))
+        .layer(middleware::from_fn_with_state(state.clone(), files_auth))
+        .layer(DefaultBodyLimit::max(MAX_FILE_BYTES as usize))
+        .with_state(state)
 }
 
 pub async fn run_files_server() -> i32 {
@@ -1303,16 +1330,7 @@ pub async fn run_files_server() -> i32 {
             return 1;
         }
     };
-    let app = Router::new()
-        .route("/v1/files/capabilities", get(capabilities))
-        .route("/v1/files/ops", post(reserve))
-        .route("/v1/files/ops/{id}", get(status))
-        .route("/v1/files/ops/{id}/payload", put(payload))
-        .route("/v1/files/ops/{id}/commit", post(commit))
-        .route("/v1/files/ops/{id}/seal", post(seal))
-        .layer(middleware::from_fn_with_state(state.clone(), files_auth))
-        .layer(DefaultBodyLimit::max(MAX_FILE_BYTES as usize))
-        .with_state(state);
+    let app = files_router(state);
     let listener = match TcpListener::bind(config.bind).await {
         Ok(listener) => listener,
         Err(_) => {
@@ -1705,6 +1723,47 @@ mod tests {
                 .expect("status")
                 .state,
             OperationState::Reserved
+        );
+    }
+
+    #[tokio::test]
+    async fn post_rename_fsync_failure_becomes_ambiguous_and_seal_refuses() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let op = state
+            .reserve(intent("notes.txt"), "epoch-1")
+            .await
+            .expect("reserve");
+        let (file, _) = state.begin_payload(&op.operation_id).await.expect("begin");
+        {
+            let mut f = file.try_clone().unwrap();
+            f.write_all(b"hello").unwrap();
+        }
+        let d = format!("{:x}", Sha256::digest(b"hello"));
+        state
+            .finish_payload(&op.operation_id, file, d, 5)
+            .await
+            .expect("finish");
+        FAIL_WORKSPACE_FSYNC.store(true, Ordering::SeqCst);
+        assert_eq!(
+            state.commit(&op.operation_id, "epoch-1").await.unwrap_err(),
+            FilesError::Io
+        );
+        assert_eq!(
+            state.status(&op.operation_id).await.expect("status").state,
+            OperationState::Ambiguous
+        );
+        assert!(fixture.workspace.join("notes.txt").is_file());
+        assert_eq!(
+            state.seal(&op.operation_id, "epoch-1").await.unwrap_err(),
+            FilesError::Conflict
+        );
+        assert_eq!(
+            state
+                .reserve(intent("other.txt"), "epoch-1")
+                .await
+                .unwrap_err(),
+            FilesError::ActiveOperation
         );
     }
 
