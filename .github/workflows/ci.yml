@@ -93,18 +93,14 @@ jobs:
             sudo useradd -u 1000 -g 1000 -m -s /bin/bash ci1000 || true
             UID1000_USER=ci1000
           fi
-          UID1000_HOME="$(getent passwd 1000 | cut -d: -f6)"
-          if [ -z "$UID1000_HOME" ]; then
-            UID1000_HOME=/home/ci1000
-          fi
-          RUN_ROOT="$UID1000_HOME/.ci-rust"
-          sudo rm -rf "$RUN_ROOT"
-          sudo mkdir -p "$RUN_ROOT"
+          RUN_ROOT="$(mktemp -d /tmp/ci-rust.XXXXXX)"
+          cleanup() { sudo rm -rf "$RUN_ROOT"; }
+          trap cleanup EXIT
+          sudo cp -a "$GITHUB_WORKSPACE/fs-helper" "$RUN_ROOT/fs-helper"
           sudo cp -a "$RUSTUP_SRC" "$RUN_ROOT/.rustup"
           sudo cp -a "$CARGO_SRC" "$RUN_ROOT/.cargo"
           sudo chown -R 1000:1000 "$RUN_ROOT"
-          sudo chown -R 1000:1000 "$GITHUB_WORKSPACE"
-          sudo -u "$UID1000_USER" env HOME="$RUN_ROOT" CARGO_HOME="$RUN_ROOT/.cargo" RUSTUP_HOME="$RUN_ROOT/.rustup" PATH="$RUN_ROOT/.cargo/bin:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR="$RUN_ROOT/target" bash -c "cd '$GITHUB_WORKSPACE/fs-helper' && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked"
+          sudo -u "$UID1000_USER" env HOME="$RUN_ROOT" CARGO_HOME="$RUN_ROOT/.cargo" RUSTUP_HOME="$RUN_ROOT/.rustup" PATH="$RUN_ROOT/.cargo/bin:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR="$RUN_ROOT/target" bash -c "cd '$RUN_ROOT/fs-helper' && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked"
 
   migration:
     runs-on: ubuntu-latest

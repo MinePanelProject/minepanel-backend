@@ -42,7 +42,6 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly configService: ConfigService,
-    private readonly clock: () => number = Date.now,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -87,7 +86,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
     return first?.present === true;
   }
 
-  async runOnce(now = this.clock()): Promise<CleanupResult> {
+  async runOnce(now = Date.now()): Promise<CleanupResult> {
     if (this.running || this.stopping) {
       return {
         ran: false,
@@ -203,7 +202,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
   }
 
   private async isCurrent(lease: CleanupLease): Promise<boolean> {
-    const now = this.clock();
+    const now = Date.now();
     const [row] = await this.db
       .select({
         ownerId: playerTelemetryCleanup.ownerId,
@@ -224,7 +223,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
   private async renew(lease: CleanupLease): Promise<boolean> {
     const result = await this.db
       .update(playerTelemetryCleanup)
-      .set({ leaseExpiresAt: new Date(this.clock() + PLAYER_TELEMETRY_CLEANUP_LEASE_MS) })
+      .set({ leaseExpiresAt: new Date(Date.now() + PLAYER_TELEMETRY_CLEANUP_LEASE_MS) })
       .where(
         and(
           eq(playerTelemetryCleanup.id, 'singleton'),
@@ -238,7 +237,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
   private async release(lease: CleanupLease): Promise<void> {
     await this.db
       .update(playerTelemetryCleanup)
-      .set({ leaseExpiresAt: new Date(this.clock()) })
+      .set({ leaseExpiresAt: new Date(Date.now()) })
       .where(
         and(
           eq(playerTelemetryCleanup.id, 'singleton'),

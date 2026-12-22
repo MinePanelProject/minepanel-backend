@@ -25,7 +25,6 @@ describe('Player telemetry retention (PostgreSQL e2e)', () => {
     new PlayerTelemetryCleanupService(
       db,
       new ConfigService({ SERVER_PLAYER_TELEMETRY_ENABLED: enabled ? 'true' : 'false' }),
-      () => now,
     );
 
   beforeAll(async () => {
@@ -139,6 +138,10 @@ describe('Player telemetry retention (PostgreSQL e2e)', () => {
       await db.execute(drizzleSql`DELETE FROM player_telemetry_cleanup WHERE id = 'singleton'`);
     }
     await sql.end({ timeout: 5 });
+  });
+
+  beforeEach(async () => {
+    await db.execute(drizzleSql`DELETE FROM player_telemetry_cleanup WHERE id = 'singleton'`);
   });
 
   it('deletes strictly old rows, retains the boundary and advances retained-from', async () => {
