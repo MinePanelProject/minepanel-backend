@@ -192,4 +192,52 @@ describe('files create B2 guards', () => {
     expect(capacityHasHeadroom({ ...base, activeFiles: 32 })).toBe(false);
     expect(capacityHasHeadroom({ ...base, usedBytes: undefined })).toBe(false);
   });
+
+  it('stops pulling the source while the outbound socket is paused and resumes on drain', async () => {
+    let pulled = 0;
+    let requestSeen: (() => void) | null = null;
+    const server = http.createServer((req, _res) => {
+      req.pause();
+      if (requestSeen) requestSeen();
+      setTimeout(() => req.resume(), 150);
+      req.on('end', () => {
+        // response written by the request handler below
+      });
+    });
+    const seen = new Promise<void>((resolve) => {
+      requestSeen = resolve;
+    });
+    server.on('request', (req, res) => {
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ state: 'STAGED' }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    // SAFETY: the server was just bound to a TCP loopback port, so address() is AddressInfo.
+    const port = (server.address() as AddressInfo).port;
+    const helper = new HelperApi(`http://127.0.0.1:${port}`, 'token');
+    async function* source(): AsyncGenerator<Buffer> {
+      for (let i = 0; i < 64; i += 1) {
+        pulled += 1;
+        yield Buffer.alloc(65536, i);
+      }
+    }
+    try {
+      const payloadPromise = helper.payload(
+        'op-bp',
+        'epoch-1',
+        // SAFETY: async generator is an AsyncIterable accepted by the payload handler in this test.
+        Readable.from(source()) as never,
+        64 * 65536,
+      );
+      await seen;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(pulled).toBeLessThan(64);
+      await expect(payloadPromise).resolves.toEqual({ kind: 'staged' });
+      expect(pulled).toBe(64);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

@@ -2238,6 +2238,33 @@ mod tests {
                 && r1.entry.etag.len() == 69
         );
         assert!(r2.entry.etag.starts_with("\"v1.") && r2.entry.etag.len() == 69);
+        let path = fixture.workspace.join("a.txt");
+        let cpath = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let cname = std::ffi::CString::new(LOCK_XATTR).unwrap();
+        let mut buf = [0u8; 128];
+        let len = unsafe {
+            libc::getxattr(
+                cpath.as_ptr(),
+                cname.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        assert!(len > 0);
+        let stored = String::from_utf8(buf[..len as usize].to_vec()).unwrap();
+        assert!(is_canonical_uuid_v4(&stored));
+        assert!(!stored.contains(&d));
+        drop(state);
+        let restarted = FilesState::new(fixture.config.clone()).expect("restart");
+        let view = restarted.status(&first.operation_id).await.expect("status");
+        assert_eq!(view.etag.as_deref(), Some(r1.entry.etag.as_str()));
+        let base = opaque_etag(1, 2, "a.txt", &stored, &d);
+        assert_ne!(base, opaque_etag(1, 2, "b.txt", &stored, &d));
+        assert_ne!(
+            base,
+            opaque_etag(1, 2, "a.txt", "11111111-1111-4111-8111-111111111111", &d)
+        );
+        assert_ne!(base, opaque_etag(9, 2, "a.txt", &stored, &d));
     }
 
     #[test]
