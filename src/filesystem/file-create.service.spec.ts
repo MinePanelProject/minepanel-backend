@@ -2,9 +2,8 @@ import { validateFileName } from './file-create.service';
 import { FileWritesEnabledGuard } from './file-writes-enabled.guard';
 
 const configFor = (values: Record<string, string>) =>
-  ({
-    get: (key: string) => values[key],
-  }) as never;
+  // SAFETY: ConfigService is a narrow get(key) lookup for this guard test.
+  ({ get: (key: string) => values[key] }) as never;
 
 describe('files create B2 guards', () => {
   it('accepts only canonical lower-case txt/json names', () => {
