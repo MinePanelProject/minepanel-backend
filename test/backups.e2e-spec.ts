@@ -1995,4 +1995,66 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     }
     expect(helperCalls.slice(before).some((c) => c === 'POST /v1/files/ops')).toBe(false);
   });
+
+  it('files create: client abort mid-body records FAILED CLIENT_ABORTED without commit', async () => {
+    await refreshAdminLogin();
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
+    await app.listen(0);
+    // SAFETY: app.listen just bound a TCP loopback port, so address() is AddressInfo.
+    const port = (app.getHttpServer().address() as AddressInfo).port;
+    const login = await fetch(`http://127.0.0.1:${port}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ identifier: adminUsername, password: 'AdminPassword123!' }),
+    });
+    expect(login.status).toBe(200);
+    const cookies = login.headers
+      .getSetCookie()
+      .map((c) => c.split(';')[0])
+      .join('; ');
+    const key = nextKey();
+    const before = helperCalls.length;
+    await new Promise<void>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'PUT',
+          path: `/api/servers/${filesServerId}/files/content`,
+          headers: {
+            cookie: cookies,
+            'content-type': 'application/octet-stream',
+            'x-minepanel-file-name': 'aborted.txt',
+            'idempotency-key': key,
+            'if-none-match': '*',
+            'content-length': '100',
+          },
+        },
+        () => resolve(),
+      );
+      req.on('error', () => resolve());
+      req.on('socket', () => {
+        req.write(Buffer.alloc(10, 0x61));
+        setTimeout(() => {
+          req.destroy();
+          resolve();
+        }, 50);
+      });
+      req.on('error', reject);
+      setTimeout(() => resolve(), 500);
+    });
+    let row: typeof schema.serverFileOperations.$inferSelect | undefined;
+    for (let i = 0; i < 30; i += 1) {
+      [row] = await db
+        .select()
+        .from(schema.serverFileOperations)
+        .where(eq(schema.serverFileOperations.idempotencyKey, key));
+      if (row !== undefined && (row.state === 'FAILED' || row.state === 'AMBIGUOUS')) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(helperCalls.slice(before).some((c) => c.includes('/commit'))).toBe(false);
+    expect(row?.state).toBe('FAILED');
+    expect(row?.reason).toBe('CLIENT_ABORTED');
+  });
 });

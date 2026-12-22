@@ -1,11 +1,18 @@
+import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
 import { HttpException } from '@nestjs/common';
+import type { PgTable } from 'drizzle-orm/pg-core';
+import { serverFileEnrollment, serverFileOperations, servers, users } from 'src/db/schema';
+import { ConsoleSessionInvalidError } from 'src/realtime/realtime.errors';
 import {
   capacityHasHeadroom,
+  FileCreateService,
   FileExistsConflictError,
+  FileHelperUnavailableError,
   FilePreconditionRequiredError,
+  FileTargetDriftError,
   FileUnsupportedMediaError,
   HelperApi,
   rateLimitRetrySeconds,
@@ -238,6 +245,364 @@ describe('files create B2 guards', () => {
       expect(pulled).toBe(64);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+describe('FileCreateService session and pre-commit drift', () => {
+  const adminId = '11111111-1111-4111-8111-111111111111';
+  const serverId = '22222222-2222-4222-8222-222222222222';
+  const key = '33333333-3333-4333-8333-333333333333';
+  const generation = '44444444-4444-4444-8444-444444444444';
+
+  const makeDb = (
+    updates: Array<Partial<typeof serverFileOperations.$inferSelect>>,
+    inserts: Array<Partial<typeof serverFileOperations.$inferSelect>>,
+  ) => {
+    const rowsFor = (table: PgTable | undefined): object[] => {
+      if (table === users) return [{ id: adminId, role: 'ADMIN', status: 'ACTIVE' }];
+      if (table === servers)
+        return [{ id: serverId, containerId: 'container-1', status: 'STOPPED' }];
+      if (table === serverFileEnrollment) {
+        return [
+          {
+            id: 'singleton',
+            serverId,
+            state: 'ACTIVE',
+            workspaceIdentity: generation,
+            epoch: 1,
+            helperEpoch: 'epoch-1',
+            workspaceDevice: '1',
+            workspaceInode: '2',
+          },
+        ];
+      }
+      return [];
+    };
+    const makeChain = (table?: PgTable) => {
+      let inserted: Partial<typeof serverFileOperations.$inferSelect> = { id: 'op-1' };
+      const value = {
+        from: (next: PgTable) => makeChain(next),
+        where: () => value,
+        orderBy: () => value,
+        limit: (n: number) => Promise.resolve(rowsFor(table).slice(0, n)),
+        returning: () => Promise.resolve([inserted]),
+        values: (payload: Partial<typeof serverFileOperations.$inferSelect>) => {
+          inserts.push(payload);
+          inserted = { ...payload, id: 'op-1', generation: 0 };
+          return value;
+        },
+        set: (patch: Partial<typeof serverFileOperations.$inferSelect>) => {
+          updates.push(patch);
+          return value;
+        },
+        then: (resolve: (rows: object[]) => void) => resolve(rowsFor(table)),
+      };
+      return value;
+    };
+    const db = {
+      select: () => makeChain(),
+      update: () => makeChain(),
+      insert: () => makeChain(),
+      transaction: async <T>(cb: (tx: typeof db) => Promise<T>): Promise<T> => cb(db),
+      execute: async () => [],
+    };
+    return db;
+  };
+
+  const startHelper = async (timeline: string[], commitMode: 'fail500' | 'ok') => {
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const urlPath = req.url ?? '';
+        timeline.push(`${req.method ?? ''} ${urlPath}`);
+        if (req.method === 'GET' && urlPath === '/v1/files/capabilities') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              profile: 'files-v1',
+              epoch: 'epoch-1',
+              workspace: { device: '1', inode: '2' },
+              probes: { nodev: true },
+            }),
+          );
+          return;
+        }
+        if (req.method === 'GET' && urlPath === '/v1/files/capacity') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              version: 1,
+              quotaBytes: 67108864,
+              usedBytes: 1,
+              quotaInodes: 256,
+              usedInodes: 1,
+              activeFiles: 1,
+              reserveBytes: 8388608,
+              reserveInodes: 32,
+            }),
+          );
+          return;
+        }
+        if (req.method === 'POST' && urlPath === '/v1/files/ops') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ operationId: 'op-1', state: 'RESERVED' }));
+          return;
+        }
+        if (req.method === 'PUT' && urlPath.endsWith('/payload')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ operationId: 'op-1', state: 'STAGED' }));
+          return;
+        }
+        if (req.method === 'POST' && urlPath.endsWith('/commit')) {
+          if (commitMode === 'fail500') {
+            res.writeHead(500, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'BOOM' }));
+          } else {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                state: 'COMMITTED',
+                entry: { name: 'notes.txt', sizeBytes: 5, etag: `"v1.${'a'.repeat(64)}"` },
+              }),
+            );
+          }
+          return;
+        }
+        if (req.method === 'POST' && urlPath.endsWith('/seal')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ operationId: 'op-1', state: 'FAILED' }));
+          return;
+        }
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'NOT_FOUND' }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    // SAFETY: the server was just bound to a TCP loopback port, so address() is AddressInfo.
+    const port = (server.address() as AddressInfo).port;
+    return { server, url: `http://127.0.0.1:${port}` };
+  };
+
+  const build = async (options: {
+    timeline: string[];
+    updates: Array<Partial<typeof serverFileOperations.$inferSelect>>;
+    inserts: Array<Partial<typeof serverFileOperations.$inferSelect>>;
+    verifier: { verify: jest.Mock };
+    docker: { verifyStoppedDataMount: jest.Mock };
+    commitMode?: 'fail500' | 'ok';
+  }) => {
+    const helper = await startHelper(options.timeline, options.commitMode ?? 'fail500');
+    const tokenFile = `/tmp/files-helper-token-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    await fs.writeFile(tokenFile, 'token\n');
+    const db = makeDb(options.updates, options.inserts);
+    const config = configFor({
+      SERVER_FILESYSTEM_ENABLED: 'true',
+      SERVER_FILESYSTEM_WRITES_ENABLED: 'true',
+      FS_FILES_HELPER_URL: helper.url,
+      FS_FILES_HELPER_TOKEN_FILE: tokenFile,
+      MC_DATA_PATH_HOST: '/srv/mc-data',
+    });
+    const audit = { record: jest.fn() };
+    const events = { emit: jest.fn() };
+    // SAFETY: these test doubles implement only the narrow collaborators FileCreateService calls in create().
+    // SAFETY: test double implements the narrow db methods create() calls.
+    const dbArg = db as never;
+    // SAFETY: AuditService.record is replaced by a jest mock in this test.
+    const auditArg = audit as never;
+    // SAFETY: SystemEventsService.emit is replaced by a jest mock in this test.
+    const eventsArg = events as never;
+    // SAFETY: RefreshSessionVerifier.verify is replaced by a jest mock in this test.
+    const verifierArg = options.verifier as never;
+    // SAFETY: DockerService.verifyStoppedDataMount is replaced by a jest mock in this test.
+    const dockerArg = options.docker as never;
+    const service = new FileCreateService(
+      dbArg,
+      config,
+      auditArg,
+      eventsArg,
+      verifierArg,
+      dockerArg,
+    );
+    return { service, helper, tokenFile };
+  };
+
+  const headers = {
+    'x-minepanel-file-name': 'notes.txt',
+    'idempotency-key': key,
+    'if-none-match': '*',
+    'content-type': 'application/octet-stream',
+    'content-length': '5',
+  };
+  // SAFETY: the Express request body stream is replaced by an AsyncIterable in this test.
+  const request = () => Readable.from([Buffer.from('hello')]) as never;
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('verifies after auth, before reserve and before commit', async () => {
+    const timeline: string[] = [];
+    const updates: Array<Partial<typeof serverFileOperations.$inferSelect>> = [];
+    const inserts: Array<Partial<typeof serverFileOperations.$inferSelect>> = [];
+    const verify = jest.fn(async () => {
+      timeline.push('verify');
+      return { refreshRowId: 'row-1', refreshExp: Date.now() + 60_000 };
+    });
+    const docker = { verifyStoppedDataMount: jest.fn(async () => ({ ok: true })) };
+    const { service, helper, tokenFile } = await build({
+      timeline,
+      updates,
+      inserts,
+      verifier: { verify },
+      docker,
+      commitMode: 'fail500',
+    });
+    try {
+      await expect(
+        service.create(adminId, serverId, headers, {}, request(), 'refresh-token'),
+      ).rejects.toBeInstanceOf(FileHelperUnavailableError);
+      expect(verify).toHaveBeenCalledTimes(3);
+      const verifyIdx = timeline.map((v, i) => (v === 'verify' ? i : -1)).filter((i) => i >= 0);
+      const reserveIdx = timeline.findIndex((v) => v === 'POST /v1/files/ops');
+      const commitIdx = timeline.findIndex((v) => v.endsWith('/commit'));
+      expect(verifyIdx[0]).toBeLessThan(reserveIdx);
+      expect(verifyIdx[1]).toBeLessThan(commitIdx);
+      expect(verifyIdx[2]).toBeLessThan(commitIdx);
+      expect(updates.some((u) => u.state === 'AMBIGUOUS')).toBe(true);
+    } finally {
+      helper.server.close();
+      await fs.rm(tokenFile, { force: true });
+    }
+  });
+
+  it('rejects an invalid session after auth with no admission row and no helper call', async () => {
+    const timeline: string[] = [];
+    const updates: Array<Partial<typeof serverFileOperations.$inferSelect>> = [];
+    const inserts: Array<Partial<typeof serverFileOperations.$inferSelect>> = [];
+    const verify = jest.fn(async () => {
+      throw new ConsoleSessionInvalidError();
+    });
+    const docker = { verifyStoppedDataMount: jest.fn(async () => ({ ok: true })) };
+    const { service, helper, tokenFile } = await build({
+      timeline,
+      updates,
+      inserts,
+      verifier: { verify },
+      docker,
+    });
+    try {
+      await expect(
+        service.create(adminId, serverId, headers, {}, request(), 'refresh-token'),
+      ).rejects.toBeInstanceOf(ConsoleSessionInvalidError);
+      expect(inserts.length).toBe(0);
+      expect(timeline.some((v) => v.includes('/v1/files/'))).toBe(false);
+    } finally {
+      helper.server.close();
+      await fs.rm(tokenFile, { force: true });
+    }
+  });
+
+  it('seals and records FAILED SESSION_REVOKED on revocation before commit', async () => {
+    const timeline: string[] = [];
+    const updates: Array<Partial<typeof serverFileOperations.$inferSelect>> = [];
+    const inserts: Array<Partial<typeof serverFileOperations.$inferSelect>> = [];
+    let calls = 0;
+    const verify = jest.fn(async () => {
+      calls += 1;
+      timeline.push('verify');
+      return {
+        refreshRowId: calls >= 3 ? 'rotated-row' : 'row-1',
+        refreshExp: Date.now() + 60_000,
+      };
+    });
+    const docker = { verifyStoppedDataMount: jest.fn(async () => ({ ok: true })) };
+    const { service, helper, tokenFile } = await build({
+      timeline,
+      updates,
+      inserts,
+      verifier: { verify },
+      docker,
+      commitMode: 'ok',
+    });
+    try {
+      await expect(
+        service.create(adminId, serverId, headers, {}, request(), 'refresh-token'),
+      ).rejects.toBeInstanceOf(ConsoleSessionInvalidError);
+      expect(timeline.some((v) => v.endsWith('/seal'))).toBe(true);
+      expect(timeline.some((v) => v.endsWith('/commit'))).toBe(false);
+      expect(updates.some((u) => u.state === 'FAILED' && u.reason === 'SESSION_REVOKED')).toBe(
+        true,
+      );
+    } finally {
+      helper.server.close();
+      await fs.rm(tokenFile, { force: true });
+    }
+  });
+
+  it('marks AMBIGUOUS when revocation happens after commit was sent', async () => {
+    const timeline: string[] = [];
+    const updates: Array<Partial<typeof serverFileOperations.$inferSelect>> = [];
+    const inserts: Array<Partial<typeof serverFileOperations.$inferSelect>> = [];
+    const verify = jest.fn(async () => ({
+      refreshRowId: 'row-1',
+      refreshExp: Date.now() + 60_000,
+    }));
+    const docker = { verifyStoppedDataMount: jest.fn(async () => ({ ok: true })) };
+    const { service, helper, tokenFile } = await build({
+      timeline,
+      updates,
+      inserts,
+      verifier: { verify },
+      docker,
+      commitMode: 'fail500',
+    });
+    try {
+      await expect(
+        service.create(adminId, serverId, headers, {}, request(), 'refresh-token'),
+      ).rejects.toBeInstanceOf(FileHelperUnavailableError);
+      expect(timeline.some((v) => v.endsWith('/commit'))).toBe(true);
+      expect(updates.some((u) => u.state === 'AMBIGUOUS')).toBe(true);
+    } finally {
+      helper.server.close();
+      await fs.rm(tokenFile, { force: true });
+    }
+  });
+
+  it('refuses pre-commit target drift with seal, FAILED TARGET_DRIFT and no commit call', async () => {
+    const timeline: string[] = [];
+    const updates: Array<Partial<typeof serverFileOperations.$inferSelect>> = [];
+    const inserts: Array<Partial<typeof serverFileOperations.$inferSelect>> = [];
+    const verify = jest.fn(async () => ({
+      refreshRowId: 'row-1',
+      refreshExp: Date.now() + 60_000,
+    }));
+    let dockerCalls = 0;
+    const docker = {
+      verifyStoppedDataMount: jest.fn(async () => {
+        dockerCalls += 1;
+        return dockerCalls === 1 ? { ok: true } : { ok: false, code: 'TARGET_MISMATCH' };
+      }),
+    };
+    const { service, helper, tokenFile } = await build({
+      timeline,
+      updates,
+      inserts,
+      verifier: { verify },
+      docker,
+      commitMode: 'ok',
+    });
+    try {
+      await expect(
+        service.create(adminId, serverId, headers, {}, request(), 'refresh-token'),
+      ).rejects.toBeInstanceOf(FileTargetDriftError);
+      expect(timeline.some((v) => v.endsWith('/commit'))).toBe(false);
+      expect(timeline.some((v) => v.endsWith('/seal'))).toBe(true);
+      expect(updates.some((u) => u.state === 'FAILED' && u.reason === 'TARGET_DRIFT')).toBe(true);
+    } finally {
+      helper.server.close();
+      await fs.rm(tokenFile, { force: true });
     }
   });
 });
