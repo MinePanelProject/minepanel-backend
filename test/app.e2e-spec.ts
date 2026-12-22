@@ -14,13 +14,16 @@ describe('AppController health (e2e)', () => {
 
   beforeAll(async () => {
     assertSafeTestDatabase();
+    const queryResult = () =>
+      Object.assign(Promise.resolve<unknown[]>([]), {
+        limit: jest.fn().mockResolvedValue([]),
+      });
     const tx = {
       execute: jest.fn().mockResolvedValue([]),
       select: jest.fn(() => ({
         from: jest.fn(() => ({
-          where: jest.fn(() => ({
-            limit: jest.fn().mockResolvedValue([]),
-          })),
+          where: jest.fn(queryResult),
+          limit: jest.fn().mockResolvedValue([]),
         })),
       })),
     };
@@ -28,7 +31,8 @@ describe('AppController health (e2e)', () => {
       execute: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
       select: jest.fn(() => ({
         from: jest.fn(() => ({
-          where: jest.fn().mockResolvedValue([]),
+          where: jest.fn(queryResult),
+          limit: jest.fn().mockResolvedValue([]),
         })),
       })),
       transaction: jest.fn(async (callback: (handle: typeof tx) => Promise<TestValue>) =>

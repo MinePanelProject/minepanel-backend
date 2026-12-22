@@ -18,7 +18,7 @@ describe('Player telemetry retention (PostgreSQL e2e)', () => {
   let oldEventId: string;
   let boundaryEventId: string;
   let newEventId: string;
-  const now = 1_797_900_000_000;
+  const now = Date.now();
   const cutoff = new Date(now - PLAYER_TELEMETRY_RETENTION_MS);
 
   const service = (enabled = false): PlayerTelemetryCleanupService =>

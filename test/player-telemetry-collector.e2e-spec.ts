@@ -121,7 +121,7 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
         name: 'collector-open',
         provider: 'VANILLA',
         version: '1.21.1',
-        port: 30000 + Math.floor(Math.random() * 1000),
+        port: 30001,
         status: 'RUNNING',
         containerId: 'container-one',
         ownerId,
@@ -132,7 +132,7 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
         name: 'collector-second',
         provider: 'VANILLA',
         version: '1.21.1',
-        port: 31000 + Math.floor(Math.random() * 1000),
+        port: 31001,
         status: 'RUNNING',
         containerId: 'container-two',
         ownerId,
@@ -143,7 +143,7 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
         name: `collector-extra-${index}`,
         provider: 'VANILLA' as const,
         version: '1.21.1',
-        port: 32000 + Math.floor(Math.random() * 1000),
+        port: 32000 + index,
         status: 'RUNNING' as const,
         containerId: `container-extra-${index}`,
         ownerId,
@@ -267,7 +267,7 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
   }, 20_000);
 
   it('fences a second lease owner and takes over only after expiry', async () => {
-    let now = 1_797_800_000_000;
+    let now = Date.now();
     const first = new PlayerCollectorLeaseService(db, () => now);
     const second = new PlayerCollectorLeaseService(db, () => now);
     const leaseA = await first.acquire(15_000);
@@ -282,7 +282,7 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
   });
 
   it('starts a new segment for a new collector session and fences the old session', async () => {
-    let now = 1_797_900_000_000;
+    let now = Date.now();
     const first = new PlayerCollectorLeaseService(db, () => now);
     const second = new PlayerCollectorLeaseService(db, () => now);
     const leaseA = await first.acquire(15_000);
