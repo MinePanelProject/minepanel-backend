@@ -96,12 +96,21 @@ async fn request(
     (status, text)
 }
 
+fn uuid_for(name: &str) -> String {
+    let d = Sha256::digest(name.as_bytes());
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-8{:01x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6] & 0x0f, d[7], d[8] & 0x0f, d[9], d[10], d[11], d[12], d[13], d[14], d[15]
+    )
+}
+
 fn intent(name: &str) -> CreateIntent {
     CreateIntent {
         kind: "CREATE".into(),
         name: name.into(),
         expected_absent: true,
         deadline_seconds: 60,
+        operation_id: Some(uuid_for(name)),
     }
 }
 

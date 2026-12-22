@@ -70,6 +70,10 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   let verifyMode: 'verified' | 'verifying' | 'conflict' = 'verified';
   let filesHelperMode: 'ok' | 'exists' | 'commit500' = 'ok';
   const filesPayloads = new Map<string, Buffer>();
+  const filesOpStates = new Map<
+    string,
+    { state: string; name?: string; sizeBytes?: number; etag?: string }
+  >();
   const helperCalls: string[] = [];
   let tokenDir: string;
   let mcDataDir: string;
@@ -154,11 +158,42 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         return;
       }
       if (req.method === 'POST' && req.url === '/v1/files/ops') {
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk: Buffer) => chunks.push(chunk));
+        req.on('end', () => {
+          let opId = '11111111-1111-4111-8111-111111111111';
+          try {
+            // SAFETY: request body is the bounded create-intent JSON fixture.
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+              operationId?: string;
+              name?: string;
+            };
+            if (parsed.operationId) opId = parsed.operationId;
+            filesOpStates.set(opId, { state: 'RESERVED', name: parsed.name });
+          } catch {}
+          send(201, JSON.stringify({ operationId: opId, state: 'RESERVED' }));
+        });
+        return;
+      }
+      if (req.method === 'GET' && /\/v1\/files\/ops\/[^/]+$/.test(req.url ?? '')) {
+        const id = (req.url ?? '').split('/')[4] ?? '';
+        const st = filesOpStates.get(id);
+        if (!st) {
+          send(404, JSON.stringify({ error: 'NOT_FOUND' }));
+          return;
+        }
         send(
-          201,
+          200,
           JSON.stringify({
-            operationId: '11111111-1111-4111-8111-111111111111',
-            state: 'RESERVED',
+            operationId: id,
+            state: st.state,
+            entry: st.name
+              ? {
+                  name: st.name,
+                  sizeBytes: st.sizeBytes ?? 5,
+                  etag: st.etag ?? '"abcdef0123456789"',
+                }
+              : undefined,
           }),
         );
         return;
@@ -1536,6 +1571,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       epoch: 1,
       state: 'ADMITTED',
     });
+    filesOpStates.set(opId, { state: 'AMBIGUOUS' });
     try {
       await app.get(FileCreateService).onModuleInit();
       const [row] = await db
@@ -1582,5 +1618,82 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     await db
       .delete(schema.serverFileOperations)
       .where(eq(schema.serverFileOperations.id, row?.id ?? ''));
+  });
+
+  it('files create: startup reconcile uses exact helper evidence', async () => {
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
+    const committedId = crypto.randomUUID();
+    await db.insert(schema.serverFileOperations).values({
+      id: committedId,
+      serverId: filesServerId,
+      actorId: adminId,
+      idempotencyKey: nextKey(),
+      name: 'committed.txt',
+      kind: 'CREATE',
+      expectedAbsent: true,
+      capturedServerId: filesServerId,
+      capturedContainerId: 'files-container-1',
+      capturedWorkspace: '22222222-2222-4222-8222-222222222222',
+      epoch: 1,
+      state: 'ADMITTED',
+    });
+    filesOpStates.set(committedId, {
+      state: 'COMMITTED',
+      name: 'committed.txt',
+      sizeBytes: 5,
+      etag: '"abcdef0123456789"',
+    });
+    try {
+      await app.get(FileCreateService).onModuleInit();
+      const [row] = await db
+        .select()
+        .from(schema.serverFileOperations)
+        .where(eq(schema.serverFileOperations.id, committedId));
+      expect(row?.state).toBe('SUCCEEDED');
+      const audits = await db
+        .select()
+        .from(schema.auditLog)
+        .where(eq(schema.auditLog.targetId, committedId));
+      expect(audits.some((a) => a.action === 'server.fs.file.create')).toBe(true);
+      const events = await db.select().from(schema.systemEvents);
+      expect(
+        events.some(
+          (e) => e.type === 'server.fs.file.status.changed' && e.targetId === committedId,
+        ),
+      ).toBe(true);
+    } finally {
+      await db
+        .delete(schema.serverFileOperations)
+        .where(eq(schema.serverFileOperations.id, committedId));
+    }
+    const missingId = crypto.randomUUID();
+    await db.insert(schema.serverFileOperations).values({
+      id: missingId,
+      serverId: filesServerId,
+      actorId: adminId,
+      idempotencyKey: nextKey(),
+      name: 'missing.txt',
+      kind: 'CREATE',
+      expectedAbsent: true,
+      capturedServerId: filesServerId,
+      capturedContainerId: 'files-container-1',
+      capturedWorkspace: '22222222-2222-4222-8222-222222222222',
+      epoch: 1,
+      state: 'RUNNING',
+    });
+    try {
+      await app.get(FileCreateService).onModuleInit();
+      const [row] = await db
+        .select()
+        .from(schema.serverFileOperations)
+        .where(eq(schema.serverFileOperations.id, missingId));
+      expect(row?.state).toBe('FAILED');
+      expect(row?.reason).toBe('STARTUP_ABORTED');
+    } finally {
+      await db
+        .delete(schema.serverFileOperations)
+        .where(eq(schema.serverFileOperations.id, missingId));
+    }
   });
 });

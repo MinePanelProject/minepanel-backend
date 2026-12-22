@@ -6,12 +6,11 @@ use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 static FAIL_WORKSPACE_FSYNC: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
@@ -354,7 +353,7 @@ fn unlinkat(dir: &File, name: &str) -> std::io::Result<()> {
 
 fn workspace_fsync(fd: BorrowedFd) -> std::io::Result<()> {
     #[cfg(test)]
-    if FAIL_WORKSPACE_FSYNC.swap(false, Ordering::SeqCst) {
+    if FAIL_WORKSPACE_FSYNC.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return Err(std::io::Error::from(std::io::ErrorKind::Other));
     }
     fsync_fd(fd)
@@ -434,6 +433,8 @@ pub struct CreateIntent {
     pub name: String,
     pub expected_absent: bool,
     pub deadline_seconds: u64,
+    #[serde(default, rename = "operationId")]
+    pub operation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -487,6 +488,20 @@ impl FilesError {
     }
 }
 
+fn is_canonical_uuid_v4(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b[14] == b'4'
+        && matches!(b[19], b'8' | b'9' | b'a' | b'b')
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
 fn random_generation_uuid() -> String {
     let mut bytes = [0u8; 16];
     if let Ok(mut file) = File::open("/dev/urandom") {
@@ -534,7 +549,6 @@ struct Inner {
 pub struct FilesState {
     pub config: FilesConfig,
     inner: tokio::sync::Mutex<Inner>,
-    sequence: AtomicU64,
 }
 
 impl FilesState {
@@ -556,7 +570,6 @@ impl FilesState {
                 active,
                 sealed: false,
             }),
-            sequence: AtomicU64::new(1),
         })
     }
 
@@ -577,6 +590,12 @@ impl FilesState {
             return Err(FilesError::InvalidIntent);
         }
         validate_name(&intent.name)?;
+        let Some(op_id) = intent.operation_id.clone() else {
+            return Err(FilesError::InvalidIntent);
+        };
+        if !is_canonical_uuid_v4(&op_id) {
+            return Err(FilesError::InvalidIntent);
+        }
         if epoch != self.config.epoch {
             return Err(FilesError::InvalidEpoch);
         }
@@ -584,17 +603,18 @@ impl FilesState {
         if inner.sealed {
             return Err(FilesError::Sealed);
         }
+        if let Some(existing) = inner.ops.get(&op_id) {
+            if existing.journal.name == intent.name
+                && existing.journal.epoch == self.config.epoch
+                && existing.journal.state == OperationState::Reserved
+            {
+                return Ok(view(&existing.journal));
+            }
+            return Err(FilesError::Conflict);
+        }
         if inner.active.is_some() {
             return Err(FilesError::ActiveOperation);
         }
-        let op_id = format!(
-            "{:016x}{:016x}",
-            self.sequence.fetch_add(1, Ordering::SeqCst),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0)
-        );
         let journal = Journal {
             version: 1,
             operation_id: op_id.clone(),
@@ -1055,7 +1075,7 @@ fn load_operations(config: &FilesConfig) -> Result<Vec<Operation>, FilesConfigEr
         let Some(name) = name.to_str() else {
             return Err(FilesConfigError::WorkspaceBoundary);
         };
-        if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_canonical_uuid_v4(name) {
             return Err(FilesConfigError::WorkspaceBoundary);
         }
         let meta = fs::symlink_metadata(entry.path())
@@ -1352,8 +1372,10 @@ pub async fn run_files_server() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    static NEXT_INTENT: AtomicU64 = AtomicU64::new(1);
 
     struct Fixture {
         root: PathBuf,
@@ -1397,11 +1419,18 @@ mod tests {
     }
 
     fn intent(name: &str) -> CreateIntent {
+        let seq = NEXT_INTENT.fetch_add(1, Ordering::SeqCst);
+        let d = Sha256::digest(format!("{name}-{seq}").as_bytes());
+        let operation_id = format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-8{:01x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            d[0], d[1], d[2], d[3], d[4], d[5], d[6] & 0x0f, d[7], d[8] & 0x0f, d[9], d[10], d[11], d[12], d[13], d[14], d[15]
+        );
         CreateIntent {
             kind: "CREATE".into(),
             name: name.into(),
             expected_absent: true,
             deadline_seconds: 60,
+            operation_id: Some(operation_id),
         }
     }
 
@@ -1606,6 +1635,33 @@ mod tests {
         let loaded = load_operations(&fixture.config).expect("active journal loads");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].journal.state, OperationState::Reserved);
+    }
+
+    #[tokio::test]
+    async fn reserve_is_idempotent_for_same_id_and_refuses_different_intent() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let first = state
+            .reserve(intent("a.txt"), "epoch-1")
+            .await
+            .expect("reserve");
+        let mut same = intent("a.txt");
+        same.operation_id = first.operation_id.clone().into();
+        let again = state.reserve(same, "epoch-1").await.expect("idempotent");
+        assert_eq!(first.operation_id, again.operation_id);
+        assert_eq!(again.state, OperationState::Reserved);
+        let mut conflicting = intent("b.txt");
+        conflicting.operation_id = first.operation_id.clone().into();
+        assert_eq!(
+            state.reserve(conflicting, "epoch-1").await.unwrap_err(),
+            FilesError::Conflict
+        );
+        let mut missing = intent("c.txt");
+        missing.operation_id = None;
+        assert_eq!(
+            state.reserve(missing, "epoch-1").await.unwrap_err(),
+            FilesError::InvalidIntent
+        );
     }
 
     #[tokio::test]

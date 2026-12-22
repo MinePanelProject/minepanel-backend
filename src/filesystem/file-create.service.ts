@@ -61,36 +61,85 @@ export class FileCreateService implements OnModuleInit {
     const rows = await this.db
       .select()
       .from(serverFileOperations)
-      .where(inArray(serverFileOperations.state, ['ADMITTED', 'RUNNING', 'AMBIGUOUS']));
-    for (const row of rows) {
-      if (row.state === 'AMBIGUOUS') continue;
-      const updated = await this.db
-        .update(serverFileOperations)
-        .set({ state: 'AMBIGUOUS', reason: 'STARTUP_RECONCILE', generation: row.generation + 1 })
-        .where(
-          and(
-            eq(serverFileOperations.id, row.id),
-            eq(serverFileOperations.state, row.state),
-            eq(serverFileOperations.generation, row.generation),
-          ),
-        )
-        .returning();
-      if (updated.length === 1) {
-        await this.audit.record({
-          actor: userActor(row.actorId),
-          action: AUDIT_ACTIONS.serverFsFileReconcile,
-          targetType: AUDIT_TARGET_TYPES.serverFileOperation,
-          targetId: row.id,
-          metadata: { from: row.state, to: 'AMBIGUOUS' },
-        });
-        await this.events.emit({
-          type: SYSTEM_EVENT_TYPES.serverFsFileReconciled,
-          targetType: AUDIT_TARGET_TYPES.serverFileOperation,
-          targetId: row.id,
-          actor: userActor(row.actorId),
-          payload: { from: row.state, to: 'AMBIGUOUS' },
-        });
+      .where(inArray(serverFileOperations.state, ['ADMITTED', 'RUNNING', 'AMBIGUOUS']))
+      .limit(50);
+    if (rows.length === 0) return;
+    const config = readFilesystemConfig(this.configService);
+    let token: string | null = null;
+    if (config.fsFilesHelperUrl !== null && config.fsFilesHelperTokenFile !== null) {
+      try {
+        token = (await fs.readFile(config.fsFilesHelperTokenFile, 'utf8')).trimEnd();
+      } catch {
+        token = null;
       }
+    }
+    let helper: HelperApi | null = null;
+    let epoch: string | null = null;
+    if (config.fsFilesHelperUrl !== null && token !== null) {
+      const candidate = new HelperApi(config.fsFilesHelperUrl, token);
+      const caps = await candidate.capabilities();
+      if (caps !== null && caps.profile === 'files-v1') {
+        helper = candidate;
+        epoch = caps.epoch;
+      }
+    }
+    for (const row of rows) {
+      if (helper === null || epoch === null) {
+        await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
+        continue;
+      }
+      const response = await helper.status(row.id, epoch);
+      if (response === null || response.status >= 500) {
+        await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
+        continue;
+      }
+      if (response.status === 404) {
+        await this.casTerminal(row, 'FAILED', 'STARTUP_ABORTED');
+        continue;
+      }
+      const body = response.ok ? await readHelperJson(response) : null;
+      if (body === null) {
+        await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
+        continue;
+      }
+      if (body.state === 'COMMITTED') {
+        const expectedCount = row.stageCount ?? body.entry?.sizeBytes ?? -1;
+        const etag = validateCommitReceipt(body, row.name, expectedCount);
+        const digestOk =
+          row.stageDigest === null || (etag !== null && etag.slice(1, -1) === row.stageDigest);
+        if (etag !== null && digestOk) {
+          await this.casTerminal(row, 'SUCCEEDED', 'STARTUP_RECONCILED', {
+            stageDigest: etag.slice(1, -1),
+            stageCount: expectedCount,
+          });
+        } else {
+          await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
+        }
+        continue;
+      }
+      if (body.state === 'AMBIGUOUS' || body.state === 'PUBLISH_INTENT') {
+        await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
+        continue;
+      }
+      if (body.state === 'FAILED' || body.state === 'RESERVED' || body.state === 'STAGED') {
+        const sealed = await helper.seal(row.id, epoch);
+        if (sealed === null) {
+          await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
+          continue;
+        }
+        if (sealed.status === 404) {
+          await this.casTerminal(row, 'FAILED', 'STARTUP_ABORTED');
+          continue;
+        }
+        const sealedBody = sealed.ok ? await readHelperJson(sealed) : null;
+        if (sealedBody?.state === 'FAILED' || sealedBody?.state === 'SEALED') {
+          await this.casTerminal(row, 'FAILED', 'STARTUP_ABORTED');
+        } else {
+          await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
+        }
+        continue;
+      }
+      await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
     }
   }
 
@@ -239,7 +288,7 @@ export class FileCreateService implements OnModuleInit {
       throw new FileHelperUnavailableError();
     }
     const helperEpoch = caps.epoch;
-    const reserved = await helper.reserve(helperEpoch, operation.name);
+    const reserved = await helper.reserve(helperEpoch, operation.name, operation.id);
     if (reserved === null) {
       await this.failOperation(operation, 'HELPER_UNAVAILABLE');
       throw new FileHelperUnavailableError();
@@ -485,24 +534,25 @@ export class FileCreateService implements OnModuleInit {
         .where(
           and(
             eq(serverFileOperations.id, operation.id),
-            inArray(serverFileOperations.state, ['ADMITTED', 'RUNNING']),
+            inArray(serverFileOperations.state, ['ADMITTED', 'RUNNING', 'AMBIGUOUS']),
             eq(serverFileOperations.generation, operation.generation),
           ),
         )
         .returning({ id: serverFileOperations.id });
       if (updated.length !== 1) return false;
-      if (state === 'SUCCEEDED') {
-        await this.audit.record(
-          {
-            actor: userActor(operation.actorId),
-            action: AUDIT_ACTIONS.serverFsFileCreate,
-            targetType: AUDIT_TARGET_TYPES.serverFileOperation,
-            targetId: operation.id,
-            metadata: { kind: operation.kind, state },
-          },
-          tx,
-        );
-      }
+      await this.audit.record(
+        {
+          actor: userActor(operation.actorId),
+          action:
+            state === 'SUCCEEDED'
+              ? AUDIT_ACTIONS.serverFsFileCreate
+              : AUDIT_ACTIONS.serverFsFileReconcile,
+          targetType: AUDIT_TARGET_TYPES.serverFileOperation,
+          targetId: operation.id,
+          metadata: { kind: operation.kind, from: operation.state, to: state },
+        },
+        tx,
+      );
       await this.events.emit(
         {
           type: SYSTEM_EVENT_TYPES.serverFsFileStatusChanged,
@@ -512,7 +562,7 @@ export class FileCreateService implements OnModuleInit {
           payload: {
             operationId: operation.id,
             kind: operation.kind,
-            from: 'RUNNING',
+            from: operation.state,
             to: state,
             reason,
           },
@@ -603,7 +653,11 @@ export class HelperApi {
     }
   }
 
-  async reserve(epoch: string, name: string): Promise<{ operationId: string } | null> {
+  async reserve(
+    epoch: string,
+    name: string,
+    operationId: string,
+  ): Promise<{ operationId: string } | null> {
     try {
       const response = await fetch(`${this.baseUrl}/v1/files/ops`, {
         method: 'POST',
@@ -613,6 +667,7 @@ export class HelperApi {
           name,
           expectedAbsent: true,
           deadlineSeconds: 1800,
+          operationId,
         }),
         signal: AbortSignal.timeout(5_000),
       });
@@ -672,6 +727,17 @@ export class HelperApi {
         method: 'POST',
         headers: { ...this.headers(epoch), 'content-type': 'application/json' },
         body: '{}',
+        signal: AbortSignal.timeout(5_000),
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async status(operationId: string, epoch: string): Promise<Response | null> {
+    try {
+      return await fetch(`${this.baseUrl}/v1/files/ops/${operationId}`, {
+        headers: this.headers(epoch),
         signal: AbortSignal.timeout(5_000),
       });
     } catch {
