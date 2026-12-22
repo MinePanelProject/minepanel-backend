@@ -38,6 +38,8 @@ export class FileNotFoundError extends Error {}
 export class FileBusyError extends Error {}
 export class FileHelperUnavailableError extends Error {}
 export class FileIdempotencyConflictError extends Error {}
+export class FileExistsConflictError extends Error {}
+export class FileTooLargeError extends Error {}
 
 type OperationRow = typeof serverFileOperations.$inferSelect;
 type Principal = { id: string; role: string };
@@ -108,7 +110,7 @@ export class FileCreateService implements OnModuleInit {
     if (headers['content-type'] !== 'application/octet-stream') throw new FileValidationError();
     const length = Number(headers['content-length'] ?? 'NaN');
     if (!Number.isSafeInteger(length) || length < 0) throw new FileValidationError();
-    if (length > MAX_FILE_BYTES) throw new FileValidationError();
+    if (length > MAX_FILE_BYTES) throw new FileTooLargeError();
 
     const principal = await this.loadPrincipal(operatorId);
     if (!principal) throw new FileNotFoundError();
@@ -293,7 +295,7 @@ export class FileCreateService implements OnModuleInit {
       });
       return { operationId: operation.id, status: 'SUCCEEDED' };
     } catch (error) {
-      if (error instanceof FileHelperUnavailableError) throw error;
+      if (error instanceof FileHelperUnavailableError || error instanceof FileExistsConflictError) throw error;
       await this.ambiguousOperation(operation, 'HELPER_TRANSPORT');
       throw new FileHelperUnavailableError();
     }

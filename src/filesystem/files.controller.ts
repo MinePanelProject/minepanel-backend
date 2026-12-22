@@ -9,6 +9,7 @@ import {
   HttpStatus,
   NotFoundException,
   Param,
+  PayloadTooLargeException,
   Put,
   Query,
   Req,
@@ -29,6 +30,8 @@ type OperationView = {
 import type { Request } from 'express';
 import {
   FileBusyError,
+  FileExistsConflictError,
+  FileTooLargeError,
   FileCreateService,
   FileForbiddenError,
   FileHelperUnavailableError,
@@ -43,6 +46,12 @@ type UserPayload = { id: string; username: string; role: string };
 const mapError = (error: Error): Error => {
   if (error instanceof FileValidationError) {
     return new BadRequestException({ error: 'ValidationError', message: 'Validation failed' });
+  }
+  if (error instanceof FileTooLargeError) {
+    return new PayloadTooLargeException({ error: "FileTooLarge", message: "File exceeds 4 MiB" });
+  }
+  if (error instanceof FileExistsConflictError) {
+    return new ConflictException({ error: "FileExists", message: "Target already exists" });
   }
   if (error instanceof FileForbiddenError) return new ForbiddenException();
   if (error instanceof FileNotFoundError) return new NotFoundException();

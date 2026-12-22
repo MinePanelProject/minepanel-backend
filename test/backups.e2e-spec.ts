@@ -67,6 +67,8 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   let helperUrl: string;
   let helperDown = false;
   let verifyMode: 'verified' | 'verifying' | 'conflict' = 'verified';
+  let filesHelperMode: 'ok' | 'exists' = 'ok';
+  const filesPayloads = new Map<string, Buffer>();
   const helperCalls: string[] = [];
   let tokenDir: string;
   let mcDataDir: string;
@@ -133,6 +135,30 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
             archiveBudgetBytes: 900_000,
           }),
         );
+        return;
+      }
+
+      if (req.method === 'GET' && req.url === '/v1/files/capabilities') {
+        send(200, JSON.stringify({ profile: 'files-v1', epoch: 'epoch-1', workspace: { device: '1', inode: '2' }, limits: { maxFileBytes: 4194304 } }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/v1/files/ops') {
+        send(201, JSON.stringify({ operationId: '11111111-1111-4111-8111-111111111111', state: 'RESERVED' }));
+        return;
+      }
+      if (req.method === 'PUT' && /\/v1\/files\/ops\/[^/]+\/payload$/.test(req.url ?? '')) {
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk: Buffer) => chunks.push(chunk));
+        req.on('end', () => {
+          const id = (req.url ?? '').split('/')[4] ?? 'op';
+          filesPayloads.set(id, Buffer.concat(chunks));
+          send(200, JSON.stringify({ operationId: id, state: 'STAGED' }));
+        });
+        return;
+      }
+      if (req.method === 'POST' && /\/v1\/files\/ops\/[^/]+\/commit$/.test(req.url ?? '')) {
+        if (filesHelperMode === 'exists') { send(412, JSON.stringify({ error: 'FILE_EXISTS' })); return; }
+        send(200, JSON.stringify({ state: 'COMMITTED', entry: { name: 'notes.txt', sizeBytes: 5, etag: '"abc"' } }));
         return;
       }
       if (req.method === 'POST' && req.url === '/v1/backups') {
@@ -1221,5 +1247,53 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     } finally {
       helperDown = false;
     }
+  });
+
+  it('files create: flag-off 404, helper success and replay/conflict/idempotency', async () => {
+    process.env.SERVER_FILESYSTEM_ENABLED = 'false';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'false';
+    const key = nextKey();
+    await adminAgent
+      .put(`/api/servers/${stoppedServerId}/files/content`)
+      .set('X-MinePanel-File-Name', 'notes.txt')
+      .set('Idempotency-Key', key)
+      .set('If-None-Match', '*')
+      .set('Content-Type', 'application/octet-stream')
+      .send(Buffer.from('hello'))
+      .expect(404);
+    await db.insert(schema.serverFileEnrollment).values({
+      id: 'singleton', serverId: stoppedServerId, workspaceIdentity: '22222222-2222-4222-8222-222222222222',
+      profile: 'files-v1', state: 'ACTIVE', epoch: 1, enrolledBy: adminId,
+    }).onConflictDoUpdate({ target: schema.serverFileEnrollment.id, set: { serverId: stoppedServerId, state: 'ACTIVE', retiredAt: null } });
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
+    filesHelperMode = 'ok';
+    const created = await adminAgent
+      .put(`/api/servers/${stoppedServerId}/files/content`)
+      .set('X-MinePanel-File-Name', 'notes.txt')
+      .set('Idempotency-Key', key)
+      .set('If-None-Match', '*')
+      .set('Content-Type', 'application/octet-stream')
+      .send(Buffer.from('hello'))
+      .expect(202);
+    expect(created.body.status).toBe('SUCCEEDED');
+    const replay = await adminAgent
+      .put(`/api/servers/${stoppedServerId}/files/content`)
+      .set('X-MinePanel-File-Name', 'notes.txt')
+      .set('Idempotency-Key', key)
+      .set('If-None-Match', '*')
+      .set('Content-Type', 'application/octet-stream')
+      .send(Buffer.from('hello'))
+      .expect(202);
+    expect(replay.body.operationId).toBe(created.body.operationId);
+    await adminAgent
+      .put(`/api/servers/${stoppedServerId}/files/content`)
+      .set('X-MinePanel-File-Name', 'other.txt')
+      .set('Idempotency-Key', key)
+      .set('If-None-Match', '*')
+      .set('Content-Type', 'application/octet-stream')
+      .send(Buffer.from('hello'))
+      .expect(409);
+    await adminAgent.get(`/api/servers/${stoppedServerId}/files/entries`).expect(404);
   });
 });
