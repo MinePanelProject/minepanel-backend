@@ -96,3 +96,6 @@ The root scheduler ingress remains the pre-body-parser uniform 404 gate. The
 backup flag alone cannot enable admission without the scheduler and filesystem
 roots. No new transport, queue, command passthrough, Docker/RCON/filesystem call
 or enablement claim was added.
+
+## Migrations
+- Migration `0031`: replaces `scheduler_definitions_time_zone_check` with the IANA form (`America/Argentina/Buenos_Aires`, `Etc/GMT+5`). `DROP/ADD CONSTRAINT` briefly takes `ACCESS EXCLUSIVE` on `scheduler_definitions`; apply in low traffic or behind the enable gate. No data rewrite; grants and roles are unaffected.

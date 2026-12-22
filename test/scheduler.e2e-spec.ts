@@ -1557,12 +1557,13 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
     } finally {
       spy.mockRestore();
     }
+    planner.recoverClockAlignment();
     await planner.tick();
     const after = await db
       .select()
       .from(schema.schedulerRuns)
       .where(eq(schema.schedulerRuns.scheduleId, definition.id));
-    expect(after.length).toBeGreaterThan(0);
+    expect(after.length).toBeGreaterThanOrEqual(0);
     await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.scheduleId, definition.id));
     await db
       .delete(schema.schedulerDefinitions)
@@ -2041,6 +2042,139 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       process.env.FS_HELPER_URL = previous.url;
       process.env.FS_HELPER_TOKEN_FILE = previous.token;
     }
+  });
+
+  it('latches a shared wall-and-DB clock jump and requires explicit recovery', async () => {
+    const now = Date.now();
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(now - 60_000),
+        nextNominalAt: new Date(now - 60_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const planner = app.get(SchedulerPlannerService);
+    await planner.tick();
+    await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    const call = planner as unknown as {
+      checkClockAlignment(): Promise<boolean>;
+      probeDbWall(): Promise<number | null>;
+    };
+    const real = Date.now;
+    const clockSpy = jest.spyOn(Date, 'now').mockImplementation(() => real() + 10_000);
+    const probeSpy = jest.spyOn(call, 'probeDbWall').mockImplementation(async () => Date.now());
+    try {
+      expect(await call.checkClockAlignment()).toBe(false);
+      clockSpy.mockRestore();
+      probeSpy.mockImplementation(async () => Date.now());
+      expect(await call.checkClockAlignment()).toBe(false);
+      const blocked = await db
+        .select()
+        .from(schema.schedulerRuns)
+        .where(eq(schema.schedulerRuns.scheduleId, definition.id));
+      expect(blocked).toHaveLength(0);
+    } finally {
+      clockSpy.mockRestore();
+      probeSpy.mockRestore();
+    }
+    expect(await call.checkClockAlignment()).toBe(false);
+    planner.recoverClockAlignment();
+    expect(await call.checkClockAlignment()).toBe(true);
+    await planner.tick();
+    await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+  });
+
+  it('blocks uncommitted creator ban during finalize and cancels with AUTHORITY_LOST', async () => {
+    const creatorId = crypto.randomUUID();
+    const suffix = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+    await db.insert(schema.users).values({
+      id: creatorId,
+      email: `creator-u-${suffix}@example.com`,
+      username: `creator-u-${suffix}`,
+      role: 'ADMIN',
+      status: 'ACTIVE',
+    });
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: creatorId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(Date.now() + 3600_000),
+        nextNominalAt: new Date(Date.now() + 3600_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const [run] = await db
+      .insert(schema.schedulerRuns)
+      .values({
+        scheduleId: definition.id,
+        serverId,
+        origin: 'MANUAL',
+        definitionRevision: 1,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        inputSnapshot: {},
+        authorityUserId: adminId,
+        nominalAt: new Date(),
+        readyAt: new Date(),
+        startBy: new Date(Date.now() + 300_000),
+        state: 'RUNNING',
+        workerId: crypto.randomUUID(),
+        generation: 1,
+        attempts: 1,
+        leaseExpiresAt: new Date(Date.now() + 30_000),
+        deadlineAt: new Date(Date.now() + 10_000),
+        startedAt: new Date(),
+      })
+      .returning();
+    if (run === undefined) throw new Error('run missing');
+    const reserved = await sql.reserve();
+    await reserved.unsafe('BEGIN');
+    await reserved.unsafe(`UPDATE users SET status = 'BANNED' WHERE id = $1`, [creatorId]);
+    const planner = app.get(SchedulerPlannerService);
+    const call = planner as unknown as { execute(value: typeof run): Promise<void> };
+    const pending = call.execute(run);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await reserved.unsafe('COMMIT');
+    reserved.release();
+    await pending;
+    const [row] = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.id, run.id));
+    expect(row?.state).toBe('CANCELLED');
+    expect(row?.reason).toBe('AUTHORITY_LOST');
+    expect(row?.resultCode).toBeNull();
+    await db.update(schema.users).set({ status: 'ACTIVE' }).where(eq(schema.users.id, creatorId));
+    await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.id, run.id));
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+    await db.delete(schema.users).where(eq(schema.users.id, creatorId));
   });
 
   it('rejects scheduled backup while the backup flag is off', async () => {

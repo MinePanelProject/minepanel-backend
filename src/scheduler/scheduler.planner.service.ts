@@ -52,6 +52,7 @@ export class SchedulerPlannerService
   private consecutiveFailures = 0;
   private hadWork = false;
   private clockAligned = true;
+  private clockLatched = false;
   private planning = false;
   private stopping = false;
   private tickPromise: Promise<void> | null = null;
@@ -100,7 +101,7 @@ export class SchedulerPlannerService
 
   private readonly monotonicBase = { wall: 0, mono: 0 };
 
-  private async probeDbWall(): Promise<number | null> {
+  protected async probeDbWall(): Promise<number | null> {
     try {
       return await this.db.transaction(async (tx) => {
         await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
@@ -126,25 +127,27 @@ export class SchedulerPlannerService
   }
 
   protected async checkClockAlignment(): Promise<boolean> {
+    if (this.clockLatched) return false;
     const dbWall = await this.probeDbWall();
     const wall = this.nodeNow();
+    const monoDivergence = this.wallMonotonicDivergence();
     const dbDivergence = dbWall === null ? 0 : Math.abs(wall - dbWall);
-    let monoDivergence = this.wallMonotonicDivergence();
-    if (dbDivergence <= 5_000 && Math.abs(monoDivergence) > 5_000) {
-      this.monotonicBase.wall = wall;
-      this.monotonicBase.mono = performance.now();
-      monoDivergence = 0;
-    }
     const aligned = dbDivergence <= 5_000 && Math.abs(monoDivergence) <= 5_000;
     if (!aligned) {
-      if (this.clockAligned) {
-        this.clockAligned = false;
-        this.logger.warn('scheduler wall/DB/monotonic clock divergence over 5s; halting dispatch');
-      }
+      this.clockLatched = true;
+      this.clockAligned = false;
+      this.logger.warn('scheduler wall/DB/monotonic clock divergence over 5s; halting dispatch');
       return false;
     }
     this.clockAligned = true;
     return true;
+  }
+
+  recoverClockAlignment(): void {
+    this.clockLatched = false;
+    this.clockAligned = true;
+    this.monotonicBase.wall = this.nodeNow();
+    this.monotonicBase.mono = performance.now();
   }
 
   async tick(): Promise<void> {
