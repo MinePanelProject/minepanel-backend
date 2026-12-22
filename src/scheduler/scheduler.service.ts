@@ -155,6 +155,14 @@ const runView = (row: RunRow) => ({
 
 @Injectable()
 export class SchedulerService {
+  private async boundedRead<T>(run: (tx: Tx) => Promise<T>): Promise<T> {
+    return this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
+      return run(tx);
+    });
+  }
+
   private async sampleDbNow(
     tx: Parameters<Parameters<DrizzleDB['transaction']>[0]>[0],
   ): Promise<Date> {
@@ -326,16 +334,18 @@ export class SchedulerService {
 
   async list(principal: SchedulerPrincipal, serverId: string) {
     await this.requireAdmin(principal.id, serverId);
-    const rows = await this.db
-      .select()
-      .from(schedulerDefinitions)
-      .where(
-        and(
-          eq(schedulerDefinitions.serverId, serverId),
-          inArray(schedulerDefinitions.state, ['ACTIVE', 'PAUSED', 'SUSPENDED']),
-        ),
-      )
-      .orderBy(asc(schedulerDefinitions.createdAt), asc(schedulerDefinitions.id));
+    const rows = await this.boundedRead((tx) =>
+      tx
+        .select()
+        .from(schedulerDefinitions)
+        .where(
+          and(
+            eq(schedulerDefinitions.serverId, serverId),
+            inArray(schedulerDefinitions.state, ['ACTIVE', 'PAUSED', 'SUSPENDED']),
+          ),
+        )
+        .orderBy(asc(schedulerDefinitions.createdAt), asc(schedulerDefinitions.id)),
+    );
     return rows.map(view);
   }
 
@@ -764,12 +774,14 @@ export class SchedulerService {
       );
       if (keyset !== undefined) conditions.push(keyset);
     }
-    const rows = await this.db
-      .select()
-      .from(schedulerRuns)
-      .where(and(...conditions))
-      .orderBy(desc(schedulerRuns.createdAt), desc(schedulerRuns.id))
-      .limit(rawLimit + 1);
+    const rows = await this.boundedRead((tx) =>
+      tx
+        .select()
+        .from(schedulerRuns)
+        .where(and(...conditions))
+        .orderBy(desc(schedulerRuns.createdAt), desc(schedulerRuns.id))
+        .limit(rawLimit + 1),
+    );
     const page = rows.slice(0, rawLimit);
     const last = page.at(-1);
     const nextCursor =
@@ -795,22 +807,25 @@ export class SchedulerService {
     await this.requireAdmin(principal.id, serverId);
     if (!UUID.test(runId))
       throw new BadRequestException({ error: 'ValidationError', message: 'Validation failed' });
-    const row = await this.db
-      .select()
-      .from(schedulerRuns)
-      .where(
-        and(
-          eq(schedulerRuns.id, runId),
-          eq(schedulerRuns.scheduleId, scheduleId),
-          eq(schedulerRuns.serverId, serverId),
-        ),
-      )
-      .limit(1);
-    const [schedule] = await this.db
-      .select({ id: schedulerDefinitions.id })
-      .from(schedulerDefinitions)
-      .where(eq(schedulerDefinitions.id, scheduleId))
-      .limit(1);
+    const { row, schedule } = await this.boundedRead(async (tx) => {
+      const row = await tx
+        .select()
+        .from(schedulerRuns)
+        .where(
+          and(
+            eq(schedulerRuns.id, runId),
+            eq(schedulerRuns.scheduleId, scheduleId),
+            eq(schedulerRuns.serverId, serverId),
+          ),
+        )
+        .limit(1);
+      const [schedule] = await tx
+        .select({ id: schedulerDefinitions.id })
+        .from(schedulerDefinitions)
+        .where(eq(schedulerDefinitions.id, scheduleId))
+        .limit(1);
+      return { row, schedule };
+    });
     if (row[0] === undefined || schedule === undefined) throw new NotFoundException();
     return runView(row[0]);
   }
@@ -1004,13 +1019,15 @@ export class SchedulerService {
     allowDeleted: boolean,
   ): Promise<ScheduleRow> {
     if (!UUID.test(scheduleId)) throw new NotFoundException();
-    const [row] = await this.db
-      .select()
-      .from(schedulerDefinitions)
-      .where(
-        and(eq(schedulerDefinitions.id, scheduleId), eq(schedulerDefinitions.serverId, serverId)),
-      )
-      .limit(1);
+    const [row] = await this.boundedRead((tx) =>
+      tx
+        .select()
+        .from(schedulerDefinitions)
+        .where(
+          and(eq(schedulerDefinitions.id, scheduleId), eq(schedulerDefinitions.serverId, serverId)),
+        )
+        .limit(1),
+    );
     if (row === undefined || (!allowDeleted && row.state === 'DELETED'))
       throw new NotFoundException();
     return row;
@@ -1036,47 +1053,51 @@ export class SchedulerService {
   }
 
   private async requireAdmin(userId: string, serverId: string) {
-    if (!UUID.test(serverId)) throw new NotFoundException();
-    const [server] = await this.db
-      .select({
-        id: servers.id,
-        status: servers.status,
-        ownerId: servers.ownerId,
-        accessType: servers.accessType,
-      })
-      .from(servers)
-      .where(eq(servers.id, serverId))
-      .limit(1);
-    if (server === undefined || server.status === 'CREATING') throw new NotFoundException();
-    const [principal] = await this.db
-      .select({
-        id: users.id,
-        role: users.role,
-        status: users.status,
-        mustChangePassword: users.mustChangePassword,
-      })
-      .from(users)
-      .where(eq(users.id, userId))
-      .limit(1);
-    if (principal === undefined) throw new ForbiddenException();
-    let visible = principal.role === 'ADMIN';
-    if (!visible) {
-      const [access] = await this.db
-        .select({ status: serverAccess.status })
-        .from(serverAccess)
-        .where(and(eq(serverAccess.serverId, serverId), eq(serverAccess.userId, userId)))
+    return this.boundedRead(async (tx) => {
+      if (!UUID.test(serverId)) throw new NotFoundException();
+      const [server] = await tx
+        .select({
+          id: servers.id,
+          status: servers.status,
+          ownerId: servers.ownerId,
+          accessType: servers.accessType,
+        })
+        .from(servers)
+        .where(eq(servers.id, serverId))
         .limit(1);
-      visible =
-        server.ownerId === userId || server.accessType === 'OPEN' || access?.status === 'APPROVED';
-    }
-    if (!visible) throw new NotFoundException();
-    if (
-      principal.status !== 'ACTIVE' ||
-      principal.mustChangePassword ||
-      principal.role !== 'ADMIN'
-    ) {
-      throw new ForbiddenException();
-    }
-    return server;
+      if (server === undefined || server.status === 'CREATING') throw new NotFoundException();
+      const [principal] = await tx
+        .select({
+          id: users.id,
+          role: users.role,
+          status: users.status,
+          mustChangePassword: users.mustChangePassword,
+        })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
+      if (principal === undefined) throw new ForbiddenException();
+      let visible = principal.role === 'ADMIN';
+      if (!visible) {
+        const [access] = await tx
+          .select({ status: serverAccess.status })
+          .from(serverAccess)
+          .where(and(eq(serverAccess.serverId, serverId), eq(serverAccess.userId, userId)))
+          .limit(1);
+        visible =
+          server.ownerId === userId ||
+          server.accessType === 'OPEN' ||
+          access?.status === 'APPROVED';
+      }
+      if (!visible) throw new NotFoundException();
+      if (
+        principal.status !== 'ACTIVE' ||
+        principal.mustChangePassword ||
+        principal.role !== 'ADMIN'
+      ) {
+        throw new ForbiddenException();
+      }
+      return server;
+    });
   }
 }

@@ -566,7 +566,8 @@ describe('Database role separation (PostgreSQL e2e)', () => {
         entry.tag !== '0027_scheduler_backup_unique' &&
         entry.tag !== '0028_files_enrollment_proof' &&
         entry.tag !== '0029_files_actor_rate_index' &&
-        entry.tag !== '0030_files_operation_run_id',
+        entry.tag !== '0030_files_operation_run_id' &&
+        entry.tag !== '0031_scheduler_timezone_iana',
     );
     await fs.mkdir(path.join(folder, 'meta'), { recursive: true });
     await fs.writeFile(path.join(folder, 'meta', '_journal.json'), JSON.stringify(journal));

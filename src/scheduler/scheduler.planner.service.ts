@@ -33,6 +33,7 @@ const WORKER_LEASE_MS = 30_000;
 const ATTEMPT_DEADLINE_MS = 10_000;
 const LATE_WINDOW_MS = 5 * 60_000;
 const RETRY_DELAYS = [15_000, 60_000] as const;
+export const LEASE_RENEWAL_MS = 10_000;
 
 const dbNow = async (tx: Tx): Promise<Date> => {
   const rows = await tx.execute(sql`SELECT clock_timestamp() AS "now"`);
@@ -50,6 +51,7 @@ export class SchedulerPlannerService
   private nextTickAt = 0;
   private consecutiveFailures = 0;
   private hadWork = false;
+  private clockAligned = true;
   private planning = false;
   private stopping = false;
   private tickPromise: Promise<void> | null = null;
@@ -92,8 +94,27 @@ export class SchedulerPlannerService
     }
   }
 
+  protected nodeNow(): number {
+    return Date.now();
+  }
+
   async tick(): Promise<void> {
     if (this.stopping) return;
+    const dbWall = await this.db
+      .execute<{ now: string }>(sql`SELECT clock_timestamp()::text AS now`)
+      .then((rows) => {
+        const first = rows[0];
+        return first?.now === undefined ? null : Date.parse(first.now);
+      })
+      .catch(() => null);
+    if (dbWall !== null && Math.abs(this.nodeNow() - dbWall) > 5_000) {
+      if (this.clockAligned) {
+        this.clockAligned = false;
+        this.logger.warn('scheduler wall/DB clock divergence over 5s; halting dispatch');
+      }
+      return;
+    }
+    this.clockAligned = true;
     while (this.planning && this.tickPromise !== null) await this.tickPromise;
     if (this.stopping) return;
     this.planning = true;
@@ -660,14 +681,7 @@ export class SchedulerPlannerService
       return;
     }
     let result: { code: string; reason?: string };
-    const renew = setInterval(() => {
-      void this.db
-        .execute(
-          sql`UPDATE scheduler_runs SET lease_expires_at = clock_timestamp() + interval '30 seconds' WHERE id = ${run.id} AND state = 'RUNNING' AND worker_id = ${run.workerId ?? ''} AND generation = ${run.generation} AND lease_expires_at > clock_timestamp()`,
-        )
-        .catch(() => undefined);
-    }, 10_000);
-    renew.unref();
+    const renew = this.startLeaseRenewal(run);
     try {
       const eligibility = await this.servers.schedulerEligibility(
         run.serverId,
@@ -865,6 +879,20 @@ export class SchedulerPlannerService
         tx,
       );
     });
+  }
+
+  private startLeaseRenewal(run: RunRow): NodeJS.Timeout {
+    const renew = setInterval(() => {
+      void this.renewLease(run).catch(() => undefined);
+    }, LEASE_RENEWAL_MS);
+    renew.unref();
+    return renew;
+  }
+
+  protected async renewLease(run: RunRow): Promise<void> {
+    await this.db.execute(
+      sql`UPDATE scheduler_runs SET lease_expires_at = clock_timestamp() + interval '30 seconds' WHERE id = ${run.id} AND state = 'RUNNING' AND worker_id = ${run.workerId ?? ''} AND generation = ${run.generation} AND lease_expires_at > clock_timestamp() AND deadline_at > clock_timestamp()`,
+    );
   }
 
   private async terminalizeUnstarted(run: RunRow, reason: string): Promise<void> {

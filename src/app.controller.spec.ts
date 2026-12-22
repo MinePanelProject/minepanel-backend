@@ -145,4 +145,18 @@ describe('AppController', () => {
     });
     expect(res.status).toHaveBeenCalledWith(HttpStatus.SERVICE_UNAVAILABLE);
   });
+  it('reports scheduler and schedulerBackup capabilities true when flags enabled', () => {
+    getConfig.mockImplementation((key: string, defaultValue?: string) => {
+      if (key === 'PANEL_NAME') return 'MinePanel';
+      if (key === 'PANEL_VERSION') return '1.0.0';
+      if (key === 'SERVER_SCHEDULER_ENABLED') return 'true';
+      if (key === 'SERVER_SCHEDULER_BACKUP_ENABLED') return 'true';
+      if (key === 'SERVER_FILESYSTEM_ENABLED') return 'true';
+      return defaultValue;
+    });
+    const res = { setHeader: jest.fn() };
+    const info = controller.getInfo(res);
+    expect(info.capabilities.servers.scheduler).toBe(true);
+    expect(info.capabilities.servers.schedulerBackup).toBe(true);
+  });
 });

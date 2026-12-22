@@ -50,7 +50,7 @@ export const isSupportedInterval = (minutes: number): boolean =>
 
 export const isSupportedTimeZone = (timeZone: string): boolean => {
   if (timeZone === 'UTC') return true;
-  if (!/^[A-Za-z]+\/[A-Za-z_]+$/u.test(timeZone)) return false;
+  if (!/^[A-Za-z]+(\/[A-Za-z0-9_+-]+)+$/u.test(timeZone)) return false;
   try {
     new Intl.DateTimeFormat('en-US', { timeZone }).format(new Date());
     return true;
