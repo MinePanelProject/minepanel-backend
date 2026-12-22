@@ -1,3 +1,4 @@
+/* eslint-disable anti-slop/require-safety-comment-for-type-assertion */
 type TestValue = string | number | boolean | bigint | symbol | null | undefined | Date | object;
 
 import type { INestApplication } from '@nestjs/common';
@@ -75,5 +76,20 @@ describe('AppController health (e2e)', () => {
     expect(executedSql).not.toMatch(
       /scheduler_runs|scheduler_control|scheduler_definitions|server_backups/iu,
     );
+    const info = await request(app.getHttpServer()).get('/info').expect(200);
+    const capabilities = (
+      info.body as { capabilities: { servers: { scheduler: boolean; schedulerBackup: boolean } } }
+    ).capabilities;
+    expect(capabilities.servers.scheduler).toBe(false);
+    expect(capabilities.servers.schedulerBackup).toBe(false);
+    const afterSql = dbExecute.mock.calls.map((call) => JSON.stringify(call[0] ?? null)).join(' ');
+    expect(afterSql).not.toMatch(/scheduler_runs|scheduler_control|scheduler_definitions/iu);
+    const document = SwaggerModule.createDocument(app, new DocumentBuilder().build());
+    expect(
+      Object.keys(document.paths).some(
+        (path) =>
+          path.toLowerCase().includes('scheduler') || path.toLowerCase().includes('schedule'),
+      ),
+    ).toBe(false);
   });
 });

@@ -13,7 +13,6 @@ import {
 import { SystemEventsService } from 'src/system-events/system-events.service';
 
 type Tx = Parameters<Parameters<DrizzleDB['transaction']>[0]>[0];
-type Definition = typeof schedulerDefinitions.$inferSelect;
 
 export const detectAuthorityLoss = async (
   db: DrizzleDB,

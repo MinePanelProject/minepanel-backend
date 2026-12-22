@@ -453,11 +453,15 @@ export class SchedulerPlannerService
       highWater = eligible;
     }
     if (highWater !== null) {
+      const monotonicHigh =
+        definition.highWaterAt !== null && definition.highWaterAt.getTime() > highWater.getTime()
+          ? definition.highWaterAt
+          : highWater;
       await tx
         .update(schedulerDefinitions)
         .set({
-          nextNominalAt: nextNominalAfter(highWater, definition.intervalMinutes),
-          highWaterAt: highWater,
+          nextNominalAt: nextNominalAfter(monotonicHigh, definition.intervalMinutes),
+          highWaterAt: monotonicHigh,
           updatedAt: now,
         })
         .where(eq(schedulerDefinitions.id, definition.id));
@@ -601,7 +605,7 @@ export class SchedulerPlannerService
   }
 
   private backupEnabled(): boolean {
-    return this.backup !== undefined && this.backupEnabled();
+    return this.backup?.admissionEnabled() ?? false;
   }
 
   private async sealPending(): Promise<void> {
@@ -625,7 +629,6 @@ export class SchedulerPlannerService
       await this.backup.execute(run);
       return;
     }
-    let result: { code: string; reason?: string };
     const definition = await this.db
       .select()
       .from(schedulerDefinitions)
@@ -652,8 +655,11 @@ export class SchedulerPlannerService
         const row = authorized.find((candidate) => candidate.id === id);
         return row !== undefined && row.role === 'ADMIN' && row.status === 'ACTIVE' && !row.must;
       });
-    if (stale) result = { code: 'STALE_DEFINITION' };
-    else if (!authValid) result = { code: 'AUTHORITY_LOST' };
+    if (stale || !authValid) {
+      await this.terminalizeUnstarted(run, stale ? 'STALE_DEFINITION' : 'AUTHORITY_LOST');
+      return;
+    }
+    let result: { code: string; reason?: string };
     const renew = setInterval(() => {
       void this.db
         .execute(
@@ -695,6 +701,70 @@ export class SchedulerPlannerService
         )
         .for('update');
       if (current === undefined || current.leaseExpiresAt === null) return;
+      const [currentDef] = await tx
+        .select()
+        .from(schedulerDefinitions)
+        .where(eq(schedulerDefinitions.id, run.scheduleId))
+        .limit(1);
+      const currentStale =
+        currentDef === undefined ||
+        currentDef.state !== 'ACTIVE' ||
+        currentDef.revision !== run.definitionRevision;
+      const ids = currentStale
+        ? []
+        : [run.authorityUserId, currentDef.createdBy, currentDef.authorityUserId];
+      const currentUsers = currentStale
+        ? []
+        : await tx
+            .select({
+              id: users.id,
+              role: users.role,
+              status: users.status,
+              must: users.mustChangePassword,
+            })
+            .from(users)
+            .where(inArray(users.id, ids));
+      const currentAuthValid =
+        !currentStale &&
+        ids.every((id) => {
+          const row = currentUsers.find((candidate) => candidate.id === id);
+          return row !== undefined && row.role === 'ADMIN' && row.status === 'ACTIVE' && !row.must;
+        });
+      if (currentStale || !currentAuthValid) {
+        const reason = currentStale ? 'STALE_DEFINITION' : 'AUTHORITY_LOST';
+        await tx
+          .update(schedulerRuns)
+          .set({
+            state: 'CANCELLED',
+            reason,
+            finishedAt: now,
+            leaseExpiresAt: null,
+            workerId: null,
+            deadlineAt: null,
+          })
+          .where(eq(schedulerRuns.id, run.id));
+        await this.audit.record(
+          {
+            actor: SYSTEM_ACTOR,
+            action: AUDIT_ACTIONS.schedulerRunCancel,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            metadata: { scheduleId: run.scheduleId, reason },
+          },
+          tx,
+        );
+        await this.events.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            actor: SYSTEM_ACTOR,
+            payload: { scheduleId: run.scheduleId, state: 'CANCELLED', reason, to: 'CANCELLED' },
+          },
+          tx,
+        );
+        return;
+      }
       const deadlineExpired =
         current.deadlineAt !== null && current.deadlineAt.getTime() <= now.getTime();
       if (deadlineExpired && result.code === 'SERVER_ELIGIBLE') {
@@ -797,6 +867,59 @@ export class SchedulerPlannerService
     });
   }
 
+  private async terminalizeUnstarted(run: RunRow, reason: string): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
+      const [current] = await tx
+        .select()
+        .from(schedulerRuns)
+        .where(
+          and(
+            eq(schedulerRuns.id, run.id),
+            eq(schedulerRuns.state, 'RUNNING'),
+            eq(schedulerRuns.workerId, run.workerId ?? ''),
+            eq(schedulerRuns.generation, run.generation),
+            sql`${schedulerRuns.leaseExpiresAt} > clock_timestamp()`,
+          ),
+        )
+        .for('update');
+      if (current === undefined) return;
+      const now = await dbNow(tx);
+      await tx
+        .update(schedulerRuns)
+        .set({
+          state: 'CANCELLED',
+          reason,
+          finishedAt: now,
+          leaseExpiresAt: null,
+          workerId: null,
+          deadlineAt: null,
+        })
+        .where(eq(schedulerRuns.id, run.id));
+      await this.audit.record(
+        {
+          actor: SYSTEM_ACTOR,
+          action: AUDIT_ACTIONS.schedulerRunCancel,
+          targetType: AUDIT_TARGET_TYPES.schedulerRun,
+          targetId: run.id,
+          metadata: { scheduleId: run.scheduleId, reason },
+        },
+        tx,
+      );
+      await this.events.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+          targetType: AUDIT_TARGET_TYPES.schedulerRun,
+          targetId: run.id,
+          actor: SYSTEM_ACTOR,
+          payload: { scheduleId: run.scheduleId, state: 'CANCELLED', reason, to: 'CANCELLED' },
+        },
+        tx,
+      );
+    });
+  }
+
   private async reap(): Promise<void> {
     await this.db.transaction(async (tx) => {
       await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
@@ -827,13 +950,17 @@ export class SchedulerPlannerService
         .limit(8);
       if (expired.length > 0) this.hadWork = true;
       for (const run of expired) {
-        const canRetry = run.attempts < 3 && run.startBy.getTime() > now.getTime();
+        const deadlineExpired =
+          run.deadlineAt !== null && run.deadlineAt.getTime() <= now.getTime();
+        const expireReason = deadlineExpired ? 'DEADLINE_EXPIRED' : 'LEASE_EXPIRED';
+        const retryDelay = RETRY_DELAYS[run.attempts - 1] ?? 60_000;
+        const canRetry = run.attempts < 3 && run.startBy.getTime() > now.getTime() + retryDelay;
         await tx
           .update(schedulerRuns)
           .set({
             state: canRetry ? 'RETRY_WAIT' : 'FAILED',
-            reason: 'LEASE_EXPIRED',
-            readyAt: canRetry ? new Date(now.getTime() + 15_000) : run.readyAt,
+            reason: expireReason,
+            readyAt: canRetry ? new Date(now.getTime() + retryDelay) : run.readyAt,
             finishedAt: canRetry ? null : now,
             leaseExpiresAt: null,
             workerId: null,
@@ -847,7 +974,7 @@ export class SchedulerPlannerService
               : AUDIT_ACTIONS.schedulerRunReconcile,
             targetType: AUDIT_TARGET_TYPES.schedulerRun,
             targetId: run.id,
-            metadata: { scheduleId: run.scheduleId, reason: 'LEASE_EXPIRED' },
+            metadata: { scheduleId: run.scheduleId, reason: expireReason },
           },
           tx,
         );
@@ -860,7 +987,7 @@ export class SchedulerPlannerService
             payload: {
               scheduleId: run.scheduleId,
               state: canRetry ? 'RETRY_WAIT' : 'FAILED',
-              reason: 'LEASE_EXPIRED',
+              reason: expireReason,
               to: canRetry ? 'RETRY_WAIT' : 'FAILED',
             },
           },

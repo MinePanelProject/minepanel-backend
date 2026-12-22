@@ -9,6 +9,7 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import cookieParser from 'cookie-parser';
 import { and, sql as drizzleSql, eq, inArray } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import express from 'express';
 import postgres from 'postgres';
 import request from 'supertest';
 import { AuditService } from '../src/audit/audit.service';
@@ -916,9 +917,30 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       return d;
     };
     for (const scenario of [
-      { attempts: 1, started: false, deadline: false, leasePast: true, expect: 'RETRY_WAIT' },
-      { attempts: 1, started: true, deadline: true, leasePast: false, expect: 'RETRY_WAIT' },
-      { attempts: 3, started: true, deadline: false, leasePast: true, expect: 'FAILED' },
+      {
+        attempts: 1,
+        started: false,
+        deadline: false,
+        leasePast: true,
+        expect: 'RETRY_WAIT',
+        why: 'LEASE_EXPIRED',
+      },
+      {
+        attempts: 1,
+        started: true,
+        deadline: true,
+        leasePast: false,
+        expect: 'RETRY_WAIT',
+        why: 'DEADLINE_EXPIRED',
+      },
+      {
+        attempts: 3,
+        started: true,
+        deadline: false,
+        leasePast: true,
+        expect: 'FAILED',
+        why: 'LEASE_EXPIRED',
+      },
     ] as const) {
       const d = await makeDefinition();
       const [run] = await db
@@ -951,7 +973,7 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
         .from(schema.schedulerRuns)
         .where(eq(schema.schedulerRuns.id, run.id));
       expect(row?.state).toBe(scenario.expect);
-      expect(row?.reason).toBe('LEASE_EXPIRED');
+      expect(row?.reason).toBe(scenario.why);
       await planner.tick();
       const audits = await db
         .select()
@@ -1264,6 +1286,235 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
     await db.delete(schema.servers).where(inArray(schema.servers.id, [low, high]));
   });
 
+  it('does not succeed when creator authority is revoked mid-execute', async () => {
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(Date.now() + 3600_000),
+        nextNominalAt: new Date(Date.now() + 3600_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const [run] = await db
+      .insert(schema.schedulerRuns)
+      .values({
+        scheduleId: definition.id,
+        serverId,
+        origin: 'MANUAL',
+        definitionRevision: 1,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        inputSnapshot: {},
+        authorityUserId: adminId,
+        nominalAt: new Date(),
+        readyAt: new Date(Date.now() - 1000),
+        startBy: new Date(Date.now() + 300_000),
+        state: 'QUEUED',
+      })
+      .returning();
+    if (run === undefined) throw new Error('run missing');
+    const servers = app.get(ServersService);
+    const spy = jest.spyOn(servers, 'schedulerEligibility').mockImplementation(async () => {
+      await db.update(schema.users).set({ status: 'BANNED' }).where(eq(schema.users.id, adminId));
+      return { kind: 'ELIGIBLE', status: 'RUNNING' };
+    });
+    try {
+      const planner = app.get(SchedulerPlannerService);
+      await planner.tick();
+      const [row] = await db
+        .select()
+        .from(schema.schedulerRuns)
+        .where(eq(schema.schedulerRuns.id, run.id));
+      expect(row?.state).toBe('CANCELLED');
+      expect(row?.reason).toBe('AUTHORITY_LOST');
+      expect(row?.resultCode).toBeNull();
+      const finishes = await db
+        .select()
+        .from(schema.auditLog)
+        .where(
+          and(
+            eq(schema.auditLog.action, 'scheduler.run.finish'),
+            eq(schema.auditLog.targetId, run.id),
+          ),
+        );
+      expect(finishes).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+      await db.update(schema.users).set({ status: 'ACTIVE' }).where(eq(schema.users.id, adminId));
+      await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.id, run.id));
+      await db
+        .delete(schema.schedulerDefinitions)
+        .where(eq(schema.schedulerDefinitions.id, definition.id));
+    }
+  });
+
+  it('does not succeed when the definition is paused between claim and finalize', async () => {
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(Date.now() + 3600_000),
+        nextNominalAt: new Date(Date.now() + 3600_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const [run] = await db
+      .insert(schema.schedulerRuns)
+      .values({
+        scheduleId: definition.id,
+        serverId,
+        origin: 'MANUAL',
+        definitionRevision: 1,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        inputSnapshot: {},
+        authorityUserId: adminId,
+        nominalAt: new Date(),
+        readyAt: new Date(Date.now() - 1000),
+        startBy: new Date(Date.now() + 300_000),
+        state: 'QUEUED',
+      })
+      .returning();
+    if (run === undefined) throw new Error('run missing');
+    const servers = app.get(ServersService);
+    const spy = jest.spyOn(servers, 'schedulerEligibility').mockImplementation(async () => {
+      await db
+        .update(schema.schedulerDefinitions)
+        .set({ state: 'PAUSED', revision: 2 })
+        .where(eq(schema.schedulerDefinitions.id, definition.id));
+      return { kind: 'ELIGIBLE', status: 'RUNNING' };
+    });
+    try {
+      const planner = app.get(SchedulerPlannerService);
+      await planner.tick();
+      const [row] = await db
+        .select()
+        .from(schema.schedulerRuns)
+        .where(eq(schema.schedulerRuns.id, run.id));
+      expect(row?.state).toBe('CANCELLED');
+      expect(row?.reason).toBe('STALE_DEFINITION');
+      const evidence = await db
+        .select()
+        .from(schema.auditLog)
+        .where(
+          and(
+            eq(schema.auditLog.action, 'scheduler.run.cancel'),
+            eq(schema.auditLog.targetId, run.id),
+          ),
+        );
+      expect(evidence.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      spy.mockRestore();
+      await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.id, run.id));
+      await db
+        .delete(schema.schedulerDefinitions)
+        .where(eq(schema.schedulerDefinitions.id, definition.id));
+    }
+  });
+
+  it('planner tick works with backup feature enabled without recursion', async () => {
+    const backup = {
+      admissionEnabled: () => true,
+      sealPendingWithoutPermit: jest.fn().mockResolvedValue(undefined),
+      reconcile: jest.fn().mockResolvedValue(undefined),
+      stopPermits: jest.fn(),
+    };
+    // SAFETY: minimal backup feature double used only to exercise planner tick integration.
+    const planner = new SchedulerPlannerService(
+      db,
+      app.get(ServersService),
+      app.get(AuditService),
+      app.get(SystemEventsService),
+      backup as unknown as ConstructorParameters<typeof SchedulerPlannerService>[4],
+    );
+    try {
+      await planner.tick();
+      expect(backup.sealPendingWithoutPermit).toHaveBeenCalled();
+      expect(backup.reconcile).toHaveBeenCalled();
+    } finally {
+      await planner.drain();
+    }
+  });
+
+  it('purges tombstones only after history and request retention', async () => {
+    const old = new Date(Date.now() - 40 * 24 * 3600_000);
+    const [oldDef] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 2,
+        state: 'DELETED',
+        deletedAt: old,
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: old,
+        nextNominalAt: null,
+      })
+      .returning();
+    const [recentDef] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 2,
+        state: 'DELETED',
+        deletedAt: new Date(),
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(),
+        nextNominalAt: null,
+      })
+      .returning();
+    if (oldDef === undefined || recentDef === undefined) throw new Error('definition missing');
+    const planner = app.get(SchedulerPlannerService);
+    await planner.tick();
+    const oldRows = await db
+      .select()
+      .from(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, oldDef.id));
+    const recentRows = await db
+      .select()
+      .from(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, recentDef.id));
+    expect(oldRows).toHaveLength(0);
+    expect(recentRows).toHaveLength(1);
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, recentDef.id));
+  });
+
   it('rejects scheduled backup while the backup flag is off', async () => {
     await request(app.getHttpServer())
       .post(`/api/servers/${serverId}/schedules`)
@@ -1294,9 +1545,13 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       const response = await pending.expect(404);
       expect(response.headers['cache-control']).toBe('no-store');
     }
-    await request(offApp.getHttpServer())
-      .get('/api/info')
+    const sentinelApp = express();
+    sentinelApp.use(schedulerIngress(false));
+    sentinelApp.get('/sentinel', (_req, res) => res.status(200).json({ ok: true }));
+    const sentinel = await request(sentinelApp)
+      .get('/sentinel')
       .set('x-http-method-override', 'PATCH')
-      .expect(404);
+      .expect(200);
+    expect(sentinel.body).toEqual({ ok: true });
   });
 });

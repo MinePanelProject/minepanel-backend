@@ -792,9 +792,9 @@ export class SchedulerService {
     scheduleId: string,
     runId: string,
   ) {
+    await this.requireAdmin(principal.id, serverId);
     if (!UUID.test(runId))
       throw new BadRequestException({ error: 'ValidationError', message: 'Validation failed' });
-    await this.requireAdmin(principal.id, serverId);
     const row = await this.db
       .select()
       .from(schedulerRuns)

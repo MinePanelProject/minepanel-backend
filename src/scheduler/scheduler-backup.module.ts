@@ -6,7 +6,6 @@ import { FilesystemModule } from 'src/filesystem/filesystem.module';
 import { SystemEventsModule } from 'src/system-events/system-events.module';
 import { parseSchedulerFlag, SCHEDULER_ENABLED_ENV } from './scheduler.config';
 import { SchedulerBackupService } from './scheduler-backup.service';
-import { backupAdmissionEnabled } from './scheduler-task-registry';
 
 @Module({})
 export class SchedulerBackupModule {
