@@ -68,7 +68,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   let helperUrl: string;
   let helperDown = false;
   let verifyMode: 'verified' | 'verifying' | 'conflict' = 'verified';
-  let filesHelperMode: 'ok' | 'exists' | 'commit500' = 'ok';
+  let filesHelperMode: 'ok' | 'exists' | 'commit500' | 'edquot' = 'ok';
   let dockerTargetMode: 'ok' | 'drift' | 'unavailable' | 'drift_commit' = 'ok';
   let dockerTargetCalls = 0;
   let filesCapsEpoch = 'epoch-1';
@@ -237,6 +237,10 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         req.on('end', () => {
           const id = (req.url ?? '').split('/')[4] ?? 'op';
           filesPayloads.set(id, Buffer.concat(chunks));
+          if (filesHelperMode === 'edquot') {
+            send(409, JSON.stringify({ error: 'EDQUOT' }));
+            return;
+          }
           send(200, JSON.stringify({ operationId: id, state: 'STAGED' }));
         });
         return;
@@ -1956,5 +1960,39 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         .where(eq(schema.serverFileOperations.idempotencyKey, key));
       expect(rows.length).toBe(0);
     }
+  });
+
+  it('files create: EDQUOT is QUOTA_EXCEEDED and missing enrollment proof refuses', async () => {
+    await refreshAdminLogin();
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
+    const key = nextKey();
+    filesHelperMode = 'edquot';
+    try {
+      await filesCreate(filesServerId, 'quota-late.txt', key).expect(503);
+    } finally {
+      filesHelperMode = 'ok';
+    }
+    const [quotaRow] = await db
+      .select()
+      .from(schema.serverFileOperations)
+      .where(eq(schema.serverFileOperations.idempotencyKey, key));
+    expect(quotaRow?.state).toBe('FAILED');
+    expect(quotaRow?.reason).toBe('QUOTA_EXCEEDED');
+
+    await db
+      .update(schema.serverFileEnrollment)
+      .set({ helperEpoch: null })
+      .where(eq(schema.serverFileEnrollment.serverId, filesServerId));
+    const before = helperCalls.length;
+    try {
+      await filesCreate(filesServerId, 'noproof.txt', nextKey()).expect(503);
+    } finally {
+      await db
+        .update(schema.serverFileEnrollment)
+        .set({ helperEpoch: 'epoch-1' })
+        .where(eq(schema.serverFileEnrollment.serverId, filesServerId));
+    }
+    expect(helperCalls.slice(before).some((c) => c === 'POST /v1/files/ops')).toBe(false);
   });
 });

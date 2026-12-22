@@ -100,6 +100,24 @@ describe('files create B2 guards', () => {
       // SAFETY: Readable is an AsyncIterable accepted by the payload handler in this test.
       const overOutcome = await helper.payload('op-3', 'epoch-1', tooMany as never, 4);
       expect(overOutcome).toEqual({ kind: 'aborted', reason: 'PAYLOAD_TOO_LARGE' });
+      const shortBody = Readable.from([Buffer.from('abc')]);
+      // SAFETY: Readable is an AsyncIterable accepted by the payload handler in this test.
+      const shortOutcome = await helper.payload('op-4', 'epoch-1', shortBody as never, 5);
+      expect(shortOutcome).toEqual({ kind: 'aborted', reason: 'CLIENT_ABORTED' });
+      async function* trickle(): AsyncGenerator<Buffer> {
+        for (let i = 0; i < 10; i += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          yield Buffer.from('x');
+        }
+      }
+      // SAFETY: async generator is an AsyncIterable accepted by the payload handler in this test.
+      const slowOutcome = await helper.payload(
+        'op-5',
+        'epoch-1',
+        Readable.from(trickle()) as never,
+        100,
+      );
+      expect(slowOutcome).toEqual({ kind: 'aborted', reason: 'UPLOAD_TOTAL_TIMEOUT' });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

@@ -438,7 +438,9 @@ export class FileCreateService implements OnModuleInit {
       if (payloadResponse.kind === 'aborted' || payloadResponse.kind === 'refused') {
         const reason =
           payloadResponse.kind === 'refused'
-            ? `HELPER_${payloadResponse.code}`
+            ? payloadResponse.code === 'EDQUOT' || payloadResponse.code === 'ENOSPC'
+              ? 'QUOTA_EXCEEDED'
+              : `HELPER_${payloadResponse.code}`
             : payloadResponse.reason;
         const confirmed = await this.sealAndRecord(
           helper,

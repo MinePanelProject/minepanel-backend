@@ -2338,4 +2338,135 @@ mod tests {
         assert_eq!(fs::read(&outside).expect("read outside"), b"outside");
         assert!(!fixture.config.workspace_path.join("notes.txt").exists());
     }
+
+    struct StalledBody;
+    impl futures_core::Stream for StalledBody {
+        type Item = Result<Vec<u8>, std::io::Error>;
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_control_body_is_rejected_without_waiting() {
+        let started = Instant::now();
+        let error = read_control_body(Body::from_stream(StalledBody))
+            .await
+            .unwrap_err();
+        assert_eq!(error, FilesError::InvalidIntent);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn staged_fifo_commit_fails_fast_and_status_still_answers() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let op = state
+            .reserve(intent("notes.txt"), "epoch-1")
+            .await
+            .expect("reserve");
+        let (file, _) = state.begin_payload(&op.operation_id).await.expect("begin");
+        drop(file);
+        let payload = fixture
+            .config
+            .workspace_path
+            .join(".minepanel-tmp")
+            .join(&op.operation_id)
+            .join("payload");
+        fs::remove_file(&payload).expect("remove payload");
+        let c_path = std::ffi::CString::new(payload.to_string_lossy().as_bytes()).expect("cstring");
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let commit = tokio::time::timeout(
+            Duration::from_millis(500),
+            state.commit(&op.operation_id, "epoch-1"),
+        )
+        .await
+        .expect("commit must not block");
+        assert!(commit.is_err());
+        let status =
+            tokio::time::timeout(Duration::from_millis(500), state.status(&op.operation_id))
+                .await
+                .expect("status must not block");
+        assert!(status.is_ok());
+    }
+
+    #[tokio::test]
+    async fn mismatched_journal_binding_fails_startup_and_keeps_evidence() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let op = state
+            .reserve(intent("notes.txt"), "epoch-1")
+            .await
+            .expect("reserve");
+        let (mut file, _) = state.begin_payload(&op.operation_id).await.expect("begin");
+        file.write_all(b"hello").expect("write");
+        let digest = format!("{:x}", Sha256::digest(b"hello"));
+        state
+            .finish_payload(&op.operation_id, file, digest, 5)
+            .await
+            .expect("finish");
+        state
+            .commit(&op.operation_id, "epoch-1")
+            .await
+            .expect("commit");
+        drop(state);
+        let op_dir = fixture
+            .config
+            .workspace_path
+            .join(".minepanel-tmp")
+            .join(&op.operation_id);
+        let journal_path = op_dir.join("journal.json");
+        let text = fs::read_to_string(&journal_path).expect("journal");
+        let mutated = text.replace("epoch-1", "other-epoch");
+        assert_ne!(text, mutated);
+        fs::write(&journal_path, mutated).expect("write");
+        assert!(FilesState::new(fixture.config.clone()).is_err());
+        assert!(op_dir.exists());
+    }
+
+    #[test]
+    fn capabilities_nodev_matches_workspace_mount() {
+        let fixture = Fixture::new();
+        let workspace = File::open(&fixture.config.workspace_path).expect("workspace");
+        let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::fstatvfs(workspace.as_raw_fd(), &mut info) },
+            0
+        );
+        let expected = info.f_flag & libc::ST_NODEV != 0;
+        assert_eq!(fixture.config.workspace_nodev, expected);
+    }
+
+    #[test]
+    fn capacity_counts_and_fails_closed_on_unsafe_entries() {
+        let fixture = Fixture::new();
+        let empty = files_capacity(&fixture.config).expect("capacity");
+        assert_eq!(empty.active_files, 0);
+        fs::write(fixture.config.workspace_path.join("a.txt"), b"hello").expect("write");
+        let counted = files_capacity(&fixture.config).expect("capacity");
+        assert_eq!(counted.used_bytes, 5);
+        assert_eq!(counted.active_files, 1);
+        std::os::unix::fs::symlink(
+            fixture.config.workspace_path.join("a.txt"),
+            fixture.config.workspace_path.join("link.txt"),
+        )
+        .expect("symlink");
+        assert_eq!(
+            files_capacity(&fixture.config).unwrap_err(),
+            FilesConfigError::CapacityUnavailable
+        );
+        fs::remove_file(fixture.config.workspace_path.join("link.txt")).expect("unlink");
+        let many = fixture.config.workspace_path.join("many");
+        fs::create_dir(&many).expect("dir");
+        for i in 0..1025 {
+            fs::write(many.join(format!("f{i}.txt")), b"").expect("write");
+        }
+        assert_eq!(
+            files_capacity(&fixture.config).unwrap_err(),
+            FilesConfigError::CapacityUnavailable
+        );
+    }
 }
