@@ -91,6 +91,7 @@ pub struct FilesConfig {
     pub workspace: Arc<File>,
     pub workspace_device: u64,
     pub workspace_inode: u64,
+    pub workspace_nodev: bool,
     pub epoch: String,
     _lock: Arc<File>,
 }
@@ -154,8 +155,20 @@ impl FilesConfig {
         }
         let workspace =
             File::open(workspace_path).map_err(|_| FilesConfigError::WorkspaceMissing)?;
-        let workspace_device = meta.dev();
-        let workspace_inode = meta.ino();
+        let fd_meta = workspace
+            .metadata()
+            .map_err(|_| FilesConfigError::WorkspaceMissing)?;
+        if !fd_meta.is_dir() || fd_meta.uid() != 1000 || fd_meta.gid() != 1000 {
+            return Err(FilesConfigError::WorkspaceOwner);
+        }
+        let workspace_device = fd_meta.dev();
+        let workspace_inode = fd_meta.ino();
+        let mut statvfs: libc::statvfs = unsafe { std::mem::zeroed() };
+        let nodev = if unsafe { libc::fstatvfs(workspace.as_raw_fd(), &mut statvfs) } == 0 {
+            statvfs.f_flag & libc::ST_NODEV != 0
+        } else {
+            false
+        };
 
         let lock_canonical =
             fs::canonicalize(lock_path).map_err(|_| FilesConfigError::LockMissing)?;
@@ -187,6 +200,7 @@ impl FilesConfig {
             workspace: Arc::new(workspace),
             workspace_device,
             workspace_inode,
+            workspace_nodev: nodev,
             epoch: epoch.to_string(),
             _lock: Arc::new(lock),
         };
@@ -255,6 +269,7 @@ impl FilesConfig {
                 "device": self.workspace_device.to_string(),
                 "inode": self.workspace_inode.to_string(),
             },
+            "probes": { "nodev": self.workspace_nodev },
             "limits": {
                 "maxFileBytes": MAX_FILE_BYTES,
                 "maxPayloadChunkBytes": MAX_CHUNK_BYTES,
@@ -737,14 +752,45 @@ impl FilesState {
         )
         .map_err(|_| FilesError::Io)?;
         let op_dir = File::from(op_dir);
+        let probe = open_beneath(
+            op_dir.as_fd(),
+            &RelativePath::parse("payload").map_err(|_| FilesError::Io)?,
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0,
+        )
+        .map_err(|_| FilesError::PayloadUnavailable)?;
+        let probe_file = File::from(probe);
+        let probe_meta = probe_file
+            .metadata()
+            .map_err(|_| FilesError::PayloadUnavailable)?;
+        if !probe_meta.is_file()
+            || (probe_meta.mode() & libc::S_IFMT) != libc::S_IFREG
+            || probe_meta.nlink() != 1
+            || probe_meta.uid() != 1000
+            || probe_meta.gid() != 1000
+            || probe_meta.len() != size
+        {
+            return Err(FilesError::PayloadMismatch);
+        }
         let payload = open_beneath(
             op_dir.as_fd(),
             &RelativePath::parse("payload").map_err(|_| FilesError::Io)?,
-            libc::O_RDONLY,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
             0,
         )
         .map_err(|_| FilesError::PayloadUnavailable)?;
         let payload_file = File::from(payload);
+        let payload_meta = payload_file
+            .metadata()
+            .map_err(|_| FilesError::PayloadUnavailable)?;
+        if !payload_meta.is_file()
+            || payload_meta.dev() != probe_meta.dev()
+            || payload_meta.ino() != probe_meta.ino()
+            || payload_meta.len() != probe_meta.len()
+            || (payload_meta.mode() & libc::S_IFMT) != libc::S_IFREG
+        {
+            return Err(FilesError::PayloadUnavailable);
+        }
         verify_payload(&payload_file, size, &digest)?;
         if op.journal.generation_id.is_empty() {
             return Err(FilesError::Conflict);
@@ -1101,6 +1147,13 @@ fn load_operations(config: &FilesConfig) -> Result<Vec<Operation>, FilesConfigEr
             }
         }
         let journal = read_journal_confined(config, name)?;
+        if journal.operation_id != name
+            || journal.epoch != config.epoch
+            || journal.workspace_device != config.workspace_device.to_string()
+            || journal.workspace_inode != config.workspace_inode.to_string()
+        {
+            return Err(FilesConfigError::WorkspaceEntryInvalid);
+        }
         if !journal.state.terminal() {
             active += 1;
         }
@@ -1191,12 +1244,50 @@ async fn capabilities(State(state): State<Arc<FilesState>>) -> Response {
     Json(state.capabilities().await).into_response()
 }
 
-async fn reserve(
-    State(state): State<Arc<FilesState>>,
-    headers: HeaderMap,
-    Json(intent): Json<CreateIntent>,
-) -> Response {
+pub const CONTROL_BODY_LIMIT: usize = 4096;
+
+fn control_timeout() -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(300)
+    } else {
+        Duration::from_secs(5)
+    }
+}
+
+async fn read_control_body(body: Body) -> Result<Vec<u8>, FilesError> {
+    let mut stream = body.into_data_stream();
+    let deadline = Instant::now() + control_timeout();
+    let mut bytes = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(FilesError::InvalidIntent);
+        }
+        let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx));
+        match tokio::time::timeout(remaining, next).await {
+            Ok(Some(Ok(chunk))) => {
+                if bytes.len() + chunk.len() > CONTROL_BODY_LIMIT {
+                    return Err(FilesError::PayloadTooLarge);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(Some(Err(_))) => return Err(FilesError::InvalidIntent),
+            Ok(None) => return Ok(bytes),
+            Err(_) => return Err(FilesError::InvalidIntent),
+        }
+    }
+}
+
+async fn reserve(State(state): State<Arc<FilesState>>, headers: HeaderMap, body: Body) -> Response {
     let epoch = header_epoch(&headers).unwrap_or_default();
+    let bytes = match read_control_body(body).await {
+        Ok(bytes) => bytes,
+        Err(error) => return error_response(error),
+    };
+    let intent: CreateIntent = match serde_json::from_slice(&bytes) {
+        Ok(intent) => intent,
+        Err(_) => return error_response(FilesError::InvalidIntent),
+    };
     match state.reserve(intent, &epoch).await {
         Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
         Err(error) => error_response(error),
@@ -1287,7 +1378,11 @@ async fn commit(
     State(state): State<Arc<FilesState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
+    body: Body,
 ) -> Response {
+    if let Err(error) = read_control_body(body).await {
+        return error_response(error);
+    }
     let epoch = header_epoch(&headers).unwrap_or_default();
     match state.commit(&id, &epoch).await {
         Ok(receipt) => Json(receipt).into_response(),
@@ -1313,7 +1408,11 @@ async fn seal(
     State(state): State<Arc<FilesState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
+    body: Body,
 ) -> Response {
+    if let Err(error) = read_control_body(body).await {
+        return error_response(error);
+    }
     let epoch = header_epoch(&headers).unwrap_or_default();
     match state.seal(&id, &epoch).await {
         Ok(view) => Json(view).into_response(),

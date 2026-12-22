@@ -14,6 +14,9 @@
       "payloadTotalSeconds": 30,
       "operationDeadlineSeconds": 1800,
       "maxNameLength": 63
+    },
+    "probes": {
+      "nodev": true
     }
   },
   "createIntent": {

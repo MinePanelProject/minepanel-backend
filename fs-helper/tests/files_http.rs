@@ -271,3 +271,33 @@ async fn http_slow_disconnect_aborts_and_releases_slot() {
     assert!(validate_name("../x.txt").is_err());
     let _ = FilesError::Conflict;
 }
+
+#[tokio::test]
+async fn http_chunked_control_body_over_4k_is_413() {
+    if !uid_1000() {
+        eprintln!("skip: files helper fixtures require uid 1000");
+        return;
+    }
+    let fx = fixture().await;
+    let body = vec![b' '; 5000];
+    let mut stream = TcpStream::connect(fx.addr).await.unwrap();
+    let head = "POST /v1/files/ops HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer token\r\nx-minepanel-files-epoch: epoch-1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream
+        .write_all(format!("{:x}\r\n", body.len()).as_bytes())
+        .await
+        .unwrap();
+    stream.write_all(&body).await.unwrap();
+    stream.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf);
+    let status = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    assert_eq!(status, 413, "{}", text);
+}
