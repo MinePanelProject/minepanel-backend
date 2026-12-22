@@ -5,6 +5,8 @@ import {
   FilePreconditionRequiredError,
   FileUnsupportedMediaError,
   HelperApi,
+  readHelperJson,
+  validateCommitReceipt,
   validateFileName,
 } from './file-create.service';
 import { FileWritesEnabledGuard } from './file-writes-enabled.guard';
@@ -84,5 +86,24 @@ describe('files create B2 guards', () => {
     } finally {
       global.fetch = originalFetch;
     }
+  });
+
+  it('validates strict commit receipts and bounded helper JSON', async () => {
+    const good = {
+      state: 'COMMITTED',
+      entry: { name: 'a.txt', sizeBytes: 5, etag: '"abcdef0123456789"' },
+    };
+    expect(validateCommitReceipt(good, 'a.txt', 5)).toBe('"abcdef0123456789"');
+    expect(validateCommitReceipt(good, 'b.txt', 5)).toBeNull();
+    expect(validateCommitReceipt(good, 'a.txt', 6)).toBeNull();
+    expect(validateCommitReceipt({ ...good, state: 'AMBIGUOUS' }, 'a.txt', 5)).toBeNull();
+    expect(
+      validateCommitReceipt({ ...good, entry: { ...good.entry, etag: 'unquoted' } }, 'a.txt', 5),
+    ).toBeNull();
+    expect(
+      await readHelperJson(new Response('{"error":"TARGET_EXISTS"}', { status: 412 })),
+    ).toEqual({ error: 'TARGET_EXISTS' });
+    expect(await readHelperJson(new Response('not-json', { status: 500 }))).toBeNull();
+    expect(await readHelperJson(new Response('x'.repeat(5000), { status: 500 }))).toBeNull();
   });
 });

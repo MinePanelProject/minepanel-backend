@@ -105,6 +105,7 @@ export const SYSTEM_EVENT_TYPES = {
   serverFileEnrollmentChanged: 'server.fs.enrollment.changed',
   serverFsFileCreated: 'server.fs.file.created',
   serverFsFileReconciled: 'server.fs.file.reconciled',
+  serverFsFileStatusChanged: 'server.fs.file.status.changed',
   authSessionRevoked: 'auth.session.revoked',
   serverBackupStatusChanged: 'server.backup.status.changed',
   serverBackupRestoreStatusChanged: 'server.backup.restore.status.changed',

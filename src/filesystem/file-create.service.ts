@@ -245,12 +245,14 @@ export class FileCreateService implements OnModuleInit {
       throw new FileHelperUnavailableError();
     }
     const helperOperationId = reserved.operationId;
-    await this.db
+    const running = await this.db
       .update(serverFileOperations)
       .set({ requestId: helperOperationId, state: 'RUNNING', reason: null })
       .where(
         and(eq(serverFileOperations.id, operation.id), eq(serverFileOperations.state, 'ADMITTED')),
-      );
+      )
+      .returning({ id: serverFileOperations.id });
+    if (running.length !== 1) throw new FileHelperUnavailableError();
 
     try {
       const payloadResponse = await helper.payload(helperOperationId, helperEpoch, req, length);
@@ -280,60 +282,49 @@ export class FileCreateService implements OnModuleInit {
         throw new FileHelperUnavailableError();
       }
       if (receipt.status === 412) {
-        // SAFETY: helper error body is a bounded protocol object parsed at this boundary.
-        const body = (await receipt.json().catch(() => ({}))) as { error?: string };
-        if (body.error === 'TARGET_EXISTS') {
+        const body = await readHelperJson(receipt);
+        if (body?.error === 'TARGET_EXISTS') {
           const confirmed = await this.sealAndRecord(
             helper,
             helperOperationId,
             helperEpoch,
             operation,
-            'FILE_EXISTS',
+            'TARGET_EXISTS',
           );
           if (!confirmed) throw new FileHelperUnavailableError();
           throw new FileExistsConflictError();
         }
       }
-      if (!receipt.ok) {
+      if (receipt.status === 409 || receipt.status === 400 || receipt.status === 403) {
+        const body = await readHelperJson(receipt);
+        const code = String(body?.error ?? 'HTTP_' + String(receipt.status)).slice(0, 64);
         await this.sealAndRecord(
           helper,
           helperOperationId,
           helperEpoch,
           operation,
-          'HELPER_REFUSED',
+          'HELPER_' + code,
         );
         throw new FileHelperUnavailableError();
       }
-      // SAFETY: helper commit receipt is a bounded protocol object.
-      const body = (await receipt.json()) as {
-        state?: string;
-        entry?: { name?: string; sizeBytes?: number; etag?: string };
-      };
-      if (body.state !== 'COMMITTED' || body.entry?.name !== operation.name) {
+      if (!receipt.ok) {
+        await this.ambiguousOperation(operation, 'HELPER_HTTP_' + String(receipt.status));
+        throw new FileHelperUnavailableError();
+      }
+      const body = await readHelperJson(receipt);
+      const etag = validateCommitReceipt(body, operation.name, length);
+      if (etag === null) {
         await this.ambiguousOperation(operation, 'HELPER_INVALID_RECEIPT');
         throw new FileHelperUnavailableError();
       }
-      const digest = body.entry.etag?.replace(/^"|"$/gu, '') ?? null;
-      await this.db
-        .update(serverFileOperations)
-        .set({
-          state: 'SUCCEEDED',
-          reason: null,
-          stageDigest: digest,
-          stageCount: body.entry.sizeBytes ?? length,
-          finishedAt: new Date(),
-          generation: operation.generation + 1,
-        })
-        .where(
-          and(eq(serverFileOperations.id, operation.id), eq(serverFileOperations.state, 'RUNNING')),
-        );
-      await this.audit.record({
-        actor: userActor(operatorId),
-        action: AUDIT_ACTIONS.serverFsFileCreate,
-        targetType: AUDIT_TARGET_TYPES.serverFileOperation,
-        targetId: operation.id,
-        metadata: { kind: 'CREATE', state: 'SUCCEEDED' },
+      const persisted = await this.casTerminal(operation, 'SUCCEEDED', null, {
+        stageDigest: etag.slice(1, -1),
+        stageCount: length,
       });
+      if (!persisted) {
+        await this.ambiguousOperation(operation, 'CAS_LOST');
+        throw new FileHelperUnavailableError();
+      }
       return { operationId: operation.id, status: 'SUCCEEDED' };
     } catch (error) {
       if (error instanceof FileHelperUnavailableError || error instanceof FileExistsConflictError)
@@ -450,44 +441,135 @@ export class FileCreateService implements OnModuleInit {
     reason: string,
   ): Promise<boolean> {
     const response = await helper.seal(helperOperationId, epoch);
-    if (response === null || !response.ok) {
+    const view = response !== null && response.ok ? await readHelperJson(response) : null;
+    if (view === null) {
       await this.ambiguousOperation(operation, 'HELPER_SEAL_FAILED');
       return false;
     }
-    // SAFETY: helper seal view is a bounded protocol object.
-    const view = (await response.json().catch(() => ({}))) as { state?: string };
     if (view.state === 'FAILED' || view.state === 'SEALED') {
-      await this.failOperation(operation, reason);
-      return true;
+      return this.failOperation(operation, reason);
     }
     await this.ambiguousOperation(operation, 'HELPER_SEAL_NOT_TERMINAL');
     return false;
   }
 
-  private async failOperation(operation: OperationRow, reason: string): Promise<void> {
-    await this.casTerminal(operation, 'FAILED', reason);
+  private async failOperation(operation: OperationRow, reason: string): Promise<boolean> {
+    return this.casTerminal(operation, 'FAILED', reason);
   }
 
-  private async ambiguousOperation(operation: OperationRow, reason: string): Promise<void> {
-    await this.casTerminal(operation, 'AMBIGUOUS', reason);
+  private async ambiguousOperation(operation: OperationRow, reason: string): Promise<boolean> {
+    return this.casTerminal(operation, 'AMBIGUOUS', reason);
   }
 
-  private async casTerminal(operation: OperationRow, state: string, reason: string): Promise<void> {
-    await this.db
-      .update(serverFileOperations)
-      .set({
+  private async casTerminal(
+    operation: OperationRow,
+    state: 'SUCCEEDED' | 'FAILED' | 'AMBIGUOUS',
+    reason: string | null,
+    receipt?: { stageDigest: string | null; stageCount: number },
+  ): Promise<boolean> {
+    const now = new Date();
+    return this.db.transaction(async (tx) => {
+      const patch: Partial<typeof serverFileOperations.$inferInsert> = {
         state,
         reason,
-        finishedAt: state === 'FAILED' ? new Date() : null,
+        finishedAt: state === 'AMBIGUOUS' ? null : now,
         generation: operation.generation + 1,
-      })
-      .where(
-        and(
-          eq(serverFileOperations.id, operation.id),
-          inArray(serverFileOperations.state, ['ADMITTED', 'RUNNING']),
-          eq(serverFileOperations.generation, operation.generation),
-        ),
+      };
+      if (receipt !== undefined) {
+        patch.stageDigest = receipt.stageDigest;
+        patch.stageCount = receipt.stageCount;
+      }
+      const updated = await tx
+        .update(serverFileOperations)
+        .set(patch)
+        .where(
+          and(
+            eq(serverFileOperations.id, operation.id),
+            inArray(serverFileOperations.state, ['ADMITTED', 'RUNNING']),
+            eq(serverFileOperations.generation, operation.generation),
+          ),
+        )
+        .returning({ id: serverFileOperations.id });
+      if (updated.length !== 1) return false;
+      if (state === 'SUCCEEDED') {
+        await this.audit.record(
+          {
+            actor: userActor(operation.actorId),
+            action: AUDIT_ACTIONS.serverFsFileCreate,
+            targetType: AUDIT_TARGET_TYPES.serverFileOperation,
+            targetId: operation.id,
+            metadata: { kind: operation.kind, state },
+          },
+          tx,
+        );
+      }
+      await this.events.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.serverFsFileStatusChanged,
+          targetType: AUDIT_TARGET_TYPES.serverFileOperation,
+          targetId: operation.id,
+          actor: userActor(operation.actorId),
+          payload: {
+            operationId: operation.id,
+            kind: operation.kind,
+            from: 'RUNNING',
+            to: state,
+            reason,
+          },
+        },
+        tx,
       );
+      return true;
+    });
+  }
+}
+
+type HelperBody = {
+  error?: string;
+  state?: string;
+  entry?: { name?: string; sizeBytes?: number; etag?: string };
+};
+
+export const validateCommitReceipt = (
+  body: HelperBody | null,
+  name: string,
+  sizeBytes: number,
+): string | null => {
+  const etag = body?.entry?.etag;
+  if (
+    body === null ||
+    body.state !== 'COMMITTED' ||
+    body.entry?.name !== name ||
+    body.entry?.sizeBytes !== sizeBytes ||
+    etag === undefined ||
+    !/^"[A-Za-z0-9._:-]{8,256}"$/u.test(etag)
+  ) {
+    return null;
+  }
+  return etag;
+};
+
+export async function readHelperJson(response: Response): Promise<HelperBody | null> {
+  const reader = response.body?.getReader();
+  if (reader === undefined) return {};
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > 4096) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(Buffer.from(value));
+  }
+  try {
+    // SAFETY: helper JSON is validated by callers as the bounded HelperBody shape.
+    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as HelperBody;
+    return parsed ?? null;
+  } catch {
+    return null;
   }
 }
 

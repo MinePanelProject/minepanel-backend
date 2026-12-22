@@ -68,7 +68,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   let helperUrl: string;
   let helperDown = false;
   let verifyMode: 'verified' | 'verifying' | 'conflict' = 'verified';
-  let filesHelperMode: 'ok' | 'exists' = 'ok';
+  let filesHelperMode: 'ok' | 'exists' | 'commit500' = 'ok';
   const filesPayloads = new Map<string, Buffer>();
   const helperCalls: string[] = [];
   let tokenDir: string;
@@ -193,7 +193,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
           200,
           JSON.stringify({
             state: 'COMMITTED',
-            entry: { name: 'notes.txt', sizeBytes: 5, etag: '"abc"' },
+            entry: { name: 'notes.txt', sizeBytes: 5, etag: '"abcdef0123456789"' },
           }),
         );
         return;
@@ -1360,6 +1360,17 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .set('Content-Type', 'application/octet-stream')
       .send(Buffer.from('hello'))
       .expect(412);
+    const [existsRow] = await db
+      .select()
+      .from(schema.serverFileOperations)
+      .where(
+        and(
+          eq(schema.serverFileOperations.serverId, filesServerId),
+          eq(schema.serverFileOperations.name, 'exists.txt'),
+        ),
+      );
+    expect(existsRow?.state).toBe('FAILED');
+    expect(existsRow?.reason).toBe('TARGET_EXISTS');
     filesHelperMode = 'ok';
     const beforeUnenrolled = helperCalls.length;
     await filesCreate(stoppedServerId, 'unenrolled.txt', nextKey()).expect(404);
@@ -1542,5 +1553,34 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     } finally {
       await db.delete(schema.serverFileOperations).where(eq(schema.serverFileOperations.id, opId));
     }
+  });
+
+  it('files create: helper 500 on commit becomes AMBIGUOUS with status event', async () => {
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
+    filesHelperMode = 'commit500';
+    const key = nextKey();
+    try {
+      await filesCreate(filesServerId, 'ambig.txt', key).expect(503);
+    } finally {
+      filesHelperMode = 'ok';
+    }
+    const [row] = await db
+      .select()
+      .from(schema.serverFileOperations)
+      .where(
+        and(
+          eq(schema.serverFileOperations.serverId, filesServerId),
+          eq(schema.serverFileOperations.idempotencyKey, key),
+        ),
+      );
+    expect(row?.state).toBe('AMBIGUOUS');
+    const events = await db.select().from(schema.systemEvents);
+    expect(
+      events.some((e) => e.type === 'server.fs.file.status.changed' && e.targetId === row?.id),
+    ).toBe(true);
+    await db
+      .delete(schema.serverFileOperations)
+      .where(eq(schema.serverFileOperations.id, row?.id ?? ''));
   });
 });
