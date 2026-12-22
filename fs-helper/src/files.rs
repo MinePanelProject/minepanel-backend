@@ -363,6 +363,7 @@ pub enum OperationState {
     Reserved,
     Staged,
     PublishIntent,
+    Ambiguous,
     Committed,
     Sealed,
     Failed,
@@ -398,6 +399,7 @@ pub struct Journal {
 struct Operation {
     journal: Journal,
     deadline: Instant,
+    payload_in_flight: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -525,12 +527,20 @@ pub struct FilesState {
 impl FilesState {
     pub fn new(config: FilesConfig) -> Result<Self, FilesConfigError> {
         check_workspace_boundary(&config)?;
-        validate_operations(&config)?;
+        let loaded = load_operations(&config)?;
+        let mut ops = HashMap::new();
+        let mut active = None;
+        for op in loaded {
+            if !op.journal.state.terminal() {
+                active = Some(op.journal.operation_id.clone());
+            }
+            ops.insert(op.journal.operation_id.clone(), op);
+        }
         Ok(Self {
             config,
             inner: tokio::sync::Mutex::new(Inner {
-                ops: HashMap::new(),
-                active: None,
+                ops,
+                active,
                 sealed: false,
             }),
             sequence: AtomicU64::new(1),
@@ -591,6 +601,7 @@ impl FilesState {
             Operation {
                 journal: journal.clone(),
                 deadline: Instant::now() + Duration::from_secs(intent.deadline_seconds),
+                payload_in_flight: false,
             },
         );
         inner.active = Some(op_id);
@@ -598,14 +609,18 @@ impl FilesState {
     }
 
     pub async fn begin_payload(&self, id: &str) -> Result<(File, u64), FilesError> {
-        let inner = self.inner.lock().await;
+        let mut inner = self.inner.lock().await;
         if inner.sealed {
             return Err(FilesError::Sealed);
         }
-        let op = inner.ops.get(id).ok_or(FilesError::NotFound)?;
-        if op.journal.state != OperationState::Reserved {
+        let op = inner.ops.get_mut(id).ok_or(FilesError::NotFound)?;
+        if op.journal.state != OperationState::Reserved || op.payload_in_flight {
             return Err(FilesError::Conflict);
         }
+        if op.deadline < Instant::now() {
+            return Err(FilesError::Conflict);
+        }
+        op.payload_in_flight = true;
         let tmp = open_tmp(&self.config).map_err(|_| FilesError::Io)?;
         let op_dir = open_beneath(
             tmp.as_fd(),
@@ -643,6 +658,7 @@ impl FilesState {
         if op.journal.state != OperationState::Reserved {
             return Err(FilesError::Conflict);
         }
+        op.payload_in_flight = false;
         op.journal.state = OperationState::Staged;
         op.journal.size_bytes = Some(size_bytes);
         op.journal.digest = Some(digest.clone());
@@ -722,21 +738,46 @@ impl FilesState {
             )
         };
         if rc != 0 {
-            let mut failed = op.journal.clone();
-            failed.state = OperationState::Failed;
-            let _ = write_journal(&self.config, &failed);
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            let mut next = op.journal.clone();
+            if errno == Some(libc::EEXIST) {
+                next.state = OperationState::Failed;
+                let _ = write_journal(&self.config, &next);
+                if let Some(entry) = inner.ops.get_mut(id) {
+                    entry.journal = next;
+                }
+                if inner.active.as_deref() == Some(id) {
+                    inner.active = None;
+                }
+                return Err(FilesError::Conflict);
+            }
+            next.state = OperationState::Ambiguous;
+            let _ = write_journal(&self.config, &next);
             if let Some(entry) = inner.ops.get_mut(id) {
-                entry.journal = failed;
+                entry.journal = next;
             }
-            if inner.active.as_deref() == Some(id) {
-                inner.active = None;
-            }
-            return Err(FilesError::Conflict);
+            return Err(FilesError::Io);
         }
-        fsync_fd(self.config.workspace.as_fd()).map_err(|_| FilesError::Io)?;
+        if fsync_fd(self.config.workspace.as_fd()).is_err() {
+            let mut next = op.journal.clone();
+            next.state = OperationState::Ambiguous;
+            let _ = write_journal(&self.config, &next);
+            if let Some(entry) = inner.ops.get_mut(id) {
+                entry.journal = next;
+            }
+            return Err(FilesError::Io);
+        }
         let mut committed = op.journal.clone();
         committed.state = OperationState::Committed;
-        write_journal(&self.config, &committed)?;
+        if write_journal(&self.config, &committed).is_err() {
+            let mut next = op.journal.clone();
+            next.state = OperationState::Ambiguous;
+            let _ = write_journal(&self.config, &next);
+            if let Some(entry) = inner.ops.get_mut(id) {
+                entry.journal = next;
+            }
+            return Err(FilesError::Io);
+        }
         if let Some(entry) = inner.ops.get_mut(id) {
             entry.journal = committed.clone();
         }
@@ -763,6 +804,7 @@ impl FilesState {
         let Some(op) = inner.ops.get_mut(id) else {
             return;
         };
+        op.payload_in_flight = false;
         if op.journal.state == OperationState::Reserved {
             op.journal.state = OperationState::Failed;
             let _ = write_journal(&self.config, &op.journal);
@@ -779,7 +821,14 @@ impl FilesState {
         }
         let mut inner = self.inner.lock().await;
         let op = inner.ops.get_mut(id).ok_or(FilesError::NotFound)?;
-        if op.journal.state == OperationState::Committed {
+        if op.payload_in_flight
+            || matches!(
+                op.journal.state,
+                OperationState::Committed
+                    | OperationState::PublishIntent
+                    | OperationState::Ambiguous
+            )
+        {
             return Err(FilesError::Conflict);
         }
         if op.journal.state != OperationState::Sealed {
@@ -977,10 +1026,12 @@ fn check_workspace_boundary(config: &FilesConfig) -> Result<(), FilesConfigError
     Ok(())
 }
 
-fn validate_operations(config: &FilesConfig) -> Result<(), FilesConfigError> {
+fn load_operations(config: &FilesConfig) -> Result<Vec<Operation>, FilesConfigError> {
     let tmp_path = config.workspace_path.join(TMP_DIR);
     let entries = fs::read_dir(&tmp_path).map_err(|_| FilesConfigError::WorkspaceBoundary)?;
     let mut seen = 0usize;
+    let mut ops = Vec::new();
+    let mut active = 0usize;
     for entry in entries {
         seen += 1;
         if seen > 1024 {
@@ -999,15 +1050,74 @@ fn validate_operations(config: &FilesConfig) -> Result<(), FilesConfigError> {
         if !meta.is_dir() || meta.uid() != 1000 || meta.gid() != 1000 {
             return Err(FilesConfigError::WorkspaceEntryInvalid);
         }
-        let journal_path = tmp_path.join(name).join("journal.json");
-        let raw = fs::read(&journal_path).map_err(|_| FilesConfigError::WorkspaceEntryInvalid)?;
-        let journal: Journal =
-            serde_json::from_slice(&raw).map_err(|_| FilesConfigError::WorkspaceEntryInvalid)?;
-        if !journal.state.terminal() {
-            return Err(FilesConfigError::WorkspaceOperationActive);
+        for child in
+            fs::read_dir(entry.path()).map_err(|_| FilesConfigError::WorkspaceEntryInvalid)?
+        {
+            let child = child.map_err(|_| FilesConfigError::WorkspaceEntryInvalid)?;
+            let cname = child.file_name();
+            let Some(cname) = cname.to_str() else {
+                return Err(FilesConfigError::WorkspaceBoundary);
+            };
+            if cname != "journal.json" && cname != "journal.tmp" && cname != "payload" {
+                return Err(FilesConfigError::WorkspaceBoundary);
+            }
+            let cmeta = fs::symlink_metadata(child.path())
+                .map_err(|_| FilesConfigError::WorkspaceEntryInvalid)?;
+            if cmeta.is_symlink() {
+                return Err(FilesConfigError::WorkspaceEntryInvalid);
+            }
         }
+        let journal = read_journal_confined(config, name)?;
+        if !journal.state.terminal() {
+            active += 1;
+        }
+        ops.push(Operation {
+            journal,
+            deadline: Instant::now() + Duration::from_secs(MAX_DEADLINE_SECONDS),
+            payload_in_flight: false,
+        });
     }
-    Ok(())
+    if active > 1 {
+        return Err(FilesConfigError::WorkspaceOperationActive);
+    }
+    Ok(ops)
+}
+
+fn read_journal_confined(config: &FilesConfig, id: &str) -> Result<Journal, FilesConfigError> {
+    let tmp = open_tmp(config).map_err(|_| FilesConfigError::WorkspaceBoundary)?;
+    let tmp_file = File::from(tmp);
+    let op_dir = open_beneath(
+        tmp_file.as_fd(),
+        &RelativePath::parse(id).map_err(|_| FilesConfigError::WorkspaceBoundary)?,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+    )
+    .map_err(|_| FilesConfigError::WorkspaceEntryInvalid)?;
+    let op_file = File::from(op_dir);
+    let fd = open_beneath(
+        op_file.as_fd(),
+        &RelativePath::parse("journal.json")
+            .map_err(|_| FilesConfigError::WorkspaceEntryInvalid)?,
+        libc::O_RDONLY,
+        0,
+    )
+    .map_err(|_| FilesConfigError::WorkspaceEntryInvalid)?;
+    let file = File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|_| FilesConfigError::WorkspaceEntryInvalid)?;
+    if !meta.is_file() || meta.uid() != 1000 || meta.gid() != 1000 || meta.nlink() != 1 {
+        return Err(FilesConfigError::WorkspaceEntryInvalid);
+    }
+    let mut reader = file.take(4097);
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|_| FilesConfigError::WorkspaceEntryInvalid)?;
+    if bytes.len() > 4096 {
+        return Err(FilesConfigError::WorkspaceEntryInvalid);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| FilesConfigError::WorkspaceEntryInvalid)
 }
 
 fn error_response(error: FilesError) -> Response {
@@ -1472,10 +1582,9 @@ mod tests {
                 .await
                 .expect("reserve");
         });
-        assert_eq!(
-            validate_operations(&fixture.config).unwrap_err(),
-            FilesConfigError::WorkspaceOperationActive
-        );
+        let loaded = load_operations(&fixture.config).expect("active journal loads");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].journal.state, OperationState::Reserved);
     }
 
     #[tokio::test]
@@ -1509,7 +1618,14 @@ mod tests {
         assert!(journal.is_file());
         drop(state);
         let restarted = FilesState::new(fixture.config.clone()).expect("restart after publish");
-        assert!(restarted.status(&op.operation_id).await.is_err());
+        assert_eq!(
+            restarted
+                .status(&op.operation_id)
+                .await
+                .expect("journal loaded")
+                .state,
+            OperationState::Committed
+        );
         assert!(journal.is_file(), "terminal journal survives restart");
     }
 
@@ -1587,6 +1703,46 @@ mod tests {
                 .status(&current.operation_id)
                 .await
                 .expect("status")
+                .state,
+            OperationState::Reserved
+        );
+    }
+
+    #[tokio::test]
+    async fn seal_during_stream_is_refused_and_slot_stays_held() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let op = state
+            .reserve(intent("notes.txt"), "epoch-1")
+            .await
+            .expect("reserve");
+        let (file, _) = state.begin_payload(&op.operation_id).await.expect("begin");
+        assert_eq!(
+            state.seal(&op.operation_id, "epoch-1").await.unwrap_err(),
+            FilesError::Conflict
+        );
+        assert_eq!(
+            state
+                .reserve(intent("other.txt"), "epoch-1")
+                .await
+                .unwrap_err(),
+            FilesError::ActiveOperation
+        );
+        drop(file);
+        state.abort_payload(&op.operation_id, "DISCONNECT").await;
+        assert_eq!(
+            state
+                .status(&op.operation_id)
+                .await
+                .expect("evidence")
+                .state,
+            OperationState::Failed
+        );
+        assert_eq!(
+            state
+                .reserve(intent("other.txt"), "epoch-1")
+                .await
+                .expect("slot freed")
                 .state,
             OperationState::Reserved
         );
