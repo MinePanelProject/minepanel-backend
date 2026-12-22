@@ -80,6 +80,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   let adminId: string;
   let userId: string;
   let filesServerId = '';
+  let adminUsername = '';
   let adminAgent: ReturnType<typeof request.agent>;
   let userAgent: ReturnType<typeof request.agent>;
   let stoppedServerId: string;
@@ -416,7 +417,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     await app.init();
 
     const stamp = Date.now();
-    const adminUsername = `backup_admin_${stamp}`;
+    adminUsername = `backup_admin_${stamp}`;
     await request(app.getHttpServer())
       .post('/api/setup/init')
       .set('X-Setup-Token', E2E_SETUP_TOKEN)
@@ -1325,6 +1326,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   });
 
   it('files create: flag-off 404, helper success and replay/conflict/idempotency', async () => {
+    await refreshAdminLogin();
     filesServerId = await createServerRow({
       name: 'files-e2e',
       port: 25599,
@@ -1417,6 +1419,13 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     await adminAgent.get(`/api/servers/${filesServerId}/files/entries`).expect(404);
   });
 
+  const refreshAdminLogin = async (): Promise<void> => {
+    await adminAgent
+      .post('/api/auth/login')
+      .send({ identifier: adminUsername, password: 'AdminPassword123!' })
+      .expect(200);
+  };
+
   const filesCreate = (target: string, name: string, key: string, body = 'hello') =>
     adminAgent
       .put(`/api/servers/${target}/files/content`)
@@ -1427,6 +1436,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .send(Buffer.from(body));
 
   it('files create: helper down 503 and no non-terminal row', async () => {
+    await refreshAdminLogin();
     process.env.SERVER_FILESYSTEM_ENABLED = 'true';
     process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
     helperDown = true;
@@ -1453,6 +1463,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   });
 
   it('files create: oversized 413 and precondition/media 428/415 with no helper call', async () => {
+    await refreshAdminLogin();
     const before = helperCalls.length;
     await adminAgent
       .put(`/api/servers/${filesServerId}/files/content`)
@@ -1482,6 +1493,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   });
 
   it('files create: IDOR 404 and USER/MOD visible pilot 403 without helper call', async () => {
+    await refreshAdminLogin();
     const before = helperCalls.length;
     await adminAgent
       .get(`/api/servers/${runningServerId}/files/operations/11111111-1111-4111-8111-111111111111`)
@@ -1559,6 +1571,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   });
 
   it('files create: active backup 409 FileOperationBusy and reconcile AMBIGUOUS', async () => {
+    await refreshAdminLogin();
     const backupId = crypto.randomUUID();
     await db.insert(schema.serverBackups).values({
       id: backupId,
@@ -1617,6 +1630,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   });
 
   it('files create: helper 500 on commit becomes AMBIGUOUS with status event', async () => {
+    await refreshAdminLogin();
     process.env.SERVER_FILESYSTEM_ENABLED = 'true';
     process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
     filesHelperMode = 'commit500';
@@ -1646,6 +1660,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   });
 
   it('files create: startup reconcile uses exact helper evidence', async () => {
+    await refreshAdminLogin();
     process.env.SERVER_FILESYSTEM_ENABLED = 'true';
     process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
     const committedId = crypto.randomUUID();
@@ -1720,5 +1735,18 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         .delete(schema.serverFileOperations)
         .where(eq(schema.serverFileOperations.id, missingId));
     }
+  });
+
+  it('files create: revoked refresh session is rejected with no admitted row', async () => {
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
+    await db.delete(schema.refreshTokens).where(eq(schema.refreshTokens.userId, adminId));
+    const key = nextKey();
+    await filesCreate(filesServerId, 'revoked.txt', key).expect(401);
+    const rows = await db
+      .select()
+      .from(schema.serverFileOperations)
+      .where(eq(schema.serverFileOperations.idempotencyKey, key));
+    expect(rows.length).toBe(0);
   });
 });

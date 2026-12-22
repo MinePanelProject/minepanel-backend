@@ -16,6 +16,7 @@ import {
   Req,
   Res,
   ServiceUnavailableException,
+  UnauthorizedException,
   UnsupportedMediaTypeException,
   UseGuards,
 } from '@nestjs/common';
@@ -31,6 +32,10 @@ type OperationView = {
 };
 
 import type { Request, Response } from 'express';
+import {
+  ConsoleSessionInvalidError,
+  ConsoleStreamStateUnavailableError,
+} from 'src/realtime/realtime.errors';
 import {
   FileBusyError,
   FileCreateService,
@@ -75,6 +80,12 @@ export const mapError = (error: Error): Error => {
       message: 'Idempotency key was reused for another intent',
     });
   }
+  if (error instanceof ConsoleSessionInvalidError) {
+    return new UnauthorizedException({ error: 'SessionInvalid', message: 'Session is invalid' });
+  }
+  if (error instanceof ConsoleStreamStateUnavailableError) {
+    return new ServiceUnavailableException({ error: 'SessionStateUnavailable' });
+  }
   if (error instanceof FileHelperUnavailableError) {
     return new ServiceUnavailableException({
       error: 'FileHelperUnavailable',
@@ -105,8 +116,17 @@ export class FilesController {
     entry?: { name: string; sizeBytes: number; etag: string };
   }> {
     const user = this.extractUser(req);
+    // SAFETY: cookie-parser attaches the cookies dictionary before this handler.
+    const cookies = (req as Request & { cookies?: Record<string, string | undefined> }).cookies;
     try {
-      const result = await this.service.create(user.id, serverId, headers, query, req);
+      const result = await this.service.create(
+        user.id,
+        serverId,
+        headers,
+        query,
+        req,
+        cookies?.refresh_token,
+      );
       if (result.status === 'SUCCEEDED') {
         res.status(201);
       } else {

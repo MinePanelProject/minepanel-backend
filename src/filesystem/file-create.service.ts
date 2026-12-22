@@ -11,6 +11,7 @@ import {
   SYSTEM_EVENT_TYPES,
   userActor,
 } from 'src/audit/audit-actions';
+import { RefreshSessionVerifier } from 'src/auth/refresh-session-verifier';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import {
   serverAccess,
@@ -19,6 +20,10 @@ import {
   servers,
   users,
 } from 'src/db/schema';
+import {
+  ConsoleSessionInvalidError,
+  ConsoleStreamStateUnavailableError,
+} from 'src/realtime/realtime.errors';
 import {
   hasActiveBackup,
   hasActiveFileOperation,
@@ -42,6 +47,7 @@ export class FileExistsConflictError extends Error {}
 export class FileTooLargeError extends Error {}
 export class FilePreconditionRequiredError extends Error {}
 export class FileUnsupportedMediaError extends Error {}
+export class SessionRevokedError extends Error {}
 
 type OperationRow = typeof serverFileOperations.$inferSelect;
 type Principal = { id: string; role: string };
@@ -60,6 +66,7 @@ export class FileCreateService implements OnModuleInit {
     private readonly configService: ConfigService,
     private readonly audit: AuditService,
     private readonly events: SystemEventsService,
+    private readonly refreshVerifier: RefreshSessionVerifier,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -154,6 +161,7 @@ export class FileCreateService implements OnModuleInit {
     headers: Record<string, string | string[] | undefined>,
     query: Record<string, string>,
     req: Request,
+    refreshToken: string | undefined,
   ): Promise<CreatedOperation> {
     const principal = await this.loadPrincipal(operatorId);
     if (!principal) throw new FileNotFoundError();
@@ -175,6 +183,7 @@ export class FileCreateService implements OnModuleInit {
       .limit(1);
     if (pilot === undefined) throw new FileNotFoundError();
     if (principal.role !== 'ADMIN') throw new FileForbiddenError();
+    const refreshRowId = await this.verifySession(refreshToken, principal.id);
 
     const name = this.requireHeader(headers, 'x-minepanel-file-name');
     if (!validateFileName(name ?? '')) throw new FileValidationError();
@@ -304,6 +313,10 @@ export class FileCreateService implements OnModuleInit {
       throw new FileHelperUnavailableError();
     }
     const helperEpoch = caps.epoch;
+    if (!(await this.sessionStillValid(refreshToken, principal.id, refreshRowId))) {
+      await this.failOperation(operation, 'SESSION_REVOKED');
+      throw new ConsoleSessionInvalidError();
+    }
     const reserved = await helper.reserve(helperEpoch, operation.name, operation.id);
     if (reserved === null) {
       await this.failOperation(operation, 'HELPER_UNAVAILABLE');
@@ -320,7 +333,21 @@ export class FileCreateService implements OnModuleInit {
     if (running.length !== 1) throw new FileHelperUnavailableError();
 
     try {
-      const payloadResponse = await helper.payload(helperOperationId, helperEpoch, req, length);
+      let lastCheck = Date.now();
+      const checkSession = async (): Promise<void> => {
+        if (Date.now() - lastCheck < 4500) return;
+        lastCheck = Date.now();
+        if (!(await this.sessionStillValid(refreshToken, principal.id, refreshRowId))) {
+          throw new SessionRevokedError();
+        }
+      };
+      const payloadResponse = await helper.payload(
+        helperOperationId,
+        helperEpoch,
+        req,
+        length,
+        checkSession,
+      );
       if (payloadResponse === null) {
         await this.sealAndRecord(
           helper,
@@ -340,6 +367,17 @@ export class FileCreateService implements OnModuleInit {
           'HELPER_REFUSED',
         );
         throw new FileHelperUnavailableError();
+      }
+      if (!(await this.sessionStillValid(refreshToken, principal.id, refreshRowId))) {
+        const confirmed = await this.sealAndRecord(
+          helper,
+          helperOperationId,
+          helperEpoch,
+          operation,
+          'SESSION_REVOKED',
+        );
+        if (!confirmed) throw new FileHelperUnavailableError();
+        throw new ConsoleSessionInvalidError();
       }
       const receipt = await helper.commit(helperOperationId, helperEpoch);
       if (receipt === null) {
@@ -397,7 +435,22 @@ export class FileCreateService implements OnModuleInit {
       );
       return this.replayResponse(succeeded ?? operation, operation.name, operation.serverId);
     } catch (error) {
-      if (error instanceof FileHelperUnavailableError || error instanceof FileExistsConflictError)
+      if (error instanceof SessionRevokedError) {
+        const confirmed = await this.sealAndRecord(
+          helper,
+          helperOperationId,
+          helperEpoch,
+          operation,
+          'SESSION_REVOKED',
+        );
+        if (!confirmed) throw new FileHelperUnavailableError();
+        throw new ConsoleSessionInvalidError();
+      }
+      if (
+        error instanceof FileHelperUnavailableError ||
+        error instanceof FileExistsConflictError ||
+        error instanceof ConsoleSessionInvalidError
+      )
         throw error;
       await this.ambiguousOperation(operation, 'HELPER_TRANSPORT');
       throw new FileHelperUnavailableError();
@@ -496,6 +549,36 @@ export class FileCreateService implements OnModuleInit {
       };
     }
     return base;
+  }
+
+  private async verifySession(
+    refreshToken: string | undefined,
+    principalId: string,
+  ): Promise<string> {
+    try {
+      const verified = await this.refreshVerifier.verify(refreshToken, principalId);
+      return verified.refreshRowId;
+    } catch (error) {
+      if (error instanceof ConsoleStreamStateUnavailableError) {
+        throw new FileHelperUnavailableError();
+      }
+      throw new ConsoleSessionInvalidError();
+    }
+  }
+
+  private async sessionStillValid(
+    refreshToken: string | undefined,
+    principalId: string,
+    refreshRowId: string,
+  ): Promise<boolean> {
+    try {
+      const verified = await this.refreshVerifier.verify(refreshToken, principalId);
+      if (verified.refreshRowId !== refreshRowId) return false;
+      const principal = await this.loadPrincipal(principalId);
+      return principal !== null && principal.role === 'ADMIN';
+    } catch {
+      return false;
+    }
   }
 
   private requireHeader(
@@ -752,12 +835,14 @@ export class HelperApi {
     epoch: string,
     req: Request,
     length: number,
+    checkSession?: () => Promise<void>,
   ): Promise<Response | null> {
     let sent = 0;
     const body = new ReadableStream<Uint8Array>({
       start: async (controller) => {
         try {
           for await (const chunk of req) {
+            if (checkSession !== undefined) await checkSession();
             // SAFETY: Express request chunks are Buffer or Uint8Array by Node stream contract.
             const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
             sent += buffer.length;
