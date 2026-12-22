@@ -1415,6 +1415,24 @@ mod tests {
     }
 
     #[test]
+    fn shared_files_protocol_fixture_parses_with_strict_shapes() {
+        let raw = include_str!("../tests/fixtures/files-v1.json");
+        let value: serde_json::Value = serde_json::from_str(raw).expect("fixture json");
+        assert_eq!(value["profile"], FILES_PROFILE);
+        let intent: CreateIntent =
+            serde_json::from_value(value["createIntent"].clone()).expect("intent");
+        assert_eq!(intent.kind, "CREATE");
+        assert!(intent.expected_absent);
+        validate_name(&intent.name).expect("name");
+        let journal: Journal = serde_json::from_value(value["journal"].clone()).expect("journal");
+        assert_eq!(journal.state, OperationState::Committed);
+        assert_eq!(
+            value["capabilities"]["limits"]["maxFileBytes"],
+            MAX_FILE_BYTES
+        );
+    }
+
+    #[test]
     fn golden_capabilities_shape_is_stable() {
         let fixture = Fixture::new();
         let caps = fixture.config.capabilities();

@@ -1,0 +1,45 @@
+{
+  "profile": "files-v1",
+  "capabilities": {
+    "profile": "files-v1",
+    "epoch": "epoch-1",
+    "workspace": {
+      "device": "1792",
+      "inode": "12345"
+    },
+    "limits": {
+      "maxFileBytes": 4194304,
+      "maxPayloadChunkBytes": 65536,
+      "payloadIdleSeconds": 5,
+      "payloadTotalSeconds": 30,
+      "operationDeadlineSeconds": 1800,
+      "maxNameLength": 63
+    }
+  },
+  "createIntent": {
+    "kind": "CREATE",
+    "name": "notes.txt",
+    "expectedAbsent": true,
+    "deadlineSeconds": 300
+  },
+  "commitReceipt": {
+    "state": "COMMITTED",
+    "entry": {
+      "name": "notes.txt",
+      "sizeBytes": 12,
+      "etag": "\"aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d12ee8a0b4f4c7c9f8f6f6f6f\""
+    }
+  },
+  "journal": {
+    "version": 1,
+    "operationId": "00000000000000010000000000000001",
+    "epoch": "epoch-1",
+    "workspaceDevice": "1792",
+    "workspaceInode": "12345",
+    "name": "notes.txt",
+    "state": "COMMITTED",
+    "sizeBytes": 12,
+    "digest": "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d12ee8a0b4f4c7c9f8f6f6f6f",
+    "etag": "\"aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d12ee8a0b4f4c7c9f8f6f6f6f\""
+  }
+}
