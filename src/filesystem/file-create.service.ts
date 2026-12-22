@@ -405,8 +405,13 @@ export class FileCreateService implements OnModuleInit {
       throw new ConsoleSessionInvalidError();
     }
     const reserved = await helper.reserve(helperEpoch, operation.name, operation.id);
-    if (reserved === null) {
-      await this.failOperation(operation, 'HELPER_UNAVAILABLE');
+    if (reserved.kind === 'refused') {
+      await this.failOperation(operation, `HELPER_${reserved.code}`.slice(0, 64));
+      throw new FileHelperUnavailableError();
+    }
+    if (reserved.kind === 'uncertain') {
+      const resolved = await this.resolveUncertainReserve(helper, operation, helperEpoch);
+      if (!resolved) throw new FileHelperUnavailableError();
       throw new FileHelperUnavailableError();
     }
     const helperOperationId = reserved.operationId;
@@ -417,7 +422,10 @@ export class FileCreateService implements OnModuleInit {
         and(eq(serverFileOperations.id, operation.id), eq(serverFileOperations.state, 'ADMITTED')),
       )
       .returning({ id: serverFileOperations.id });
-    if (running.length !== 1) throw new FileHelperUnavailableError();
+    if (running.length !== 1) {
+      await this.resolveUncertainReserve(helper, operation, helperEpoch);
+      throw new FileHelperUnavailableError();
+    }
 
     try {
       let lastCheck = Date.now();
@@ -811,6 +819,44 @@ export class FileCreateService implements OnModuleInit {
     return access !== undefined;
   }
 
+  private async resolveUncertainReserve(
+    helper: HelperApi,
+    operation: OperationRow,
+    epoch: string,
+  ): Promise<boolean> {
+    const status = await helper.status(operation.id, epoch);
+    if (status === null || status.status >= 500) {
+      await this.ambiguousOperation(operation, 'HELPER_RESERVE_UNCERTAIN');
+      return false;
+    }
+    if (status.status === 404) {
+      await this.failOperation(operation, 'HELPER_UNAVAILABLE');
+      return true;
+    }
+    if (status.ok) {
+      const body = await readBoundedFetchJson(status);
+      if (body === null || body.state === undefined) {
+        await this.ambiguousOperation(operation, 'HELPER_RESERVE_UNCERTAIN');
+        return false;
+      }
+    } else {
+      const body = await readBoundedFetchJson(status);
+      if (body === null) {
+        await this.ambiguousOperation(operation, 'HELPER_RESERVE_UNCERTAIN');
+        return false;
+      }
+    }
+    const confirmed = await this.sealAndRecord(
+      helper,
+      operation.id,
+      epoch,
+      operation,
+      'HELPER_RESERVE_FAILED',
+    );
+    if (!confirmed) return false;
+    return true;
+  }
+
   private async sealAndRecord(
     helper: HelperApi,
     helperOperationId: string,
@@ -900,6 +946,48 @@ export class FileCreateService implements OnModuleInit {
       );
       return true;
     });
+  }
+}
+
+export type ReserveOutcome =
+  | { kind: 'ok'; operationId: string }
+  | { kind: 'refused'; code: string }
+  | { kind: 'uncertain' };
+
+type BoundedJson = { error?: string; operationId?: string; state?: string };
+
+async function readBoundedFetchJson(response: Response, limit = 4096): Promise<BoundedJson | null> {
+  if (response.body === null) return null;
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      total += part.value.length;
+      if (total > limit) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(part.value);
+    }
+  } catch {
+    return null;
+  }
+  try {
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(merged));
+    if (parsed === null || Array.isArray(parsed)) return null;
+    // SAFETY: the decoded helper response is validated field-by-field by callers.
+    return parsed as BoundedJson;
+  } catch {
+    return null;
   }
 }
 
@@ -1038,11 +1126,7 @@ export class HelperApi {
     }
   }
 
-  async reserve(
-    epoch: string,
-    name: string,
-    operationId: string,
-  ): Promise<{ operationId: string } | null> {
+  async reserve(epoch: string, name: string, operationId: string): Promise<ReserveOutcome> {
     try {
       const response = await fetch(`${this.baseUrl}/v1/files/ops`, {
         method: 'POST',
@@ -1056,12 +1140,22 @@ export class HelperApi {
         }),
         signal: AbortSignal.timeout(5_000),
       });
-      if (!response.ok) return null;
-      // SAFETY: helper reserve response is a bounded protocol object.
-      const body = (await response.json()) as { operationId?: string };
-      return body.operationId === undefined ? null : { operationId: body.operationId };
+      if (response.status === 200 || response.status === 201) {
+        const body = await readBoundedFetchJson(response);
+        if (body === null || body.operationId !== operationId) return { kind: 'uncertain' };
+        return { kind: 'ok', operationId };
+      }
+      if (response.status >= 400 && response.status < 500) {
+        const body = await readBoundedFetchJson(response);
+        const code =
+          body?.error !== undefined && /^[A-Z0-9_]{1,64}$/u.test(body.error)
+            ? body.error
+            : `HTTP_${response.status}`;
+        return { kind: 'refused', code };
+      }
+      return { kind: 'uncertain' };
     } catch {
-      return null;
+      return { kind: 'uncertain' };
     }
   }
 

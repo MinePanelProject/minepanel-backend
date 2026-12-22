@@ -254,6 +254,7 @@ describe('FileCreateService session and pre-commit drift', () => {
   const serverId = '22222222-2222-4222-8222-222222222222';
   const key = '33333333-3333-4333-8333-333333333333';
   const generation = '44444444-4444-4444-8444-444444444444';
+  let reserveMode: 'ok' | 'reserve500' | 'query404' | 'seal500' = 'ok';
 
   const makeDb = (
     updates: Array<Partial<typeof serverFileOperations.$inferSelect>>,
@@ -346,6 +347,21 @@ describe('FileCreateService session and pre-commit drift', () => {
           return;
         }
         if (req.method === 'POST' && urlPath === '/v1/files/ops') {
+          if (reserveMode === 'reserve500') {
+            res.writeHead(500, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'BOOM' }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ operationId: 'op-1', state: 'RESERVED' }));
+          return;
+        }
+        if (req.method === 'GET' && /\/v1\/files\/ops\/[^/]+$/.test(urlPath)) {
+          if (reserveMode === 'query404') {
+            res.writeHead(404, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'NOT_FOUND' }));
+            return;
+          }
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ operationId: 'op-1', state: 'RESERVED' }));
           return;
@@ -371,6 +387,11 @@ describe('FileCreateService session and pre-commit drift', () => {
           return;
         }
         if (req.method === 'POST' && urlPath.endsWith('/seal')) {
+          if (reserveMode === 'seal500') {
+            res.writeHead(500, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'SEAL_FAILED' }));
+            return;
+          }
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ operationId: 'op-1', state: 'FAILED' }));
           return;
@@ -604,5 +625,97 @@ describe('FileCreateService session and pre-commit drift', () => {
       helper.server.close();
       await fs.rm(tokenFile, { force: true });
     }
+  });
+
+  it('resolves uncertain reserve by query and seal', async () => {
+    const timeline: string[] = [];
+    const updates: Array<Partial<typeof serverFileOperations.$inferSelect>> = [];
+    const inserts: Array<Partial<typeof serverFileOperations.$inferSelect>> = [];
+    const verify = jest.fn(async () => ({
+      refreshRowId: 'row-1',
+      refreshExp: Date.now() + 60_000,
+    }));
+    const docker = { verifyStoppedDataMount: jest.fn(async () => ({ ok: true })) };
+    reserveMode = 'reserve500';
+    const { service, helper, tokenFile } = await build({
+      timeline,
+      updates,
+      inserts,
+      verifier: { verify },
+      docker,
+      commitMode: 'ok',
+    });
+    try {
+      await expect(
+        service.create(adminId, serverId, headers, {}, request(), 'refresh-token'),
+      ).rejects.toBeInstanceOf(FileHelperUnavailableError);
+      expect(timeline.some((v) => v.startsWith('GET /v1/files/ops/'))).toBe(true);
+      expect(timeline.some((v) => v.endsWith('/seal'))).toBe(true);
+      expect(
+        updates.some((u) => u.state === 'FAILED' && u.reason === 'HELPER_RESERVE_FAILED'),
+      ).toBe(true);
+    } finally {
+      reserveMode = 'ok';
+      helper.server.close();
+      await fs.rm(tokenFile, { force: true });
+    }
+  });
+});
+
+describe('HelperApi.reserve outcomes', () => {
+  const opId = '55555555-5555-4555-8555-555555555555';
+  const start = async (handler: (res: http.ServerResponse) => void) => {
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => handler(res));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    // SAFETY: the server was just bound to a TCP loopback port, so address() is AddressInfo.
+    const port = (server.address() as AddressInfo).port;
+    return { server, helper: new HelperApi(`http://127.0.0.1:${port}`, 'token') };
+  };
+  const json = (res: http.ServerResponse, status: number, body: string) => {
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(body);
+  };
+
+  it('accepts only a matching operationId and reports strict outcomes', async () => {
+    const cases: Array<{ handler: (res: http.ServerResponse) => void; expected: object }> = [
+      {
+        handler: (res) => json(res, 201, JSON.stringify({ operationId: opId })),
+        expected: { kind: 'ok', operationId: opId },
+      },
+      {
+        handler: (res) =>
+          json(res, 200, JSON.stringify({ operationId: '66666666-6666-4666-8666-666666666666' })),
+        expected: { kind: 'uncertain' },
+      },
+      { handler: (res) => json(res, 200, '{bad'), expected: { kind: 'uncertain' } },
+      {
+        handler: (res) => json(res, 500, JSON.stringify({ error: 'BOOM' })),
+        expected: { kind: 'uncertain' },
+      },
+      {
+        handler: (res) => json(res, 409, JSON.stringify({ error: 'STATE_CONFLICT' })),
+        expected: { kind: 'refused', code: 'STATE_CONFLICT' },
+      },
+    ];
+    for (const testCase of cases) {
+      const { server, helper } = await start(testCase.handler);
+      try {
+        await expect(helper.reserve('epoch-1', 'notes.txt', opId)).resolves.toEqual(
+          testCase.expected,
+        );
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+    const { server, helper } = await start((res) =>
+      json(res, 200, JSON.stringify({ operationId: opId })),
+    );
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await expect(helper.reserve('epoch-1', 'notes.txt', opId)).resolves.toEqual({
+      kind: 'uncertain',
+    });
   });
 });

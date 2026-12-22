@@ -68,7 +68,13 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   let helperUrl: string;
   let helperDown = false;
   let verifyMode: 'verified' | 'verifying' | 'conflict' = 'verified';
-  let filesHelperMode: 'ok' | 'exists' | 'commit500' | 'edquot' = 'ok';
+  let filesHelperMode:
+    | 'ok'
+    | 'exists'
+    | 'commit500'
+    | 'edquot'
+    | 'reserveDrop'
+    | 'reserveDropNoSeal' = 'ok';
   let dockerTargetMode: 'ok' | 'drift' | 'unavailable' | 'drift_commit' = 'ok';
   let dockerTargetCalls = 0;
   let filesCapsEpoch = 'epoch-1';
@@ -193,6 +199,10 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
             if (parsed.operationId) opId = parsed.operationId;
             filesOpStates.set(opId, { state: 'RESERVED', name: parsed.name });
           } catch {}
+          if (filesHelperMode === 'reserveDrop' || filesHelperMode === 'reserveDropNoSeal') {
+            req.socket.destroy();
+            return;
+          }
           send(201, JSON.stringify({ operationId: opId, state: 'RESERVED' }));
         });
         return;
@@ -221,10 +231,13 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         return;
       }
       if (req.method === 'POST' && /\/v1\/files\/ops\/[^/]+\/seal$/.test(req.url ?? '')) {
-        send(
-          200,
-          JSON.stringify({ operationId: '11111111-1111-4111-8111-111111111111', state: 'SEALED' }),
-        );
+        if (filesHelperMode === 'reserveDropNoSeal') {
+          send(500, JSON.stringify({ error: 'SEAL_FAILED' }));
+          return;
+        }
+        const sealId = (req.url ?? '').split('/')[4] ?? '';
+        filesOpStates.delete(sealId);
+        send(200, JSON.stringify({ operationId: sealId, state: 'SEALED' }));
         return;
       }
       if (req.method === 'PUT' && /\/v1\/files\/ops\/[^/]+\/payload$/.test(req.url ?? '')) {
@@ -2056,5 +2069,38 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     expect(helperCalls.slice(before).some((c) => c.includes('/commit'))).toBe(false);
     expect(row?.state).toBe('FAILED');
     expect(row?.reason).toBe('CLIENT_ABORTED');
+  });
+
+  it('files create: uncertain reserve is resolved by GET and seal', async () => {
+    await refreshAdminLogin();
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
+    const droppedKey = nextKey();
+    filesHelperMode = 'reserveDrop';
+    try {
+      await filesCreate(filesServerId, 'dropped.txt', droppedKey).expect(503);
+    } finally {
+      filesHelperMode = 'ok';
+    }
+    const [dropped] = await db
+      .select()
+      .from(schema.serverFileOperations)
+      .where(eq(schema.serverFileOperations.idempotencyKey, droppedKey));
+    expect(dropped?.state).toBe('FAILED');
+    expect(dropped?.reason).toBe('HELPER_RESERVE_FAILED');
+    await filesCreate(filesServerId, 'notes.txt', nextKey()).expect(201);
+
+    const noSealKey = nextKey();
+    filesHelperMode = 'reserveDropNoSeal';
+    try {
+      await filesCreate(filesServerId, 'noscale.txt', noSealKey).expect(503);
+    } finally {
+      filesHelperMode = 'ok';
+    }
+    const [noSeal] = await db
+      .select()
+      .from(schema.serverFileOperations)
+      .where(eq(schema.serverFileOperations.idempotencyKey, noSealKey));
+    expect(noSeal?.state).toBe('AMBIGUOUS');
   });
 });
