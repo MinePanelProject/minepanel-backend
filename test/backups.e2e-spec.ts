@@ -1348,6 +1348,11 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .send(Buffer.from('hello'))
       .expect(412);
     filesHelperMode = 'ok';
+    const beforeUnenrolled = helperCalls.length;
+    await filesCreate(stoppedServerId, 'unenrolled.txt', nextKey()).expect(404);
+    expect(helperCalls.slice(beforeUnenrolled).some((call) => call.includes('/v1/files/'))).toBe(
+      false,
+    );
     await adminAgent.get(`/api/servers/${filesServerId}/files/entries`).expect(404);
   });
 

@@ -143,7 +143,7 @@ export class FileCreateService implements OnModuleInit {
           ),
         )
         .limit(1);
-      if (enrollment === undefined) throw new FileForbiddenError();
+      if (enrollment === undefined) throw new FileNotFoundError();
       const [current] = await tx.select().from(servers).where(eq(servers.id, serverId)).limit(1);
       if (current === undefined) throw new FileNotFoundError();
       if (current.status !== 'STOPPED' || !current.containerId) throw new FileBusyError();
