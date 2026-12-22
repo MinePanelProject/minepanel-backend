@@ -7,6 +7,7 @@ import {
   Logger,
   type OnApplicationBootstrap,
   type OnModuleDestroy,
+  Optional,
 } from '@nestjs/common';
 import { and, asc, eq, inArray, lte, sql } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
@@ -55,7 +56,7 @@ export class SchedulerPlannerService
     private readonly servers: ServersService,
     private readonly audit: AuditService,
     private readonly events: SystemEventsService,
-    private readonly backup: SchedulerBackupService,
+    @Optional() private readonly backup?: SchedulerBackupService,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -74,7 +75,7 @@ export class SchedulerPlannerService
 
   async drain(): Promise<void> {
     this.stopping = true;
-    this.backup.stopPermits();
+    this.backup?.stopPermits();
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
     if (this.tickPromise !== null) {
@@ -95,8 +96,10 @@ export class SchedulerPlannerService
         await this.plan();
         await this.reap();
         await this.cleanup();
-        await this.sealPending();
-        await this.reconcileBackups();
+        if (this.backupEnabled()) {
+          await this.sealPending();
+          await this.reconcileBackups();
+        }
         await this.authorityDetector();
         await this.work();
       } catch {
@@ -128,7 +131,7 @@ export class SchedulerPlannerService
       const expiring = await tx.execute(sql`
         SELECT schedule_id, count(*)::int AS count
         FROM scheduler_runs
-        WHERE state IN ('SUCCEEDED','FAILED','SKIPPED','CANCELLED','AMBIGUOUS','EXPIRED')
+        WHERE state IN ('SUCCEEDED','FAILED','SKIPPED','CANCELLED','EXPIRED')
           AND finished_at IS NOT NULL
           AND finished_at < clock_timestamp() - interval '30 days'
         GROUP BY schedule_id
@@ -138,7 +141,7 @@ export class SchedulerPlannerService
         DELETE FROM scheduler_runs
         WHERE id IN (
           SELECT id FROM scheduler_runs
-          WHERE state IN ('SUCCEEDED','FAILED','SKIPPED','CANCELLED','AMBIGUOUS','EXPIRED')
+          WHERE state IN ('SUCCEEDED','FAILED','SKIPPED','CANCELLED','EXPIRED')
             AND finished_at IS NOT NULL
             AND finished_at < clock_timestamp() - interval '30 days'
           ORDER BY finished_at, id
@@ -236,7 +239,7 @@ export class SchedulerPlannerService
             lte(schedulerDefinitions.nextNominalAt, now),
             inArray(
               schedulerDefinitions.taskType,
-              this.backup.admissionEnabled() ? ['SERVER_CHECK', 'SERVER_BACKUP'] : ['SERVER_CHECK'],
+              this.backupEnabled() ? ['SERVER_CHECK', 'SERVER_BACKUP'] : ['SERVER_CHECK'],
             ),
           ),
         )
@@ -258,13 +261,18 @@ export class SchedulerPlannerService
     const latest = latestNominalAtOrBefore(definition.anchorAt, definition.intervalMinutes, now);
     if (latest === null) return;
     const next = definition.nextNominalAt;
-    const olderThanWindow = next.getTime() < now.getTime() - LATE_WINDOW_MS;
-    if (olderThanWindow) {
+    if (next.getTime() > latest.getTime()) return;
+    const cutoff = now.getTime() - LATE_WINDOW_MS;
+    const eligible = latest.getTime() >= cutoff ? latest : null;
+    const intervalMs = definition.intervalMinutes * 60_000;
+    const staleEnd = eligible !== null ? new Date(latest.getTime() - intervalMs) : latest;
+    let highWater: Date | null = null;
+    if (staleEnd.getTime() >= next.getTime()) {
       const missed = missedOccurrenceCount(
         definition.anchorAt,
         definition.intervalMinutes,
         next,
-        latest,
+        staleEnd,
       );
       await tx
         .insert(schedulerRuns)
@@ -277,28 +285,20 @@ export class SchedulerPlannerService
           handlerVersion: definition.handlerVersion,
           inputSnapshot: definition.input,
           authorityUserId: definition.authorityUserId,
-          nominalAt: latest,
+          nominalAt: staleEnd,
           readyAt: now,
           startBy: now,
           state: 'SKIPPED',
           reason: 'MISSED_WINDOW',
           firstNominalAt: next,
-          lastNominalAt: latest,
+          lastNominalAt: staleEnd,
           missedCount: missed,
           finishedAt: now,
         })
         .onConflictDoNothing();
-      await tx
-        .update(schedulerDefinitions)
-        .set({
-          nextNominalAt: nextNominalAfter(latest, definition.intervalMinutes),
-          highWaterAt: latest,
-          updatedAt: now,
-        })
-        .where(eq(schedulerDefinitions.id, definition.id));
-      return;
+      highWater = staleEnd;
     }
-    if (latest.getTime() <= now.getTime() && next.getTime() <= latest.getTime()) {
+    if (eligible !== null) {
       const outstanding = await tx
         .select({ id: schedulerRuns.id })
         .from(schedulerRuns)
@@ -311,8 +311,8 @@ export class SchedulerPlannerService
         )
         .limit(1);
       if (outstanding.length === 0) {
-        const readyAt = new Date(latest.getTime() + jitterMs(definition.id, latest));
-        await tx
+        const readyAt = new Date(eligible.getTime() + jitterMs(definition.id, eligible));
+        const inserted = await tx
           .insert(schedulerRuns)
           .values({
             scheduleId: definition.id,
@@ -323,50 +323,115 @@ export class SchedulerPlannerService
             handlerVersion: definition.handlerVersion,
             inputSnapshot: definition.input,
             authorityUserId: definition.authorityUserId,
-            nominalAt: latest,
+            nominalAt: eligible,
             readyAt,
-            startBy: new Date(latest.getTime() + LATE_WINDOW_MS),
+            startBy: new Date(eligible.getTime() + LATE_WINDOW_MS),
             state: 'QUEUED',
           })
-          .onConflictDoNothing();
+          .onConflictDoNothing()
+          .returning({ id: schedulerRuns.id });
+        const runId = inserted[0]?.id;
+        if (runId !== undefined) {
+          await this.audit.record(
+            {
+              actor: SYSTEM_ACTOR,
+              action: AUDIT_ACTIONS.schedulerRunEnqueue,
+              targetType: AUDIT_TARGET_TYPES.schedulerRun,
+              targetId: runId,
+              metadata: {
+                scheduleId: definition.id,
+                origin: 'SCHEDULED',
+                nominalAt: eligible.toISOString(),
+              },
+            },
+            tx,
+          );
+          await this.events.emit(
+            {
+              type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+              targetType: AUDIT_TARGET_TYPES.schedulerRun,
+              targetId: runId,
+              actor: SYSTEM_ACTOR,
+              payload: {
+                scheduleId: definition.id,
+                state: 'QUEUED',
+                origin: 'SCHEDULED',
+                to: 'QUEUED',
+              },
+            },
+            tx,
+          );
+        }
+      } else {
+        const skipped = await tx
+          .insert(schedulerRuns)
+          .values({
+            scheduleId: definition.id,
+            serverId: definition.serverId,
+            origin: 'SCHEDULED',
+            definitionRevision: definition.revision,
+            taskType: definition.taskType,
+            handlerVersion: definition.handlerVersion,
+            inputSnapshot: definition.input,
+            authorityUserId: definition.authorityUserId,
+            nominalAt: eligible,
+            readyAt: now,
+            startBy: now,
+            state: 'SKIPPED',
+            reason: 'OVERLAP',
+            firstNominalAt: eligible,
+            lastNominalAt: eligible,
+            missedCount: 1,
+            finishedAt: now,
+          })
+          .onConflictDoNothing()
+          .returning({ id: schedulerRuns.id });
+        const skippedId = skipped[0]?.id;
+        if (skippedId !== undefined) {
+          await this.audit.record(
+            {
+              actor: SYSTEM_ACTOR,
+              action: AUDIT_ACTIONS.schedulerRunSkip,
+              targetType: AUDIT_TARGET_TYPES.schedulerRun,
+              targetId: skippedId,
+              metadata: {
+                scheduleId: definition.id,
+                origin: 'SCHEDULED',
+                nominalAt: eligible.toISOString(),
+                reason: 'OVERLAP',
+              },
+            },
+            tx,
+          );
+          await this.events.emit(
+            {
+              type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+              targetType: AUDIT_TARGET_TYPES.schedulerRun,
+              targetId: skippedId,
+              actor: SYSTEM_ACTOR,
+              payload: {
+                scheduleId: definition.id,
+                state: 'SKIPPED',
+                origin: 'SCHEDULED',
+                to: 'SKIPPED',
+                reason: 'OVERLAP',
+              },
+            },
+            tx,
+          );
+        }
       }
+      highWater = eligible;
+    }
+    if (highWater !== null) {
       await tx
         .update(schedulerDefinitions)
         .set({
-          nextNominalAt: nextNominalAfter(latest, definition.intervalMinutes),
-          highWaterAt: latest,
+          nextNominalAt: nextNominalAfter(highWater, definition.intervalMinutes),
+          highWaterAt: highWater,
           updatedAt: now,
         })
         .where(eq(schedulerDefinitions.id, definition.id));
-      await this.audit.record(
-        {
-          actor: SYSTEM_ACTOR,
-          action: AUDIT_ACTIONS.schedulerRunEnqueue,
-          targetType: AUDIT_TARGET_TYPES.schedulerRun,
-          targetId: definition.id,
-          metadata: {
-            scheduleId: definition.id,
-            origin: 'SCHEDULED',
-            nominalAt: latest.toISOString(),
-          },
-        },
-        tx,
-      );
-      await this.events.emit(
-        {
-          type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
-          targetType: AUDIT_TARGET_TYPES.schedulerRun,
-          targetId: definition.id,
-          actor: SYSTEM_ACTOR,
-          payload: {
-            scheduleId: definition.id,
-            state: 'QUEUED',
-            origin: 'SCHEDULED',
-            to: 'QUEUED',
-          },
-        },
-        tx,
-      );
     }
   }
 
@@ -392,7 +457,7 @@ export class SchedulerPlannerService
             inArray(schedulerRuns.state, ['QUEUED', 'RETRY_WAIT']),
             inArray(
               schedulerRuns.taskType,
-              this.backup.admissionEnabled() ? ['SERVER_CHECK', 'SERVER_BACKUP'] : ['SERVER_CHECK'],
+              this.backupEnabled() ? ['SERVER_CHECK', 'SERVER_BACKUP'] : ['SERVER_CHECK'],
             ),
             lte(schedulerRuns.readyAt, now),
             sql`${schedulerRuns.startBy} > ${now.toISOString()}::timestamptz`,
@@ -491,12 +556,16 @@ export class SchedulerPlannerService
     await this.execute(run);
   }
 
+  private backupEnabled(): boolean {
+    return this.backup !== undefined && this.backupEnabled();
+  }
+
   private async sealPending(): Promise<void> {
-    await this.backup.sealPendingWithoutPermit();
+    await this.backup?.sealPendingWithoutPermit();
   }
 
   private async reconcileBackups(): Promise<void> {
-    await this.backup.reconcile();
+    await this.backup?.reconcile();
   }
 
   private async authorityDetector(): Promise<void> {
@@ -551,9 +620,7 @@ export class SchedulerPlannerService
               inArray(schedulerRuns.state, ['QUEUED', 'RETRY_WAIT']),
               inArray(
                 schedulerRuns.taskType,
-                this.backup.admissionEnabled()
-                  ? ['SERVER_CHECK', 'SERVER_BACKUP']
-                  : ['SERVER_CHECK'],
+                this.backupEnabled() ? ['SERVER_CHECK', 'SERVER_BACKUP'] : ['SERVER_CHECK'],
               ),
             ),
           );
@@ -583,8 +650,8 @@ export class SchedulerPlannerService
 
   private async execute(run: RunRow): Promise<void> {
     if (run.taskType === 'SERVER_BACKUP') {
-      if (!this.backup.admissionEnabled()) {
-        await this.backup.skipRun(run.id, 'BACKUP_DISABLED');
+      if (this.backup === undefined || !this.backupEnabled()) {
+        await this.backup?.skipRun(run.id, 'BACKUP_DISABLED');
         return;
       }
       await this.backup.execute(run);
@@ -671,6 +738,7 @@ export class SchedulerPlannerService
           },
           tx,
         );
+        return;
       } else {
         await tx
           .update(schedulerRuns)
@@ -783,7 +851,7 @@ export class SchedulerPlannerService
             inArray(schedulerRuns.state, ['QUEUED', 'RETRY_WAIT']),
             inArray(
               schedulerRuns.taskType,
-              this.backup.admissionEnabled() ? ['SERVER_CHECK', 'SERVER_BACKUP'] : ['SERVER_CHECK'],
+              this.backupEnabled() ? ['SERVER_CHECK', 'SERVER_BACKUP'] : ['SERVER_CHECK'],
             ),
             lte(schedulerRuns.startBy, now),
           ),

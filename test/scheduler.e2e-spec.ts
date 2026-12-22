@@ -431,9 +431,20 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       request(offApp.getHttpServer()).get(`/api/servers/${serverId}/schedules`),
       request(offApp.getHttpServer()).post('/api/servers/not-a-uuid/schedules'),
       request(offApp.getHttpServer()).get('/api/servers/x/schedules/preview'),
+      request(offApp.getHttpServer())
+        .post('/api/servers/not-a-uuid/schedules')
+        .set('x-http-method-override', 'PATCH')
+        .send({ malformed: true }),
+      request(offApp.getHttpServer())
+        .get(`/api/servers/${serverId}/schedules`)
+        .set('x-http-method-override', 'DELETE'),
     ]) {
       const response = await pending.expect(404);
       expect(response.headers['cache-control']).toBe('no-store');
     }
+    await request(offApp.getHttpServer())
+      .get('/api/info')
+      .set('x-http-method-override', 'PATCH')
+      .expect(404);
   });
 });

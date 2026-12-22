@@ -16,11 +16,6 @@ export const schedulerIngress =
   (req, res, next) => {
     const active = enabled ?? parseSchedulerFlag(process.env[SCHEDULER_ENABLED_ENV]).enabled;
     if (active) return next();
-    if (req.headers['x-http-method-override'] !== undefined) {
-      res.status(400).setHeader('Cache-Control', 'no-store');
-      res.json({ statusCode: 400, error: 'ValidationError', message: 'Validation failed' });
-      return;
-    }
     const path = normalize(req.path || req.originalUrl);
     if (!/^\/api\/servers\/[^/]+\/schedules(?:\/|$)/u.test(path)) return next();
     res.status(404).setHeader('Cache-Control', 'no-store');

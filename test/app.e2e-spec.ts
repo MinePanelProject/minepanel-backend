@@ -11,6 +11,7 @@ import { assertSafeTestDatabase } from './test-database';
 
 describe('AppController health (e2e)', () => {
   let app: INestApplication;
+  let dbExecute: jest.Mock;
 
   beforeAll(async () => {
     assertSafeTestDatabase();
@@ -27,8 +28,9 @@ describe('AppController health (e2e)', () => {
         })),
       })),
     };
+    dbExecute = jest.fn().mockResolvedValue([{ '?column?': 1 }]);
     const db = {
-      execute: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
+      execute: dbExecute,
       select: jest.fn(() => ({
         from: jest.fn(() => ({
           where: jest.fn(queryResult),
@@ -64,8 +66,13 @@ describe('AppController health (e2e)', () => {
       status: 'ok',
       db: 'ok',
       docker: 'ok',
-      scheduler_backup_ambiguous_unresolved: 0,
       version: process.env.PANEL_VERSION,
     });
+    const executedSql = dbExecute.mock.calls
+      .map((call) => JSON.stringify(call[0] ?? null))
+      .join(' ');
+    expect(executedSql).not.toMatch(
+      /scheduler_runs|scheduler_control|scheduler_definitions|server_backups/iu,
+    );
   });
 });
