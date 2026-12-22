@@ -508,12 +508,14 @@ pub fn validate_name(name: &str) -> Result<(), FilesError> {
     Ok(())
 }
 
+#[derive(Debug)]
 struct Inner {
     ops: HashMap<String, Operation>,
     active: Option<String>,
     sealed: bool,
 }
 
+#[derive(Debug)]
 pub struct FilesState {
     pub config: FilesConfig,
     inner: tokio::sync::Mutex<Inner>,
@@ -1473,6 +1475,230 @@ mod tests {
         assert_eq!(
             validate_operations(&fixture.config).unwrap_err(),
             FilesConfigError::WorkspaceOperationActive
+        );
+    }
+
+    #[tokio::test]
+    async fn published_file_restart_and_terminal_journal_survive() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let op = state
+            .reserve(intent("notes.txt"), "epoch-1")
+            .await
+            .expect("reserve");
+        let (file, _) = state.begin_payload(&op.operation_id).await.expect("begin");
+        {
+            let mut f = file.try_clone().unwrap();
+            f.write_all(b"hello").unwrap();
+        }
+        let d = format!("{:x}", Sha256::digest(b"hello"));
+        state
+            .finish_payload(&op.operation_id, file, d, 5)
+            .await
+            .expect("finish");
+        state
+            .commit(&op.operation_id, "epoch-1")
+            .await
+            .expect("commit");
+        assert!(fixture.workspace.join("notes.txt").is_file());
+        let journal = fixture
+            .workspace
+            .join(TMP_DIR)
+            .join(&op.operation_id)
+            .join("journal.json");
+        assert!(journal.is_file());
+        drop(state);
+        let restarted = FilesState::new(fixture.config.clone()).expect("restart after publish");
+        assert!(restarted.status(&op.operation_id).await.is_err());
+        assert!(journal.is_file(), "terminal journal survives restart");
+    }
+
+    #[tokio::test]
+    async fn rename_no_replace_failure_is_terminal_and_never_publishes() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let op = state
+            .reserve(intent("notes.txt"), "epoch-1")
+            .await
+            .expect("reserve");
+        let (file, _) = state.begin_payload(&op.operation_id).await.expect("begin");
+        {
+            let mut f = file.try_clone().unwrap();
+            f.write_all(b"new").unwrap();
+        }
+        let d = format!("{:x}", Sha256::digest(b"new"));
+        state
+            .finish_payload(&op.operation_id, file, d, 3)
+            .await
+            .expect("finish");
+        fs::write(fixture.workspace.join("notes.txt"), b"old").unwrap();
+        assert_eq!(
+            state.commit(&op.operation_id, "epoch-1").await.unwrap_err(),
+            FilesError::Conflict
+        );
+        assert_eq!(
+            state.status(&op.operation_id).await.expect("status").state,
+            OperationState::Failed
+        );
+        assert_eq!(
+            fs::read(fixture.workspace.join("notes.txt")).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            state.commit(&op.operation_id, "epoch-1").await.unwrap_err(),
+            FilesError::Conflict
+        );
+        let next = state
+            .reserve(intent("other.txt"), "epoch-1")
+            .await
+            .expect("slot released");
+        assert_eq!(next.state, OperationState::Reserved);
+    }
+
+    #[tokio::test]
+    async fn resealing_old_operation_does_not_release_new_active_slot() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let old = state
+            .reserve(intent("old.txt"), "epoch-1")
+            .await
+            .expect("reserve old");
+        state
+            .seal(&old.operation_id, "epoch-1")
+            .await
+            .expect("seal old");
+        let current = state
+            .reserve(intent("new.txt"), "epoch-1")
+            .await
+            .expect("reserve new");
+        state
+            .seal(&old.operation_id, "epoch-1")
+            .await
+            .expect("reseal old");
+        assert_eq!(
+            state
+                .reserve(intent("third.txt"), "epoch-1")
+                .await
+                .unwrap_err(),
+            FilesError::ActiveOperation
+        );
+        assert_eq!(
+            state
+                .status(&current.operation_id)
+                .await
+                .expect("status")
+                .state,
+            OperationState::Reserved
+        );
+    }
+
+    #[tokio::test]
+    async fn elapsed_deadline_does_not_release_active_fence() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let mut short = intent("notes.txt");
+        short.deadline_seconds = 1;
+        let op = state.reserve(short, "epoch-1").await.expect("reserve");
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        assert_eq!(
+            state
+                .reserve(intent("other.txt"), "epoch-1")
+                .await
+                .unwrap_err(),
+            FilesError::ActiveOperation
+        );
+        assert_eq!(
+            state
+                .status(&op.operation_id)
+                .await
+                .expect("evidence retained")
+                .state,
+            OperationState::Reserved
+        );
+    }
+
+    #[tokio::test]
+    async fn byte_identical_reupload_gets_new_generation_and_etag() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let bytes = b"same bytes";
+        let d = format!("{:x}", Sha256::digest(bytes));
+        let first = state
+            .reserve(intent("a.txt"), "epoch-1")
+            .await
+            .expect("reserve1");
+        let (file, _) = state
+            .begin_payload(&first.operation_id)
+            .await
+            .expect("begin1");
+        {
+            let mut f = file.try_clone().unwrap();
+            f.write_all(bytes).unwrap();
+        }
+        state
+            .finish_payload(&first.operation_id, file, d.clone(), bytes.len() as u64)
+            .await
+            .expect("finish1");
+        let r1 = state
+            .commit(&first.operation_id, "epoch-1")
+            .await
+            .expect("commit1");
+        let second = state
+            .reserve(intent("b.txt"), "epoch-1")
+            .await
+            .expect("reserve2");
+        let (file, _) = state
+            .begin_payload(&second.operation_id)
+            .await
+            .expect("begin2");
+        {
+            let mut f = file.try_clone().unwrap();
+            f.write_all(bytes).unwrap();
+        }
+        state
+            .finish_payload(&second.operation_id, file, d.clone(), bytes.len() as u64)
+            .await
+            .expect("finish2");
+        let r2 = state
+            .commit(&second.operation_id, "epoch-1")
+            .await
+            .expect("commit2");
+        assert_ne!(r1.entry.etag, r2.entry.etag);
+        assert!(r1.entry.etag.contains('.') && r2.entry.etag.contains('.'));
+    }
+
+    #[test]
+    fn symlink_fifo_hardlink_and_unknown_entries_are_refused() {
+        let fixture = Fixture::new();
+        std::os::unix::fs::symlink("/etc/passwd", fixture.workspace.join("evil.txt")).unwrap();
+        assert_eq!(
+            FilesState::new(fixture.config.clone()).unwrap_err(),
+            FilesConfigError::WorkspaceEntryInvalid
+        );
+        fs::remove_file(fixture.workspace.join("evil.txt")).unwrap();
+        let fifo =
+            std::ffi::CString::new(fixture.workspace.join("pipe.txt").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            FilesState::new(fixture.config.clone()).unwrap_err(),
+            FilesConfigError::WorkspaceEntryInvalid
+        );
+        fs::remove_file(fixture.workspace.join("pipe.txt")).unwrap();
+        fs::write(fixture.workspace.join("a.txt"), b"a").unwrap();
+        fs::hard_link(
+            fixture.workspace.join("a.txt"),
+            fixture.workspace.join("b.txt"),
+        )
+        .unwrap();
+        assert_eq!(
+            FilesState::new(fixture.config.clone()).unwrap_err(),
+            FilesConfigError::WorkspaceEntryInvalid
+        );
+        fs::remove_file(fixture.workspace.join("b.txt")).unwrap();
+        fs::write(fixture.workspace.join(".hidden"), b"x").unwrap();
+        assert_eq!(
+            FilesState::new(fixture.config.clone()).unwrap_err(),
+            FilesConfigError::WorkspaceBoundary
         );
     }
 
