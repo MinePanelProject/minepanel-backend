@@ -16,6 +16,7 @@ import { DockerService } from 'src/docker/docker.service';
 import {
   assertNoActiveFileOperation,
   type FenceTx,
+  hasAnyActiveFileOperation,
   hasAnyActiveRestore,
   hasFileEnrollment,
   lockLifecycle,
@@ -368,7 +369,11 @@ export class BackupsService implements OnModuleInit {
         .from(serverBackups)
         .where(inArray(serverBackups.status, ['PENDING', 'RUNNING', 'AMBIGUOUS']))
         .limit(1);
-      if (active !== undefined || (await hasAnyActiveRestore(tx))) {
+      if (
+        active !== undefined ||
+        (await hasAnyActiveRestore(tx)) ||
+        (await hasAnyActiveFileOperation(tx))
+      ) {
         throw new BackupRateLimitedError();
       }
 

@@ -66,6 +66,15 @@ export const hasActiveFileOperation = async (tx: FenceTx, serverId: string): Pro
   return (rows?.length ?? 0) > 0;
 };
 
+export const hasAnyActiveFileOperation = async (tx: FenceTx): Promise<boolean> => {
+  const rows = await tx.execute<{ present: number }>(sql`
+    SELECT 1 AS present FROM ${serverFileOperations}
+    WHERE ${serverFileOperations.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')
+    LIMIT 1
+  `);
+  return (rows?.length ?? 0) > 0;
+};
+
 export const hasActiveFileLease = async (tx: FenceTx, serverId: string): Promise<boolean> =>
   hasActiveFileOperation(tx, serverId);
 

@@ -204,6 +204,13 @@
       "when": 1797825000000,
       "tag": "0028_files_enrollment_proof",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1797920000000,
+      "tag": "0029_files_actor_rate_index",
+      "breakpoints": true
     }
   ]
 }

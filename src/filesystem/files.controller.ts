@@ -31,6 +31,7 @@ type OperationView = {
   entry?: { name: string; sizeBytes: number; etag: string };
 };
 
+import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import {
   ConsoleSessionInvalidError,
@@ -45,6 +46,7 @@ import {
   FileIdempotencyConflictError,
   FileNotFoundError,
   FilePreconditionRequiredError,
+  FileRateLimitedError,
   FileTargetDriftError,
   FileTooLargeError,
   FileUnsupportedMediaError,
@@ -63,6 +65,9 @@ export const mapError = (error: Error): Error => {
   }
   if (error instanceof FilePreconditionRequiredError) {
     return new HttpException({ error: 'PreconditionRequired' }, HttpStatus.PRECONDITION_REQUIRED);
+  }
+  if (error instanceof FileRateLimitedError) {
+    return new HttpException({ error: 'TooManyRequests' }, HttpStatus.TOO_MANY_REQUESTS);
   }
   if (error instanceof FileUnsupportedMediaError) {
     return new UnsupportedMediaTypeException({ error: 'UnsupportedMedia' });
@@ -108,6 +113,7 @@ export class FilesController {
   constructor(private readonly service: FileCreateService) {}
 
   @Put('content')
+  @Throttle({ default: { limit: 6, ttl: 60_000 } })
   async create(
     @Param('serverId') serverId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -142,11 +148,15 @@ export class FilesController {
       }
       return result;
     } catch (error) {
+      if (error instanceof FileRateLimitedError) {
+        res.setHeader('Retry-After', String(error.retryAfterSeconds));
+      }
       throw mapError(error instanceof Error ? error : new Error('file operation failed'));
     }
   }
 
   @Get('operations/:operationId')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
   async get(
     @Param('serverId') serverId: string,
     @Param('operationId') operationId: string,

@@ -7,6 +7,7 @@ import {
   FilePreconditionRequiredError,
   FileUnsupportedMediaError,
   HelperApi,
+  rateLimitRetrySeconds,
   readHelperJson,
   validateCommitReceipt,
   validateFileName,
@@ -143,5 +144,13 @@ describe('files create B2 guards', () => {
         workspaceInode: '123456789012345678901',
       }),
     ).toBe(false);
+  });
+
+  it('computes retry-after seconds from the oldest counted row', () => {
+    const now = 1_000_000;
+    expect(rateLimitRetrySeconds(now - 30_000, 60_000, now)).toBe(30);
+    expect(rateLimitRetrySeconds(now - 59_500, 60_000, now)).toBe(1);
+    expect(rateLimitRetrySeconds(now - 60_000, 60_000, now)).toBe(1);
+    expect(rateLimitRetrySeconds(now - 86_000_000, 86_400_000, now)).toBe(400);
   });
 });

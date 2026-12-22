@@ -15,6 +15,7 @@ import {
   assertNoActiveFileOperation,
   type FenceTx,
   hasAnyActiveBackup,
+  hasAnyActiveFileOperation,
   hasAnyActiveRestore,
   hasFileEnrollment,
   lockLifecycle,
@@ -172,7 +173,11 @@ export class RestoresService {
         .where(eq(serverRestores.id, proof.restoreId))
         .limit(1);
       if (claimed !== undefined) throw new RestoreIdempotencyConflictError();
-      if ((await hasAnyActiveBackup(tx)) || (await hasAnyActiveRestore(tx))) {
+      if (
+        (await hasAnyActiveBackup(tx)) ||
+        (await hasAnyActiveRestore(tx)) ||
+        (await hasAnyActiveFileOperation(tx))
+      ) {
         throw new RestoreInProgressError();
       }
       const [row] = await tx

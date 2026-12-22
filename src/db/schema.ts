@@ -883,6 +883,7 @@ export const serverFileOperations = pgTable(
       .where(sql`${table.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')`),
     index('server_file_operations_history_idx').on(table.serverId, table.createdAt, table.id),
     index('server_file_operations_expiry_idx').on(table.finishedAt),
+    index('server_file_operations_actor_rate_idx').on(table.actorId, table.createdAt),
     check('server_file_operations_kind_check', sql`${table.kind} IN ('CREATE','REPLACE','DELETE')`),
     check(
       'server_file_operations_state_check',

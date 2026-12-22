@@ -4,7 +4,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { and, eq, inArray, ne } from 'drizzle-orm';
+import { and, eq, gte, inArray, ne } from 'drizzle-orm';
 import type { Request } from 'express';
 import { AuditService } from 'src/audit/audit.service';
 import {
@@ -31,6 +31,9 @@ import {
   hasActiveBackup,
   hasActiveFileOperation,
   hasActiveRestore,
+  hasAnyActiveBackup,
+  hasAnyActiveFileOperation,
+  hasAnyActiveRestore,
   lockLifecycle,
 } from 'src/servers/lifecycle-fence';
 import { SystemEventsService } from 'src/system-events/system-events.service';
@@ -54,6 +57,11 @@ export class FilePreconditionRequiredError extends Error {}
 export class FileUnsupportedMediaError extends Error {}
 export class SessionRevokedError extends Error {}
 export class FileTargetDriftError extends Error {}
+export class FileRateLimitedError extends Error {
+  constructor(readonly retryAfterSeconds: number) {
+    super('File operation rate limited');
+  }
+}
 
 type OperationRow = typeof serverFileOperations.$inferSelect;
 type Principal = { id: string; role: string };
@@ -62,6 +70,9 @@ type CreatedOperation = {
   status: string;
   entry?: { name: string; sizeBytes: number; etag: string };
 };
+
+export const rateLimitRetrySeconds = (oldestMs: number, windowMs: number, nowMs: number): number =>
+  Math.max(1, Math.ceil((oldestMs + windowMs - nowMs) / 1000));
 
 export const validateFileName = (value: string): boolean => FILE_NAME.test(value);
 
@@ -272,6 +283,14 @@ export class FileCreateService implements OnModuleInit {
       if (await hasActiveBackup(tx, serverId)) throw new FileBusyError();
       if (await hasActiveRestore(tx, serverId)) throw new FileBusyError();
       if (await hasActiveFileOperation(tx, serverId)) throw new FileBusyError();
+      if (
+        (await hasAnyActiveBackup(tx)) ||
+        (await hasAnyActiveRestore(tx)) ||
+        (await hasAnyActiveFileOperation(tx))
+      ) {
+        throw new FileBusyError();
+      }
+      await this.enforceActorRateLimit(tx, operatorId);
       const now = new Date();
       const [row] = await tx
         .insert(serverFileOperations)
@@ -603,6 +622,46 @@ export class FileCreateService implements OnModuleInit {
     return base;
   }
 
+  private async enforceActorRateLimit(
+    tx: Parameters<Parameters<DrizzleDB['transaction']>[0]>[0],
+    actorId: string,
+  ): Promise<void> {
+    const now = Date.now();
+    const minuteCutoff = new Date(now - 60_000);
+    const recent = await tx
+      .select({ createdAt: serverFileOperations.createdAt })
+      .from(serverFileOperations)
+      .where(
+        and(
+          eq(serverFileOperations.actorId, actorId),
+          gte(serverFileOperations.createdAt, minuteCutoff),
+        ),
+      )
+      .orderBy(serverFileOperations.createdAt)
+      .limit(4);
+    if (recent.length >= 4 && recent[0] !== undefined) {
+      const retry = Math.max(1, Math.ceil((recent[0].createdAt.getTime() + 60_000 - now) / 1000));
+      throw new FileRateLimitedError(retry);
+    }
+    const dayCutoff = new Date(now - 86_400_000);
+    const daily = await tx
+      .select({ createdAt: serverFileOperations.createdAt })
+      .from(serverFileOperations)
+      .where(
+        and(
+          eq(serverFileOperations.actorId, actorId),
+          gte(serverFileOperations.createdAt, dayCutoff),
+        ),
+      )
+      .orderBy(serverFileOperations.createdAt)
+      .limit(60);
+    if (daily.length >= 60 && daily[0] !== undefined) {
+      throw new FileRateLimitedError(
+        rateLimitRetrySeconds(daily[0].createdAt.getTime(), 86_400_000, now),
+      );
+    }
+  }
+
   private async commitFencesValid(operation: OperationRow): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
@@ -619,6 +678,7 @@ export class FileCreateService implements OnModuleInit {
       ) {
         return false;
       }
+      if ((await hasAnyActiveBackup(tx)) || (await hasAnyActiveRestore(tx))) return false;
       if (await hasActiveBackup(tx, operation.serverId)) return false;
       if (await hasActiveRestore(tx, operation.serverId)) return false;
       const [other] = await tx
@@ -626,7 +686,6 @@ export class FileCreateService implements OnModuleInit {
         .from(serverFileOperations)
         .where(
           and(
-            eq(serverFileOperations.serverId, operation.serverId),
             inArray(serverFileOperations.state, ['ADMITTED', 'RUNNING', 'AMBIGUOUS']),
             ne(serverFileOperations.id, operation.id),
           ),

@@ -1445,6 +1445,9 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   });
 
   const refreshAdminLogin = async (): Promise<void> => {
+    await db
+      .delete(schema.serverFileOperations)
+      .where(eq(schema.serverFileOperations.actorId, adminId));
     await adminAgent
       .post('/api/auth/login')
       .send({ identifier: adminUsername, password: 'AdminPassword123!' })
@@ -1819,5 +1822,99 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       );
     expect(row?.state).toBe('FAILED');
     expect(row?.reason).toBe('TARGET_DRIFT');
+  });
+
+  it('files create: rate limits and host-wide admission fences', async () => {
+    await refreshAdminLogin();
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
+    for (let i = 0; i < 4; i += 1) {
+      await db.insert(schema.serverFileOperations).values({
+        id: crypto.randomUUID(),
+        serverId: filesServerId,
+        actorId: adminId,
+        idempotencyKey: nextKey(),
+        name: 'old.txt',
+        kind: 'CREATE',
+        expectedAbsent: true,
+        capturedServerId: filesServerId,
+        capturedContainerId: 'files-container-1',
+        capturedWorkspace: '22222222-2222-4222-8222-222222222222',
+        epoch: 1,
+        state: 'FAILED',
+      });
+    }
+    const limited = await filesCreate(filesServerId, 'limited.txt', nextKey()).expect(429);
+    expect(limited.body?.error).toBe('TooManyRequests');
+    expect(Number(limited.headers['retry-after'])).toBeGreaterThan(0);
+    await db
+      .delete(schema.serverFileOperations)
+      .where(eq(schema.serverFileOperations.actorId, adminId));
+    for (let i = 0; i < 60; i += 1) {
+      await db.insert(schema.serverFileOperations).values({
+        id: crypto.randomUUID(),
+        serverId: filesServerId,
+        actorId: adminId,
+        idempotencyKey: nextKey(),
+        name: 'day.txt',
+        kind: 'CREATE',
+        expectedAbsent: true,
+        capturedServerId: filesServerId,
+        capturedContainerId: 'files-container-1',
+        capturedWorkspace: '22222222-2222-4222-8222-222222222222',
+        epoch: 1,
+        state: 'FAILED',
+        createdAt: new Date(Date.now() - 3_600_000),
+      });
+    }
+    await filesCreate(filesServerId, 'daily.txt', nextKey()).expect(429);
+    await db
+      .delete(schema.serverFileOperations)
+      .where(eq(schema.serverFileOperations.actorId, adminId));
+
+    const backupId = crypto.randomUUID();
+    await db.insert(schema.serverBackups).values({
+      id: backupId,
+      serverId: stoppedServerId,
+      actorId: adminId,
+      requestId: null,
+      idempotencyKey: crypto.randomUUID(),
+      minecraftVersionAtClaim: '1.21.1',
+      archiveBudgetBytes: 10_000,
+      status: 'PENDING',
+      deadlineAt: new Date(Date.now() + 60_000),
+    });
+    try {
+      await filesCreate(filesServerId, 'hostbusy.txt', nextKey())
+        .expect(409)
+        .expect((r) => {
+          if (r.body?.error !== 'FileOperationBusy')
+            throw new Error('unexpected ' + String(r.body?.error));
+        });
+    } finally {
+      await db.delete(schema.serverBackups).where(eq(schema.serverBackups.id, backupId));
+    }
+    const otherOp = crypto.randomUUID();
+    await db.insert(schema.serverFileOperations).values({
+      id: otherOp,
+      serverId: stoppedServerId,
+      actorId: adminId,
+      idempotencyKey: nextKey(),
+      name: 'other.txt',
+      kind: 'CREATE',
+      expectedAbsent: true,
+      capturedServerId: stoppedServerId,
+      capturedContainerId: 'other',
+      capturedWorkspace: '22222222-2222-4222-8222-222222222222',
+      epoch: 1,
+      state: 'ADMITTED',
+    });
+    try {
+      await filesCreate(filesServerId, 'hostfilebusy.txt', nextKey()).expect(409);
+    } finally {
+      await db
+        .delete(schema.serverFileOperations)
+        .where(eq(schema.serverFileOperations.id, otherOp));
+    }
   });
 });
