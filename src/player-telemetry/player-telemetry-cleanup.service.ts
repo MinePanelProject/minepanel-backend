@@ -42,6 +42,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly configService: ConfigService,
+    private readonly clock: () => number = Date.now,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -66,7 +67,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
     this.stopping = true;
     if (this.timer !== null) clearInterval(this.timer);
     if (this.lease !== null && !this.running) {
-      await this.release(this.lease, Date.now()).catch(() => undefined);
+      await this.release(this.lease).catch(() => undefined);
       this.lease = null;
     }
   }
@@ -86,7 +87,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
     return first?.present === true;
   }
 
-  async runOnce(now = Date.now()): Promise<CleanupResult> {
+  async runOnce(now = this.clock()): Promise<CleanupResult> {
     if (this.running || this.stopping) {
       return {
         ran: false,
@@ -120,7 +121,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
       await this.censorStaleOpenSessions(cutoff, now);
       for (let batch = 0; batch < PLAYER_TELEMETRY_CLEANUP_MAX_BATCHES; batch += 1) {
         if (this.stopping) break;
-        if (!(await this.isCurrent(lease, now))) break;
+        if (!(await this.isCurrent(lease))) break;
         const events = await this.deleteEventsBatch(cutoff);
         const segments = await this.deleteSegmentsBatch(cutoff);
         const sessions = await this.deleteSessionsBatch(cutoff);
@@ -129,7 +130,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
         deletedSessions += sessions.count;
         if (events.count > 0) await this.advanceRetainedFrom(events.serverIds, cutoff);
         if (events.count === 0 && segments.count === 0 && sessions.count === 0) break;
-        if (!(await this.renew(lease, now))) break;
+        if (!(await this.renew(lease))) break;
       }
       const oldestExpiredAt = await this.oldestExpired(cutoff);
       const lagging =
@@ -158,7 +159,7 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
         lagging: false,
       };
     } finally {
-      await this.release(lease, now).catch(() => undefined);
+      await this.release(lease).catch(() => undefined);
       this.lease = null;
       this.running = false;
     }
@@ -201,7 +202,8 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
     });
   }
 
-  private async isCurrent(lease: CleanupLease, now: number): Promise<boolean> {
+  private async isCurrent(lease: CleanupLease): Promise<boolean> {
+    const now = this.clock();
     const [row] = await this.db
       .select({
         ownerId: playerTelemetryCleanup.ownerId,
@@ -219,10 +221,10 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
     );
   }
 
-  private async renew(lease: CleanupLease, now: number): Promise<boolean> {
+  private async renew(lease: CleanupLease): Promise<boolean> {
     const result = await this.db
       .update(playerTelemetryCleanup)
-      .set({ leaseExpiresAt: new Date(now + PLAYER_TELEMETRY_CLEANUP_LEASE_MS) })
+      .set({ leaseExpiresAt: new Date(this.clock() + PLAYER_TELEMETRY_CLEANUP_LEASE_MS) })
       .where(
         and(
           eq(playerTelemetryCleanup.id, 'singleton'),
@@ -233,10 +235,10 @@ export class PlayerTelemetryCleanupService implements OnApplicationBootstrap, On
     return result.count === 1;
   }
 
-  private async release(lease: CleanupLease, now: number): Promise<void> {
+  private async release(lease: CleanupLease): Promise<void> {
     await this.db
       .update(playerTelemetryCleanup)
-      .set({ leaseExpiresAt: new Date(now) })
+      .set({ leaseExpiresAt: new Date(this.clock()) })
       .where(
         and(
           eq(playerTelemetryCleanup.id, 'singleton'),

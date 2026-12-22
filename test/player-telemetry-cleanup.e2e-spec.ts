@@ -25,6 +25,7 @@ describe('Player telemetry retention (PostgreSQL e2e)', () => {
     new PlayerTelemetryCleanupService(
       db,
       new ConfigService({ SERVER_PLAYER_TELEMETRY_ENABLED: enabled ? 'true' : 'false' }),
+      () => now,
     );
 
   beforeAll(async () => {
