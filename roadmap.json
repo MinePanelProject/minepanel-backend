@@ -1,5 +1,5 @@
 {
-  "updatedAt": "2026-12-21",
+  "updatedAt": "2026-12-23",
   "phases": [
     {
       "id": "1",
@@ -191,8 +191,8 @@
       "name": "Core Operations",
       "status": "wip",
       "description": "Core Minecraft operations, built in dependency order on the stable backend and Phase 2A foundations.",
-      "progress": 53,
-      "progressLabel": "8/15 features complete",
+      "progress": 60,
+      "progressLabel": "9/15 features complete",
       "items": [
         {
           "text": "Console command broker",
@@ -228,7 +228,7 @@
         },
         {
           "text": "Scheduled tasks",
-          "done": false
+          "done": true
         },
         {
           "text": "File manager",

@@ -126,10 +126,9 @@ and is not a current backend blocker.
 | Hosted dashboard — operations surface | Committed — deferred until backend completion | `minepanel-pwa/roadmap.json` phase `3`; not a current backend blocker |
 | Mobile client / player portal | Exploratory — not active before backend completion | no repository and no `roadmap.json` phase exist |
 
-Phase `3` is `wip`: items 1–5 are `CLOSED` behind documented flags with automated and trusted-smoke
-evidence; item 6 is implemented and partially verified but not closed; items 7–15 remain in the
-states recorded in §5. `roadmap.json` reports `completed` for `1`, `next`, `1.5` and `2a`, `wip` for
-`3` (5/15), and `planned`/`future` for the rest.
+Phase `3` is `wip`: items 1–9 are `CLOSED` behind documented flags with automated and trusted-smoke
+evidence; items 10–15 remain in the states recorded in §5. `roadmap.json` reports `completed` for
+`1`, `next`, `1.5` and `2a`, `wip` for `3` (9/15), and `planned`/`future` for the rest.
 
 ---
 
@@ -191,10 +190,10 @@ Item order is the published order in `roadmap.json`; it expresses dependency ord
 closure of this phase — all 15 items `CLOSED` with their gates and documented activation restrictions.
 Phase `2b` integrations and the §6 tracks (Elysia 2, MCP) are post-v1.0; the release tag stays unset
 and `edge` remains the current channel until then.
-Eight features are closed flag-gated behind their default-off flags: console command broker, read-only
+Nine features are closed flag-gated behind their default-off flags: console command broker, read-only
 console log streaming, player telemetry, stopped-server backups, verified download, stopped-server
-restore, controlled filesystem writes (create-only increment B) and the scheduler foundation. Restore
-passed the final real-Docker chain on `f940adb` / helper `ed644854…` (happy path,
+restore, controlled filesystem writes (create-only increment B), the scheduler foundation and
+scheduled tasks (backup-only v1). Restore passed the final real-Docker chain on `f940adb` / helper `ed644854…` (happy path,
 EXTRACTING/post-exchange/EXCHANGE_INTENT restarts, failed-proof rollback, flag-off and idempotency);
 `SERVER_FILESYSTEM_RESTORE_ENABLED=false` and activation restrictions remain documented.
 `SERVER_FILESYSTEM_WRITES_ENABLED=false` and create-only scope restrictions remain documented for
@@ -216,7 +215,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 6 | Stopped-server restore | `CLOSED` — flag-gated | Final real-Docker chain on `f940adb`/helper `ed644854…` passed: happy path `SUCCEEDED`, EXTRACTING/post-exchange/EXCHANGE_INTENT restarts, failed-proof `NEEDS_ROLLBACK→ROLLED_BACK`, flag-off 404 and idempotency; independent final review PASS. Restrictions: single-backend pilot (multi-instance requires owner sign-off), 422 proof/quota coarse, `0644` unsigned proof trust; `SERVER_FILESYSTEM_RESTORE_ENABLED=false` |
 | 7 | Controlled filesystem writes | `CLOSED` — flag-gated | Increments A+B1+B2 (create-only) merged at `333a0b2`: PG boundary/schema/fences, migration 0028 approved helper proof, separate `files-v1` helper (staging, seal, opaque versioned ETag, quota), create-only NestJS routes with stopped-target/mount/enrollment/run-identity pre-commit rechecks, bounded helper reads, read/IP budgets and crash reconcile. Rust 110 tests, NestJS 1,121 unit + 34 PG e2e, independent review PASS (recheck3 on `6daee33`, cleanup `333a0b2`); `SERVER_FILESYSTEM_WRITES_ENABLED=false`. Remaining enable gates: real kernel project-quota enforcement, increments C (item-10 routes) and D (real-Docker arm64/Pi pilot, runbooks) |
 | 8 | Scheduler foundation | `CLOSED` — flag-gated | Merged at `e7c6b27`: fixed-interval scheduling engine (2 s tick, moving/idle 2/5 s backoff + 30 s DB-failure jitter), planner lease/epoch, claim/lease/retry/reap state machine (3 attempts, 15/60 s retry waits, 10 s attempt deadline), DB-clock anchoring/quotas, persisted fairness cursor, control-row and final-revalidation row locks (`definition FOR SHARE` → `users FOR SHARE` → `run FOR UPDATE`), locked authority detector with deleted-server retirement, missed-range/overlap evidence, retention/tombstones/cleanup, bounded lock/statement timeouts, wall/monotonic/DB >5 s divergence guard, flag-off uniform 404/Swagger/omitted capability and additive migration `0031`. Argus final PASS on `7be2a79` + P2 closure verify on `e7c6b27`; 40 scheduler e2e, 18 app/backup e2e, 1,123 unit. `SERVER_SCHEDULER_ENABLED=false`. Remaining enable gates: real Pi multi-process real-clock, SIGKILL/SIGTERM drain, DB outage, 24 h resource/audit metrics, and item-9 task types |
-| 9 | Scheduled tasks | `IMPLEMENTED` (backup-only) | Backup dispatch/recovery/core safety merged behind `SERVER_SCHEDULER_BACKUP_ENABLED=false`; restart/start/stop/commands and real gate pending |
+| 9 | Scheduled tasks | `CLOSED` — flag-gated (backup-only v1) | Merged at `eef0b10`: `SERVER_BACKUP` v1 scheduled dispatch over the D-8 backup domain (`{}` input, `INTERVAL` 1,440–10,080 min, 1 per panel/23 h cooldown, shared backup/restore singleton, no priority over interactive work), handler pre-intent bounded retries (3 claims, 15/60 s + jitter, `startBy` gate, no second domain execute), atomic permit cut-off with fresh requester+creator authority/target/fences and ordered locks (`control → definition → run → 7332 → backup`), reaper/backup expiry serialization (`BACKUP_NOT_DISPATCHED` retry vs synchronous FAILED run+backup with audit/events), post-admission recovery/reconcile with exact receipt only, `scheduler.backup.ambiguous` log + `scheduler_backup_ambiguous_unresolved` gauge (change/non-zero only), planner-wiring/7332-barrier/attempt-1-2-3 tests, flag-off zero SQL/helper/Docker and uniform 404/Swagger omission. Argus closure PASS on `eef0b10`; 68 PG e2e (scheduler+backup+app) + migration/roles, 1,123 unit. `SERVER_SCHEDULER_ENABLED=false` / `SERVER_SCHEDULER_BACKUP_ENABLED=false`. Remaining enable gates: real Docker/Pi scheduled backup chain (quiescence, helper write, archive verification), SIGTERM/SIGKILL drain, flag toggling with pre-existing RUNNING/PENDING rows, 24 h resource/audit measurements, design §7 owner decisions; restart/start/stop/commands deferred separately |
 | 10 | File manager | `SPECIFIED` / `IMPLEMENTED` A | Boundary behind flags; routes/UI/runtime pending |
 | 11 | Player management | `SPECIFIED` | Design adopted; no implementation |
 | 12 | Microsoft Minecraft account linking | `SPECIFIED` (scope only) | No design, code or enable gate |
@@ -256,8 +255,14 @@ Open decisions and accepted engineering items that constrain this phase are list
   bounded timeouts, flag-off surface. Remaining enable gates: real Pi multi-process real-clock,
   SIGKILL/SIGTERM drain, DB outage/24 h metrics; item 9 restart/start/stop/commands and backup tasks
   remain separately gated. `roadmap.json` records item 8 complete.
-- **Item 9 scheduled tasks:** backup-only task dispatch/recovery/core safety implemented behind
-  `SERVER_SCHEDULER_BACKUP_ENABLED=false`; restart/start/stop/commands and its real enable gate remain.
+- **Item 9 scheduled tasks:** `CLOSED` flag-gated for backup-only v1 after independent PASS (closure
+  review recheck on `eef0b10`, merge `eef0b10`): `SERVER_BACKUP` scheduled dispatch over the D-8
+  backup domain, bounded pre-intent retries, atomic permit cut-off and ordered locks, reaper/backup
+  expiry serialization, exact-op recovery/reconcile, ambiguity log/gauge, planner-wiring tests and
+  flag-off clean surfaces (see `docs/scheduled-tasks.md`). Remaining enable gates: real Docker/Pi
+  scheduled backup chain, drain, flag toggle with pending rows, 24 h measurements and design §7 owner
+  decisions. Restart/start/stop/commands remain deferred (not v1). `roadmap.json` records item 9
+  complete.
 - **Item 10 file manager:** boundary only; routes, UI and runtime validation remain.
 - **Items 11–14:** player management design adopted but no code; Microsoft/offline linking and
   plugin/mod management have scope only, no design.
