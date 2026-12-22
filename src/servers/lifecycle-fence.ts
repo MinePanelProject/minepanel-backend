@@ -10,6 +10,14 @@ import {
 
 export const LIFECYCLE_LOCK_KEY = 7332;
 
+export const ACTIVE_FILE_OPERATION_STATES = [
+  'ADMITTED',
+  'STAGED',
+  'PUBLISH_INTENT',
+  'RUNNING',
+  'AMBIGUOUS',
+] as const;
+
 export const BACKUP_LEASE_STATUSES = ['PENDING', 'RUNNING', 'AMBIGUOUS'] as const;
 export const RESTORE_LEASE_STATUSES = [
   'PENDING',

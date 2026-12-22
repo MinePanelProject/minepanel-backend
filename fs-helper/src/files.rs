@@ -646,9 +646,7 @@ impl FilesState {
     pub fn new(config: FilesConfig) -> Result<Self, FilesConfigError> {
         check_workspace_boundary(&config)?;
         let tmp = open_beneath(
-            File::open(&config.workspace_path)
-                .map_err(|_| FilesConfigError::WorkspaceBoundary)?
-                .as_fd(),
+            config.workspace.as_fd(),
             &RelativePath::parse(TMP_DIR).map_err(|_| FilesConfigError::WorkspaceBoundary)?,
             libc::O_RDONLY | libc::O_DIRECTORY,
             0,

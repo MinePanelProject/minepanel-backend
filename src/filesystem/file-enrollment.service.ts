@@ -19,7 +19,7 @@ import { hasActiveBackup, hasActiveRestore, lockLifecycle } from 'src/servers/li
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { isCanonicalUuidV4 } from './filesystem-config';
 
-const PROOF_EPOCH = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/u;
+const PROOF_EPOCH = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const PROOF_ID = /^[0-9]{1,20}$/u;
 
 export type FileEnrollmentProof = {

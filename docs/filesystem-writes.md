@@ -152,6 +152,10 @@ missing/hidden/CREATING/non-pilot/unenrolled or flag-off ingress; 409
 `FileHelperUnavailable` / `TargetDrift` / session-state unavailable; 401
 `SessionInvalid`.
 
+## Pre-commit revalidation and budgets
+
+Before commit, the service revalidates the RUNNING row/generation CAS, ACTIVE enrollment identity/epoch/proof, STOPPED server and container id, shared host/same-server fences (including STAGED/PUBLISH_INTENT active states), Docker mount plus captured run identity (captured_run_id, migration 0030), helper capabilities proof and post-staging capacity (used <= quota - reserve). Pre-commit failures seal and record static reasons (ENROLLMENT_RETIRED, TARGET_DRIFT, HELPER_PROOF_MISMATCH, FENCE_BUSY, OPERATION_STALE, CAPACITY_LOW) mapped to 422 InsufficientQuota, 503 TargetDrift, 409 FileOperationBusy or 503 FileHelperUnavailable. The staged ETag digest and count are persisted before commit under the RUNNING/generation CAS so startup reconcile of a helper COMMITTED receipt can resolve SUCCEEDED; null/unproven evidence stays AMBIGUOUS. Helper reads (capabilities, capacity, reserve, status, commit) use bounded <=4 KiB strict JSON. Rate limits add an in-memory single-process budget: 30 reads/min per actor (GET and same-key replay PUT; replays never admitted) and 6 admissions/min per IP counted atomically on new-operation admission only; counters reset on restart and are not shared across instances. Startup reconcile trusts helper evidence only when capabilities match the row/enrollment proof; helper 404 marks only still-ADMITTED rows FAILED/STARTUP_ABORTED, otherwise AMBIGUOUS, and SUCCEEDED requires recorded stageCount+stageDigest. Probe cleanup uses the held workspace descriptor.
+
 ## Pending owner decisions and gates
 
 Real kernel ext4 project-quota enforcement and attestation, deployed helper/bridge

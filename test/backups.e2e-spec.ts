@@ -74,13 +74,14 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     | 'commit500'
     | 'edquot'
     | 'reserveDrop'
-    | 'reserveDropNoSeal' = 'ok';
+    | 'reserveDropNoSeal'
+    | 'commitDrop' = 'ok';
   let dockerTargetMode: 'ok' | 'drift' | 'unavailable' | 'drift_commit' | 'runid_change' = 'ok';
   let dockerTargetCalls = 0;
   const dockerRunId = 'run-1';
   let filesPayloadHook: (() => Promise<void>) | null = null;
   let filesCapsEpoch = 'epoch-1';
-  let filesCapacityMode: 'ok' | 'lowBytes' | 'lowInodes' = 'ok';
+  let filesCapacityMode: 'ok' | 'lowBytes' | 'lowInodes' | 'postOk' | 'postOver' = 'ok';
   const filesPayloads = new Map<string, Buffer>();
   const filesOpStates = new Map<
     string,
@@ -177,7 +178,12 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
           JSON.stringify({
             version: 1,
             quotaBytes: 67108864,
-            usedBytes: 100,
+            usedBytes:
+              filesCapacityMode === 'postOk'
+                ? 56 * 1024 * 1024
+                : filesCapacityMode === 'postOver'
+                  ? 56 * 1024 * 1024 + 1
+                  : 100,
             quotaInodes: 256,
             usedInodes: 10,
             activeFiles: 1,
@@ -257,7 +263,19 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
               send(409, JSON.stringify({ error: 'EDQUOT' }));
               return;
             }
-            send(200, JSON.stringify({ operationId: id, state: 'STAGED' }));
+            const buf = filesPayloads.get(id) ?? Buffer.alloc(0);
+            const etag = `"v1.${'a'.repeat(64)}"`;
+            const prior = filesOpStates.get(id);
+            filesOpStates.set(id, {
+              state: 'STAGED',
+              name: prior?.name,
+              sizeBytes: buf.length,
+              etag,
+            });
+            send(
+              200,
+              JSON.stringify({ operationId: id, state: 'STAGED', sizeBytes: buf.length, etag }),
+            );
           };
           if (filesPayloadHook === null) {
             finishPayload();
@@ -270,17 +288,27 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         return;
       }
       if (req.method === 'POST' && /\/v1\/files\/ops\/[^/]+\/commit$/.test(req.url ?? '')) {
+        const id = (req.url ?? '').split('/')[4] ?? 'op';
         if (filesHelperMode === 'exists') {
           send(412, JSON.stringify({ error: 'TARGET_EXISTS' }));
           return;
         }
-        send(
-          200,
-          JSON.stringify({
-            state: 'COMMITTED',
-            entry: { name: 'notes.txt', sizeBytes: 5, etag: '"abcdef0123456789"' },
-          }),
-        );
+        if (filesHelperMode === 'commit500') {
+          send(500, JSON.stringify({ error: 'BOOM' }));
+          return;
+        }
+        const st = filesOpStates.get(id);
+        const entry = {
+          name: st?.name ?? 'notes.txt',
+          sizeBytes: st?.sizeBytes ?? 5,
+          etag: st?.etag ?? `"v1.${'a'.repeat(64)}"`,
+        };
+        filesOpStates.set(id, { state: 'COMMITTED', ...entry });
+        if (filesHelperMode === 'commitDrop') {
+          req.socket.destroy();
+          return;
+        }
+        send(200, JSON.stringify({ state: 'COMMITTED', entry }));
         return;
       }
       if (req.method === 'POST' && req.url === '/v1/backups') {
@@ -2211,5 +2239,48 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     expect(drifted?.state).toBe('FAILED');
     expect(drifted?.reason).toBe('TARGET_DRIFT');
     expect(helperCalls.slice(before).some((c) => c.includes('/commit'))).toBe(false);
+  });
+
+  it('files create: post-stage boundary capacity and crash-after-commit reconcile', async () => {
+    await refreshAdminLogin();
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
+    for (const mode of ['postOk', 'postOver'] as const) {
+      filesCapacityMode = 'ok';
+      filesPayloadHook = async () => {
+        filesCapacityMode = mode;
+      };
+      try {
+        if (mode === 'postOk') {
+          await filesCreate(filesServerId, 'notes.txt', nextKey()).expect(201);
+        } else {
+          const response = await filesCreate(filesServerId, 'postover.txt', nextKey()).expect(422);
+          expect(response.body?.error).toBe('InsufficientQuota');
+        }
+      } finally {
+        filesPayloadHook = null;
+        filesCapacityMode = 'ok';
+      }
+    }
+    filesHelperMode = 'commitDrop';
+    const dropKey = nextKey();
+    try {
+      await filesCreate(filesServerId, 'crashcommit.txt', dropKey).expect(503);
+    } finally {
+      filesHelperMode = 'ok';
+    }
+    const [dropped] = await db
+      .select()
+      .from(schema.serverFileOperations)
+      .where(eq(schema.serverFileOperations.idempotencyKey, dropKey));
+    expect(dropped?.state).toBe('AMBIGUOUS');
+    expect(dropped?.stageDigest).not.toBeNull();
+    await app.get(FileCreateService).onModuleInit();
+    const [reconciled] = await db
+      .select()
+      .from(schema.serverFileOperations)
+      .where(eq(schema.serverFileOperations.id, dropped?.id ?? ''));
+    expect(reconciled?.state).toBe('SUCCEEDED');
+    expect(reconciled?.reason).toBe('STARTUP_RECONCILED');
   });
 });

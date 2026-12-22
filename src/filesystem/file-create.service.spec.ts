@@ -15,6 +15,7 @@ import {
   FileExistsConflictError,
   FileHelperUnavailableError,
   FilePreconditionRequiredError,
+  FileTargetDriftError,
   FileUnsupportedMediaError,
   HelperApi,
   rateLimitRetrySeconds,
@@ -87,7 +88,13 @@ describe('files create B2 guards', () => {
       req.resume();
       req.on('end', () => {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ state: 'STAGED' }));
+        res.end(
+          JSON.stringify({
+            state: 'STAGED',
+            sizeBytes: 5,
+            etag: '"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+          }),
+        );
       });
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -99,7 +106,10 @@ describe('files create B2 guards', () => {
       // SAFETY: Readable is an AsyncIterable accepted by the payload handler in this test.
       const okReq = Readable.from([Buffer.from('hello')]) as never;
       const outcome = await helper.payload('op-1', 'epoch-1', okReq, 5);
-      expect(outcome).toEqual({ kind: 'staged' });
+      expect(outcome).toEqual({
+        kind: 'staged',
+        etag: '"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+      });
       expect(headers['x-minepanel-files-epoch']).toBe('epoch-1');
       const idle = new Readable({ read() {} });
       // SAFETY: Readable is an AsyncIterable accepted by the payload handler in this test.
@@ -219,7 +229,13 @@ describe('files create B2 guards', () => {
     server.on('request', (req, res) => {
       req.on('end', () => {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ state: 'STAGED' }));
+        res.end(
+          JSON.stringify({
+            state: 'STAGED',
+            sizeBytes: 64 * 65536,
+            etag: '"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+          }),
+        );
       });
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -243,7 +259,10 @@ describe('files create B2 guards', () => {
       await seen;
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(pulled).toBeLessThan(64);
-      await expect(payloadPromise).resolves.toEqual({ kind: 'staged' });
+      await expect(payloadPromise).resolves.toEqual({
+        kind: 'staged',
+        etag: '"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+      });
       expect(pulled).toBe(64);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -369,7 +388,14 @@ describe('FileCreateService session and pre-commit drift', () => {
         }
         if (req.method === 'PUT' && urlPath.endsWith('/payload')) {
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ operationId: 'op-1', state: 'STAGED' }));
+          res.end(
+            JSON.stringify({
+              operationId: 'op-1',
+              state: 'STAGED',
+              sizeBytes: 5,
+              etag: '"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+            }),
+          );
           return;
         }
         if (req.method === 'POST' && urlPath.endsWith('/commit')) {
@@ -381,7 +407,11 @@ describe('FileCreateService session and pre-commit drift', () => {
             res.end(
               JSON.stringify({
                 state: 'COMMITTED',
-                entry: { name: 'notes.txt', sizeBytes: 5, etag: `"v1.${'a'.repeat(64)}"` },
+                entry: {
+                  name: 'notes.txt',
+                  sizeBytes: 5,
+                  etag: '"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+                },
               }),
             );
           }
@@ -618,7 +648,7 @@ describe('FileCreateService session and pre-commit drift', () => {
     try {
       await expect(
         service.create(adminId, serverId, headers, {}, request(), 'refresh-token'),
-      ).rejects.toBeInstanceOf(FileHelperUnavailableError);
+      ).rejects.toBeInstanceOf(FileTargetDriftError);
       expect(timeline.some((v) => v.endsWith('/commit'))).toBe(false);
       expect(timeline.some((v) => v.endsWith('/seal'))).toBe(true);
       expect(updates.some((u) => u.state === 'FAILED' && u.reason === 'TARGET_DRIFT')).toBe(true);

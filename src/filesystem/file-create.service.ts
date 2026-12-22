@@ -28,6 +28,7 @@ import {
   ConsoleStreamStateUnavailableError,
 } from 'src/realtime/realtime.errors';
 import {
+  ACTIVE_FILE_OPERATION_STATES,
   hasActiveBackup,
   hasActiveFileOperation,
   hasActiveRestore,
@@ -114,6 +115,36 @@ type CreatedOperation = {
   entry?: { name: string; sizeBytes: number; etag: string };
 };
 
+export const capacityPostStageOk = (capacity: HelperCapacity | null): boolean => {
+  if (capacity === null || capacity.version !== 1) return false;
+  const fields = [
+    capacity.quotaBytes,
+    capacity.usedBytes,
+    capacity.quotaInodes,
+    capacity.usedInodes,
+    capacity.activeFiles,
+    capacity.reserveBytes,
+    capacity.reserveInodes,
+  ];
+  if (fields.some((n) => n === undefined || !Number.isSafeInteger(n) || n < 0)) return false;
+  if (
+    capacity.quotaBytes === undefined ||
+    capacity.usedBytes === undefined ||
+    capacity.quotaInodes === undefined ||
+    capacity.usedInodes === undefined ||
+    capacity.activeFiles === undefined ||
+    capacity.reserveBytes === undefined ||
+    capacity.reserveInodes === undefined
+  ) {
+    return false;
+  }
+  return (
+    capacity.usedBytes <= capacity.quotaBytes - capacity.reserveBytes &&
+    capacity.usedInodes <= capacity.quotaInodes - capacity.reserveInodes &&
+    capacity.activeFiles < ACTIVE_FILES_CAP
+  );
+};
+
 export const rateLimitRetrySeconds = (oldestMs: number, windowMs: number, nowMs: number): number =>
   Math.max(1, Math.ceil((oldestMs + windowMs - nowMs) / 1000));
 
@@ -158,13 +189,9 @@ export class FileCreateService implements OnModuleInit {
     if (retry !== null) throw new FileRateLimitedError(retry);
   }
 
-  private checkAdmissionIp(ip: string): void {
-    const retry = this.rateRetry(`admit:${ip}`, ADMISSION_IP_RATE_LIMIT, false);
+  private consumeAdmissionIp(ip: string): void {
+    const retry = this.rateRetry(`admit:${ip}`, ADMISSION_IP_RATE_LIMIT, true);
     if (retry !== null) throw new FileRateLimitedError(retry);
-  }
-
-  private recordAdmissionIp(ip: string): void {
-    this.rateRetry(`admit:${ip}`, ADMISSION_IP_RATE_LIMIT, true);
   }
 
   constructor(
@@ -457,7 +484,7 @@ export class FileCreateService implements OnModuleInit {
         throw new FileBusyError();
       }
       await this.enforceActorRateLimit(tx, operatorId);
-      this.checkAdmissionIp(req.ip ?? 'unknown');
+      this.consumeAdmissionIp(req.ip ?? 'unknown');
       const now = new Date();
       const [row] = await tx
         .insert(serverFileOperations)
@@ -504,7 +531,6 @@ export class FileCreateService implements OnModuleInit {
     });
 
     if (!admission.created) return this.replayResponse(admission.replay, name ?? '', serverId);
-    this.recordAdmissionIp(req.ip ?? 'unknown');
     const operation = admission.replay;
     let preReserveSession: boolean;
     try {
@@ -592,7 +618,10 @@ export class FileCreateService implements OnModuleInit {
         if (!confirmed) throw new FileHelperUnavailableError();
         throw new ConsoleSessionInvalidError();
       }
-      const preCommitReason = await this.revalidateBeforeCommit(config, helper, operation);
+      const preCommitReason = await this.revalidateBeforeCommit(config, helper, operation, {
+        digest: payloadResponse.etag.slice(1, -1),
+        count: length,
+      });
       if (preCommitReason !== null) {
         const confirmed = await this.sealAndRecord(
           helper,
@@ -602,6 +631,13 @@ export class FileCreateService implements OnModuleInit {
           preCommitReason,
         );
         if (!confirmed) throw new FileHelperUnavailableError();
+        if (preCommitReason === 'CAPACITY_LOW') throw new FileQuotaExceededError();
+        if (preCommitReason === 'TARGET_DRIFT' || preCommitReason === 'HELPER_PROOF_MISMATCH') {
+          throw new FileTargetDriftError();
+        }
+        if (preCommitReason === 'FENCE_BUSY' || preCommitReason === 'OPERATION_STALE') {
+          throw new FileBusyError();
+        }
         throw new FileHelperUnavailableError();
       }
       const receipt = await helper.commit(helperOperationId, helperEpoch);
@@ -686,7 +722,9 @@ export class FileCreateService implements OnModuleInit {
         error instanceof FileHelperUnavailableError ||
         error instanceof FileExistsConflictError ||
         error instanceof ConsoleSessionInvalidError ||
-        error instanceof FileTargetDriftError
+        error instanceof FileTargetDriftError ||
+        error instanceof FileQuotaExceededError ||
+        error instanceof FileBusyError
       )
         throw error;
       await this.ambiguousOperation(operation, 'HELPER_TRANSPORT');
@@ -833,10 +871,11 @@ export class FileCreateService implements OnModuleInit {
     config: FilesystemConfig,
     helper: HelperApi,
     operation: OperationRow,
+    stage: { digest: string; count: number },
   ): Promise<string | null> {
     const cas = await this.db
       .update(serverFileOperations)
-      .set({ state: 'RUNNING' })
+      .set({ state: 'RUNNING', stageDigest: stage.digest, stageCount: stage.count })
       .where(
         and(
           eq(serverFileOperations.id, operation.id),
@@ -895,10 +934,10 @@ export class FileCreateService implements OnModuleInit {
       caps.workspace?.inode !== enrollment.workspaceInode ||
       caps.probes?.nodev !== true
     ) {
-      return 'TARGET_DRIFT';
+      return 'HELPER_PROOF_MISMATCH';
     }
     const capacity = await helper.capacity();
-    if (!capacityHasHeadroom(capacity)) return 'CAPACITY_LOW';
+    if (!capacityPostStageOk(capacity)) return 'CAPACITY_LOW';
     return null;
   }
 
@@ -928,7 +967,7 @@ export class FileCreateService implements OnModuleInit {
         .from(serverFileOperations)
         .where(
           and(
-            inArray(serverFileOperations.state, ['ADMITTED', 'RUNNING', 'AMBIGUOUS']),
+            inArray(serverFileOperations.state, [...ACTIVE_FILE_OPERATION_STATES]),
             ne(serverFileOperations.id, operation.id),
           ),
         )
@@ -1117,7 +1156,7 @@ export class FileCreateService implements OnModuleInit {
         .where(
           and(
             eq(serverFileOperations.id, operation.id),
-            inArray(serverFileOperations.state, ['ADMITTED', 'RUNNING', 'AMBIGUOUS']),
+            inArray(serverFileOperations.state, [...ACTIVE_FILE_OPERATION_STATES]),
             eq(serverFileOperations.generation, operation.generation),
           ),
         )
@@ -1164,6 +1203,8 @@ export type ReserveOutcome =
 
 type BoundedJson = {
   error?: string;
+  etag?: string;
+  sizeBytes?: number;
   operationId?: string;
   state?: string;
   profile?: string;
@@ -1216,7 +1257,7 @@ async function readBoundedFetchJson(response: Response, limit = 4096): Promise<B
 }
 
 type PayloadOutcome =
-  | { kind: 'staged' }
+  | { kind: 'staged'; etag: string }
   | { kind: 'refused'; code: string }
   | { kind: 'aborted'; reason: string }
   | { kind: 'uncertain' };
@@ -1225,7 +1266,7 @@ async function readBoundedResponse(
   response: http.IncomingMessage,
   limit: number,
   timeoutMs: number,
-): Promise<{ error?: string } | null> {
+): Promise<BoundedJson | null> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -1249,7 +1290,7 @@ async function readBoundedResponse(
         const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if (parsed !== null && !Array.isArray(parsed)) {
           // SAFETY: bounded helper error body is parsed as the error-code shape.
-          resolve(parsed as { error?: string });
+          resolve(parsed as BoundedJson);
         } else {
           resolve(null);
         }
@@ -1442,7 +1483,15 @@ export class HelperApi {
             const body = await readBoundedResponse(response, 4096, 5000);
             const status = response.statusCode ?? 0;
             if (status >= 200 && status < 300) {
-              finish({ kind: 'staged' });
+              if (
+                body?.etag !== undefined &&
+                /^"[A-Za-z0-9._:-]{8,256}"$/u.test(body.etag) &&
+                body.sizeBytes === length
+              ) {
+                finish({ kind: 'staged', etag: body.etag });
+              } else {
+                finish({ kind: 'uncertain' });
+              }
               return;
             }
             if (status >= 400 && status < 500) {
