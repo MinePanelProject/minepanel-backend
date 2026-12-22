@@ -1250,11 +1250,12 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   });
 
   it('files create: flag-off 404, helper success and replay/conflict/idempotency', async () => {
+    const filesServerId = await createServerRow({ name: 'files-e2e', port: 25599, containerId: 'files-container-1', status: 'STOPPED' });
     process.env.SERVER_FILESYSTEM_ENABLED = 'false';
     process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'false';
     const key = nextKey();
     await adminAgent
-      .put(`/api/servers/${stoppedServerId}/files/content`)
+      .put(`/api/servers/${filesServerId}/files/content`)
       .set('X-MinePanel-File-Name', 'notes.txt')
       .set('Idempotency-Key', key)
       .set('If-None-Match', '*')
@@ -1262,14 +1263,14 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .send(Buffer.from('hello'))
       .expect(404);
     await db.insert(schema.serverFileEnrollment).values({
-      id: 'singleton', serverId: stoppedServerId, workspaceIdentity: '22222222-2222-4222-8222-222222222222',
+      id: 'singleton', serverId: filesServerId, workspaceIdentity: '22222222-2222-4222-8222-222222222222',
       profile: 'files-v1', state: 'ACTIVE', epoch: 1, enrolledBy: adminId,
-    }).onConflictDoUpdate({ target: schema.serverFileEnrollment.id, set: { serverId: stoppedServerId, state: 'ACTIVE', retiredAt: null } });
+    }).onConflictDoUpdate({ target: schema.serverFileEnrollment.id, set: { serverId: filesServerId, state: 'ACTIVE', retiredAt: null } });
     process.env.SERVER_FILESYSTEM_ENABLED = 'true';
     process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
     filesHelperMode = 'ok';
     const created = await adminAgent
-      .put(`/api/servers/${stoppedServerId}/files/content`)
+      .put(`/api/servers/${filesServerId}/files/content`)
       .set('X-MinePanel-File-Name', 'notes.txt')
       .set('Idempotency-Key', key)
       .set('If-None-Match', '*')
@@ -1278,7 +1279,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .expect(202);
     expect(created.body.status).toBe('SUCCEEDED');
     const replay = await adminAgent
-      .put(`/api/servers/${stoppedServerId}/files/content`)
+      .put(`/api/servers/${filesServerId}/files/content`)
       .set('X-MinePanel-File-Name', 'notes.txt')
       .set('Idempotency-Key', key)
       .set('If-None-Match', '*')
@@ -1287,13 +1288,13 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .expect(202);
     expect(replay.body.operationId).toBe(created.body.operationId);
     await adminAgent
-      .put(`/api/servers/${stoppedServerId}/files/content`)
+      .put(`/api/servers/${filesServerId}/files/content`)
       .set('X-MinePanel-File-Name', 'other.txt')
       .set('Idempotency-Key', key)
       .set('If-None-Match', '*')
       .set('Content-Type', 'application/octet-stream')
       .send(Buffer.from('hello'))
       .expect(409);
-    await adminAgent.get(`/api/servers/${stoppedServerId}/files/entries`).expect(404);
+    await adminAgent.get(`/api/servers/${filesServerId}/files/entries`).expect(404);
   });
 });
