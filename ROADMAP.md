@@ -62,8 +62,11 @@ schema, migrations, tests and deployment configuration, and the required behavio
 | `Conditional` | Starts only if an external requirement or a pending decision changes. |
 | `Exploratory` | Idea under discussion; not approved scope, never a completion blocker. |
 
-No deadlines, versions or release names are implied anywhere in this file. MinePanel has no stable
-release; `edge` from `master` is the current channel (see [`docs/deployment.md`](./docs/deployment.md)).
+No deadlines, versions or release names are implied anywhere in this file, with one owner decision
+(2026-12-22): the first stable release, `v1.0.0`, is planned at the closure of phase `3` (all 15 Core
+Operations items `CLOSED` under §1.3). MinePanel has no stable release today; `edge` from `master` is
+the current channel (see [`docs/deployment.md`](./docs/deployment.md)). Phase `2b` integrations and the
+§6 tracks (Elysia 2, MCP) are post-v1.0.
 
 ### 1.3 Delivery closure states
 
@@ -183,6 +186,11 @@ MUST NOT gate the core Minecraft management path.
 ## 5. Committed — Core operations (phase `3`)
 
 Item order is the published order in `roadmap.json`; it expresses dependency order, not a schedule.
+
+**Release target (owner decision, 2026-12-22):** the first stable release, `v1.0.0`, is planned at the
+closure of this phase — all 15 items `CLOSED` with their gates and documented activation restrictions.
+Phase `2b` integrations and the §6 tracks (Elysia 2, MCP) are post-v1.0; the release tag stays unset
+and `edge` remains the current channel until then.
 Eight features are closed flag-gated behind their default-off flags: console command broker, read-only
 console log streaming, player telemetry, stopped-server backups, verified download, stopped-server
 restore, controlled filesystem writes (create-only increment B) and the scheduler foundation. Restore

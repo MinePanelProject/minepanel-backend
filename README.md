@@ -19,13 +19,14 @@ Docker - no cloud lock-in, no external services. This repository is the backend:
 WebSocket API** that manages authentication, spawns Minecraft server containers through the Docker
 socket, and serves the hosted protocol-1 dashboard ([`minepanel-pwa`](https://github.com/MinePanelProject/minepanel-pwa)).
 
-> **Status: v1.0 release candidate, no stable release published.** Authentication (JWT HttpOnly
+> **Status: v1.0 release candidate — first stable release planned at phase 3 closure.** Authentication (JWT HttpOnly
 > cookies, TOTP, admin approval, Google sign-in), the transactional first-admin bootstrap, protocol-1
 > capability discovery, server lifecycle, per-server access control with MOD granular permissions, host
 > metrics over WebSocket, DB role separation (runtime app role, migration owner role, one-time
 > provisioning), and the one-command Docker deployment (Caddy auto-HTTPS, one-shot migrations,
-> multi-arch GHCR images) are shipped. There is no stable semver release yet; the `edge` image built
-> from `master` is the current channel. Planning state and gates: [`ROADMAP.md`](./ROADMAP.md).
+> multi-arch GHCR images) are shipped. There is no stable semver release yet: `v1.0.0` is planned at
+> the closure of ROADMAP phase 3; the `edge` image built from `master` is the current channel. Planning
+> state and gates: [`ROADMAP.md`](./ROADMAP.md).
 
 ---
 

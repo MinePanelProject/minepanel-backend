@@ -135,7 +135,8 @@ The backend image release contract is explicit: pushes to `master` publish
 matching immutable SHA tag. Deployment assets are fetched from versioned raw
 GitHub refs; a stable image and its `docker-compose.yml`, `.env.example`, and
 `Caddyfile` MUST use the same semver tag. There is no stable release at the
-current revision, so `edge` is the supported pre-stable channel.
+current revision: the first stable release, `v1.0.0`, is planned at closure of
+ROADMAP phase `3`; until then `edge` is the supported pre-stable channel.
 
 ### 4.2 Trust boundaries `[IMPLEMENTED]` — MUST be preserved
 

@@ -101,9 +101,10 @@ and leases are preserved.
 
 ## Release channels and deployment assets
 
-There is no stable semver release yet. The `edge` image is built from every
-`master` push and is the current development/cutting-edge channel. Each master
-push also publishes an immutable `sha-<full-40-character-commit-sha>` image.
+There is no stable semver release yet: the first stable release, `v1.0.0`, is planned at the closure
+of ROADMAP phase 3. Until then the `edge` image, built from every `master` push, is the current
+development/cutting-edge channel. Each master push also publishes an immutable
+`sha-<full-40-character-commit-sha>` image.
 
 When a stable `vX.Y.Z` tag is published, CI emits matching `X.Y.Z`, `X.Y`,
 `X`, `latest`, and immutable SHA tags. Download deployment assets from the same
