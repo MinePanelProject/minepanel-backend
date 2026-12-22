@@ -37,7 +37,7 @@ import {
   lockLifecycle,
 } from 'src/servers/lifecycle-fence';
 import { SystemEventsService } from 'src/system-events/system-events.service';
-import { readFilesystemConfig } from './filesystem-config';
+import { type FilesystemConfig, readFilesystemConfig } from './filesystem-config';
 
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const PAYLOAD_IDLE_MS = process.env.NODE_ENV === 'test' ? 250 : 5000;
@@ -420,6 +420,7 @@ export class FileCreateService implements OnModuleInit {
           expectedAbsent: true,
           capturedServerId: serverId,
           capturedContainerId: current.containerId,
+          capturedRunId: admissionCheck.runId,
           capturedWorkspace: enrollment.workspaceIdentity,
           capturedProof: `files-v1:${enrollment.helperEpoch ?? ''}:${enrollment.workspaceDevice ?? ''}:${enrollment.workspaceInode ?? ''}`,
           stageCount: length,
@@ -539,21 +540,22 @@ export class FileCreateService implements OnModuleInit {
         if (!confirmed) throw new FileHelperUnavailableError();
         throw new ConsoleSessionInvalidError();
       }
-      const preCommitTarget = await this.docker.verifyStoppedDataMount(
-        operation.serverId,
-        operation.capturedContainerId ?? '',
-        config.dataPathHost ?? '',
+      const preCommitReason = await this.revalidateBeforeCommit(
+        config,
+        helper,
+        operation,
+        helperEpoch,
       );
-      if (!preCommitTarget.ok || !(await this.commitFencesValid(operation))) {
+      if (preCommitReason !== null) {
         const confirmed = await this.sealAndRecord(
           helper,
           helperOperationId,
           helperEpoch,
           operation,
-          'TARGET_DRIFT',
+          preCommitReason,
         );
         if (!confirmed) throw new FileHelperUnavailableError();
-        throw new FileTargetDriftError();
+        throw new FileHelperUnavailableError();
       }
       const receipt = await helper.commit(helperOperationId, helperEpoch);
       if (receipt === null) {
@@ -779,7 +781,81 @@ export class FileCreateService implements OnModuleInit {
     }
   }
 
-  private async commitFencesValid(operation: OperationRow): Promise<boolean> {
+  private async revalidateBeforeCommit(
+    config: FilesystemConfig,
+    helper: HelperApi,
+    operation: OperationRow,
+    helperEpoch: string,
+  ): Promise<string | null> {
+    const cas = await this.db
+      .update(serverFileOperations)
+      .set({ state: 'RUNNING' })
+      .where(
+        and(
+          eq(serverFileOperations.id, operation.id),
+          eq(serverFileOperations.state, 'RUNNING'),
+          eq(serverFileOperations.generation, operation.generation),
+        ),
+      )
+      .returning({ id: serverFileOperations.id });
+    if (cas.length !== 1) return 'OPERATION_STALE';
+    const [enrollment] = await this.db
+      .select()
+      .from(serverFileEnrollment)
+      .where(
+        and(
+          eq(serverFileEnrollment.id, 'singleton'),
+          eq(serverFileEnrollment.state, 'ACTIVE'),
+          eq(serverFileEnrollment.serverId, operation.serverId),
+        ),
+      )
+      .limit(1);
+    const proof = operation.capturedProof?.split(':') ?? [];
+    if (
+      enrollment === undefined ||
+      enrollment.workspaceIdentity !== operation.capturedWorkspace ||
+      enrollment.epoch !== operation.epoch ||
+      enrollment.helperEpoch === null ||
+      enrollment.workspaceDevice === null ||
+      enrollment.workspaceInode === null ||
+      enrollment.helperEpoch !== proof[1] ||
+      enrollment.workspaceDevice !== proof[2] ||
+      enrollment.workspaceInode !== proof[3]
+    ) {
+      return 'ENROLLMENT_RETIRED';
+    }
+    const fenceReason = await this.commitFencesValid(operation);
+    if (fenceReason !== null) return fenceReason;
+    if (config.dataPathHost === null) return 'TARGET_DRIFT';
+    const target = await this.docker.verifyStoppedDataMount(
+      operation.serverId,
+      operation.capturedContainerId ?? '',
+      config.dataPathHost,
+    );
+    if (
+      !target.ok ||
+      operation.capturedRunId === null ||
+      target.runId !== operation.capturedRunId
+    ) {
+      return 'TARGET_DRIFT';
+    }
+    const caps = await helper.capabilities();
+    if (
+      caps === null ||
+      caps.profile !== 'files-v1' ||
+      caps.epoch !== enrollment.helperEpoch ||
+      caps.workspace?.device !== enrollment.workspaceDevice ||
+      caps.workspace?.inode !== enrollment.workspaceInode ||
+      caps.probes?.nodev !== true
+    ) {
+      return 'TARGET_DRIFT';
+    }
+    const capacity = await helper.capacity();
+    if (!capacityHasHeadroom(capacity)) return 'CAPACITY_LOW';
+    return null;
+  }
+
+  private async commitFencesValid(operation: OperationRow): Promise<string | null> {
     return this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
       const [current] = await tx
@@ -793,11 +869,13 @@ export class FileCreateService implements OnModuleInit {
         current.containerId === null ||
         current.containerId !== operation.capturedContainerId
       ) {
-        return false;
+        return 'TARGET_DRIFT';
       }
-      if ((await hasAnyActiveBackup(tx)) || (await hasAnyActiveRestore(tx))) return false;
-      if (await hasActiveBackup(tx, operation.serverId)) return false;
-      if (await hasActiveRestore(tx, operation.serverId)) return false;
+      if ((await hasAnyActiveBackup(tx)) || (await hasAnyActiveRestore(tx))) {
+        return 'FENCE_BUSY';
+      }
+      if (await hasActiveBackup(tx, operation.serverId)) return 'FENCE_BUSY';
+      if (await hasActiveRestore(tx, operation.serverId)) return 'FENCE_BUSY';
       const [other] = await tx
         .select({ id: serverFileOperations.id })
         .from(serverFileOperations)
@@ -808,7 +886,7 @@ export class FileCreateService implements OnModuleInit {
           ),
         )
         .limit(1);
-      return other === undefined;
+      return other === undefined ? null : 'FENCE_BUSY';
     });
   }
 

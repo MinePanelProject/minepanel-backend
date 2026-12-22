@@ -858,6 +858,7 @@ export const serverFileOperations = pgTable(
     capturedContainerId: text('captured_container_id'),
     capturedWorkspace: text('captured_workspace').notNull(),
     capturedProof: text('captured_proof'),
+    capturedRunId: text('captured_run_id'),
     epoch: integer('epoch').notNull(),
     stageDigest: text('stage_digest'),
     stageCount: bigint('stage_count', { mode: 'number' }),

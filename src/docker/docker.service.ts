@@ -1058,7 +1058,7 @@ export class DockerService {
     serverId: string,
     expectedContainerId: string,
     expectedDataPath: string,
-  ): Promise<{ ok: true } | { ok: false; code: string }> {
+  ): Promise<{ ok: true; runId: string } | { ok: false; code: string }> {
     let candidates: ContainerSummaryCandidate[];
     try {
       // SAFETY: Dockerode listContainers returns entries with Id and State consumed below.
@@ -1083,12 +1083,14 @@ export class DockerService {
     let info: {
       Id?: unknown;
       Config?: { Labels?: Record<string, string> };
+      Created?: unknown;
       State?: {
         Running?: unknown;
         Paused?: unknown;
         Restarting?: unknown;
         Dead?: unknown;
         Status?: unknown;
+        StartedAt?: unknown;
       };
       HostConfig?: { Binds?: unknown };
     };
@@ -1145,7 +1147,16 @@ export class DockerService {
       }
     }
     if (dataBinds !== 1) return { ok: false, code: 'BIND_MISMATCH' };
-    return { ok: true };
+    const startedAt = state?.StartedAt;
+    const created = info.Created;
+    const runId =
+      startedAt !== undefined && startedAt !== '0001-01-01T00:00:00Z' && startedAt !== ''
+        ? String(startedAt)
+        : created !== undefined && created !== ''
+          ? String(created)
+          : '';
+    if (runId === '') return { ok: false, code: 'STATE_UNCERTAIN' };
+    return { ok: true, runId };
   }
 
   async inspectContainer(containerId: string): Promise<ContainerInspectState> {

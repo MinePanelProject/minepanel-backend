@@ -1113,7 +1113,15 @@ describe('DockerService', () => {
     const inspectBase = {
       Id: containerId,
       Config: { Labels: { 'minepanel.managed': 'true', 'minepanel.server-id': serverId } },
-      State: { Status: 'exited', Running: false, Paused: false, Restarting: false, Dead: false },
+      State: {
+        Status: 'exited',
+        Running: false,
+        Paused: false,
+        Restarting: false,
+        Dead: false,
+        StartedAt: '2026-01-02T00:00:00Z',
+      },
+      Created: '2026-01-01T00:00:00Z',
       HostConfig: { Binds: [`${dataPath}/${serverId}:/data:rw`] },
     };
     const setup = (
@@ -1128,7 +1136,7 @@ describe('DockerService', () => {
       setup(inspectBase);
       await expect(
         service.verifyStoppedDataMount(serverId, containerId, dataPath),
-      ).resolves.toEqual({ ok: true });
+      ).resolves.toEqual({ ok: true, runId: '2026-01-02T00:00:00Z' });
     });
 
     it('refuses running, paused, wrong id and multiple managed containers', async () => {

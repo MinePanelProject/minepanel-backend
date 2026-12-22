@@ -75,8 +75,10 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     | 'edquot'
     | 'reserveDrop'
     | 'reserveDropNoSeal' = 'ok';
-  let dockerTargetMode: 'ok' | 'drift' | 'unavailable' | 'drift_commit' = 'ok';
+  let dockerTargetMode: 'ok' | 'drift' | 'unavailable' | 'drift_commit' | 'runid_change' = 'ok';
   let dockerTargetCalls = 0;
+  const dockerRunId = 'run-1';
+  let filesPayloadHook: (() => Promise<void>) | null = null;
   let filesCapsEpoch = 'epoch-1';
   let filesCapacityMode: 'ok' | 'lowBytes' | 'lowInodes' = 'ok';
   const filesPayloads = new Map<string, Buffer>();
@@ -250,11 +252,20 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         req.on('end', () => {
           const id = (req.url ?? '').split('/')[4] ?? 'op';
           filesPayloads.set(id, Buffer.concat(chunks));
-          if (filesHelperMode === 'edquot') {
-            send(409, JSON.stringify({ error: 'EDQUOT' }));
-            return;
+          const finishPayload = (): void => {
+            if (filesHelperMode === 'edquot') {
+              send(409, JSON.stringify({ error: 'EDQUOT' }));
+              return;
+            }
+            send(200, JSON.stringify({ operationId: id, state: 'STAGED' }));
+          };
+          if (filesPayloadHook === null) {
+            finishPayload();
+          } else {
+            const hook = filesPayloadHook;
+            filesPayloadHook = null;
+            void hook().finally(finishPayload);
           }
-          send(200, JSON.stringify({ operationId: id, state: 'STAGED' }));
         });
         return;
       }
@@ -358,13 +369,18 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     verifyStoppedDataMount: jest.fn(async () => {
       dockerTargetCalls += 1;
       if (dockerTargetMode === 'drift_commit') {
-        return dockerTargetCalls === 1 ? { ok: true } : { ok: false, code: 'TARGET_MISMATCH' };
+        return dockerTargetCalls === 1
+          ? { ok: true, runId: dockerRunId }
+          : { ok: false, code: 'TARGET_MISMATCH' };
+      }
+      if (dockerTargetMode === 'runid_change') {
+        return { ok: true, runId: dockerTargetCalls === 1 ? 'run-1' : 'run-2' };
       }
       return dockerTargetMode === 'drift'
         ? { ok: false, code: 'TARGET_MISMATCH' }
         : dockerTargetMode === 'unavailable'
           ? { ok: false, code: 'DAEMON_UNAVAILABLE' }
-          : { ok: true };
+          : { ok: true, runId: dockerRunId };
     }),
     checkBackupQuiescence: jest.fn(async (serverId: string) =>
       serverId === runningServerId ? { ok: false, code: 'NOT_STOPPED' } : { ok: true },
@@ -2147,5 +2163,52 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .from(schema.serverFileOperations)
       .where(eq(schema.serverFileOperations.idempotencyKey, noSealKey));
     expect(noSeal?.state).toBe('AMBIGUOUS');
+  });
+
+  it('files create: pre-commit enrollment retirement and run identity drift fail before commit', async () => {
+    await refreshAdminLogin();
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
+    const retireKey = nextKey();
+    let before = helperCalls.length;
+    filesPayloadHook = async () => {
+      await db
+        .update(schema.serverFileEnrollment)
+        .set({ state: 'RETIRED', retiredAt: new Date() })
+        .where(eq(schema.serverFileEnrollment.serverId, filesServerId));
+    };
+    try {
+      await filesCreate(filesServerId, 'retire.txt', retireKey).expect(503);
+    } finally {
+      filesPayloadHook = null;
+      await db
+        .update(schema.serverFileEnrollment)
+        .set({ state: 'ACTIVE', retiredAt: null })
+        .where(eq(schema.serverFileEnrollment.serverId, filesServerId));
+    }
+    const [retired] = await db
+      .select()
+      .from(schema.serverFileOperations)
+      .where(eq(schema.serverFileOperations.idempotencyKey, retireKey));
+    expect(retired?.state).toBe('FAILED');
+    expect(retired?.reason).toBe('ENROLLMENT_RETIRED');
+    expect(helperCalls.slice(before).some((c) => c.includes('/commit'))).toBe(false);
+
+    before = helperCalls.length;
+    dockerTargetCalls = 0;
+    dockerTargetMode = 'runid_change';
+    const runKey = nextKey();
+    try {
+      await filesCreate(filesServerId, 'runid.txt', runKey).expect(503);
+    } finally {
+      dockerTargetMode = 'ok';
+    }
+    const [drifted] = await db
+      .select()
+      .from(schema.serverFileOperations)
+      .where(eq(schema.serverFileOperations.idempotencyKey, runKey));
+    expect(drifted?.state).toBe('FAILED');
+    expect(drifted?.reason).toBe('TARGET_DRIFT');
+    expect(helperCalls.slice(before).some((c) => c.includes('/commit'))).toBe(false);
   });
 });

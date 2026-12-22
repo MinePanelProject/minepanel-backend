@@ -620,7 +620,7 @@ describe('FileCreateService session and pre-commit drift', () => {
     try {
       await expect(
         service.create(adminId, serverId, headers, {}, request(), 'refresh-token'),
-      ).rejects.toBeInstanceOf(FileTargetDriftError);
+      ).rejects.toBeInstanceOf(FileHelperUnavailableError);
       expect(timeline.some((v) => v.endsWith('/commit'))).toBe(false);
       expect(timeline.some((v) => v.endsWith('/seal'))).toBe(true);
       expect(updates.some((u) => u.state === 'FAILED' && u.reason === 'TARGET_DRIFT')).toBe(true);
