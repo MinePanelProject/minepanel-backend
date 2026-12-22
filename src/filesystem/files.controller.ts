@@ -45,6 +45,7 @@ import {
   FileIdempotencyConflictError,
   FileNotFoundError,
   FilePreconditionRequiredError,
+  FileTargetDriftError,
   FileTooLargeError,
   FileUnsupportedMediaError,
   FileValidationError,
@@ -85,6 +86,9 @@ export const mapError = (error: Error): Error => {
   }
   if (error instanceof ConsoleStreamStateUnavailableError) {
     return new ServiceUnavailableException({ error: 'SessionStateUnavailable' });
+  }
+  if (error instanceof FileTargetDriftError) {
+    return new ServiceUnavailableException({ error: 'TargetDrift', message: 'Target drifted' });
   }
   if (error instanceof FileHelperUnavailableError) {
     return new ServiceUnavailableException({

@@ -69,6 +69,9 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   let helperDown = false;
   let verifyMode: 'verified' | 'verifying' | 'conflict' = 'verified';
   let filesHelperMode: 'ok' | 'exists' | 'commit500' = 'ok';
+  let dockerTargetMode: 'ok' | 'drift' | 'unavailable' | 'drift_commit' = 'ok';
+  let dockerTargetCalls = 0;
+  let filesCapsEpoch = 'epoch-1';
   const filesPayloads = new Map<string, Buffer>();
   const filesOpStates = new Map<
     string,
@@ -151,7 +154,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
           200,
           JSON.stringify({
             profile: 'files-v1',
-            epoch: 'epoch-1',
+            epoch: filesCapsEpoch,
             workspace: { device: '1', inode: '2' },
             probes: { nodev: true },
             limits: { maxFileBytes: 4194304 },
@@ -318,6 +321,17 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
 
   const makeDockerDouble = () => ({
     ping: jest.fn().mockResolvedValue(true),
+    verifyStoppedDataMount: jest.fn(async () => {
+      dockerTargetCalls += 1;
+      if (dockerTargetMode === 'drift_commit') {
+        return dockerTargetCalls === 1 ? { ok: true } : { ok: false, code: 'TARGET_MISMATCH' };
+      }
+      return dockerTargetMode === 'drift'
+        ? { ok: false, code: 'TARGET_MISMATCH' }
+        : dockerTargetMode === 'unavailable'
+          ? { ok: false, code: 'DAEMON_UNAVAILABLE' }
+          : { ok: true };
+    }),
     checkBackupQuiescence: jest.fn(async (serverId: string) =>
       serverId === runningServerId ? { ok: false, code: 'NOT_STOPPED' } : { ok: true },
     ),
@@ -1759,5 +1773,51 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .from(schema.serverFileOperations)
       .where(eq(schema.serverFileOperations.idempotencyKey, key));
     expect(rows.length).toBe(0);
+  });
+
+  it('files create: capability mismatch and target drift refusals', async () => {
+    await refreshAdminLogin();
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
+    let before = helperCalls.length;
+    filesCapsEpoch = 'wrong-epoch';
+    try {
+      await filesCreate(filesServerId, 'capmismatch.txt', nextKey()).expect(503);
+    } finally {
+      filesCapsEpoch = 'epoch-1';
+    }
+    expect(helperCalls.slice(before).some((c) => c === 'POST /v1/files/ops')).toBe(false);
+
+    before = helperCalls.length;
+    dockerTargetMode = 'drift';
+    try {
+      await filesCreate(filesServerId, 'driftpre.txt', nextKey()).expect(503);
+    } finally {
+      dockerTargetMode = 'ok';
+    }
+    expect(helperCalls.slice(before).some((c) => c === 'POST /v1/files/ops')).toBe(false);
+
+    before = helperCalls.length;
+    dockerTargetCalls = 0;
+    dockerTargetMode = 'drift_commit';
+    const key = nextKey();
+    try {
+      await filesCreate(filesServerId, 'driftcommit.txt', key).expect(503);
+    } finally {
+      dockerTargetMode = 'ok';
+    }
+    expect(helperCalls.slice(before).some((c) => c === 'POST /v1/files/ops')).toBe(true);
+    expect(helperCalls.slice(before).some((c) => c.includes('/commit'))).toBe(false);
+    const [row] = await db
+      .select()
+      .from(schema.serverFileOperations)
+      .where(
+        and(
+          eq(schema.serverFileOperations.serverId, filesServerId),
+          eq(schema.serverFileOperations.idempotencyKey, key),
+        ),
+      );
+    expect(row?.state).toBe('FAILED');
+    expect(row?.reason).toBe('TARGET_DRIFT');
   });
 });

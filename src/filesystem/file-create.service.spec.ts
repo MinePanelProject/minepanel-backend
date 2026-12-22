@@ -9,6 +9,7 @@ import {
   validateCommitReceipt,
   validateFileName,
 } from './file-create.service';
+import { isValidEnrollmentProof } from './file-enrollment.service';
 import { FileWritesEnabledGuard } from './file-writes-enabled.guard';
 import { mapError } from './files.controller';
 
@@ -105,5 +106,28 @@ describe('files create B2 guards', () => {
     ).toEqual({ error: 'TARGET_EXISTS' });
     expect(await readHelperJson(new Response('not-json', { status: 500 }))).toBeNull();
     expect(await readHelperJson(new Response('x'.repeat(5000), { status: 500 }))).toBeNull();
+  });
+
+  it('validates enrollment helper proof fields strictly', () => {
+    expect(
+      isValidEnrollmentProof({ helperEpoch: 'epoch-1', workspaceDevice: '1', workspaceInode: '2' }),
+    ).toBe(true);
+    expect(
+      isValidEnrollmentProof({ helperEpoch: '../x', workspaceDevice: '1', workspaceInode: '2' }),
+    ).toBe(false);
+    expect(
+      isValidEnrollmentProof({
+        helperEpoch: 'epoch-1',
+        workspaceDevice: 'abc',
+        workspaceInode: '2',
+      }),
+    ).toBe(false);
+    expect(
+      isValidEnrollmentProof({
+        helperEpoch: 'epoch-1',
+        workspaceDevice: '1',
+        workspaceInode: '123456789012345678901',
+      }),
+    ).toBe(false);
   });
 });

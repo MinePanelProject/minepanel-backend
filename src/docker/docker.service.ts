@@ -1054,6 +1054,100 @@ export class DockerService {
     return { ok: true };
   }
 
+  async verifyStoppedDataMount(
+    serverId: string,
+    expectedContainerId: string,
+    expectedDataPath: string,
+  ): Promise<{ ok: true } | { ok: false; code: string }> {
+    let candidates: ContainerSummaryCandidate[];
+    try {
+      // SAFETY: Dockerode listContainers returns entries with Id and State consumed below.
+      candidates = (await this.docker.listContainers({
+        all: true,
+        filters: { label: [`minepanel.server-id=${serverId}`, 'minepanel.managed=true'] },
+      })) as ContainerSummaryCandidate[];
+    } catch (error) {
+      if (
+        this.isDaemonUnreachable(error) ||
+        this.isStatusCode(error, 502) ||
+        this.isStatusCode(error, 503) ||
+        this.isStatusCode(error, 504)
+      ) {
+        return { ok: false, code: 'DAEMON_UNAVAILABLE' };
+      }
+      return { ok: false, code: 'STATE_UNCERTAIN' };
+    }
+    if (candidates.length !== 1) return { ok: false, code: 'TARGET_MISMATCH' };
+    const candidateId = isNonEmptyString(candidates[0].Id) ? candidates[0].Id : '';
+    if (candidateId !== expectedContainerId) return { ok: false, code: 'TARGET_MISMATCH' };
+    let info: {
+      Id?: unknown;
+      Config?: { Labels?: Record<string, string> };
+      State?: {
+        Running?: unknown;
+        Paused?: unknown;
+        Restarting?: unknown;
+        Dead?: unknown;
+        Status?: unknown;
+      };
+      HostConfig?: { Binds?: unknown };
+    };
+    try {
+      // SAFETY: Dockerode inspect returns the Id/Config/State/HostConfig fields read below.
+      info = (await this.docker.getContainer(expectedContainerId).inspect()) as typeof info;
+    } catch (error) {
+      if (
+        this.isDaemonUnreachable(error) ||
+        this.isStatusCode(error, 502) ||
+        this.isStatusCode(error, 503) ||
+        this.isStatusCode(error, 504)
+      ) {
+        return { ok: false, code: 'DAEMON_UNAVAILABLE' };
+      }
+      return { ok: false, code: 'STATE_UNCERTAIN' };
+    }
+    if (info.Id !== expectedContainerId) return { ok: false, code: 'TARGET_MISMATCH' };
+    const labels = info.Config?.Labels;
+    if (labels?.['minepanel.managed'] !== 'true' || labels['minepanel.server-id'] !== serverId) {
+      return { ok: false, code: 'TARGET_MISMATCH' };
+    }
+    const state = info.State;
+    const stopped =
+      state?.Status === 'exited' || state?.Status === 'created'
+        ? state?.Running === false &&
+          state?.Paused !== true &&
+          state?.Restarting !== true &&
+          state?.Dead !== true
+        : false;
+    if (!stopped) return { ok: false, code: 'TARGET_RUNNING' };
+    const workspace = `${expectedDataPath}/${serverId}`;
+    const binds = info.HostConfig?.Binds;
+    if (!Array.isArray(binds) || binds.length === 0) return { ok: false, code: 'BIND_MISMATCH' };
+    let dataBinds = 0;
+    for (const bind of binds) {
+      const bindStr = String(bind);
+      const parts = bindStr.split(':');
+      if (parts.length < 2) return { ok: false, code: 'BIND_MISMATCH' };
+      const source = parts[0] ?? '';
+      const target = parts[1] ?? '';
+      const mode = parts[2] ?? '';
+      if (source === workspace || source.startsWith(`${workspace}/`)) {
+        if (target !== '/data') return { ok: false, code: 'BIND_MISMATCH' };
+      }
+      if (target === '/data') {
+        dataBinds += 1;
+        if (source !== workspace) return { ok: false, code: 'BIND_MISMATCH' };
+        const flags = mode.split(',');
+        if (!flags.includes('rw') || flags.includes('ro'))
+          return { ok: false, code: 'BIND_MISMATCH' };
+      } else if (source === workspace || source.startsWith(`${workspace}/`)) {
+        return { ok: false, code: 'BIND_MISMATCH' };
+      }
+    }
+    if (dataBinds !== 1) return { ok: false, code: 'BIND_MISMATCH' };
+    return { ok: true };
+  }
+
   async inspectContainer(containerId: string): Promise<ContainerInspectState> {
     try {
       // SAFETY: Dockerode Container.inspect produces the container-state contract consumed

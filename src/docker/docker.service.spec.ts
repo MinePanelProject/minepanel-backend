@@ -76,6 +76,7 @@ type FakeDocker = {
   info: jest.Mock;
   createContainer: jest.Mock;
   getContainer: jest.Mock;
+  listContainers?: jest.Mock;
 };
 
 describe('DockerService', () => {
@@ -1102,6 +1103,84 @@ describe('DockerService', () => {
       expect(log).not.toHaveBeenCalled();
       expect(stream.destroyed).toBe(true);
       log.mockRestore();
+    });
+  });
+
+  describe('verifyStoppedDataMount', () => {
+    const serverId = '11111111-1111-4111-8111-111111111111';
+    const containerId = 'container-1';
+    const dataPath = '/srv/mc-data';
+    const inspectBase = {
+      Id: containerId,
+      Config: { Labels: { 'minepanel.managed': 'true', 'minepanel.server-id': serverId } },
+      State: { Status: 'exited', Running: false, Paused: false, Restarting: false, Dead: false },
+      HostConfig: { Binds: [`${dataPath}/${serverId}:/data:rw`] },
+    };
+    const setup = (
+      info: typeof inspectBase,
+      containers: Array<{ Id: string; State: string }> = [{ Id: containerId, State: 'exited' }],
+    ) => {
+      fakeDocker.listContainers = jest.fn().mockResolvedValue(containers);
+      fakeDocker.getContainer.mockReturnValue({ inspect: jest.fn().mockResolvedValue(info) });
+    };
+
+    it('accepts one exited managed container with the exact rw /data bind', async () => {
+      setup(inspectBase);
+      await expect(
+        service.verifyStoppedDataMount(serverId, containerId, dataPath),
+      ).resolves.toEqual({ ok: true });
+    });
+
+    it('refuses running, paused, wrong id and multiple managed containers', async () => {
+      setup({ ...inspectBase, State: { ...inspectBase.State, Running: true, Status: 'running' } });
+      expect(await service.verifyStoppedDataMount(serverId, containerId, dataPath)).toEqual({
+        ok: false,
+        code: 'TARGET_RUNNING',
+      });
+      setup({ ...inspectBase, State: { ...inspectBase.State, Paused: true } });
+      expect(await service.verifyStoppedDataMount(serverId, containerId, dataPath)).toEqual({
+        ok: false,
+        code: 'TARGET_RUNNING',
+      });
+      setup(inspectBase, [{ Id: 'other', State: 'exited' }]);
+      expect(await service.verifyStoppedDataMount(serverId, containerId, dataPath)).toEqual({
+        ok: false,
+        code: 'TARGET_MISMATCH',
+      });
+      setup(inspectBase, [
+        { Id: containerId, State: 'exited' },
+        { Id: 'second', State: 'exited' },
+      ]);
+      expect(await service.verifyStoppedDataMount(serverId, containerId, dataPath)).toEqual({
+        ok: false,
+        code: 'TARGET_MISMATCH',
+      });
+    });
+
+    it('refuses wrong bind source, mode or extra target and daemon errors', async () => {
+      setup({ ...inspectBase, HostConfig: { Binds: ['/wrong:/data:rw'] } });
+      expect(await service.verifyStoppedDataMount(serverId, containerId, dataPath)).toEqual({
+        ok: false,
+        code: 'BIND_MISMATCH',
+      });
+      setup({ ...inspectBase, HostConfig: { Binds: [`${dataPath}/${serverId}:/data:ro`] } });
+      expect(await service.verifyStoppedDataMount(serverId, containerId, dataPath)).toEqual({
+        ok: false,
+        code: 'BIND_MISMATCH',
+      });
+      setup({
+        ...inspectBase,
+        HostConfig: { Binds: [`${dataPath}/${serverId}:/data:rw`, '/extra:/data:rw'] },
+      });
+      expect(await service.verifyStoppedDataMount(serverId, containerId, dataPath)).toEqual({
+        ok: false,
+        code: 'BIND_MISMATCH',
+      });
+      fakeDocker.listContainers = jest.fn().mockRejectedValue(makeDaemonError('ENOENT'));
+      expect(await service.verifyStoppedDataMount(serverId, containerId, dataPath)).toEqual({
+        ok: false,
+        code: 'DAEMON_UNAVAILABLE',
+      });
     });
   });
 });

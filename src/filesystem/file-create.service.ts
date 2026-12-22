@@ -20,6 +20,7 @@ import {
   servers,
   users,
 } from 'src/db/schema';
+import { DockerService } from 'src/docker/docker.service';
 import {
   ConsoleSessionInvalidError,
   ConsoleStreamStateUnavailableError,
@@ -48,6 +49,7 @@ export class FileTooLargeError extends Error {}
 export class FilePreconditionRequiredError extends Error {}
 export class FileUnsupportedMediaError extends Error {}
 export class SessionRevokedError extends Error {}
+export class FileTargetDriftError extends Error {}
 
 type OperationRow = typeof serverFileOperations.$inferSelect;
 type Principal = { id: string; role: string };
@@ -67,6 +69,7 @@ export class FileCreateService implements OnModuleInit {
     private readonly audit: AuditService,
     private readonly events: SystemEventsService,
     private readonly refreshVerifier: RefreshSessionVerifier,
+    private readonly docker: DockerService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -207,6 +210,22 @@ export class FileCreateService implements OnModuleInit {
     const replayRow = await this.findReplay(serverId, operatorId, key ?? '');
     if (replayRow !== undefined) return this.replayResponse(replayRow, name ?? '', serverId);
 
+    const config = readFilesystemConfig(this.configService);
+    const [serverRow] = await this.db
+      .select({ containerId: servers.containerId })
+      .from(servers)
+      .where(eq(servers.id, serverId))
+      .limit(1);
+    if (config.dataPathHost === null || serverRow?.containerId == null) {
+      throw new FileTargetDriftError();
+    }
+    const admissionCheck = await this.docker.verifyStoppedDataMount(
+      serverId,
+      serverRow.containerId,
+      config.dataPathHost,
+    );
+    if (!admissionCheck.ok) throw new FileTargetDriftError();
+
     const admission = await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
       const [raced] = await tx
@@ -294,7 +313,6 @@ export class FileCreateService implements OnModuleInit {
 
     if (!admission.created) return this.replayResponse(admission.replay, name ?? '', serverId);
     const operation = admission.replay;
-    const config = readFilesystemConfig(this.configService);
     if (config.fsFilesHelperUrl === null || config.fsFilesHelperTokenFile === null) {
       await this.failOperation(operation, 'HELPER_UNAVAILABLE');
       throw new FileHelperUnavailableError();
@@ -392,6 +410,22 @@ export class FileCreateService implements OnModuleInit {
         if (!confirmed) throw new FileHelperUnavailableError();
         throw new ConsoleSessionInvalidError();
       }
+      const preCommitTarget = await this.docker.verifyStoppedDataMount(
+        operation.serverId,
+        operation.capturedContainerId ?? '',
+        config.dataPathHost ?? '',
+      );
+      if (!preCommitTarget.ok || !(await this.commitFencesValid(operation))) {
+        const confirmed = await this.sealAndRecord(
+          helper,
+          helperOperationId,
+          helperEpoch,
+          operation,
+          'TARGET_DRIFT',
+        );
+        if (!confirmed) throw new FileHelperUnavailableError();
+        throw new FileTargetDriftError();
+      }
       const receipt = await helper.commit(helperOperationId, helperEpoch);
       if (receipt === null) {
         await this.ambiguousOperation(operation, 'HELPER_TRANSPORT');
@@ -462,7 +496,8 @@ export class FileCreateService implements OnModuleInit {
       if (
         error instanceof FileHelperUnavailableError ||
         error instanceof FileExistsConflictError ||
-        error instanceof ConsoleSessionInvalidError
+        error instanceof ConsoleSessionInvalidError ||
+        error instanceof FileTargetDriftError
       )
         throw error;
       await this.ambiguousOperation(operation, 'HELPER_TRANSPORT');
@@ -562,6 +597,39 @@ export class FileCreateService implements OnModuleInit {
       };
     }
     return base;
+  }
+
+  private async commitFencesValid(operation: OperationRow): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      const [current] = await tx
+        .select({ status: servers.status, containerId: servers.containerId })
+        .from(servers)
+        .where(eq(servers.id, operation.serverId))
+        .limit(1);
+      if (
+        current === undefined ||
+        current.status !== 'STOPPED' ||
+        current.containerId === null ||
+        current.containerId !== operation.capturedContainerId
+      ) {
+        return false;
+      }
+      if (await hasActiveBackup(tx, operation.serverId)) return false;
+      if (await hasActiveRestore(tx, operation.serverId)) return false;
+      const [other] = await tx
+        .select({ id: serverFileOperations.id })
+        .from(serverFileOperations)
+        .where(
+          and(
+            eq(serverFileOperations.serverId, operation.serverId),
+            inArray(serverFileOperations.state, ['ADMITTED', 'RUNNING', 'AMBIGUOUS']),
+            ne(serverFileOperations.id, operation.id),
+          ),
+        )
+        .limit(1);
+      return other === undefined;
+    });
   }
 
   private async verifySession(
