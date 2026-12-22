@@ -14,7 +14,7 @@ import { ConfigModule } from '@nestjs/config';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { Test, type TestingModule } from '@nestjs/testing';
 import cookieParser from 'cookie-parser';
-import { eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import request from 'supertest';
@@ -33,6 +33,7 @@ import { DOCKERODE } from '../src/docker/docker.constants';
 import { DockerModule } from '../src/docker/docker.module';
 import { DockerService } from '../src/docker/docker.service';
 import { BackupsService } from '../src/filesystem/backups.service';
+import { FileCreateService } from '../src/filesystem/file-create.service';
 import { FilesystemModule } from '../src/filesystem/filesystem.module';
 import { GatewayModule } from '../src/gateway/gateway.module';
 import { lockLifecycle } from '../src/servers/lifecycle-fence';
@@ -73,6 +74,8 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   let tokenDir: string;
   let mcDataDir: string;
   let adminId: string;
+  let userId: string;
+  let filesServerId = '';
   let adminAgent: ReturnType<typeof request.agent>;
   let userAgent: ReturnType<typeof request.agent>;
   let stoppedServerId: string;
@@ -395,6 +398,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .expect(201);
     const [row] = await db.select().from(schema.users).where(eq(schema.users.username, username));
     if (!row) throw new Error('user fixture missing');
+    userId = row.id;
     trackedUserIds.add(row.id);
     userAgent = request.agent(app.getHttpServer());
     await userAgent
@@ -1273,7 +1277,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   });
 
   it('files create: flag-off 404, helper success and replay/conflict/idempotency', async () => {
-    const filesServerId = await createServerRow({
+    filesServerId = await createServerRow({
       name: 'files-e2e',
       port: 25599,
       containerId: 'files-container-1',
@@ -1345,5 +1349,180 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .expect(412);
     filesHelperMode = 'ok';
     await adminAgent.get(`/api/servers/${filesServerId}/files/entries`).expect(404);
+  });
+
+  const filesCreate = (target: string, name: string, key: string, body = 'hello') =>
+    adminAgent
+      .put(`/api/servers/${target}/files/content`)
+      .set('X-MinePanel-File-Name', name)
+      .set('Idempotency-Key', key)
+      .set('If-None-Match', '*')
+      .set('Content-Type', 'application/octet-stream')
+      .send(Buffer.from(body));
+
+  it('files create: helper down 503 and no non-terminal row', async () => {
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
+    helperDown = true;
+    try {
+      await filesCreate(filesServerId, 'down.txt', nextKey())
+        .expect(503)
+        .expect((r) => {
+          if (r.body?.error !== 'FileHelperUnavailable')
+            throw new Error(`unexpected ${r.body?.error}`);
+        });
+    } finally {
+      helperDown = false;
+    }
+    const rows = await db
+      .select()
+      .from(schema.serverFileOperations)
+      .where(
+        and(
+          eq(schema.serverFileOperations.serverId, filesServerId),
+          inArray(schema.serverFileOperations.state, ['ADMITTED', 'RUNNING', 'AMBIGUOUS']),
+        ),
+      );
+    expect(rows.length).toBe(0);
+  });
+
+  it('files create: oversized 413 and precondition/media 428/415 with no helper call', async () => {
+    const before = helperCalls.length;
+    await adminAgent
+      .put(`/api/servers/${filesServerId}/files/content`)
+      .set('X-MinePanel-File-Name', 'big.txt')
+      .set('Idempotency-Key', nextKey())
+      .set('If-None-Match', '*')
+      .set('Content-Type', 'application/octet-stream')
+      .set('Content-Length', '4194305')
+      .send(Buffer.from('x'))
+      .expect(413);
+    await adminAgent
+      .put(`/api/servers/${filesServerId}/files/content`)
+      .set('X-MinePanel-File-Name', 'nopre.txt')
+      .set('Idempotency-Key', nextKey())
+      .set('Content-Type', 'application/octet-stream')
+      .send(Buffer.from('hello'))
+      .expect(428);
+    await adminAgent
+      .put(`/api/servers/${filesServerId}/files/content`)
+      .set('X-MinePanel-File-Name', 'media.txt')
+      .set('Idempotency-Key', nextKey())
+      .set('If-None-Match', '*')
+      .set('Content-Type', 'text/plain')
+      .send(Buffer.from('hello'))
+      .expect(415);
+    expect(helperCalls.slice(before).some((call) => call.includes('/v1/files/'))).toBe(false);
+  });
+
+  it('files create: IDOR 404 and USER/MOD visible pilot 403 without helper call', async () => {
+    const before = helperCalls.length;
+    await adminAgent
+      .get(`/api/servers/${runningServerId}/files/operations/11111111-1111-4111-8111-111111111111`)
+      .expect(404);
+    const modName = `files_mod_${Date.now()}`;
+    await request(app.getHttpServer())
+      .post('/api/auth/register')
+      .send({ email: `${modName}@example.com`, username: modName, password: 'ModPassword123!' })
+      .expect(201);
+    const [mod] = await db.select().from(schema.users).where(eq(schema.users.username, modName));
+    if (!mod) throw new Error('mod fixture missing');
+    trackedUserIds.add(mod.id);
+    await db.update(schema.users).set({ role: 'MOD' }).where(eq(schema.users.id, mod.id));
+    await db.insert(schema.serverAccess).values({
+      id: crypto.randomUUID(),
+      userId: mod.id,
+      serverId: filesServerId,
+      status: 'APPROVED',
+      approvedAt: new Date(),
+    });
+    await db.insert(schema.serverAccess).values({
+      id: crypto.randomUUID(),
+      userId,
+      serverId: filesServerId,
+      status: 'APPROVED',
+      approvedAt: new Date(),
+    });
+    const modAgent = request.agent(app.getHttpServer());
+    await modAgent
+      .post('/api/auth/login')
+      .send({ identifier: modName, password: 'ModPassword123!' })
+      .expect(200);
+    await modAgent
+      .put(`/api/servers/${filesServerId}/files/content`)
+      .set('X-MinePanel-File-Name', 'mod.txt')
+      .set('Idempotency-Key', nextKey())
+      .set('If-None-Match', '*')
+      .set('Content-Type', 'application/octet-stream')
+      .send(Buffer.from('hello'))
+      .expect(403);
+    await userAgent
+      .put(`/api/servers/${filesServerId}/files/content`)
+      .set('X-MinePanel-File-Name', 'user.txt')
+      .set('Idempotency-Key', nextKey())
+      .set('If-None-Match', '*')
+      .set('Content-Type', 'application/octet-stream')
+      .send(Buffer.from('hello'))
+      .expect(403);
+    expect(
+      helperCalls.slice(before).filter((call) => /v1\/files\/.*(payload|commit)/.test(call)),
+    ).toHaveLength(0);
+  });
+
+  it('files create: active backup 409 FileOperationBusy and reconcile AMBIGUOUS', async () => {
+    const backupId = crypto.randomUUID();
+    await db.insert(schema.serverBackups).values({
+      id: backupId,
+      serverId: filesServerId,
+      actorId: adminId,
+      requestId: null,
+      idempotencyKey: crypto.randomUUID(),
+      minecraftVersionAtClaim: '1.21.1',
+      archiveBudgetBytes: 10_000,
+      status: 'PENDING',
+      deadlineAt: new Date(Date.now() + 60_000),
+    });
+    try {
+      await filesCreate(filesServerId, 'busy.txt', nextKey())
+        .expect(409)
+        .expect((r) => {
+          if (r.body?.error !== 'FileOperationBusy') throw new Error(`unexpected ${r.body?.error}`);
+        });
+    } finally {
+      await db.delete(schema.serverBackups).where(eq(schema.serverBackups.id, backupId));
+    }
+    const opId = crypto.randomUUID();
+    const key = nextKey();
+    await db.insert(schema.serverFileOperations).values({
+      id: opId,
+      serverId: filesServerId,
+      actorId: adminId,
+      idempotencyKey: key,
+      name: 'admitted.txt',
+      kind: 'CREATE',
+      expectedAbsent: true,
+      capturedServerId: filesServerId,
+      capturedContainerId: 'files-container-1',
+      capturedWorkspace: '22222222-2222-4222-8222-222222222222',
+      epoch: 1,
+      state: 'ADMITTED',
+    });
+    try {
+      await app.get(FileCreateService).onModuleInit();
+      const [row] = await db
+        .select()
+        .from(schema.serverFileOperations)
+        .where(eq(schema.serverFileOperations.id, opId));
+      expect(row?.state).toBe('AMBIGUOUS');
+      expect(row?.reason).toBe('STARTUP_RECONCILE');
+      const audit = await db
+        .select()
+        .from(schema.auditLog)
+        .where(eq(schema.auditLog.action, 'server.fs.file.reconcile'));
+      expect(audit.some((a) => a.targetId === opId)).toBe(true);
+      await filesCreate(filesServerId, 'blocked.txt', nextKey()).expect(409);
+    } finally {
+      await db.delete(schema.serverFileOperations).where(eq(schema.serverFileOperations.id, opId));
+    }
   });
 });
