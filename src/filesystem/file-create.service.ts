@@ -221,18 +221,18 @@ export class FileCreateService implements OnModuleInit {
     }
     const operation = admission.replay;
     const config = readFilesystemConfig(this.configService);
-    if (config.helperUrl === null || config.tokenFile === null) {
+    if (config.fsFilesHelperUrl === null || config.fsFilesHelperTokenFile === null) {
       await this.failOperation(operation, 'HELPER_UNAVAILABLE');
       throw new FileHelperUnavailableError();
     }
     let token: string;
     try {
-      token = (await fs.readFile(config.tokenFile, 'utf8')).trimEnd();
+      token = (await fs.readFile(config.fsFilesHelperTokenFile, 'utf8')).trimEnd();
     } catch {
       await this.failOperation(operation, 'HELPER_UNAVAILABLE');
       throw new FileHelperUnavailableError();
     }
-    const helper = new HelperApi(config.helperUrl, token);
+    const helper = new HelperApi(config.fsFilesHelperUrl, token);
     const caps = await helper.capabilities();
     if (caps === null || caps.profile !== 'files-v1') {
       await this.failOperation(operation, 'HELPER_UNAVAILABLE');
@@ -255,11 +255,23 @@ export class FileCreateService implements OnModuleInit {
     try {
       const payloadResponse = await helper.payload(helperOperationId, helperEpoch, req, length);
       if (payloadResponse === null) {
-        await this.ambiguousOperation(operation, 'HELPER_TRANSPORT');
+        await this.sealAndRecord(
+          helper,
+          helperOperationId,
+          helperEpoch,
+          operation,
+          'HELPER_TRANSPORT',
+        );
         throw new FileHelperUnavailableError();
       }
       if (!payloadResponse.ok) {
-        await this.failOperation(operation, 'HELPER_REFUSED');
+        await this.sealAndRecord(
+          helper,
+          helperOperationId,
+          helperEpoch,
+          operation,
+          'HELPER_REFUSED',
+        );
         throw new FileHelperUnavailableError();
       }
       const receipt = await helper.commit(helperOperationId, helperEpoch);
@@ -271,12 +283,25 @@ export class FileCreateService implements OnModuleInit {
         // SAFETY: helper error body is a bounded protocol object parsed at this boundary.
         const body = (await receipt.json().catch(() => ({}))) as { error?: string };
         if (body.error === 'TARGET_EXISTS') {
-          await this.failOperation(operation, 'FILE_EXISTS');
+          const confirmed = await this.sealAndRecord(
+            helper,
+            helperOperationId,
+            helperEpoch,
+            operation,
+            'FILE_EXISTS',
+          );
+          if (!confirmed) throw new FileHelperUnavailableError();
           throw new FileExistsConflictError();
         }
       }
       if (!receipt.ok) {
-        await this.failOperation(operation, 'HELPER_REFUSED');
+        await this.sealAndRecord(
+          helper,
+          helperOperationId,
+          helperEpoch,
+          operation,
+          'HELPER_REFUSED',
+        );
         throw new FileHelperUnavailableError();
       }
       // SAFETY: helper commit receipt is a bounded protocol object.
@@ -417,6 +442,28 @@ export class FileCreateService implements OnModuleInit {
     return access !== undefined;
   }
 
+  private async sealAndRecord(
+    helper: HelperApi,
+    helperOperationId: string,
+    epoch: string,
+    operation: OperationRow,
+    reason: string,
+  ): Promise<boolean> {
+    const response = await helper.seal(helperOperationId, epoch);
+    if (response === null || !response.ok) {
+      await this.ambiguousOperation(operation, 'HELPER_SEAL_FAILED');
+      return false;
+    }
+    // SAFETY: helper seal view is a bounded protocol object.
+    const view = (await response.json().catch(() => ({}))) as { state?: string };
+    if (view.state === 'FAILED' || view.state === 'SEALED') {
+      await this.failOperation(operation, reason);
+      return true;
+    }
+    await this.ambiguousOperation(operation, 'HELPER_SEAL_NOT_TERMINAL');
+    return false;
+  }
+
   private async failOperation(operation: OperationRow, reason: string): Promise<void> {
     await this.casTerminal(operation, 'FAILED', reason);
   }
@@ -446,7 +493,7 @@ export class FileCreateService implements OnModuleInit {
 
 type HelperHeaders = { authorization: string; 'x-minepanel-files-epoch'?: string };
 
-class HelperApi {
+export class HelperApi {
   constructor(
     private readonly baseUrl: string,
     private readonly token: string,
@@ -523,7 +570,7 @@ class HelperApi {
       const init: RequestInit & { duplex: 'half' } = {
         method: 'PUT',
         headers: {
-          ...this.headers(),
+          ...this.headers(epoch),
           'content-type': 'application/octet-stream',
           'content-length': String(length),
         },
@@ -540,6 +587,19 @@ class HelperApi {
   async commit(operationId: string, epoch: string): Promise<Response | null> {
     try {
       return await fetch(`${this.baseUrl}/v1/files/ops/${operationId}/commit`, {
+        method: 'POST',
+        headers: { ...this.headers(epoch), 'content-type': 'application/json' },
+        body: '{}',
+        signal: AbortSignal.timeout(5_000),
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async seal(operationId: string, epoch: string): Promise<Response | null> {
+    try {
+      return await fetch(`${this.baseUrl}/v1/files/ops/${operationId}/seal`, {
         method: 'POST',
         headers: { ...this.headers(epoch), 'content-type': 'application/json' },
         body: '{}',

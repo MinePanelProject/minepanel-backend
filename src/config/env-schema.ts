@@ -286,6 +286,8 @@ const envFields = {
     }),
   FS_HELPER_URL: z.string().optional(),
   FS_HELPER_TOKEN_FILE: z.string().optional(),
+  FS_FILES_HELPER_URL: z.string().optional(),
+  FS_FILES_HELPER_TOKEN_FILE: z.string().optional(),
   FS_BACKUP_QUOTA_BYTES: z.string().optional(),
   CORS_ORIGIN: z.string().refine(isProductionCorsOrigin, {
     message: 'CORS_ORIGIN must be a single https origin or a loopback http(s) origin',
@@ -354,6 +356,8 @@ export const CONSUMED_ENV_KEYS = [
   'MC_DATA_PATH_HOST',
   'FS_HELPER_URL',
   'FS_HELPER_TOKEN_FILE',
+  'FS_FILES_HELPER_URL',
+  'FS_FILES_HELPER_TOKEN_FILE',
   'FS_BACKUP_QUOTA_BYTES',
   'CORS_ORIGIN',
   'PORT',

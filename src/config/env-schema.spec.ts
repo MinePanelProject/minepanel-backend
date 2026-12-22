@@ -63,6 +63,8 @@ describe('envSchema', () => {
       SERVER_FILESYSTEM_ENABLED: 'false',
       SERVER_FILESYSTEM_RESTORE_ENABLED: 'false',
       FS_HELPER_URL: '',
+      FS_FILES_HELPER_URL: '',
+      FS_FILES_HELPER_TOKEN_FILE: '',
       FS_HELPER_TOKEN_FILE: '',
       FS_BACKUP_QUOTA_BYTES: '',
       FS_BACKUP_PATH_HOST: '',

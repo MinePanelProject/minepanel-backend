@@ -12,6 +12,8 @@ export type FilesystemConfig = {
   fileManagerInvalidFlag: boolean;
   helperUrl: string | null;
   tokenFile: string | null;
+  fsFilesHelperUrl: string | null;
+  fsFilesHelperTokenFile: string | null;
   quotaBytes: number | null;
   backupPathHost: string | null;
   restoreStagePathHost: string | null;
@@ -95,6 +97,8 @@ export const readFilesystemConfig = (configService: ConfigService): FilesystemCo
     fileManagerInvalidFlag: managerFlag.invalid,
     helperUrl: parseHelperUrl(configService.get<string>('FS_HELPER_URL')),
     tokenFile: parseTokenFile(configService.get<string>('FS_HELPER_TOKEN_FILE')),
+    fsFilesHelperUrl: parseHelperUrl(configService.get<string>('FS_FILES_HELPER_URL')),
+    fsFilesHelperTokenFile: parseTokenFile(configService.get<string>('FS_FILES_HELPER_TOKEN_FILE')),
     quotaBytes: parseQuota(configService.get<string>('FS_BACKUP_QUOTA_BYTES')),
     backupPathHost: parseCanonicalAbsolute(configService.get<string>('FS_BACKUP_PATH_HOST')),
     restoreStagePathHost: parseCanonicalAbsolute(

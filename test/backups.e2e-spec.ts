@@ -163,7 +163,18 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         );
         return;
       }
+      if (req.method === 'POST' && /\/v1\/files\/ops\/[^/]+\/seal$/.test(req.url ?? '')) {
+        send(
+          200,
+          JSON.stringify({ operationId: '11111111-1111-4111-8111-111111111111', state: 'SEALED' }),
+        );
+        return;
+      }
       if (req.method === 'PUT' && /\/v1\/files\/ops\/[^/]+\/payload$/.test(req.url ?? '')) {
+        if (req.headers['x-minepanel-files-epoch'] !== 'epoch-1') {
+          send(409, JSON.stringify({ error: 'EPOCH_MISMATCH' }));
+          return;
+        }
         const chunks: Buffer[] = [];
         req.on('data', (chunk: Buffer) => chunks.push(chunk));
         req.on('end', () => {
@@ -317,6 +328,8 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
     process.env.SERVER_FILESYSTEM_ENABLED = 'false';
     process.env.FS_HELPER_URL = helperUrl;
     process.env.FS_HELPER_TOKEN_FILE = path.join(tokenDir, 'token');
+    process.env.FS_FILES_HELPER_URL = helperUrl;
+    process.env.FS_FILES_HELPER_TOKEN_FILE = path.join(tokenDir, 'token');
     process.env.FS_BACKUP_QUOTA_BYTES = '1000000';
     process.env.MC_DATA_PATH = mcDataDir;
 

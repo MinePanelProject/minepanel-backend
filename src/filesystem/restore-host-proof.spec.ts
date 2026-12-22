@@ -17,6 +17,8 @@ const config: FilesystemConfig = {
   fileManagerInvalidFlag: false,
   helperUrl: null,
   tokenFile: null,
+  fsFilesHelperUrl: null,
+  fsFilesHelperTokenFile: null,
   quotaBytes: null,
   backupPathHost: '/srv/backups',
   restoreStagePathHost: '/srv/stage',

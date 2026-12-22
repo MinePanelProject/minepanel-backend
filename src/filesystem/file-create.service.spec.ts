@@ -1,8 +1,10 @@
+import { Readable } from 'node:stream';
 import { HttpException } from '@nestjs/common';
 import {
   FileExistsConflictError,
   FilePreconditionRequiredError,
   FileUnsupportedMediaError,
+  HelperApi,
   validateFileName,
 } from './file-create.service';
 import { FileWritesEnabledGuard } from './file-writes-enabled.guard';
@@ -58,5 +60,29 @@ describe('files create B2 guards', () => {
     expect((mapError(new FileUnsupportedMediaError()) as HttpException).getStatus()).toBe(415);
     // SAFETY: mapError always returns a Nest HttpException for these domain errors.
     expect((mapError(new FileExistsConflictError()) as HttpException).getStatus()).toBe(412);
+  });
+
+  it('sends the helper epoch on payload requests', async () => {
+    const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+    const originalFetch = global.fetch;
+    const stub = async (url: string, init?: RequestInit) => {
+      const headers = init?.headers ?? {};
+      // SAFETY: the stub receives the plain header object constructed by HelperApi.
+      calls.push({ url: String(url), headers: headers as Record<string, string> });
+      return new Response(JSON.stringify({ state: 'STAGED' }), { status: 200 });
+    };
+    Object.assign(globalThis, { fetch: stub });
+    try {
+      const helper = new HelperApi('http://helper.local', 'token');
+      // SAFETY: Readable is an AsyncIterable body accepted by the payload handler in tests.
+      const req = Readable.from([Buffer.from('hello')]);
+      // SAFETY: Readable is an AsyncIterable accepted by the payload handler in this test.
+      const payloadReq = req as never;
+      await helper.payload('op-1', 'epoch-1', payloadReq, 5);
+      expect(calls[0]?.url).toContain('/v1/files/ops/op-1/payload');
+      expect(calls[0]?.headers['x-minepanel-files-epoch']).toBe('epoch-1');
+    } finally {
+      global.fetch = originalFetch;
+    }
   });
 });
