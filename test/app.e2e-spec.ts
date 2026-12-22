@@ -1,6 +1,7 @@
 type TestValue = string | number | boolean | bigint | symbol | null | undefined | Date | object;
 
 import type { INestApplication } from '@nestjs/common';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { Test, type TestingModule } from '@nestjs/testing';
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
