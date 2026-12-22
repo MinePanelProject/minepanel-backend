@@ -1,6 +1,7 @@
 /* eslint-disable anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion */
 import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
+import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, eq, inArray } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
@@ -9,6 +10,7 @@ import { AuditService } from '../src/audit/audit.service';
 import * as schema from '../src/db/schema';
 import type { DockerService } from '../src/docker/docker.service';
 import type { HelperClient } from '../src/filesystem/helper-client';
+import { SchedulerPlannerService } from '../src/scheduler/scheduler.planner.service';
 import { detectAuthorityLoss } from '../src/scheduler/scheduler-authority';
 import { SchedulerBackupService } from '../src/scheduler/scheduler-backup.service';
 import { SystemEventsService } from '../src/system-events/system-events.service';
@@ -143,7 +145,9 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
     return row;
   };
 
-  const backupRow = async (status: 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED') => {
+  const backupRow = async (
+    status: 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'AMBIGUOUS',
+  ) => {
     const id = crypto.randomUUID();
     await db.insert(schema.serverBackups).values({
       id,
@@ -151,6 +155,7 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
       actorId: adminId,
       idempotencyKey: crypto.randomUUID(),
       minecraftVersionAtClaim: '1.21.1',
+      containerIdAtClaim: 'sched-backup-container',
       archiveBudgetBytes: 500,
       status,
       deadlineAt: new Date(Date.now() + 1_800_000),
@@ -648,5 +653,203 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
         ),
       );
     expect(audits).toHaveLength(1);
+  });
+  it('drives materialize to claim to permit and send through the real planner tick', async () => {
+    const servers = {
+      schedulerEligibility: jest.fn(async () => ({ kind: 'ELIGIBLE', status: 'STOPPED' })),
+    };
+    // SAFETY: narrow adapter fake used only for planner eligibility calls in this test.
+    const planner = new SchedulerPlannerService(
+      db,
+      servers as unknown as ConstructorParameters<typeof SchedulerPlannerService>[1],
+      new AuditService(db),
+      new SystemEventsService(db),
+      new SchedulerBackupService(
+        db,
+        new ConfigService(process.env),
+        // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
+        docker as unknown as DockerService,
+        // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
+        helper as unknown as HelperClient,
+        new AuditService(db),
+        new SystemEventsService(db),
+      ),
+    );
+    await db
+      .update(schema.schedulerControl)
+      .set({ plannerOwnerId: null, plannerLeaseExpiresAt: null })
+      .where(eq(schema.schedulerControl.id, 'singleton'));
+    await db
+      .update(schema.schedulerDefinitions)
+      .set({
+        anchorAt: new Date(Date.now() - 60_000),
+        nextNominalAt: new Date(Date.now() - 60_000),
+      })
+      .where(eq(schema.schedulerDefinitions.id, scheduleId));
+    helper.create.mockClear();
+    try {
+      await planner.tick();
+      const runs = await db
+        .select()
+        .from(schema.schedulerRuns)
+        .where(eq(schema.schedulerRuns.scheduleId, scheduleId));
+      const scheduled = runs.filter((run) => run.taskType === 'SERVER_BACKUP');
+      expect(scheduled).toHaveLength(1);
+      expect(scheduled[0]?.scheduledBackupId).not.toBeNull();
+      expect(helper.create).toHaveBeenCalledTimes(1);
+      const backups = await db
+        .select()
+        .from(schema.serverBackups)
+        .where(eq(schema.serverBackups.id, scheduled[0]?.scheduledBackupId ?? ''));
+      expect(backups).toHaveLength(1);
+      expect(['AWAITING_DOMAIN', 'SUCCEEDED']).toContain(scheduled[0]?.state);
+      const enqueues = await db
+        .select()
+        .from(schema.auditLog)
+        .where(eq(schema.auditLog.targetId, scheduled[0]?.id ?? ''));
+      expect(enqueues.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await planner.drain();
+    }
+    const [scheduled] = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.scheduleId, scheduleId));
+    if (scheduled === undefined || scheduled.scheduledBackupId === null)
+      throw new Error('run missing');
+    await db
+      .update(schema.serverBackups)
+      .set({ status: 'SUCCEEDED', finishedAt: new Date() })
+      .where(eq(schema.serverBackups.id, scheduled.scheduledBackupId));
+    await service.reconcile();
+    const [settled] = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.id, scheduled.id));
+    expect(settled?.state).toBe('SUCCEEDED');
+    expect(helper.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('serializes manual backup creation against scheduled permit on advisory lock 7332', async () => {
+    const backupId = await backupRow('PENDING');
+    const run = await runRow({ scheduledBackupId: backupId });
+    const freshService = new SchedulerBackupService(
+      db,
+      new ConfigService(process.env),
+      // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
+      docker as unknown as DockerService,
+      // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
+      helper as unknown as HelperClient,
+      new AuditService(db),
+      new SystemEventsService(db),
+    );
+    const reserved = await sql.reserve();
+    await reserved.unsafe('BEGIN');
+    await reserved.unsafe('SELECT pg_advisory_xact_lock(7332)');
+    const pending = freshService.permit(run.id, backupId, run.workerId, run.generation);
+    const manualServerId = crypto.randomUUID();
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await db.insert(schema.servers).values({
+        id: manualServerId,
+        name: 'manual-barrier',
+        provider: 'VANILLA',
+        version: '1.21.1',
+        port: 49123,
+        status: 'STOPPED',
+        containerId: 'manual-barrier-container',
+        ownerId: adminId,
+        accessType: 'PRIVATE',
+      });
+      await expect(
+        db.insert(schema.serverBackups).values({
+          id: crypto.randomUUID(),
+          serverId: manualServerId,
+          actorId: adminId,
+          requestId: null,
+          idempotencyKey: crypto.randomUUID(),
+          containerIdAtClaim: 'manual-barrier-container',
+          minecraftVersionAtClaim: '1.21.1',
+          archiveBudgetBytes: 500,
+          status: 'PENDING',
+          deadlineAt: new Date(Date.now() + 1_800_000),
+          createdAt: new Date(),
+        }),
+      ).rejects.toThrow();
+      await reserved.unsafe('COMMIT');
+      reserved.release();
+    } catch (error) {
+      await reserved.unsafe('ROLLBACK').catch(() => undefined);
+      reserved.release();
+      throw error;
+    } finally {
+      await db
+        .delete(schema.servers)
+        .where(eq(schema.servers.id, manualServerId))
+        .catch(() => undefined);
+    }
+    await expect(pending).resolves.toBe(true);
+    const [scheduledBackup] = await db
+      .select()
+      .from(schema.serverBackups)
+      .where(eq(schema.serverBackups.id, backupId));
+    expect(scheduledBackup?.status).toBe('RUNNING');
+    const active = await db
+      .select()
+      .from(schema.serverBackups)
+      .where(inArray(schema.serverBackups.status, ['PENDING', 'RUNNING', 'AMBIGUOUS']));
+    expect(active).toHaveLength(1);
+  });
+
+  it('emits the unresolved ambiguous gauge on transition, boot and reconcile with structured log', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn');
+    const error = jest.spyOn(Logger.prototype, 'error');
+    const ambiguousBackup = await backupRow('AMBIGUOUS');
+    await runRow({
+      state: 'AMBIGUOUS',
+      scheduledBackupId: ambiguousBackup,
+      dispatchPermitAt: new Date(),
+      domainDeadlineAt: new Date(),
+      finishedAt: new Date(),
+    });
+    try {
+      await service.onApplicationBootstrap();
+      expect(
+        warn.mock.calls.some((call) =>
+          String(call[0]).includes('scheduler_backup_ambiguous_unresolved count=1 context=boot'),
+        ),
+      ).toBe(true);
+      await sql`DELETE FROM scheduler_runs`;
+      await sql`DELETE FROM server_backups`;
+      const backupId = await backupRow('RUNNING');
+      const run = await runRow({
+        state: 'AWAITING_DOMAIN',
+        scheduledBackupId: backupId,
+        dispatchPermitAt: new Date(),
+        domainDeadlineAt: new Date(Date.now() - 1000),
+      });
+      await service.markAmbiguous(run.id, 'BACKUP_DOMAIN_DEADLINE');
+      expect(
+        error.mock.calls.some((call) => String(call[0]).includes('scheduler.backup.ambiguous')),
+      ).toBe(true);
+      expect(
+        warn.mock.calls.some(
+          (call) =>
+            String(call[0]).includes('scheduler_backup_ambiguous_unresolved') &&
+            String(call[0]).includes('context=transition'),
+        ),
+      ).toBe(true);
+      await service.reconcile();
+      expect(
+        warn.mock.calls.some(
+          (call) =>
+            String(call[0]).includes('scheduler_backup_ambiguous_unresolved') &&
+            String(call[0]).includes('context=reconcile'),
+        ),
+      ).toBe(true);
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+    }
   });
 });

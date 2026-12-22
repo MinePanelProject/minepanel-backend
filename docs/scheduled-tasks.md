@@ -99,3 +99,14 @@ or enablement claim was added.
 
 ## Migrations
 - Migration `0031`: replaces `scheduler_definitions_time_zone_check` with the IANA form (`America/Argentina/Buenos_Aires`, `Etc/GMT+5`). `DROP/ADD CONSTRAINT` briefly takes `ACCESS EXCLUSIVE` on `scheduler_definitions`; apply in low traffic or behind the enable gate. No data rewrite; grants and roles are unaffected.
+
+## Pre-intent transient retries
+
+Pre-effect transient unavailability (`BACKUP_PREFLIGHT_UNAVAILABLE`,
+`BACKUP_ADMISSION_UNAVAILABLE`, `BACKUP_PERMIT_UNAVAILABLE`) is retried on the
+same run at most three claims total with 15 s then 60 s plus deterministic
+0-5 s jitter, only when the next start fits `startBy`; otherwise the run is
+skipped/failed with evidence. Permanent, quota, state and authority refusals are
+never retried, and the domain `execute` call is never made twice. The
+`scheduler_backup_ambiguous_unresolved` gauge is logged on transition, boot and
+reconcile; flags remain default off and enable gates unchanged.

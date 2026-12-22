@@ -63,6 +63,15 @@ export class SchedulerBackupService {
     this.stopping = true;
   }
 
+  async onApplicationBootstrap(): Promise<void> {
+    await this.emitAmbiguousGauge('boot');
+  }
+
+  private async emitAmbiguousGauge(context: string): Promise<void> {
+    const count = await this.ambiguousCount();
+    this.logger.warn(`scheduler_backup_ambiguous_unresolved count=${count} context=${context}`);
+  }
+
   async ambiguousCount(): Promise<number> {
     const [row] = await this.db
       .select({ value: sql<number>`count(*)` })
@@ -808,6 +817,7 @@ export class SchedulerBackupService {
         await this.markAmbiguous(run.id, 'BACKUP_DOMAIN_DEADLINE');
       }
     }
+    await this.emitAmbiguousGauge('reconcile');
   }
 
   private async finishNoEffect(runId: string, reason: string): Promise<void> {
@@ -904,5 +914,6 @@ export class SchedulerBackupService {
         tx,
       );
     });
+    await this.emitAmbiguousGauge('transition');
   }
 }
