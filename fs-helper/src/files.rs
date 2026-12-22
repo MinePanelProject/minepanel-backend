@@ -7,8 +7,9 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
-static FAIL_WORKSPACE_FSYNC: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static FAIL_WORKSPACE_FSYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -430,7 +431,7 @@ fn unlinkat(dir: &File, name: &str) -> std::io::Result<()> {
 
 fn workspace_fsync(fd: BorrowedFd) -> std::io::Result<()> {
     #[cfg(test)]
-    if FAIL_WORKSPACE_FSYNC.swap(false, std::sync::atomic::Ordering::SeqCst) {
+    if FAIL_WORKSPACE_FSYNC.with(|flag| flag.replace(false)) {
         return Err(std::io::Error::from(std::io::ErrorKind::Other));
     }
     fsync_fd(fd)
@@ -2137,7 +2138,7 @@ mod tests {
             .finish_payload(&op.operation_id, file, d, 5)
             .await
             .expect("finish");
-        FAIL_WORKSPACE_FSYNC.store(true, Ordering::SeqCst);
+        FAIL_WORKSPACE_FSYNC.with(|flag| flag.set(true));
         assert_eq!(
             state.commit(&op.operation_id, "epoch-1").await.unwrap_err(),
             FilesError::Io
