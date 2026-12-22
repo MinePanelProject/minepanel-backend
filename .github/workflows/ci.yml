@@ -86,11 +86,16 @@ jobs:
       - name: Install Rust components
         run: rustup component add rustfmt clippy
 
-      - name: Rust format, clippy and unit tests
+      - name: Rust format, clippy and unit tests as uid 1000
         run: |
-          cargo fmt --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
+          sudo groupadd -g 1000 ci1000 || true
+          sudo useradd -u 1000 -g 1000 -m -s /bin/bash ci1000 || true
+          sudo chown -R 1000:1000 /home/ci1000 ""
+          sudo -u ci1000 env HOME=/home/ci1000 CARGO_HOME=/home/ci1000/.cargo RUSTUP_HOME="" PATH="/home/debian/.local/bin:/home/debian/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games:/home/debian/.hermes/hermes-agent/.hermes/bin:/home/debian/.hermes/installs/799da53e8c52f520/environments/f952723886a64108827c6e7bf3c6de57/venv/bin:/home/debian/.hermes/hermes-agent/node_modules/.bin:/home/debian/.hermes/node/bin:/usr/local/sbin:/usr/sbin:/sbin:/home/debian/.hermes/tools/python-3.14.9+20261021-linux-x64/bin:/home/debian/.hermes/tools/cua-driver-0.76.3-linux-x64:/home/debian/.hermes/tools/ffmpeg-9.0.1-linux-x64/bin:/home/debian/.hermes/tools/npm-12.2.2-linux-x64/bin:/home/debian/.hermes/tools/pnpm-12.15.0-linux-x64:/home/debian/.hermes/tools/node-26.15.1-linux-x64/bin:/home/debian/.hermes/tools/ripgrep-15.2.0-linux-x64" bash -c '
+            cargo fmt --check
+            cargo clippy --locked --all-targets -- -D warnings
+            cargo test --locked
+          ' 
 
   migration:
     runs-on: ubuntu-latest

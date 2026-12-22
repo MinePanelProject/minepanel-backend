@@ -553,18 +553,32 @@ fn is_canonical_uuid_v4(value: &str) -> bool {
             .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
 }
 
-fn random_generation_uuid() -> String {
+fn random_generation_uuid() -> Result<String, FilesError> {
     let mut bytes = [0u8; 16];
-    if let Ok(mut file) = File::open("/dev/urandom") {
-        let _ = file.read_exact(&mut bytes);
-    }
+    let mut file = File::open("/dev/urandom").map_err(|_| FilesError::Io)?;
+    file.read_exact(&mut bytes).map_err(|_| FilesError::Io)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
+    Ok(format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    )
+    ))
+}
+
+fn opaque_etag(device: u64, inode: u64, name: &str, generation: &str, digest: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"minepanel-files-etag-v1\x00");
+    hasher.update(device.to_string().as_bytes());
+    hasher.update(b"\x00");
+    hasher.update(inode.to_string().as_bytes());
+    hasher.update(b"\x00");
+    hasher.update(name.as_bytes());
+    hasher.update(b"\x00");
+    hasher.update(generation.as_bytes());
+    hasher.update(b"\x00");
+    hasher.update(digest.as_bytes());
+    format!("\"v1.{:x}\"", hasher.finalize())
 }
 
 pub fn validate_name(name: &str) -> Result<(), FilesError> {
@@ -746,8 +760,14 @@ impl FilesState {
         op.journal.state = OperationState::Staged;
         op.journal.size_bytes = Some(size_bytes);
         op.journal.digest = Some(digest.clone());
-        op.journal.generation_id = random_generation_uuid();
-        op.journal.etag = Some(format!("\"{digest}.{}\"", op.journal.generation_id));
+        op.journal.generation_id = random_generation_uuid()?;
+        op.journal.etag = Some(opaque_etag(
+            self.config.workspace_device,
+            self.config.workspace_inode,
+            &op.journal.name,
+            &op.journal.generation_id,
+            &digest,
+        ));
         write_journal(&self.config, &op.journal)?;
         let out = view(&op.journal);
         Ok(out)
@@ -883,6 +903,13 @@ impl FilesState {
             return Err(FilesError::Io);
         }
         let mut committed = op.journal.clone();
+        committed.etag = Some(opaque_etag(
+            self.config.workspace_device,
+            self.config.workspace_inode,
+            &committed.name,
+            &committed.generation_id,
+            &digest,
+        ));
         committed.state = OperationState::Committed;
         if write_journal(&self.config, &committed).is_err() {
             let mut next = op.journal.clone();
@@ -1283,13 +1310,31 @@ fn load_operations(config: &FilesConfig) -> Result<Vec<Operation>, FilesConfigEr
                 return Err(FilesConfigError::WorkspaceEntryInvalid);
             }
         }
-        let journal = read_journal_confined(config, name)?;
+        let mut journal = read_journal_confined(config, name)?;
         if journal.operation_id != name
             || journal.epoch != config.epoch
             || journal.workspace_device != config.workspace_device.to_string()
             || journal.workspace_inode != config.workspace_inode.to_string()
         {
             return Err(FilesConfigError::WorkspaceEntryInvalid);
+        }
+        if !journal.generation_id.is_empty() && !is_canonical_uuid_v4(&journal.generation_id) {
+            return Err(FilesConfigError::WorkspaceEntryInvalid);
+        }
+        if !journal.generation_id.is_empty() {
+            if let (Some(digest), true) = (
+                journal.digest.clone(),
+                journal.state == OperationState::Committed
+                    || journal.state == OperationState::Staged,
+            ) {
+                journal.etag = Some(opaque_etag(
+                    config.workspace_device,
+                    config.workspace_inode,
+                    &journal.name,
+                    &journal.generation_id,
+                    &digest,
+                ));
+            }
         }
         if !journal.state.terminal() {
             active += 1;
@@ -1773,7 +1818,8 @@ mod tests {
             .await
             .expect("commit");
         assert_eq!(receipt.state, OperationState::Committed);
-        assert!(receipt.entry.etag.starts_with(&format!("\"{digest}.")));
+        assert!(receipt.entry.etag.starts_with("\"v1.") && receipt.entry.etag.len() == 69);
+        assert!(receipt.entry.etag.ends_with("\""));
         assert_eq!(
             fs::read(fixture.workspace.join("notes.txt")).unwrap(),
             bytes
@@ -2186,7 +2232,12 @@ mod tests {
             .await
             .expect("commit2");
         assert_ne!(r1.entry.etag, r2.entry.etag);
-        assert!(r1.entry.etag.contains('.') && r2.entry.etag.contains('.'));
+        assert!(
+            r1.entry.etag.starts_with("\"v1.")
+                && r1.entry.etag.ends_with('\"')
+                && r1.entry.etag.len() == 69
+        );
+        assert!(r2.entry.etag.starts_with("\"v1.") && r2.entry.etag.len() == 69);
     }
 
     #[test]
@@ -2259,16 +2310,32 @@ mod tests {
     async fn namespace_escape_attempt_is_rejected() {
         let fixture = Fixture::new();
         let state = FilesState::new(fixture.config.clone()).expect("state");
+        for bad in ["../escape.txt", "/tmp/escape.txt", "dir/escape.txt"] {
+            assert!(state.reserve(intent(bad), "epoch-1").await.is_err());
+        }
         let op = state
             .reserve(intent("notes.txt"), "epoch-1")
             .await
             .expect("reserve");
-        let (file, max) = state.begin_payload(&op.operation_id).await.expect("begin");
-        assert_eq!(max, MAX_FILE_BYTES);
+        let (file, _) = state.begin_payload(&op.operation_id).await.expect("begin");
         drop(file);
-        assert_eq!(
-            state.commit(&op.operation_id, "epoch-1").await.unwrap_err(),
-            FilesError::Conflict
-        );
+        let payload = fixture
+            .config
+            .workspace_path
+            .join(".minepanel-tmp")
+            .join(&op.operation_id)
+            .join("payload");
+        let outside = fixture
+            .config
+            .workspace_path
+            .parent()
+            .unwrap()
+            .join("outside.txt");
+        fs::write(&outside, b"outside").expect("outside");
+        fs::remove_file(&payload).expect("remove payload");
+        std::os::unix::fs::symlink(&outside, &payload).expect("symlink");
+        assert!(state.commit(&op.operation_id, "epoch-1").await.is_err());
+        assert_eq!(fs::read(&outside).expect("read outside"), b"outside");
+        assert!(!fixture.config.workspace_path.join("notes.txt").exists());
     }
 }
