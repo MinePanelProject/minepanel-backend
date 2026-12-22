@@ -52,3 +52,7 @@ made.
 ## B2 NestJS create-only (flag off)
 
 Routes are guarded by SERVER_FILESYSTEM_WRITES_ENABLED and implemented in FilesController/FileCreateService: PUT /api/servers/:serverId/files/content and GET /api/servers/:serverId/files/operations/:operationId. Admission runs under lifecycle lock 7332 with enrollment/server/container/busy/idempotency checks; payload streams to files-v1 helper; success requires a valid helper receipt. Startup reconcile marks ADMITTED/RUNNING rows AMBIGUOUS; no replay. Item 10 routes remain 404. B2 unit tests pass; full fake-helper PG e2e remains an open B2 gate.
+
+## B1 hardening (files helper implemented)
+
+Files helper `files-v1` mode is implemented and tested in `fs-helper/src/files.rs`; it is a real separate helper mode (`fs-helper files` / `FS_HELPER_MODE=files`), not the backup path. B1 hardening retains terminal journals for lost-commit reconciliation, validates published workspace entries on restart, keeps ambiguous/failed rename fences, restricts seal to the matching active op, never expires a fence on time, binds a random generation UUID into ETag and `user.minepanel.version`, enforces epoch on payload/status, rejects Content-Encoding and oversized control JSON, and validates workspace/mount identity from descriptors.

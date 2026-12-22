@@ -243,7 +243,7 @@ export class FileCreateService implements OnModuleInit {
       );
 
     try {
-      const payloadResponse = await helper.payload(helperOperationId, req, length);
+      const payloadResponse = await helper.payload(helperOperationId, helperEpoch, req, length);
       if (payloadResponse === null) {
         await this.ambiguousOperation(operation, 'HELPER_TRANSPORT');
         throw new FileHelperUnavailableError();
@@ -477,7 +477,7 @@ class HelperApi {
     }
   }
 
-  async payload(operationId: string, req: Request, length: number): Promise<Response | null> {
+  async payload(operationId: string, epoch: string, req: Request, length: number): Promise<Response | null> {
     let sent = 0;
     const body = new ReadableStream<Uint8Array>({
       start: async (controller) => {

@@ -53,6 +53,9 @@ pub enum FilesConfigError {
     RenameUnsupported,
     Openat2Unsupported,
     SecretInvalid,
+    WorkspaceBoundary,
+    WorkspaceEntryInvalid,
+    WorkspaceOperationActive,
 }
 
 impl FilesConfigError {
@@ -71,6 +74,9 @@ impl FilesConfigError {
             Self::RenameUnsupported => "renameat2 RENAME_NOREPLACE is unsupported",
             Self::Openat2Unsupported => "openat2 is unsupported",
             Self::SecretInvalid => "files bearer secret is invalid",
+            Self::WorkspaceBoundary => "files workspace contains an unknown entry",
+            Self::WorkspaceEntryInvalid => "files workspace entry is invalid",
+            Self::WorkspaceOperationActive => "files workspace has an active operation",
         }
     }
 }
@@ -384,6 +390,8 @@ pub struct Journal {
     pub digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    #[serde(default)]
+    pub generation_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -464,6 +472,20 @@ impl FilesError {
     }
 }
 
+fn random_generation_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    if let Ok(mut file) = File::open("/dev/urandom") {
+        let _ = file.read_exact(&mut bytes);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
 pub fn validate_name(name: &str) -> Result<(), FilesError> {
     let (stem, ext) = name.rsplit_once('.').ok_or(FilesError::InvalidName)?;
     if ext != "txt" && ext != "json" {
@@ -500,8 +522,8 @@ pub struct FilesState {
 
 impl FilesState {
     pub fn new(config: FilesConfig) -> Result<Self, FilesConfigError> {
-        cleanup_terminal_ops(&config)?;
         check_workspace_boundary(&config)?;
+        validate_operations(&config)?;
         Ok(Self {
             config,
             inner: tokio::sync::Mutex::new(Inner {
@@ -537,7 +559,6 @@ impl FilesState {
         if inner.sealed {
             return Err(FilesError::Sealed);
         }
-        expire_ops(&mut inner, &self.config);
         if inner.active.is_some() {
             return Err(FilesError::ActiveOperation);
         }
@@ -560,6 +581,7 @@ impl FilesState {
             size_bytes: None,
             digest: None,
             etag: None,
+            generation_id: String::new(),
         };
         create_op_with_journal(&self.config, &journal)?;
         inner.ops.insert(
@@ -622,7 +644,8 @@ impl FilesState {
         op.journal.state = OperationState::Staged;
         op.journal.size_bytes = Some(size_bytes);
         op.journal.digest = Some(digest.clone());
-        op.journal.etag = Some(format!("\"{digest}\""));
+        op.journal.generation_id = random_generation_uuid();
+        op.journal.etag = Some(format!("\"{digest}.{}\"", op.journal.generation_id));
         write_journal(&self.config, &op.journal)?;
         let out = view(&op.journal);
         Ok(out)
@@ -672,7 +695,14 @@ impl FilesState {
         .map_err(|_| FilesError::PayloadUnavailable)?;
         let payload_file = File::from(payload);
         verify_payload(&payload_file, size, &digest)?;
-        set_xattr(&payload_file, LOCK_XATTR, digest.as_bytes())?;
+        if op.journal.generation_id.is_empty() {
+            return Err(FilesError::Conflict);
+        }
+        set_xattr(
+            &payload_file,
+            LOCK_XATTR,
+            op.journal.generation_id.as_bytes(),
+        )?;
         payload_file.sync_all().map_err(|_| FilesError::Io)?;
 
         let mut intent = op.journal.clone();
@@ -693,6 +723,12 @@ impl FilesState {
             let mut failed = op.journal.clone();
             failed.state = OperationState::Failed;
             let _ = write_journal(&self.config, &failed);
+            if let Some(entry) = inner.ops.get_mut(id) {
+                entry.journal = failed;
+            }
+            if inner.active.as_deref() == Some(id) {
+                inner.active = None;
+            }
             return Err(FilesError::Conflict);
         }
         fsync_fd(self.config.workspace.as_fd()).map_err(|_| FilesError::Io)?;
@@ -720,6 +756,21 @@ impl FilesState {
         Ok(view(&op.journal))
     }
 
+    pub async fn abort_payload(&self, id: &str, reason: &str) {
+        let mut inner = self.inner.lock().await;
+        let Some(op) = inner.ops.get_mut(id) else {
+            return;
+        };
+        if op.journal.state == OperationState::Reserved {
+            op.journal.state = OperationState::Failed;
+            let _ = write_journal(&self.config, &op.journal);
+        }
+        if inner.active.as_deref() == Some(id) {
+            inner.active = None;
+        }
+        let _ = reason;
+    }
+
     pub async fn seal(&self, id: &str, epoch: &str) -> Result<OperationView, FilesError> {
         if epoch != self.config.epoch {
             return Err(FilesError::InvalidEpoch);
@@ -734,7 +785,9 @@ impl FilesState {
             write_journal(&self.config, &op.journal)?;
         }
         let out = view(&op.journal);
-        inner.active = None;
+        if inner.active.as_deref() == Some(id) {
+            inner.active = None;
+        }
         Ok(out)
     }
 }
@@ -748,23 +801,6 @@ fn view(journal: &Journal) -> OperationView {
         size_bytes: journal.size_bytes,
         digest: journal.digest.clone(),
         etag: journal.etag.clone(),
-    }
-}
-
-fn expire_ops(inner: &mut Inner, config: &FilesConfig) {
-    let now = Instant::now();
-    let expired: Vec<String> = inner
-        .ops
-        .iter()
-        .filter(|(_, op)| op.deadline < now && !op.journal.state.terminal())
-        .map(|(id, _)| id.clone())
-        .collect();
-    for id in expired {
-        inner.ops.remove(&id);
-        if inner.active.as_deref() == Some(id.as_str()) {
-            inner.active = None;
-        }
-        let _ = remove_op_dir(config, &id);
     }
 }
 
@@ -893,75 +929,82 @@ fn set_xattr(file: &File, key: &str, value: &[u8]) -> Result<(), FilesError> {
     }
 }
 
-fn remove_op_dir(config: &FilesConfig, id: &str) -> std::io::Result<()> {
-    let tmp = open_tmp(config)?;
-    let tmp_file = File::from(tmp);
-    let op = open_beneath(
-        tmp_file.as_fd(),
-        &RelativePath::parse(id)
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?,
-        libc::O_RDONLY | libc::O_DIRECTORY,
-        0,
-    )
-    .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let op_dir = File::from(op);
-    for entry in fs::read_dir(format!(
-        "{}/{}/{}",
-        config.workspace_path.display(),
-        TMP_DIR,
-        id
-    ))? {
-        let entry = entry?;
-        if let Some(name) = entry.file_name().to_str() {
-            let _ = unlinkat(&op_dir, name);
-        }
-    }
-    let id_c =
-        CString::new(id).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let rc = unsafe { libc::unlinkat(tmp_file.as_raw_fd(), id_c.as_ptr(), libc::AT_REMOVEDIR) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
 fn check_workspace_boundary(config: &FilesConfig) -> Result<(), FilesConfigError> {
     let entries =
         fs::read_dir(&config.workspace_path).map_err(|_| FilesConfigError::WorkspaceMissing)?;
+    let mut seen = 0usize;
     for entry in entries {
-        let entry = entry.map_err(|_| FilesConfigError::WorkspaceOwner)?;
-        let name = entry.file_name();
-        if name.to_str() != Some(TMP_DIR) {
-            return Err(FilesConfigError::WorkspaceOwner);
+        seen += 1;
+        if seen > 1024 {
+            return Err(FilesConfigError::WorkspaceBoundary);
         }
+        let entry = entry.map_err(|_| FilesConfigError::WorkspaceBoundary)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(FilesConfigError::WorkspaceBoundary);
+        };
+        if name == TMP_DIR {
+            continue;
+        }
+        if validate_name(name).is_err() {
+            return Err(FilesConfigError::WorkspaceBoundary);
+        }
+        let meta = fs::symlink_metadata(entry.path())
+            .map_err(|_| FilesConfigError::WorkspaceEntryInvalid)?;
+        if !meta.is_file() || meta.uid() != 1000 || meta.gid() != 1000 || meta.nlink() != 1 {
+            return Err(FilesConfigError::WorkspaceEntryInvalid);
+        }
+    }
+    let workspace_meta = config
+        .workspace
+        .metadata()
+        .map_err(|_| FilesConfigError::WorkspaceMissing)?;
+    if workspace_meta.dev() != config.workspace_device
+        || workspace_meta.ino() != config.workspace_inode
+    {
+        return Err(FilesConfigError::WorkspaceBoundary);
+    }
+    let tmp = open_tmp(config).map_err(|_| FilesConfigError::WorkspaceBoundary)?;
+    let tmp_file = File::from(tmp);
+    let tmp_meta = tmp_file
+        .metadata()
+        .map_err(|_| FilesConfigError::WorkspaceBoundary)?;
+    if tmp_meta.dev() != config.workspace_device {
+        return Err(FilesConfigError::WorkspaceBoundary);
     }
     Ok(())
 }
 
-fn cleanup_terminal_ops(config: &FilesConfig) -> Result<(), FilesConfigError> {
+fn validate_operations(config: &FilesConfig) -> Result<(), FilesConfigError> {
     let tmp_path = config.workspace_path.join(TMP_DIR);
-    let entries = fs::read_dir(&tmp_path).map_err(|_| FilesConfigError::WorkspaceOwner)?;
+    let entries = fs::read_dir(&tmp_path).map_err(|_| FilesConfigError::WorkspaceBoundary)?;
+    let mut seen = 0usize;
     for entry in entries {
-        let entry = entry.map_err(|_| FilesConfigError::WorkspaceOwner)?;
+        seen += 1;
+        if seen > 1024 {
+            return Err(FilesConfigError::WorkspaceBoundary);
+        }
+        let entry = entry.map_err(|_| FilesConfigError::WorkspaceBoundary)?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
-            return Err(FilesConfigError::WorkspaceOwner);
+            return Err(FilesConfigError::WorkspaceBoundary);
         };
         if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(FilesConfigError::WorkspaceOwner);
+            return Err(FilesConfigError::WorkspaceBoundary);
+        }
+        let meta = fs::symlink_metadata(entry.path())
+            .map_err(|_| FilesConfigError::WorkspaceEntryInvalid)?;
+        if !meta.is_dir() || meta.uid() != 1000 || meta.gid() != 1000 {
+            return Err(FilesConfigError::WorkspaceEntryInvalid);
         }
         let journal_path = tmp_path.join(name).join("journal.json");
-        let raw = fs::read(&journal_path).map_err(|_| FilesConfigError::WorkspaceOwner)?;
+        let raw = fs::read(&journal_path).map_err(|_| FilesConfigError::WorkspaceEntryInvalid)?;
         let journal: Journal =
-            serde_json::from_slice(&raw).map_err(|_| FilesConfigError::WorkspaceOwner)?;
+            serde_json::from_slice(&raw).map_err(|_| FilesConfigError::WorkspaceEntryInvalid)?;
         if !journal.state.terminal() {
-            return Err(FilesConfigError::WorkspaceOwner);
+            return Err(FilesConfigError::WorkspaceOperationActive);
         }
-        remove_op_dir(config, name).map_err(|_| FilesConfigError::WorkspaceOwner)?;
     }
-    let tmp = open_tmp(config).map_err(|_| FilesConfigError::WorkspaceOwner)?;
-    fsync_fd(tmp.as_fd()).map_err(|_| FilesConfigError::WorkspaceOwner)?;
     Ok(())
 }
 
@@ -982,6 +1025,19 @@ async fn files_auth(
         .is_some_and(|value| is_authorized(value, &state.config.token_digest));
     if !authorized {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if headers.contains_key(header::CONTENT_ENCODING) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if !request.uri().path().ends_with("/payload") {
+        let too_large = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|length| length > 4096);
+        if too_large {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
     }
     next.run(request).await
 }
@@ -1022,6 +1078,9 @@ async fn payload(
     if !media_ok {
         return error_response(FilesError::UnsupportedMedia);
     }
+    if header_epoch(&headers).as_deref() != Some(state.config.epoch.as_str()) {
+        return error_response(FilesError::InvalidEpoch);
+    }
     let declared = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
@@ -1055,21 +1114,24 @@ async fn payload(
         {
             Ok(Some(Ok(bytes))) => bytes,
             Ok(Some(Err(_))) | Ok(None) => break,
-            Err(_) => return error_response(FilesError::PayloadMismatch),
+            Err(_) => {
+                state.abort_payload(&id, "PAYLOAD_IDLE_TIMEOUT").await;
+                return error_response(FilesError::PayloadMismatch);
+            }
         };
-        if chunk.len() > MAX_CHUNK_BYTES {
-            return error_response(FilesError::PayloadTooLarge);
-        }
         count += chunk.len() as u64;
         if count > max || count > declared {
+            state.abort_payload(&id, "PAYLOAD_TOO_LARGE").await;
             return error_response(FilesError::PayloadTooLarge);
         }
         if file.write_all(&chunk).is_err() {
+            state.abort_payload(&id, "IO").await;
             return error_response(FilesError::Io);
         }
         hasher.update(&chunk);
     }
     if count != declared {
+        state.abort_payload(&id, "PAYLOAD_MISMATCH").await;
         return error_response(FilesError::PayloadMismatch);
     }
     let digest = format!("{:x}", hasher.finalize());
@@ -1301,7 +1363,7 @@ mod tests {
             .await
             .expect("commit");
         assert_eq!(receipt.state, OperationState::Committed);
-        assert_eq!(receipt.entry.etag, format!("\"{digest}\""));
+        assert!(receipt.entry.etag.starts_with(&format!("\"{digest}.")));
         assert_eq!(
             fs::read(fixture.workspace.join("notes.txt")).unwrap(),
             bytes
@@ -1409,8 +1471,8 @@ mod tests {
                 .expect("reserve");
         });
         assert_eq!(
-            cleanup_terminal_ops(&fixture.config).unwrap_err(),
-            FilesConfigError::WorkspaceOwner
+            validate_operations(&fixture.config).unwrap_err(),
+            FilesConfigError::WorkspaceOperationActive
         );
     }
 
