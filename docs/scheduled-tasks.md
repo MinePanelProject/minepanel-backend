@@ -44,14 +44,14 @@ moves PENDING-without-permit backups to `FAILED: BACKUP_NOT_DISPATCHED` and the
 run to `SKIPPED` under `7332`, so a late worker cannot take a permit. Admission
 also checks the shared host backup/restore singleton and DB-clock timestamps;
 the permit uses DB clock. Drain stops new permits and bounds the planner wait to
-12 s. `/api/health` exposes `scheduler_backup_ambiguous_unresolved`; the
-`scheduler.backup.ambiguous` ERROR log and runbook operator are documented below.
+12 s. `/api/health` reports DB and Docker only; scheduler/backup state is not
+coupled into it. Ambiguous backups are surfaced by the `scheduler.backup.ambiguous`
+ERROR log and the runbook operator documented below.
 
 ## Ambiguity runbook
 
-Operator: the on-call panel/backup owner. Any nonzero
-`scheduler_backup_ambiguous_unresolved` or `scheduler.backup.ambiguous` means the
-backup may have run. Do not retry, delete archives, or force-unlock; inspect the
+Operator: the on-call panel/backup owner. Any `scheduler.backup.ambiguous` ERROR
+log, audit evidence or ambiguous scheduler run means the backup may have run. Do not retry, delete archives, or force-unlock; inspect the
 exact linked backup/scheduler run, helper store/marker and D-8 evidence, retain
 the slot and evidence, and escalate to the design §7 owner. Only a proven exact
 operation may be settled; a new job is never created.

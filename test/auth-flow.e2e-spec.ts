@@ -278,7 +278,6 @@ describe('Authentication flow (PostgreSQL e2e)', () => {
       status: 'ok',
       db: 'ok',
       docker: 'ok',
-      scheduler_backup_ambiguous_unresolved: 0,
       version: process.env.PANEL_VERSION,
     });
   });
