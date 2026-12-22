@@ -532,6 +532,9 @@ export class SchedulerService {
   async preview(principal: SchedulerPrincipal, serverId: string, body: unknown) {
     await this.requireAdmin(principal.id, serverId);
     if (body === null || typeof body !== 'object' || Array.isArray(body)) return validation();
+    for (const key of Object.keys(body)) {
+      if (key !== 'type' && key !== 'cadence') return validation();
+    }
     const taskType = (body as { type?: unknown }).type ?? 'SERVER_CHECK';
     if (taskType !== 'SERVER_CHECK' && taskType !== 'SERVER_BACKUP') return validation();
     const task = taskDefinition(String(taskType), 1);
@@ -793,10 +796,10 @@ export class SchedulerService {
     runId: string,
     ifMatch: string | undefined,
   ) {
+    await this.requireAdmin(principal.id, serverId);
     if (!UUID.test(runId))
       throw new BadRequestException({ error: 'ValidationError', message: 'Validation failed' });
-    await this.requireAdmin(principal.id, serverId);
-    parseRevision(ifMatch);
+    const expectedRevision = parseRevision(ifMatch);
     return this.db.transaction(async (tx) => {
       const [run] = await tx
         .select()
@@ -810,6 +813,7 @@ export class SchedulerService {
         )
         .for('update');
       if (run === undefined) throw new NotFoundException();
+      if (run.definitionRevision !== expectedRevision) return revisionMismatch();
       if (run.state === 'RUNNING') {
         throw new ConflictException({
           error: 'SchedulerDispatchCommitted',

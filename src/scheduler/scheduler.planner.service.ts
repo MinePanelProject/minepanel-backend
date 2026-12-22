@@ -128,16 +128,7 @@ export class SchedulerPlannerService
         return;
       }
       await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
-      const expiring = await tx.execute(sql`
-        SELECT schedule_id, count(*)::int AS count
-        FROM scheduler_runs
-        WHERE state IN ('SUCCEEDED','FAILED','SKIPPED','CANCELLED','EXPIRED')
-          AND finished_at IS NOT NULL
-          AND finished_at < clock_timestamp() - interval '30 days'
-        GROUP BY schedule_id
-        LIMIT 100
-      `);
-      await tx.execute(sql`
+      const deleted = await tx.execute(sql`
         DELETE FROM scheduler_runs
         WHERE id IN (
           SELECT id FROM scheduler_runs
@@ -147,7 +138,17 @@ export class SchedulerPlannerService
           ORDER BY finished_at, id
           LIMIT 100
         )
+        RETURNING schedule_id
       `);
+      const counts = new Map<string, number>();
+      for (const row of deleted) {
+        const key = String(row.schedule_id);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+      const expiring = [...counts.entries()].map(([schedule_id, count]) => ({
+        schedule_id,
+        count,
+      }));
       for (const row of expiring) {
         await this.audit.record(
           {
@@ -687,9 +688,17 @@ export class SchedulerPlannerService
         )
         .for('update');
       if (current === undefined || current.leaseExpiresAt === null) return;
-      const success = result.code === 'SERVER_ELIGIBLE';
+      const deadlineExpired =
+        current.deadlineAt !== null && current.deadlineAt.getTime() <= now.getTime();
+      if (deadlineExpired && result.code === 'SERVER_ELIGIBLE') {
+        result = { code: 'ATTEMPT_DEADLINE', reason: 'ATTEMPT_DEADLINE' };
+      }
+      const success = result.code === 'SERVER_ELIGIBLE' && !deadlineExpired;
       const retryable =
-        !success && result.code !== 'SERVER_ABSENT' && result.code !== 'AUTHORITY_LOST';
+        !success &&
+        !deadlineExpired &&
+        result.code !== 'SERVER_ABSENT' &&
+        result.code !== 'AUTHORITY_LOST';
       const canRetry =
         retryable &&
         current.attempts < 3 &&
