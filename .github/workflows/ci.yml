@@ -99,8 +99,9 @@ jobs:
           sudo cp -a "$GITHUB_WORKSPACE/fs-helper" "$RUN_ROOT/fs-helper"
           sudo cp -a "$RUSTUP_SRC" "$RUN_ROOT/.rustup"
           sudo cp -a "$CARGO_SRC" "$RUN_ROOT/.cargo"
+          sudo mkdir -p "$RUN_ROOT/.config" "$RUN_ROOT/.cache" "$RUN_ROOT/.local/share" "$RUN_ROOT/.local/state"
           sudo chown -R 1000:1000 "$RUN_ROOT"
-          sudo -u "$UID1000_USER" env HOME="$RUN_ROOT" CARGO_HOME="$RUN_ROOT/.cargo" RUSTUP_HOME="$RUN_ROOT/.rustup" PATH="$RUN_ROOT/.cargo/bin:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR="$RUN_ROOT/target" bash -c "cd '$RUN_ROOT/fs-helper' && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked"
+          sudo -u "$UID1000_USER" env -u XDG_RUNTIME_DIR HOME="$RUN_ROOT" XDG_STATE_HOME="$RUN_ROOT/.local/state" XDG_CONFIG_HOME="$RUN_ROOT/.config" XDG_CACHE_HOME="$RUN_ROOT/.cache" XDG_DATA_HOME="$RUN_ROOT/.local/share" CARGO_HOME="$RUN_ROOT/.cargo" RUSTUP_HOME="$RUN_ROOT/.rustup" PATH="$RUN_ROOT/.cargo/bin:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR="$RUN_ROOT/target" bash -c "cd '$RUN_ROOT/fs-helper' && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked"
 
   migration:
     runs-on: ubuntu-latest
