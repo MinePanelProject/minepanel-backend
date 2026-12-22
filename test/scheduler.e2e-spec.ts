@@ -29,6 +29,8 @@ import {
   SchedulerPlannerService,
 } from '../src/scheduler/scheduler.planner.service';
 import { SchedulerService } from '../src/scheduler/scheduler.service';
+import { SchedulerBackupModule } from '../src/scheduler/scheduler-backup.module';
+import { SchedulerBackupService } from '../src/scheduler/scheduler-backup.service';
 import { isSupportedTimeZone } from '../src/scheduler/scheduler-time';
 import { ServersModule } from '../src/servers/servers.module';
 import { ServersService } from '../src/servers/servers.service';
@@ -1999,6 +2001,47 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       .delete(schema.schedulerDefinitions)
       .where(eq(schema.schedulerDefinitions.id, definition.id));
   }, 30_000);
+
+  it('boots real SchedulerModule plus SchedulerBackupModule DI and invokes backup extension on tick', async () => {
+    const previous = {
+      scheduler: process.env.SERVER_SCHEDULER_ENABLED,
+      backup: process.env.SERVER_SCHEDULER_BACKUP_ENABLED,
+      fs: process.env.SERVER_FILESYSTEM_ENABLED,
+      url: process.env.FS_HELPER_URL,
+      token: process.env.FS_HELPER_TOKEN_FILE,
+    };
+    process.env.SERVER_SCHEDULER_ENABLED = 'true';
+    process.env.SERVER_SCHEDULER_BACKUP_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.FS_HELPER_URL = 'http://helper.invalid';
+    process.env.FS_HELPER_TOKEN_FILE = '/tmp/helper-token';
+    const moduleRef = await Test.createTestingModule({
+      imports: [
+        ConfigModule.forRoot({ isGlobal: true }),
+        DbModule,
+        SchedulerModule.register(true),
+        SchedulerBackupModule.register(),
+      ],
+    }).compile();
+    const backupApp = moduleRef.createNestApplication();
+    await backupApp.init();
+    try {
+      const backup = backupApp.get(SchedulerBackupService);
+      const planner = backupApp.get(SchedulerPlannerService);
+      const sealSpy = jest.spyOn(backup, 'sealPendingWithoutPermit').mockResolvedValue(undefined);
+      const reconcileSpy = jest.spyOn(backup, 'reconcile').mockResolvedValue(undefined);
+      await planner.tick();
+      expect(sealSpy).toHaveBeenCalled();
+      expect(reconcileSpy).toHaveBeenCalled();
+    } finally {
+      await backupApp.close();
+      process.env.SERVER_SCHEDULER_ENABLED = previous.scheduler;
+      process.env.SERVER_SCHEDULER_BACKUP_ENABLED = previous.backup;
+      process.env.SERVER_FILESYSTEM_ENABLED = previous.fs;
+      process.env.FS_HELPER_URL = previous.url;
+      process.env.FS_HELPER_TOKEN_FILE = previous.token;
+    }
+  });
 
   it('rejects scheduled backup while the backup flag is off', async () => {
     await request(app.getHttpServer())
