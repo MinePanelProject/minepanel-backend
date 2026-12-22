@@ -77,7 +77,10 @@ export const hasActiveFileOperation = async (tx: FenceTx, serverId: string): Pro
 export const hasAnyActiveFileOperation = async (tx: FenceTx): Promise<boolean> => {
   const rows = await tx.execute<{ present: number }>(sql`
     SELECT 1 AS present FROM ${serverFileOperations}
-    WHERE ${serverFileOperations.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')
+    WHERE ${serverFileOperations.state} IN (${sql.join(
+      ACTIVE_FILE_OPERATION_STATES.map((state) => sql`${state}`),
+      sql`, `,
+    )})
     LIMIT 1
   `);
   return (rows?.length ?? 0) > 0;

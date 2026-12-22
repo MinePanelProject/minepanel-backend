@@ -128,33 +128,15 @@ exits seal the helper reservation and record `FAILED` with bounded reason
 `PAYLOAD_TOO_LARGE`, helper 4xx code); 5xx/transport/timeout without a usable
 response becomes `AMBIGUOUS` (503). No whole-body buffering and no retry.
 
-State machine `ADMITTED/RUNNING/SUCCEEDED/FAILED/AMBIGUOUS` uses atomic terminal
-CAS including current state/generation, with audit and
-`server.fs.file.status.changed` in the same transaction; lost CAS cannot emit
-success. Helper operation id equals the PG operation id. Before commit the
-service re-runs `verifyStoppedDataMount`, re-reads the server row and re-checks
-host-wide/same-server fences; pre-publication refusal seals and records
-`FAILED/TARGET_DRIFT` (503) with no commit call, while commit ambiguity is
-`AMBIGUOUS` (503). Startup `onModuleInit` reconciles active rows (bounded 50)
-using exact helper `GET /v1/files/ops/:id` evidence (COMMITTED receipt match →
-`SUCCEEDED`; FAILED/RESERVED/STAGED/404 → seal → `FAILED/STARTUP_ABORTED`;
-AMBIGUOUS/PUBLISH_INTENT/unreachable → `AMBIGUOUS/STARTUP_RECONCILE`), never
-re-dispatching or blanket-marking ambiguous. Audit/event payloads carry no names,
-paths, bodies, digests or ETags.
+## Durability, pre-commit revalidation, startup reconcile and budgets
 
-## Error mapping (design §3)
+The state machine `ADMITTED/STAGED/PUBLISH_INTENT/RUNNING/SUCCEEDED/FAILED/AMBIGUOUS` uses atomic terminal CAS including current state/generation, with audit and `server.fs.file.status.changed` in the same transaction; lost CAS cannot emit success. Helper operation id equals the PG operation id. A payload response is accepted only as strict bounded JSON with `state === 'STAGED'`, `sizeBytes === Content-Length` and ETag matching `"v1.<64 lowercase hex>"`. The staged ETag digest and count are persisted before commit under the RUNNING/generation CAS. The helper keeps the staged ETag stable through commit, so a crash after helper commit reconciles to `SUCCEEDED` only when the recorded `stageCount` and `stageDigest` match the `COMMITTED` receipt; null or mismatched evidence stays `AMBIGUOUS`. All helper reads (`capabilities`, `capacity`, `reserve`, status, commit) use bounded <=4 KiB strict JSON.
 
-400 validation/name/key/query/header shape; 403 visible pilot non-ADMIN; 404
-missing/hidden/CREATING/non-pilot/unenrolled or flag-off ingress; 409
-`FileOperationBusy` / idempotency conflict; 412 `FileExists` (`TARGET_EXISTS`);
-413 `FileTooLarge`; 415 `UnsupportedMedia`; 422 `InsufficientQuota`; 428
-`PreconditionRequired`; 429 `TooManyRequests` with `Retry-After`; 503
-`FileHelperUnavailable` / `TargetDrift` / session-state unavailable; 401
-`SessionInvalid`.
+Before commit the service revalidates the `RUNNING` row/generation CAS, ACTIVE enrollment identity/epoch/proof, STOPPED server and container id, shared host/same-server backup/restore/file-operation fences (including `STAGED` and `PUBLISH_INTENT` active states), Docker stopped-target/mount proof plus captured run identity (`captured_run_id`, migration `0030`), helper capabilities proof and the post-staging capacity invariant (`usedBytes <= quotaBytes - reserveBytes`, `usedInodes <= quotaInodes - reserveInodes`, active files below 32); admission headroom remains the earlier check. Pre-commit failures seal the reservation, record the static audit reason (`ENROLLMENT_RETIRED`, `TARGET_DRIFT`, `HELPER_PROOF_MISMATCH`, `FENCE_BUSY`, `OPERATION_STALE`, `CAPACITY_LOW`) and refuse with no commit call: `CAPACITY_LOW` -> 422 `InsufficientQuota`; `ENROLLMENT_RETIRED`, `TARGET_DRIFT`, `HELPER_PROOF_MISMATCH` -> 503 `TargetDrift`; `FENCE_BUSY`, `OPERATION_STALE` -> 409 `FileOperationBusy`; other pre-publication refusals -> 503 `FileHelperUnavailable`. Commit ambiguity is `AMBIGUOUS` (503).
 
-## Pre-commit revalidation and budgets
+Startup `onModuleInit` reconciles active rows (bounded 50, including `STAGED`/`PUBLISH_INTENT`) only after verifying helper capabilities against the row `capturedProof` and current enrollment proof; mismatch or unreachable helper -> `AMBIGUOUS/STARTUP_RECONCILE` with no transition from unverified evidence. Helper `GET /v1/files/ops/:id` 404 marks `FAILED/STARTUP_ABORTED` only for a still-`ADMITTED` row; any dispatched or ambiguous row stays `AMBIGUOUS/STARTUP_RECONCILE`. `FAILED`/`RESERVED`/`STAGED` helper states are sealed (terminal -> `FAILED/STARTUP_ABORTED` only for ADMITTED, otherwise `AMBIGUOUS`); `COMMITTED` becomes `SUCCEEDED/STARTUP_RECONCILED` only with matching recorded stage count and digest. Reconciler never re-dispatches or blanket-marks ambiguous.
 
-Before commit, the service revalidates the RUNNING row/generation CAS, ACTIVE enrollment identity/epoch/proof, STOPPED server and container id, shared host/same-server fences (including STAGED/PUBLISH_INTENT active states), Docker mount plus captured run identity (captured_run_id, migration 0030), helper capabilities proof and post-staging capacity (used <= quota - reserve). Pre-commit failures seal and record static reasons (ENROLLMENT_RETIRED, TARGET_DRIFT, HELPER_PROOF_MISMATCH, FENCE_BUSY, OPERATION_STALE, CAPACITY_LOW) mapped to 422 InsufficientQuota, 503 TargetDrift, 409 FileOperationBusy or 503 FileHelperUnavailable. The staged ETag digest and count are persisted before commit under the RUNNING/generation CAS so startup reconcile of a helper COMMITTED receipt can resolve SUCCEEDED; null/unproven evidence stays AMBIGUOUS. Helper reads (capabilities, capacity, reserve, status, commit) use bounded <=4 KiB strict JSON. Rate limits add an in-memory single-process budget: 30 reads/min per actor (GET and same-key replay PUT; replays never admitted) and 6 admissions/min per IP counted atomically on new-operation admission only; counters reset on restart and are not shared across instances. Startup reconcile trusts helper evidence only when capabilities match the row/enrollment proof; helper 404 marks only still-ADMITTED rows FAILED/STARTUP_ABORTED, otherwise AMBIGUOUS, and SUCCEEDED requires recorded stageCount+stageDigest. Probe cleanup uses the held workspace descriptor.
+Rate limiting combines the existing PostgreSQL per-actor admission counters (4/min, 60/day) with an in-memory single-process budget: 30 reads/min per actor for `GET operations/:id` and same-key replay `PUT`s (replays are reads and are never admitted), and 6 admissions/min per IP. The per-IP budget is consumed atomically under the single-process lock when the admission transaction is entered, so a rolled-back or failed admission still consumes the attempt; counters reset on process restart and are not shared across instances (single-instance pilot limitation). `Retry-After` is returned in seconds. Audit/event payloads carry no names, paths, bodies, digests or ETags.
 
 ## Pending owner decisions and gates
 

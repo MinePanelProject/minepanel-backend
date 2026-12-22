@@ -632,7 +632,11 @@ export class FileCreateService implements OnModuleInit {
         );
         if (!confirmed) throw new FileHelperUnavailableError();
         if (preCommitReason === 'CAPACITY_LOW') throw new FileQuotaExceededError();
-        if (preCommitReason === 'TARGET_DRIFT' || preCommitReason === 'HELPER_PROOF_MISMATCH') {
+        if (
+          preCommitReason === 'TARGET_DRIFT' ||
+          preCommitReason === 'HELPER_PROOF_MISMATCH' ||
+          preCommitReason === 'ENROLLMENT_RETIRED'
+        ) {
           throw new FileTargetDriftError();
         }
         if (preCommitReason === 'FENCE_BUSY' || preCommitReason === 'OPERATION_STALE') {
@@ -1484,8 +1488,9 @@ export class HelperApi {
             const status = response.statusCode ?? 0;
             if (status >= 200 && status < 300) {
               if (
-                body?.etag !== undefined &&
-                /^"[A-Za-z0-9._:-]{8,256}"$/u.test(body.etag) &&
+                body?.state === 'STAGED' &&
+                body.etag !== undefined &&
+                /^"v1\.[0-9a-f]{64}"$/u.test(body.etag) &&
                 body.sizeBytes === length
               ) {
                 finish({ kind: 'staged', etag: body.etag });

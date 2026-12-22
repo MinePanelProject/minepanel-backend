@@ -15,7 +15,12 @@ import {
 } from 'src/audit/audit-actions';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { serverFileEnrollment, serverFileOperations, servers, users } from 'src/db/schema';
-import { hasActiveBackup, hasActiveRestore, lockLifecycle } from 'src/servers/lifecycle-fence';
+import {
+  ACTIVE_FILE_OPERATION_STATES,
+  hasActiveBackup,
+  hasActiveRestore,
+  lockLifecycle,
+} from 'src/servers/lifecycle-fence';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { isCanonicalUuidV4 } from './filesystem-config';
 
@@ -31,14 +36,6 @@ export const isValidEnrollmentProof = (proof: FileEnrollmentProof): boolean =>
   PROOF_EPOCH.test(proof.helperEpoch) &&
   PROOF_ID.test(proof.workspaceDevice) &&
   PROOF_ID.test(proof.workspaceInode);
-
-const ACTIVE_OPERATION_STATES = [
-  'ADMITTED',
-  'STAGED',
-  'PUBLISH_INTENT',
-  'RUNNING',
-  'AMBIGUOUS',
-] as const;
 
 @Injectable()
 export class FileEnrollmentService {
@@ -81,7 +78,7 @@ export class FileEnrollmentService {
         .where(
           and(
             eq(serverFileOperations.serverId, serverId),
-            inArray(serverFileOperations.state, [...ACTIVE_OPERATION_STATES]),
+            inArray(serverFileOperations.state, [...ACTIVE_FILE_OPERATION_STATES]),
           ),
         )
         .limit(1);
@@ -174,7 +171,7 @@ export class FileEnrollmentService {
         .where(
           and(
             eq(serverFileOperations.serverId, serverId),
-            inArray(serverFileOperations.state, [...ACTIVE_OPERATION_STATES]),
+            inArray(serverFileOperations.state, [...ACTIVE_FILE_OPERATION_STATES]),
           ),
         )
         .limit(1);

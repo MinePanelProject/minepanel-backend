@@ -827,3 +827,44 @@ describe('HelperApi.reserve outcomes', () => {
     });
   });
 });
+
+describe('HelperApi.payload staged validation', () => {
+  const opId = '77777777-7777-4777-8777-777777777777';
+  const serve = async (body: string) => {
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(body);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    // SAFETY: server was just bound to a TCP loopback port, so address() is AddressInfo.
+    const port = (server.address() as AddressInfo).port;
+    return { server, helper: new HelperApi(`http://127.0.0.1:${port}`, 'token') };
+  };
+
+  it('rejects wrong state and malformed ETag', async () => {
+    const validEtag = `"v1.${'a'.repeat(64)}"`;
+    const cases = [
+      JSON.stringify({ state: 'FAILED', sizeBytes: 5, etag: validEtag }),
+      JSON.stringify({ state: 'STAGED', sizeBytes: 5, etag: '"v1.abc"' }),
+      JSON.stringify({ state: 'STAGED', sizeBytes: 5, etag: `"v1.${'A'.repeat(64)}"` }),
+    ];
+    for (const body of cases) {
+      const { server, helper } = await serve(body);
+      try {
+        // SAFETY: Readable is an AsyncIterable accepted by the payload handler in this test.
+        const outcome = await helper.payload(
+          opId,
+          'epoch-1',
+          Readable.from([Buffer.from('hello')]) as never,
+          5,
+        );
+        expect(outcome).toEqual({ kind: 'uncertain' });
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  });
+});
