@@ -1737,6 +1737,9 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       capturedServerId: filesServerId,
       capturedContainerId: 'files-container-1',
       capturedWorkspace: '22222222-2222-4222-8222-222222222222',
+      capturedProof: 'files-v1:epoch-1:1:2',
+      stageCount: 5,
+      stageDigest: 'abcdef0123456789',
       epoch: 1,
       state: 'ADMITTED',
     });
@@ -1790,12 +1793,54 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         .select()
         .from(schema.serverFileOperations)
         .where(eq(schema.serverFileOperations.id, missingId));
-      expect(row?.state).toBe('FAILED');
-      expect(row?.reason).toBe('STARTUP_ABORTED');
+      expect(row?.state).toBe('AMBIGUOUS');
+      expect(row?.reason).toBe('STARTUP_RECONCILE');
     } finally {
       await db
         .delete(schema.serverFileOperations)
         .where(eq(schema.serverFileOperations.id, missingId));
+    }
+  });
+
+  it('files create: reconcile keeps unproven commit ambiguous', async () => {
+    await refreshAdminLogin();
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
+    const unprovenId = crypto.randomUUID();
+    await db.insert(schema.serverFileOperations).values({
+      id: unprovenId,
+      serverId: filesServerId,
+      actorId: adminId,
+      idempotencyKey: nextKey(),
+      name: 'unproven.txt',
+      kind: 'CREATE',
+      expectedAbsent: true,
+      capturedServerId: filesServerId,
+      capturedContainerId: 'files-container-1',
+      capturedWorkspace: '22222222-2222-4222-8222-222222222222',
+      capturedProof: 'files-v1:epoch-1:1:2',
+      epoch: 1,
+      state: 'RUNNING',
+    });
+    filesOpStates.set(unprovenId, {
+      state: 'COMMITTED',
+      name: 'unproven.txt',
+      sizeBytes: 5,
+      etag: '"abcdef0123456789"',
+    });
+    try {
+      await app.get(FileCreateService).onModuleInit();
+      const [row] = await db
+        .select()
+        .from(schema.serverFileOperations)
+        .where(eq(schema.serverFileOperations.id, unprovenId));
+      expect(row?.state).toBe('AMBIGUOUS');
+      expect(row?.reason).toBe('STARTUP_RECONCILE');
+    } finally {
+      await db
+        .delete(schema.serverFileOperations)
+        .where(eq(schema.serverFileOperations.id, unprovenId));
+      filesOpStates.delete(unprovenId);
     }
   });
 

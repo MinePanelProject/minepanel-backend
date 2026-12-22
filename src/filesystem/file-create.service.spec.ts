@@ -5,7 +5,10 @@ import { Readable } from 'node:stream';
 import { HttpException } from '@nestjs/common';
 import type { PgTable } from 'drizzle-orm/pg-core';
 import { serverFileEnrollment, serverFileOperations, servers, users } from 'src/db/schema';
-import { ConsoleSessionInvalidError } from 'src/realtime/realtime.errors';
+import {
+  ConsoleSessionInvalidError,
+  ConsoleStreamStateUnavailableError,
+} from 'src/realtime/realtime.errors';
 import {
   capacityHasHeadroom,
   FileCreateService,
@@ -624,6 +627,83 @@ describe('FileCreateService session and pre-commit drift', () => {
     } finally {
       helper.server.close();
       await fs.rm(tokenFile, { force: true });
+    }
+  });
+
+  it('treats verifier infrastructure failure as 503 SESSION_CHECK_UNAVAILABLE not 401', async () => {
+    const timeline: string[] = [];
+    const updates: Array<Partial<typeof serverFileOperations.$inferSelect>> = [];
+    const inserts: Array<Partial<typeof serverFileOperations.$inferSelect>> = [];
+    let calls = 0;
+    const verify = jest.fn(async () => {
+      calls += 1;
+      if (calls >= 2) throw new ConsoleStreamStateUnavailableError();
+      return { refreshRowId: 'row-1', refreshExp: Date.now() + 60_000 };
+    });
+    const docker = { verifyStoppedDataMount: jest.fn(async () => ({ ok: true })) };
+    const { service, helper, tokenFile } = await build({
+      timeline,
+      updates,
+      inserts,
+      verifier: { verify },
+      docker,
+      commitMode: 'ok',
+    });
+    try {
+      await expect(
+        service.create(adminId, serverId, headers, {}, request(), 'refresh-token'),
+      ).rejects.toBeInstanceOf(FileHelperUnavailableError);
+      expect(timeline.some((v) => v === 'POST /v1/files/ops')).toBe(false);
+      expect(
+        updates.some((u) => u.state === 'FAILED' && u.reason === 'SESSION_CHECK_UNAVAILABLE'),
+      ).toBe(true);
+    } finally {
+      helper.server.close();
+      await fs.rm(tokenFile, { force: true });
+    }
+  });
+
+  it('rejects oversized or malformed capabilities and capacity responses', async () => {
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if ((req.url ?? '').endsWith('/capabilities')) {
+          res.end(
+            JSON.stringify({
+              profile: 'files-v1',
+              epoch: 'e',
+              workspace: { device: '1', inode: '2' },
+              probes: { nodev: true },
+              pad: 'x'.repeat(5000),
+            }),
+          );
+        } else {
+          res.end(
+            JSON.stringify({
+              version: 1,
+              quotaBytes: 1,
+              usedBytes: 0,
+              quotaInodes: 1,
+              usedInodes: 0,
+              activeFiles: 0,
+              reserveBytes: 1,
+              reserveInodes: 1,
+              pad: 'x'.repeat(5000),
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    // SAFETY: the server was just bound to a TCP loopback port, so address() is AddressInfo.
+    const port = (server.address() as AddressInfo).port;
+    const helper = new HelperApi(`http://127.0.0.1:${port}`, 'token');
+    try {
+      await expect(helper.capabilities()).resolves.toBeNull();
+      await expect(helper.capacity()).resolves.toBeNull();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 

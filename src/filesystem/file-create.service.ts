@@ -99,6 +99,7 @@ export class FileUnsupportedMediaError extends Error {}
 export class SessionRevokedError extends Error {}
 export class FileTargetDriftError extends Error {}
 export class FileQuotaExceededError extends Error {}
+export class SessionCheckUnavailableError extends Error {}
 export class FileRateLimitedError extends Error {
   constructor(readonly retryAfterSeconds: number) {
     super('File operation rate limited');
@@ -133,7 +134,15 @@ export class FileCreateService implements OnModuleInit {
     const rows = await this.db
       .select()
       .from(serverFileOperations)
-      .where(inArray(serverFileOperations.state, ['ADMITTED', 'RUNNING', 'AMBIGUOUS']))
+      .where(
+        inArray(serverFileOperations.state, [
+          'ADMITTED',
+          'STAGED',
+          'PUBLISH_INTENT',
+          'RUNNING',
+          'AMBIGUOUS',
+        ]),
+      )
       .limit(50);
     if (rows.length === 0) return;
     const config = readFilesystemConfig(this.configService);
@@ -146,27 +155,60 @@ export class FileCreateService implements OnModuleInit {
       }
     }
     let helper: HelperApi | null = null;
-    let epoch: string | null = null;
+    let caps: HelperCapabilities | null = null;
     if (config.fsFilesHelperUrl !== null && token !== null) {
       const candidate = new HelperApi(config.fsFilesHelperUrl, token);
-      const caps = await candidate.capabilities();
-      if (caps !== null && caps.profile === 'files-v1') {
+      const candidateCaps = await candidate.capabilities();
+      if (candidateCaps !== null && candidateCaps.profile === 'files-v1') {
         helper = candidate;
-        epoch = caps.epoch;
+        caps = candidateCaps;
       }
     }
+    const [enrollment] = await this.db
+      .select()
+      .from(serverFileEnrollment)
+      .where(eq(serverFileEnrollment.id, 'singleton'))
+      .limit(1);
     for (const row of rows) {
-      if (helper === null || epoch === null) {
+      if (helper === null || caps === null) {
         await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
         continue;
       }
+      const proof = row.capturedProof?.split(':') ?? [];
+      const proofOk =
+        caps.profile === 'files-v1' &&
+        caps.epoch !== undefined &&
+        proof[0] === 'files-v1' &&
+        caps.epoch === proof[1] &&
+        caps.workspace?.device !== undefined &&
+        caps.workspace?.inode !== undefined &&
+        caps.workspace.device === proof[2] &&
+        caps.workspace.inode === proof[3] &&
+        (enrollment === undefined ||
+          enrollment.serverId !== row.serverId ||
+          (enrollment.helperEpoch === null &&
+            enrollment.workspaceDevice === null &&
+            enrollment.workspaceInode === null) ||
+          (caps.epoch === enrollment.helperEpoch &&
+            caps.workspace?.device === enrollment.workspaceDevice &&
+            caps.workspace?.inode === enrollment.workspaceInode)) &&
+        caps.probes?.nodev === true;
+      if (!proofOk) {
+        await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
+        continue;
+      }
+      const epoch = caps.epoch;
       const response = await helper.status(row.id, epoch);
       if (response === null || response.status >= 500) {
         await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
         continue;
       }
       if (response.status === 404) {
-        await this.casTerminal(row, 'FAILED', 'STARTUP_ABORTED');
+        if (row.state === 'ADMITTED') {
+          await this.casTerminal(row, 'FAILED', 'STARTUP_ABORTED');
+        } else {
+          await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
+        }
         continue;
       }
       const body = response.ok ? await readHelperJson(response) : null;
@@ -175,13 +217,15 @@ export class FileCreateService implements OnModuleInit {
         continue;
       }
       if (body.state === 'COMMITTED') {
-        const expectedCount = row.stageCount ?? body.entry?.sizeBytes ?? -1;
+        if (row.stageCount === null || row.stageDigest === null) {
+          await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
+          continue;
+        }
+        const expectedCount = row.stageCount;
         const etag = validateCommitReceipt(body, row.name, expectedCount);
-        const digestOk =
-          row.stageDigest === null || (etag !== null && etag.slice(1, -1) === row.stageDigest);
-        if (etag !== null && digestOk) {
+        if (etag !== null && etag.slice(1, -1) === row.stageDigest) {
           await this.casTerminal(row, 'SUCCEEDED', 'STARTUP_RECONCILED', {
-            stageDigest: etag.slice(1, -1),
+            stageDigest: row.stageDigest,
             stageCount: expectedCount,
           });
         } else {
@@ -200,12 +244,20 @@ export class FileCreateService implements OnModuleInit {
           continue;
         }
         if (sealed.status === 404) {
-          await this.casTerminal(row, 'FAILED', 'STARTUP_ABORTED');
+          if (row.state === 'ADMITTED') {
+            await this.casTerminal(row, 'FAILED', 'STARTUP_ABORTED');
+          } else {
+            await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
+          }
           continue;
         }
         const sealedBody = sealed.ok ? await readHelperJson(sealed) : null;
         if (sealedBody?.state === 'FAILED' || sealedBody?.state === 'SEALED') {
-          await this.casTerminal(row, 'FAILED', 'STARTUP_ABORTED');
+          if (row.state === 'ADMITTED') {
+            await this.casTerminal(row, 'FAILED', 'STARTUP_ABORTED');
+          } else {
+            await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
+          }
         } else {
           await this.casTerminal(row, 'AMBIGUOUS', 'STARTUP_RECONCILE');
         }
@@ -370,6 +422,7 @@ export class FileCreateService implements OnModuleInit {
           capturedContainerId: current.containerId,
           capturedWorkspace: enrollment.workspaceIdentity,
           capturedProof: `files-v1:${enrollment.helperEpoch ?? ''}:${enrollment.workspaceDevice ?? ''}:${enrollment.workspaceInode ?? ''}`,
+          stageCount: length,
           epoch: enrollment.epoch,
           state: 'ADMITTED',
           deadlineAt: new Date(now.getTime() + 30 * 60 * 1000),
@@ -400,7 +453,17 @@ export class FileCreateService implements OnModuleInit {
 
     if (!admission.created) return this.replayResponse(admission.replay, name ?? '', serverId);
     const operation = admission.replay;
-    if (!(await this.sessionStillValid(refreshToken, principal.id, refreshRowId))) {
+    let preReserveSession: boolean;
+    try {
+      preReserveSession = await this.sessionStillValid(refreshToken, principal.id, refreshRowId);
+    } catch (error) {
+      if (error instanceof SessionCheckUnavailableError) {
+        await this.failOperation(operation, 'SESSION_CHECK_UNAVAILABLE');
+        throw new FileHelperUnavailableError();
+      }
+      throw error;
+    }
+    if (!preReserveSession) {
       await this.failOperation(operation, 'SESSION_REVOKED');
       throw new ConsoleSessionInvalidError();
     }
@@ -548,6 +611,17 @@ export class FileCreateService implements OnModuleInit {
       );
       return this.replayResponse(succeeded ?? operation, operation.name, operation.serverId);
     } catch (error) {
+      if (error instanceof SessionCheckUnavailableError) {
+        const confirmed = await this.sealAndRecord(
+          helper,
+          helperOperationId,
+          helperEpoch,
+          operation,
+          'SESSION_CHECK_UNAVAILABLE',
+        );
+        if (!confirmed) throw new FileHelperUnavailableError();
+        throw new FileHelperUnavailableError();
+      }
       if (error instanceof SessionRevokedError) {
         const confirmed = await this.sealAndRecord(
           helper,
@@ -758,14 +832,23 @@ export class FileCreateService implements OnModuleInit {
     principalId: string,
     refreshRowId: string,
   ): Promise<boolean> {
+    let verified: { refreshRowId: string };
     try {
-      const verified = await this.refreshVerifier.verify(refreshToken, principalId);
-      if (verified.refreshRowId !== refreshRowId) return false;
-      const principal = await this.loadPrincipal(principalId);
-      return principal !== null && principal.role === 'ADMIN';
-    } catch {
+      verified = await this.refreshVerifier.verify(refreshToken, principalId);
+    } catch (error) {
+      if (error instanceof ConsoleStreamStateUnavailableError) {
+        throw new SessionCheckUnavailableError();
+      }
       return false;
     }
+    if (verified.refreshRowId !== refreshRowId) return false;
+    let principal: Principal | null;
+    try {
+      principal = await this.loadPrincipal(principalId);
+    } catch {
+      throw new SessionCheckUnavailableError();
+    }
+    return principal !== null && principal.role === 'ADMIN';
   }
 
   private requireHeader(
@@ -954,7 +1037,23 @@ export type ReserveOutcome =
   | { kind: 'refused'; code: string }
   | { kind: 'uncertain' };
 
-type BoundedJson = { error?: string; operationId?: string; state?: string };
+type BoundedJson = {
+  error?: string;
+  operationId?: string;
+  state?: string;
+  profile?: string;
+  epoch?: string;
+  workspace?: { device?: string; inode?: string };
+  probes?: { nodev?: boolean };
+  version?: number;
+  quotaBytes?: number;
+  usedBytes?: number;
+  quotaInodes?: number;
+  usedInodes?: number;
+  activeFiles?: number;
+  reserveBytes?: number;
+  reserveInodes?: number;
+};
 
 async function readBoundedFetchJson(response: Response, limit = 4096): Promise<BoundedJson | null> {
   if (response.body === null) return null;
@@ -1119,8 +1218,26 @@ export class HelperApi {
         signal: AbortSignal.timeout(5_000),
       });
       if (!response.ok) return null;
-      // SAFETY: helper capabilities JSON is validated by the caller before use.
-      return (await response.json()) as HelperCapabilities;
+      const body = await readBoundedFetchJson(response);
+      if (
+        body === null ||
+        body.profile === undefined ||
+        body.epoch === undefined ||
+        body.workspace === undefined ||
+        !/^[0-9]{1,20}$/u.test(body.workspace.device ?? '') ||
+        !/^[0-9]{1,20}$/u.test(body.workspace.inode ?? '') ||
+        body.probes === undefined ||
+        (body.probes.nodev !== true && body.probes.nodev !== false)
+      ) {
+        return null;
+      }
+      if (body.profile !== 'files-v1') return null;
+      return {
+        profile: body.profile,
+        epoch: body.epoch,
+        workspace: { device: body.workspace.device, inode: body.workspace.inode },
+        probes: { nodev: body.probes.nodev },
+      };
     } catch {
       return null;
     }
@@ -1272,7 +1389,10 @@ export class HelperApi {
           }
           outbound.end();
         } catch (error) {
-          if (error instanceof SessionRevokedError) {
+          if (
+            error instanceof SessionRevokedError ||
+            error instanceof SessionCheckUnavailableError
+          ) {
             if (!settled) {
               settled = true;
               if (idleTimer !== null) clearTimeout(idleTimer);
@@ -1285,7 +1405,7 @@ export class HelperApi {
           abortLocal('CLIENT_ABORTED');
         }
       })().catch((error) => {
-        if (error instanceof SessionRevokedError) {
+        if (error instanceof SessionRevokedError || error instanceof SessionCheckUnavailableError) {
           reject(error);
           return;
         }
@@ -1314,8 +1434,18 @@ export class HelperApi {
         signal: AbortSignal.timeout(5_000),
       });
       if (!response.ok) return null;
-      // SAFETY: helper capacity JSON is a bounded protocol object validated by capacityHasHeadroom.
-      return (await response.json()) as HelperCapacity;
+      const body = await readBoundedFetchJson(response);
+      if (body === null) return null;
+      return {
+        version: body.version,
+        quotaBytes: body.quotaBytes,
+        usedBytes: body.usedBytes,
+        quotaInodes: body.quotaInodes,
+        usedInodes: body.usedInodes,
+        activeFiles: body.activeFiles,
+        reserveBytes: body.reserveBytes,
+        reserveInodes: body.reserveInodes,
+      };
     } catch {
       return null;
     }
