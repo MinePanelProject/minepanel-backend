@@ -183,12 +183,14 @@ MUST NOT gate the core Minecraft management path.
 ## 5. Committed — Core operations (phase `3`)
 
 Item order is the published order in `roadmap.json`; it expresses dependency order, not a schedule.
-Six features are closed flag-gated behind their default-off flags: console command broker, read-only
-console log streaming, player telemetry, stopped-server backups, verified download and stopped-server
-restore. Restore passed the final real-Docker chain on `f940adb` / helper `ed644854…` (happy path,
+Seven features are closed flag-gated behind their default-off flags: console command broker, read-only
+console log streaming, player telemetry, stopped-server backups, verified download, stopped-server
+restore and controlled filesystem writes (create-only increment B). Restore passed the final
+real-Docker chain on `f940adb` / helper `ed644854…` (happy path,
 EXTRACTING/post-exchange/EXCHANGE_INTENT restarts, failed-proof rollback, flag-off and idempotency);
-`SERVER_FILESYSTEM_RESTORE_ENABLED=false` and activation restrictions remain documented. The remaining
-Phase 3 features are pending.
+`SERVER_FILESYSTEM_RESTORE_ENABLED=false` and activation restrictions remain documented.
+`SERVER_FILESYSTEM_WRITES_ENABLED=false` and create-only scope restrictions remain documented for
+writes. The remaining Phase 3 features are pending.
 
 **Delivered prerequisite:** database role separation (break-glass superuser, migration/owner role,
 runtime DML role with append-only SELECT/INSERT-only privileges) is implemented and verified; it
@@ -202,7 +204,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 4 | Stopped-server backups | `CLOSED` — flag-gated | Unit/e2e and trusted stopped-server backup smoke; `SERVER_FILE_MANAGER_ENABLED=false` |
 | 5 | Verified backup download | `CLOSED` — flag-gated | Unit/e2e and real-Docker download smoke |
 | 6 | Stopped-server restore | `CLOSED` — flag-gated | Final real-Docker chain on `f940adb`/helper `ed644854…` passed: happy path `SUCCEEDED`, EXTRACTING/post-exchange/EXCHANGE_INTENT restarts, failed-proof `NEEDS_ROLLBACK→ROLLED_BACK`, flag-off 404 and idempotency; independent final review PASS. Restrictions: single-backend pilot (multi-instance requires owner sign-off), 422 proof/quota coarse, `0644` unsigned proof trust; `SERVER_FILESYSTEM_RESTORE_ENABLED=false` |
-| 7 | Controlled filesystem writes | `IMPLEMENTED` (A+B1+B2) | PG boundary/schema/fences + migration 0028 approved helper proof, separate `files-v1` Rust helper (capacity, opaque ETag) and NestJS create-only routes/ingress/admission/durability with session revalidation, pull-driven streaming and quota headroom on `feat/files-b-create`; Rust tests + NestJS unit + PG e2e pass, flags off; real kernel project quota, C/D real-Docker/Pi gates, enablement and item-10 routes remain |
+| 7 | Controlled filesystem writes | `CLOSED` — flag-gated | Increments A+B1+B2 (create-only) merged at `333a0b2`: PG boundary/schema/fences, migration 0028 approved helper proof, separate `files-v1` helper (staging, seal, opaque versioned ETag, quota), create-only NestJS routes with stopped-target/mount/enrollment/run-identity pre-commit rechecks, bounded helper reads, read/IP budgets and crash reconcile. Rust 110 tests, NestJS 1,121 unit + 34 PG e2e, independent review PASS (recheck3 on `6daee33`, cleanup `333a0b2`); `SERVER_FILESYSTEM_WRITES_ENABLED=false`. Remaining enable gates: real kernel project-quota enforcement, increments C (item-10 routes) and D (real-Docker arm64/Pi pilot, runbooks) |
 | 8 | Scheduler foundation | `IMPLEMENTED` | Migrations/tests merged behind `SERVER_SCHEDULER_ENABLED=false`; real-clock/lease/SIGTERM gate pending |
 | 9 | Scheduled tasks | `IMPLEMENTED` (backup-only) | Backup dispatch/recovery/core safety merged behind `SERVER_SCHEDULER_BACKUP_ENABLED=false`; restart/start/stop/commands and real gate pending |
 | 10 | File manager | `SPECIFIED` / `IMPLEMENTED` A | Boundary behind flags; routes/UI/runtime pending |
@@ -229,11 +231,14 @@ Open decisions and accepted engineering items that constrain this phase are list
 - **Item 6 restore:** `CLOSED` flag-gated after the final real-Docker chain and independent PASS;
   single-backend pilot only (multi-instance requires owner sign-off), 422 proof/quota mapping coarse,
   and the proof is an unsigned `0644` filesystem artifact.
-- **Item 7 filesystem writes:** increments A+B1+B2 (PG boundary/schema/fences + migration 0028
-  approved helper proof, `files-v1` helper with capacity/opaque ETag, create-only NestJS routes with
-  stopped-target/mount proof, session revalidation, streaming and quota-headroom checks) are
-  implemented behind flags; real kernel project-quota enforcement, C/D real-Docker/Pi gates,
-  enablement and item-10 routes remain. Item 7 is not CLOSED and `roadmap.json` stays unchanged.
+- **Item 7 filesystem writes:** `CLOSED` flag-gated for create-only increment B after independent
+  PASS (recheck3 on `6daee33`, cleanup `333a0b2`): increments A+B1+B2 (PG boundary/schema/fences,
+  migration 0028 approved helper proof, `files-v1` helper with staging/seal/opaque versioned ETag,
+  create-only NestJS routes with stopped-target/mount/enrollment/run-identity pre-commit rechecks,
+  bounded helper reads, read/IP budgets and crash reconcile). Single-process in-memory rate
+  counters and single-backend pilot only; remaining enable gates: real kernel project-quota
+  enforcement, increments C (item-10 backend routes) and D (real-Docker arm64/Pi pilot, runbooks),
+  enablement decisions. `roadmap.json` records item 7 complete; item 10 unchanged.
 - **Items 8–9 scheduler:** foundation and backup-only scheduled tasks are implemented behind flags;
   real-clock/lease/SIGTERM, planner wiring and restart/start/stop/commands remain.
 - **Item 10 file manager:** boundary only; routes, UI and runtime validation remain.
