@@ -5,7 +5,6 @@ import {
   ForbiddenException,
   Get,
   Headers,
-  HttpCode,
   HttpException,
   HttpStatus,
   NotFoundException,
@@ -15,6 +14,7 @@ import {
   Put,
   Query,
   Req,
+  Res,
   ServiceUnavailableException,
   UnsupportedMediaTypeException,
   UseGuards,
@@ -30,7 +30,7 @@ type OperationView = {
   entry?: { name: string; sizeBytes: number; etag: string };
 };
 
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import {
   FileBusyError,
   FileCreateService,
@@ -93,16 +93,30 @@ export class FilesController {
   constructor(private readonly service: FileCreateService) {}
 
   @Put('content')
-  @HttpCode(HttpStatus.ACCEPTED)
   async create(
     @Param('serverId') serverId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
     @Query() query: Record<string, string>,
     @Req() req: Request,
-  ): Promise<{ operationId: string; status: string }> {
+    @Res({ passthrough: true }) res: Pick<Response, 'status' | 'setHeader'>,
+  ): Promise<{
+    operationId: string;
+    status: string;
+    entry?: { name: string; sizeBytes: number; etag: string };
+  }> {
     const user = this.extractUser(req);
     try {
-      return await this.service.create(user.id, serverId, headers, query, req);
+      const result = await this.service.create(user.id, serverId, headers, query, req);
+      if (result.status === 'SUCCEEDED') {
+        res.status(201);
+      } else {
+        res.status(202);
+        res.setHeader(
+          'Location',
+          `/api/servers/${serverId}/files/operations/${result.operationId}`,
+        );
+      }
+      return result;
     } catch (error) {
       throw mapError(error instanceof Error ? error : new Error('file operation failed'));
     }

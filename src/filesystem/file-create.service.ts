@@ -45,6 +45,11 @@ export class FileUnsupportedMediaError extends Error {}
 
 type OperationRow = typeof serverFileOperations.$inferSelect;
 type Principal = { id: string; role: string };
+type CreatedOperation = {
+  operationId: string;
+  status: string;
+  entry?: { name: string; sizeBytes: number; etag: string };
+};
 
 export const validateFileName = (value: string): boolean => FILE_NAME.test(value);
 
@@ -149,7 +154,28 @@ export class FileCreateService implements OnModuleInit {
     headers: Record<string, string | string[] | undefined>,
     query: Record<string, string>,
     req: Request,
-  ): Promise<{ operationId: string; status: string }> {
+  ): Promise<CreatedOperation> {
+    const principal = await this.loadPrincipal(operatorId);
+    if (!principal) throw new FileNotFoundError();
+    const visible =
+      principal.role === 'ADMIN'
+        ? (await this.loadVisibleAdminServer(serverId)) !== null
+        : await this.serverVisible(principal, serverId);
+    if (!visible) throw new FileNotFoundError();
+    const [pilot] = await this.db
+      .select()
+      .from(serverFileEnrollment)
+      .where(
+        and(
+          eq(serverFileEnrollment.id, 'singleton'),
+          eq(serverFileEnrollment.state, 'ACTIVE'),
+          eq(serverFileEnrollment.serverId, serverId),
+        ),
+      )
+      .limit(1);
+    if (pilot === undefined) throw new FileNotFoundError();
+    if (principal.role !== 'ADMIN') throw new FileForbiddenError();
+
     const name = this.requireHeader(headers, 'x-minepanel-file-name');
     if (!validateFileName(name ?? '')) throw new FileValidationError();
     const key = this.requireHeader(headers, 'idempotency-key');
@@ -169,18 +195,33 @@ export class FileCreateService implements OnModuleInit {
     if (!Number.isSafeInteger(length) || length < 0) throw new FileValidationError();
     if (length > MAX_FILE_BYTES) throw new FileTooLargeError();
 
-    const principal = await this.loadPrincipal(operatorId);
-    if (!principal) throw new FileNotFoundError();
-    if (principal.role !== 'ADMIN') {
-      const visible = await this.serverVisible(principal, serverId);
-      if (!visible) throw new FileNotFoundError();
-      throw new FileForbiddenError();
-    }
-    const server = await this.loadVisibleAdminServer(serverId);
-    if (!server) throw new FileNotFoundError();
+    const replayRow = await this.findReplay(serverId, operatorId, key ?? '');
+    if (replayRow !== undefined) return this.replayResponse(replayRow, name ?? '', serverId);
 
     const admission = await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
+      const [raced] = await tx
+        .select()
+        .from(serverFileOperations)
+        .where(
+          and(
+            eq(serverFileOperations.serverId, serverId),
+            eq(serverFileOperations.actorId, operatorId),
+            eq(serverFileOperations.idempotencyKey, key ?? ''),
+          ),
+        )
+        .limit(1);
+      if (raced !== undefined) {
+        if (
+          raced.name !== name ||
+          raced.kind !== 'CREATE' ||
+          !raced.expectedAbsent ||
+          raced.capturedServerId !== serverId
+        ) {
+          throw new FileIdempotencyConflictError();
+        }
+        return { replay: raced, created: false };
+      }
       const [enrollment] = await tx
         .select()
         .from(serverFileEnrollment)
@@ -199,29 +240,6 @@ export class FileCreateService implements OnModuleInit {
       if (await hasActiveBackup(tx, serverId)) throw new FileBusyError();
       if (await hasActiveRestore(tx, serverId)) throw new FileBusyError();
       if (await hasActiveFileOperation(tx, serverId)) throw new FileBusyError();
-
-      const [existing] = await tx
-        .select()
-        .from(serverFileOperations)
-        .where(
-          and(
-            eq(serverFileOperations.serverId, serverId),
-            eq(serverFileOperations.actorId, operatorId),
-            eq(serverFileOperations.idempotencyKey, key ?? ''),
-          ),
-        )
-        .limit(1);
-      if (existing !== undefined) {
-        if (
-          existing.name !== name ||
-          existing.kind !== 'CREATE' ||
-          !existing.expectedAbsent ||
-          existing.capturedServerId !== serverId
-        ) {
-          throw new FileIdempotencyConflictError();
-        }
-        return { replay: existing, created: false };
-      }
       const now = new Date();
       const [row] = await tx
         .insert(serverFileOperations)
@@ -265,9 +283,7 @@ export class FileCreateService implements OnModuleInit {
       return { replay: row, created: true };
     });
 
-    if (!admission.created) {
-      return { operationId: admission.replay.id, status: admission.replay.state };
-    }
+    if (!admission.created) return this.replayResponse(admission.replay, name ?? '', serverId);
     const operation = admission.replay;
     const config = readFilesystemConfig(this.configService);
     if (config.fsFilesHelperUrl === null || config.fsFilesHelperTokenFile === null) {
@@ -374,7 +390,12 @@ export class FileCreateService implements OnModuleInit {
         await this.ambiguousOperation(operation, 'CAS_LOST');
         throw new FileHelperUnavailableError();
       }
-      return { operationId: operation.id, status: 'SUCCEEDED' };
+      const succeeded = await this.findReplay(
+        operation.serverId,
+        operation.actorId,
+        operation.idempotencyKey,
+      );
+      return this.replayResponse(succeeded ?? operation, operation.name, operation.serverId);
     } catch (error) {
       if (error instanceof FileHelperUnavailableError || error instanceof FileExistsConflictError)
         throw error;
@@ -401,6 +422,18 @@ export class FileCreateService implements OnModuleInit {
     if (!principal) throw new FileNotFoundError();
     const visible = await this.serverVisible(principal, serverId);
     if (!visible) throw new FileNotFoundError();
+    const [pilot] = await this.db
+      .select({ id: serverFileEnrollment.id })
+      .from(serverFileEnrollment)
+      .where(
+        and(
+          eq(serverFileEnrollment.id, 'singleton'),
+          eq(serverFileEnrollment.state, 'ACTIVE'),
+          eq(serverFileEnrollment.serverId, serverId),
+        ),
+      )
+      .limit(1);
+    if (pilot === undefined) throw new FileNotFoundError();
     if (principal.role !== 'ADMIN') throw new FileForbiddenError();
     const [row] = await this.db
       .select()
@@ -426,6 +459,40 @@ export class FileCreateService implements OnModuleInit {
           sizeBytes: row.stageCount,
           etag: `"${row.stageDigest}"`,
         },
+      };
+    }
+    return base;
+  }
+
+  private async findReplay(serverId: string, actorId: string, key: string) {
+    const [row] = await this.db
+      .select()
+      .from(serverFileOperations)
+      .where(
+        and(
+          eq(serverFileOperations.serverId, serverId),
+          eq(serverFileOperations.actorId, actorId),
+          eq(serverFileOperations.idempotencyKey, key),
+        ),
+      )
+      .limit(1);
+    return row;
+  }
+
+  private replayResponse(row: OperationRow, name: string, serverId: string): CreatedOperation {
+    if (
+      row.name !== name ||
+      row.kind !== 'CREATE' ||
+      !row.expectedAbsent ||
+      row.capturedServerId !== serverId
+    ) {
+      throw new FileIdempotencyConflictError();
+    }
+    const base = { operationId: row.id, status: row.state };
+    if (row.state === 'SUCCEEDED' && row.stageDigest && row.stageCount !== null) {
+      return {
+        ...base,
+        entry: { name: row.name, sizeBytes: row.stageCount, etag: `"${row.stageDigest}"` },
       };
     }
     return base;

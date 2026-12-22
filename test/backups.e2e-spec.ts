@@ -1367,8 +1367,10 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .set('If-None-Match', '*')
       .set('Content-Type', 'application/octet-stream')
       .send(Buffer.from('hello'))
-      .expect(202);
+      .expect(201);
     expect(created.body.status).toBe('SUCCEEDED');
+    expect(created.headers.location).toBeUndefined();
+    expect(created.body.entry?.name).toBe('notes.txt');
     const replay = await adminAgent
       .put(`/api/servers/${filesServerId}/files/content`)
       .set('X-MinePanel-File-Name', 'notes.txt')
@@ -1376,7 +1378,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .set('If-None-Match', '*')
       .set('Content-Type', 'application/octet-stream')
       .send(Buffer.from('hello'))
-      .expect(202);
+      .expect(201);
     expect(replay.body.operationId).toBe(created.body.operationId);
     await adminAgent
       .put(`/api/servers/${filesServerId}/files/content`)
@@ -1512,6 +1514,13 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .post('/api/auth/login')
       .send({ identifier: modName, password: 'ModPassword123!' })
       .expect(200);
+    await db.insert(schema.serverAccess).values({
+      id: crypto.randomUUID(),
+      userId: mod.id,
+      serverId: runningServerId,
+      status: 'APPROVED',
+      approvedAt: new Date(),
+    });
     await modAgent
       .put(`/api/servers/${filesServerId}/files/content`)
       .set('X-MinePanel-File-Name', 'mod.txt')
@@ -1520,9 +1529,25 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .set('Content-Type', 'application/octet-stream')
       .send(Buffer.from('hello'))
       .expect(403);
+    await modAgent
+      .put(`/api/servers/${runningServerId}/files/content`)
+      .set('X-MinePanel-File-Name', 'mod.txt')
+      .set('Idempotency-Key', nextKey())
+      .set('If-None-Match', '*')
+      .set('Content-Type', 'application/octet-stream')
+      .send(Buffer.from('hello'))
+      .expect(404);
     await userAgent
       .put(`/api/servers/${filesServerId}/files/content`)
       .set('X-MinePanel-File-Name', 'user.txt')
+      .set('Idempotency-Key', nextKey())
+      .set('If-None-Match', '*')
+      .set('Content-Type', 'application/octet-stream')
+      .send(Buffer.from('hello'))
+      .expect(403);
+    await userAgent
+      .put(`/api/servers/${filesServerId}/files/content`)
+      .set('X-MinePanel-File-Name', 'Bad Name.txt')
       .set('Idempotency-Key', nextKey())
       .set('If-None-Match', '*')
       .set('Content-Type', 'application/octet-stream')
