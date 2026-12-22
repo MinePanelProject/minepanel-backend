@@ -82,41 +82,47 @@ export class SchedulerBackupService {
       await this.skipRun(run.id, 'BACKUP_DISABLED');
       return;
     }
-    let preflight: { ok: true; budget: number } | { ok: false; reason: string };
-    try {
-      preflight = await this.preflight(run);
-    } catch {
-      await this.skipRun(run.id, 'BACKUP_PREFLIGHT_UNAVAILABLE');
-      return;
-    }
-    if (!preflight.ok) {
-      await this.skipRun(run.id, preflight.reason);
-      return;
-    }
-    let admitted: { ok: true; backupId: string } | { ok: false; reason: string };
-    try {
-      admitted = await this.admit(run, preflight);
-    } catch {
-      await this.skipRun(run.id, 'BACKUP_ADMISSION_UNAVAILABLE');
-      return;
-    }
-    if (!admitted.ok) {
-      await this.skipRun(run.id, admitted.reason);
-      return;
+    let backupId: string;
+    if (run.scheduledBackupId !== null) {
+      backupId = run.scheduledBackupId;
+    } else {
+      let preflight: { ok: true; budget: number } | { ok: false; reason: string };
+      try {
+        preflight = await this.preflight(run);
+      } catch {
+        await this.handlePreEffectFailure(run, 'BACKUP_PREFLIGHT_UNAVAILABLE');
+        return;
+      }
+      if (!preflight.ok) {
+        await this.skipRun(run.id, preflight.reason);
+        return;
+      }
+      let admitted: { ok: true; backupId: string } | { ok: false; reason: string };
+      try {
+        admitted = await this.admit(run, preflight);
+      } catch {
+        await this.handlePreEffectFailure(run, 'BACKUP_ADMISSION_UNAVAILABLE');
+        return;
+      }
+      if (!admitted.ok) {
+        await this.skipRun(run.id, admitted.reason);
+        return;
+      }
+      backupId = admitted.backupId;
     }
     let permitted = false;
     try {
-      permitted = await this.permit(run.id, admitted.backupId, run.workerId, run.generation);
+      permitted = await this.permit(run.id, backupId, run.workerId, run.generation);
     } catch {
-      await this.skipRun(run.id, 'BACKUP_PERMIT_UNAVAILABLE');
+      await this.handlePreEffectFailure(run, 'BACKUP_PERMIT_UNAVAILABLE');
       return;
     }
     if (!permitted) {
-      await this.sealPermitRefused(run.id, admitted.backupId, run.workerId, run.generation);
+      await this.sealPermitRefused(run.id, backupId, run.workerId, run.generation);
       return;
     }
     try {
-      await this.send(run.id, admitted.backupId, run.workerId, run.generation);
+      await this.send(run.id, backupId, run.workerId, run.generation);
     } catch {
       await this.markAmbiguous(run.id, 'BACKUP_DISPATCH_AMBIGUOUS');
     }
@@ -445,19 +451,171 @@ export class SchedulerBackupService {
     });
   }
 
+  private retryDelayMs(runId: string, attempts: number): number {
+    const base = attempts <= 1 ? 15_000 : 60_000;
+    let hash = 2166136261;
+    const input = `${runId}:${attempts}`;
+    for (let index = 0; index < input.length; index += 1) {
+      hash ^= input.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    const jitter = Math.abs(hash) % 5_001;
+    return base + jitter;
+  }
+
+  private async handlePreEffectFailure(run: RunRow, reason: string): Promise<void> {
+    const retried = await this.db.transaction(async (tx) => {
+      await tx
+        .select({ id: schedulerControl.id })
+        .from(schedulerControl)
+        .where(eq(schedulerControl.id, 'singleton'))
+        .for('update');
+      const [located] = await tx
+        .select({ scheduleId: schedulerRuns.scheduleId })
+        .from(schedulerRuns)
+        .where(eq(schedulerRuns.id, run.id))
+        .limit(1);
+      if (located !== undefined) {
+        await tx
+          .select({ id: schedulerDefinitions.id })
+          .from(schedulerDefinitions)
+          .where(eq(schedulerDefinitions.id, located.scheduleId))
+          .for('update');
+      }
+      const [current] = await tx
+        .select()
+        .from(schedulerRuns)
+        .where(eq(schedulerRuns.id, run.id))
+        .for('update');
+      await lockLifecycle(tx);
+      if (
+        current === undefined ||
+        current.state !== 'RUNNING' ||
+        current.workerId !== (run.workerId ?? '') ||
+        current.generation !== run.generation
+      ) {
+        return true;
+      }
+      const [clock] = await tx.execute<{ now: string }>(sql`SELECT clock_timestamp()::text AS now`);
+      const now = new Date(clock?.now ?? 0);
+      const delay = this.retryDelayMs(run.id, current.attempts);
+      const canRetry = current.attempts < 3 && current.startBy.getTime() > now.getTime() + delay;
+      if (canRetry) {
+        await tx
+          .update(schedulerRuns)
+          .set({
+            state: 'RETRY_WAIT',
+            reason,
+            readyAt: new Date(now.getTime() + delay),
+            leaseExpiresAt: null,
+            workerId: null,
+            deadlineAt: null,
+          })
+          .where(eq(schedulerRuns.id, run.id));
+        await this.audit.record(
+          {
+            actor: SYSTEM_ACTOR,
+            action: AUDIT_ACTIONS.schedulerRunRetry,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            metadata: { from: 'RUNNING', to: 'RETRY_WAIT', reason, attempt: current.attempts },
+          },
+          tx,
+        );
+        await this.events.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+            targetType: AUDIT_TARGET_TYPES.schedulerRun,
+            targetId: run.id,
+            actor: SYSTEM_ACTOR,
+            payload: { from: 'RUNNING', to: 'RETRY_WAIT', reason, attempt: current.attempts },
+          },
+          tx,
+        );
+        return true;
+      }
+      return false;
+    });
+    if (retried) return;
+    if (run.scheduledBackupId !== null) {
+      await this.sealPermitRefused(
+        run.id,
+        run.scheduledBackupId,
+        run.workerId,
+        run.generation,
+        reason,
+      );
+      return;
+    }
+    await this.skipRun(run.id, reason);
+  }
+
   private async sealPermitRefused(
     runId: string,
     backupId: string,
     workerId: string | null,
     generation: number,
+    reason = 'BACKUP_PERMIT_REFUSED',
   ): Promise<void> {
+    // Lock order: control row -> definition -> run -> lifecycle 7332 -> backup row.
     await this.db.transaction(async (tx) => {
+      await tx
+        .select({ id: schedulerControl.id })
+        .from(schedulerControl)
+        .where(eq(schedulerControl.id, 'singleton'))
+        .for('update');
+      const [located] = await tx
+        .select({ scheduleId: schedulerRuns.scheduleId })
+        .from(schedulerRuns)
+        .where(eq(schedulerRuns.id, runId))
+        .limit(1);
+      if (located !== undefined) {
+        await tx
+          .select({ id: schedulerDefinitions.id })
+          .from(schedulerDefinitions)
+          .where(eq(schedulerDefinitions.id, located.scheduleId))
+          .for('update');
+      }
+      const [run] = await tx
+        .select()
+        .from(schedulerRuns)
+        .where(eq(schedulerRuns.id, runId))
+        .for('update');
+      await lockLifecycle(tx);
+      const [backup] = await tx
+        .select()
+        .from(serverBackups)
+        .where(eq(serverBackups.id, backupId))
+        .for('update');
+      if (
+        run === undefined ||
+        backup === undefined ||
+        run.state !== 'RUNNING' ||
+        run.workerId !== (workerId ?? '') ||
+        run.generation !== generation ||
+        backup.status !== 'PENDING'
+      ) {
+        return;
+      }
+      const backupUpdated = await tx
+        .update(serverBackups)
+        .set({
+          status: 'FAILED',
+          errorCode: reason,
+          finishedAt: sql`clock_timestamp()`,
+        })
+        .where(and(eq(serverBackups.id, backupId), eq(serverBackups.status, 'PENDING')))
+        .returning({ id: serverBackups.id });
+      if (backupUpdated.length === 0) return;
       const updated = await tx
         .update(schedulerRuns)
         .set({
           state: 'SKIPPED',
-          reason: 'BACKUP_PERMIT_REFUSED',
+          reason,
           finishedAt: sql`clock_timestamp()`,
+          leaseExpiresAt: null,
+          workerId: null,
+          deadlineAt: null,
         })
         .where(
           and(
@@ -468,15 +626,34 @@ export class SchedulerBackupService {
           ),
         )
         .returning({ id: schedulerRuns.id });
-      if (updated.length === 0) return;
-      await tx
-        .update(serverBackups)
-        .set({
-          status: 'FAILED',
-          errorCode: 'BACKUP_PERMIT_REFUSED',
-          finishedAt: sql`clock_timestamp()`,
-        })
-        .where(and(eq(serverBackups.id, backupId), eq(serverBackups.status, 'PENDING')));
+      if (updated.length === 0) throw new Error('run state changed during permit seal');
+      await this.audit.record(
+        {
+          actor: SYSTEM_ACTOR,
+          action: AUDIT_ACTIONS.schedulerBackupState,
+          targetType: AUDIT_TARGET_TYPES.schedulerRun,
+          targetId: runId,
+          metadata: {
+            backupId,
+            from: 'RUNNING',
+            to: 'SKIPPED',
+            backupFrom: 'PENDING',
+            backupTo: 'FAILED',
+            reason,
+          },
+        },
+        tx,
+      );
+      await this.events.emit(
+        {
+          type: SYSTEM_EVENT_TYPES.schedulerRunChanged,
+          targetType: AUDIT_TARGET_TYPES.schedulerRun,
+          targetId: runId,
+          actor: SYSTEM_ACTOR,
+          payload: { from: 'RUNNING', to: 'SKIPPED', backupId, reason },
+        },
+        tx,
+      );
     });
   }
 

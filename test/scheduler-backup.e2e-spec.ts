@@ -1,7 +1,8 @@
+/* eslint-disable anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion */
 import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { ConfigService } from '@nestjs/config';
-import { eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import { AuditService } from '../src/audit/audit.service';
@@ -465,5 +466,187 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
       (await db.select().from(schema.schedulerRuns).where(eq(schema.schedulerRuns.id, run.id)))[0]
         ?.state,
     ).toBe('AMBIGUOUS');
+  });
+  it('sealPermitRefused writes audit and event atomically and refuses non-PENDING backup', async () => {
+    const backupId = await backupRow('PENDING');
+    const run = await runRow({ scheduledBackupId: backupId });
+    const call = service as unknown as {
+      sealPermitRefused(
+        runId: string,
+        backupId: string,
+        workerId: string | null,
+        generation: number,
+      ): Promise<void>;
+    };
+    await call.sealPermitRefused(run.id, backupId, run.workerId, run.generation);
+    const [backup] = await db
+      .select()
+      .from(schema.serverBackups)
+      .where(eq(schema.serverBackups.id, backupId));
+    const [row] = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.id, run.id));
+    expect(backup?.status).toBe('FAILED');
+    expect(row?.state).toBe('SKIPPED');
+    expect(row?.reason).toBe('BACKUP_PERMIT_REFUSED');
+    const audits = await db
+      .select()
+      .from(schema.auditLog)
+      .where(
+        and(
+          eq(schema.auditLog.targetId, run.id),
+          eq(schema.auditLog.action, 'scheduler.backup.state'),
+        ),
+      );
+    expect(
+      audits.filter((audit) => (audit.metadata as { backupId?: string }).backupId === backupId),
+    ).toHaveLength(1);
+    const events = await db
+      .select()
+      .from(schema.systemEvents)
+      .where(
+        and(
+          eq(schema.systemEvents.targetId, run.id),
+          eq(schema.systemEvents.type, 'scheduler.run.changed'),
+        ),
+      );
+    expect(
+      events.some((event) => {
+        const payload = event.payload as { backupId?: string; to?: string };
+        return payload.backupId === backupId && payload.to === 'SKIPPED';
+      }),
+    ).toBe(true);
+    const busyBackup = await backupRow('SUCCEEDED');
+    const busyRun = await runRow({ scheduledBackupId: busyBackup });
+    await call.sealPermitRefused(busyRun.id, busyBackup, busyRun.workerId, busyRun.generation);
+    const [busyRunRow] = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.id, busyRun.id));
+    const [busyBackupRow] = await db
+      .select()
+      .from(schema.serverBackups)
+      .where(eq(schema.serverBackups.id, busyBackup));
+    expect(busyRunRow?.state).toBe('RUNNING');
+    expect(busyBackupRow?.status).toBe('SUCCEEDED');
+    const busyAudits = await db
+      .select()
+      .from(schema.auditLog)
+      .where(
+        and(
+          eq(schema.auditLog.targetId, busyRun.id),
+          eq(schema.auditLog.action, 'scheduler.backup.state'),
+        ),
+      );
+    expect(busyAudits).toHaveLength(0);
+  });
+
+  it('retries transient pre-effect unavailability with bounded 15s/60s delays and then skips', async () => {
+    const run = await runRow();
+    docker.checkBackupQuiescence.mockRejectedValueOnce(new Error('helper unavailable'));
+    await service.execute(run);
+    const retryRow = async (id: string) => {
+      const [row] = await db
+        .select()
+        .from(schema.schedulerRuns)
+        .where(eq(schema.schedulerRuns.id, id));
+      return row;
+    };
+    const first = await retryRow(run.id);
+    expect(first?.state).toBe('RETRY_WAIT');
+    expect(first?.reason).toBe('BACKUP_PREFLIGHT_UNAVAILABLE');
+    const firstWait = (first?.readyAt?.getTime() ?? 0) - Date.now();
+    expect(firstWait).toBeGreaterThanOrEqual(13_000);
+    expect(helper.create).not.toHaveBeenCalled();
+    const retries = await db
+      .select()
+      .from(schema.auditLog)
+      .where(
+        and(
+          eq(schema.auditLog.targetId, run.id),
+          eq(schema.auditLog.action, 'scheduler.run.retry'),
+        ),
+      );
+    expect(retries).toHaveLength(1);
+    await db
+      .update(schema.schedulerRuns)
+      .set({
+        state: 'RUNNING',
+        attempts: 2,
+        workerId: crypto.randomUUID(),
+        generation: run.generation + 1,
+        leaseExpiresAt: new Date(Date.now() + 30_000),
+        deadlineAt: new Date(Date.now() + 10_000),
+      })
+      .where(eq(schema.schedulerRuns.id, run.id));
+    const second = await retryRow(run.id);
+    if (second === undefined) throw new Error('run missing');
+    docker.checkBackupQuiescence.mockRejectedValueOnce(new Error('helper unavailable'));
+    await service.execute(second);
+    const secondRow = await retryRow(run.id);
+    expect(secondRow?.state).toBe('RETRY_WAIT');
+    expect((secondRow?.readyAt?.getTime() ?? 0) - Date.now()).toBeGreaterThanOrEqual(58_000);
+    await db
+      .update(schema.schedulerRuns)
+      .set({
+        state: 'RUNNING',
+        attempts: 3,
+        workerId: crypto.randomUUID(),
+        generation: second.generation + 1,
+        leaseExpiresAt: new Date(Date.now() + 30_000),
+        deadlineAt: new Date(Date.now() + 10_000),
+      })
+      .where(eq(schema.schedulerRuns.id, run.id));
+    const third = await retryRow(run.id);
+    if (third === undefined) throw new Error('run missing');
+    docker.checkBackupQuiescence.mockRejectedValueOnce(new Error('helper unavailable'));
+    await service.execute(third);
+    const thirdRow = await retryRow(run.id);
+    expect(thirdRow?.state).toBe('SKIPPED');
+    expect(thirdRow?.reason).toBe('BACKUP_PREFLIGHT_UNAVAILABLE');
+    expect(helper.create).not.toHaveBeenCalled();
+  });
+  it('lets exactly one of two reconcile instances mark a deadline ambiguous', async () => {
+    const backupId = await backupRow('RUNNING');
+    const run = await runRow({
+      state: 'AWAITING_DOMAIN',
+      scheduledBackupId: backupId,
+      dispatchPermitAt: new Date(),
+      domainDeadlineAt: new Date(Date.now() - 1000),
+    });
+    const second = new SchedulerBackupService(
+      db,
+      new ConfigService({
+        SERVER_SCHEDULER_ENABLED: 'true',
+        SERVER_SCHEDULER_BACKUP_ENABLED: 'true',
+        SERVER_FILESYSTEM_ENABLED: 'true',
+        FS_HELPER_URL: 'http://helper.invalid',
+        FS_HELPER_TOKEN_FILE: '/tmp/helper-token',
+        FS_BACKUP_QUOTA_BYTES: '1000000000',
+      }),
+      // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
+      docker as unknown as DockerService,
+      // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
+      helper as unknown as HelperClient,
+      new AuditService(db),
+      new SystemEventsService(db),
+    );
+    await Promise.all([service.reconcile(), second.reconcile()]);
+    const [row] = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.id, run.id));
+    expect(row?.state).toBe('AMBIGUOUS');
+    const audits = await db
+      .select()
+      .from(schema.auditLog)
+      .where(
+        and(
+          eq(schema.auditLog.targetId, run.id),
+          eq(schema.auditLog.action, 'scheduler.backup.ambiguous'),
+        ),
+      );
+    expect(audits).toHaveLength(1);
   });
 });
