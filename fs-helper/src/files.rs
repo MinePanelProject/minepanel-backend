@@ -58,6 +58,8 @@ pub enum FilesConfigError {
     WorkspaceBoundary,
     WorkspaceEntryInvalid,
     WorkspaceOperationActive,
+    CapacityInvalid,
+    CapacityUnavailable,
 }
 
 impl FilesConfigError {
@@ -79,6 +81,8 @@ impl FilesConfigError {
             Self::WorkspaceBoundary => "files workspace contains an unknown entry",
             Self::WorkspaceEntryInvalid => "files workspace entry is invalid",
             Self::WorkspaceOperationActive => "files workspace has an active operation",
+            Self::CapacityInvalid => "FS_FILES_QUOTA_* is invalid",
+            Self::CapacityUnavailable => "files workspace capacity is unavailable",
         }
     }
 }
@@ -92,6 +96,10 @@ pub struct FilesConfig {
     pub workspace_device: u64,
     pub workspace_inode: u64,
     pub workspace_nodev: bool,
+    pub files_quota_bytes: u64,
+    pub files_quota_inodes: u64,
+    pub files_reserve_bytes: u64,
+    pub files_reserve_inodes: u64,
     pub epoch: String,
     _lock: Arc<File>,
 }
@@ -115,14 +123,19 @@ impl FilesConfig {
             return Err(FilesConfigError::SecretInvalid);
         }
         let digest: [u8; 32] = Sha256::digest(raw).into();
-        Self::open(
+        let mut config = Self::open(
             Path::new(&workspace),
             &profile,
             &epoch,
             Path::new(&lock),
             digest,
             bind,
-        )
+        )?;
+        config.files_quota_bytes = parse_capacity_env("FS_FILES_QUOTA_BYTES", 64 * 1024 * 1024)?;
+        config.files_quota_inodes = parse_capacity_env("FS_FILES_QUOTA_INODES", 256)?;
+        config.files_reserve_bytes = parse_capacity_env("FS_FILES_RESERVE_BYTES", 8 * 1024 * 1024)?;
+        config.files_reserve_inodes = parse_capacity_env("FS_FILES_RESERVE_INODES", 32)?;
+        Ok(config)
     }
 
     pub fn open(
@@ -201,6 +214,10 @@ impl FilesConfig {
             workspace_device,
             workspace_inode,
             workspace_nodev: nodev,
+            files_quota_bytes: 64 * 1024 * 1024,
+            files_quota_inodes: 256,
+            files_reserve_bytes: 8 * 1024 * 1024,
+            files_reserve_inodes: 32,
             epoch: epoch.to_string(),
             _lock: Arc::new(lock),
         };
@@ -280,6 +297,25 @@ impl FilesConfig {
             },
         })
     }
+}
+
+fn parse_capacity_env(name: &str, default: u64) -> Result<u64, FilesConfigError> {
+    let Some(raw) = std::env::var(name).ok() else {
+        return Ok(default);
+    };
+    if raw.is_empty()
+        || (raw != "0" && raw.starts_with('0'))
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(FilesConfigError::CapacityInvalid);
+    }
+    let value = raw
+        .parse::<u64>()
+        .map_err(|_| FilesConfigError::CapacityInvalid)?;
+    if value == 0 {
+        return Err(FilesConfigError::CapacityInvalid);
+    }
+    Ok(value)
 }
 
 fn validate_epoch(epoch: &str) -> Result<(), FilesConfigError> {
@@ -1105,6 +1141,107 @@ fn check_workspace_boundary(config: &FilesConfig) -> Result<(), FilesConfigError
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapacityView {
+    pub version: u32,
+    pub quota_bytes: u64,
+    pub used_bytes: u64,
+    pub quota_inodes: u64,
+    pub used_inodes: u64,
+    pub active_files: u64,
+    pub reserve_bytes: u64,
+    pub reserve_inodes: u64,
+}
+
+struct CapacityCounter {
+    used_bytes: u64,
+    used_inodes: u64,
+    active_files: u64,
+    raw_entries: u64,
+}
+
+impl CapacityCounter {
+    fn walk(&mut self, dir: &File, rel: &str, depth: usize) -> Result<(), FilesConfigError> {
+        if depth > 16 {
+            return Err(FilesConfigError::CapacityUnavailable);
+        }
+        let entries =
+            fs::read_dir(dir_path(dir)).map_err(|_| FilesConfigError::CapacityUnavailable)?;
+        for entry in entries {
+            self.raw_entries += 1;
+            if self.raw_entries > 1024 {
+                return Err(FilesConfigError::CapacityUnavailable);
+            }
+            let entry = entry.map_err(|_| FilesConfigError::CapacityUnavailable)?;
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                return Err(FilesConfigError::CapacityUnavailable);
+            };
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            let path =
+                RelativePath::parse(&name).map_err(|_| FilesConfigError::CapacityUnavailable)?;
+            let fd = open_beneath(
+                dir.as_fd(),
+                &path,
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0,
+            )
+            .map_err(|_| FilesConfigError::CapacityUnavailable)?;
+            let file = File::from(fd);
+            let meta = file
+                .metadata()
+                .map_err(|_| FilesConfigError::CapacityUnavailable)?;
+            let kind = meta.mode() & libc::S_IFMT;
+            if kind == libc::S_IFDIR {
+                self.used_inodes += 1;
+                self.walk(&file, &child_rel, depth + 1)?;
+            } else if kind == libc::S_IFREG {
+                self.used_inodes += 1;
+                self.used_bytes = self
+                    .used_bytes
+                    .checked_add(meta.len())
+                    .ok_or(FilesConfigError::CapacityUnavailable)?;
+                if !child_rel.starts_with(&format!("{TMP_DIR}/")) && child_rel != TMP_DIR {
+                    self.active_files += 1;
+                }
+            } else {
+                return Err(FilesConfigError::CapacityUnavailable);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn dir_path(dir: &File) -> PathBuf {
+    fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).unwrap_or_else(|_| PathBuf::new())
+}
+
+fn files_capacity(config: &FilesConfig) -> Result<CapacityView, FilesConfigError> {
+    let root =
+        File::open(&config.workspace_path).map_err(|_| FilesConfigError::CapacityUnavailable)?;
+    let mut counter = CapacityCounter {
+        used_bytes: 0,
+        used_inodes: 0,
+        active_files: 0,
+        raw_entries: 0,
+    };
+    counter.walk(&root, "", 0)?;
+    Ok(CapacityView {
+        version: 1,
+        quota_bytes: config.files_quota_bytes,
+        used_bytes: counter.used_bytes,
+        quota_inodes: config.files_quota_inodes,
+        used_inodes: counter.used_inodes,
+        active_files: counter.active_files,
+        reserve_bytes: config.files_reserve_bytes,
+        reserve_inodes: config.files_reserve_inodes,
+    })
+}
+
 fn load_operations(config: &FilesConfig) -> Result<Vec<Operation>, FilesConfigError> {
     let tmp_path = config.workspace_path.join(TMP_DIR);
     let entries = fs::read_dir(&tmp_path).map_err(|_| FilesConfigError::WorkspaceBoundary)?;
@@ -1420,9 +1557,21 @@ async fn seal(
     }
 }
 
+async fn files_capacity_handler(State(state): State<Arc<FilesState>>) -> Response {
+    match files_capacity(&state.config) {
+        Ok(view) => Json(view).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "CAPACITY_UNAVAILABLE" })),
+        )
+            .into_response(),
+    }
+}
+
 pub fn files_router(state: Arc<FilesState>) -> Router {
     Router::new()
         .route("/v1/files/capabilities", get(capabilities))
+        .route("/v1/files/capacity", get(files_capacity_handler))
         .route("/v1/files/ops", post(reserve))
         .route("/v1/files/ops/{id}", get(status))
         .route("/v1/files/ops/{id}/payload", put(payload))

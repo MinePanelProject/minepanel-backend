@@ -72,6 +72,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   let dockerTargetMode: 'ok' | 'drift' | 'unavailable' | 'drift_commit' = 'ok';
   let dockerTargetCalls = 0;
   let filesCapsEpoch = 'epoch-1';
+  let filesCapacityMode: 'ok' | 'lowBytes' | 'lowInodes' = 'ok';
   const filesPayloads = new Map<string, Buffer>();
   const filesOpStates = new Map<
     string,
@@ -158,6 +159,22 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
             workspace: { device: '1', inode: '2' },
             probes: { nodev: true },
             limits: { maxFileBytes: 4194304 },
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/v1/files/capacity') {
+        send(
+          200,
+          JSON.stringify({
+            version: 1,
+            quotaBytes: 67108864,
+            usedBytes: 100,
+            quotaInodes: 256,
+            usedInodes: 10,
+            activeFiles: 1,
+            reserveBytes: filesCapacityMode === 'lowBytes' ? 67108700 : 8388608,
+            reserveInodes: filesCapacityMode === 'lowInodes' ? 250 : 32,
           }),
         );
         return;
@@ -1915,6 +1932,29 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       await db
         .delete(schema.serverFileOperations)
         .where(eq(schema.serverFileOperations.id, otherOp));
+    }
+  });
+
+  it('files create: quota headroom refusal returns 422 with no admission or reserve', async () => {
+    await refreshAdminLogin();
+    process.env.SERVER_FILESYSTEM_ENABLED = 'true';
+    process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
+    for (const mode of ['lowBytes', 'lowInodes'] as const) {
+      filesCapacityMode = mode;
+      const before = helperCalls.length;
+      const key = nextKey();
+      try {
+        const response = await filesCreate(filesServerId, 'quota.txt', key).expect(422);
+        expect(response.body?.error).toBe('InsufficientQuota');
+      } finally {
+        filesCapacityMode = 'ok';
+      }
+      expect(helperCalls.slice(before).some((c) => c === 'POST /v1/files/ops')).toBe(false);
+      const rows = await db
+        .select()
+        .from(schema.serverFileOperations)
+        .where(eq(schema.serverFileOperations.idempotencyKey, key));
+      expect(rows.length).toBe(0);
     }
   });
 });

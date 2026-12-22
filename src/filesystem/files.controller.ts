@@ -46,6 +46,7 @@ import {
   FileIdempotencyConflictError,
   FileNotFoundError,
   FilePreconditionRequiredError,
+  FileQuotaExceededError,
   FileRateLimitedError,
   FileTargetDriftError,
   FileTooLargeError,
@@ -65,6 +66,9 @@ export const mapError = (error: Error): Error => {
   }
   if (error instanceof FilePreconditionRequiredError) {
     return new HttpException({ error: 'PreconditionRequired' }, HttpStatus.PRECONDITION_REQUIRED);
+  }
+  if (error instanceof FileQuotaExceededError) {
+    return new HttpException({ error: 'InsufficientQuota' }, HttpStatus.UNPROCESSABLE_ENTITY);
   }
   if (error instanceof FileRateLimitedError) {
     return new HttpException({ error: 'TooManyRequests' }, HttpStatus.TOO_MANY_REQUESTS);

@@ -42,6 +42,47 @@ import { readFilesystemConfig } from './filesystem-config';
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const PAYLOAD_IDLE_MS = process.env.NODE_ENV === 'test' ? 250 : 5000;
 const PAYLOAD_TOTAL_MS = process.env.NODE_ENV === 'test' ? 1500 : 30000;
+const ACTIVE_FILES_CAP = 32;
+
+type HelperCapacity = {
+  version?: number;
+  quotaBytes?: number;
+  usedBytes?: number;
+  quotaInodes?: number;
+  usedInodes?: number;
+  activeFiles?: number;
+  reserveBytes?: number;
+  reserveInodes?: number;
+};
+
+export const capacityHasHeadroom = (capacity: HelperCapacity | null): boolean => {
+  if (capacity === null || capacity.version !== 1) return false;
+  const nums = [
+    capacity.quotaBytes,
+    capacity.usedBytes,
+    capacity.quotaInodes,
+    capacity.usedInodes,
+    capacity.activeFiles,
+    capacity.reserveBytes,
+    capacity.reserveInodes,
+  ];
+  if (nums.some((n) => n === undefined || !Number.isSafeInteger(n) || n < 0)) return false;
+  if (
+    capacity.quotaBytes === undefined ||
+    capacity.usedBytes === undefined ||
+    capacity.quotaInodes === undefined ||
+    capacity.usedInodes === undefined ||
+    capacity.activeFiles === undefined ||
+    capacity.reserveBytes === undefined ||
+    capacity.reserveInodes === undefined
+  ) {
+    return false;
+  }
+  if (capacity.quotaBytes - capacity.usedBytes < capacity.reserveBytes + MAX_FILE_BYTES)
+    return false;
+  if (capacity.quotaInodes - capacity.usedInodes < capacity.reserveInodes + 2) return false;
+  return capacity.activeFiles < ACTIVE_FILES_CAP;
+};
 const FILE_NAME = /^[a-z0-9][a-z0-9_-]{0,62}\.(txt|json)$/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
@@ -57,6 +98,7 @@ export class FilePreconditionRequiredError extends Error {}
 export class FileUnsupportedMediaError extends Error {}
 export class SessionRevokedError extends Error {}
 export class FileTargetDriftError extends Error {}
+export class FileQuotaExceededError extends Error {}
 export class FileRateLimitedError extends Error {
   constructor(readonly retryAfterSeconds: number) {
     super('File operation rate limited');
@@ -240,6 +282,28 @@ export class FileCreateService implements OnModuleInit {
       config.dataPathHost,
     );
     if (!admissionCheck.ok) throw new FileTargetDriftError();
+    if (config.fsFilesHelperUrl === null || config.fsFilesHelperTokenFile === null) {
+      throw new FileHelperUnavailableError();
+    }
+    let token: string;
+    try {
+      token = (await fs.readFile(config.fsFilesHelperTokenFile, 'utf8')).trimEnd();
+    } catch {
+      throw new FileHelperUnavailableError();
+    }
+    const helper = new HelperApi(config.fsFilesHelperUrl, token);
+    const caps = await helper.capabilities();
+    const proofOk =
+      caps !== null &&
+      caps.profile === 'files-v1' &&
+      caps.epoch === (pilot.helperEpoch ?? '') &&
+      caps.workspace?.device === (pilot.workspaceDevice ?? '') &&
+      caps.workspace?.inode === (pilot.workspaceInode ?? '') &&
+      caps.probes?.nodev === true;
+    if (!proofOk) throw new FileHelperUnavailableError();
+    const capacity = await helper.capacity();
+    if (!capacityHasHeadroom(capacity)) throw new FileQuotaExceededError();
+    const helperEpoch = caps.epoch;
 
     const admission = await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
@@ -336,37 +400,6 @@ export class FileCreateService implements OnModuleInit {
 
     if (!admission.created) return this.replayResponse(admission.replay, name ?? '', serverId);
     const operation = admission.replay;
-    if (config.fsFilesHelperUrl === null || config.fsFilesHelperTokenFile === null) {
-      await this.failOperation(operation, 'HELPER_UNAVAILABLE');
-      throw new FileHelperUnavailableError();
-    }
-    let token: string;
-    try {
-      token = (await fs.readFile(config.fsFilesHelperTokenFile, 'utf8')).trimEnd();
-    } catch {
-      await this.failOperation(operation, 'HELPER_UNAVAILABLE');
-      throw new FileHelperUnavailableError();
-    }
-    const helper = new HelperApi(config.fsFilesHelperUrl, token);
-    const caps = await helper.capabilities();
-    const proofParts = operation.capturedProof?.split(':') ?? [];
-    const expected = {
-      epoch: proofParts[1] ?? '',
-      device: proofParts[2] ?? '',
-      inode: proofParts[3] ?? '',
-    };
-    const proofOk =
-      caps !== null &&
-      caps.profile === 'files-v1' &&
-      caps.epoch === expected.epoch &&
-      caps.workspace?.device === expected.device &&
-      caps.workspace?.inode === expected.inode &&
-      caps.probes?.nodev === true;
-    if (!proofOk) {
-      await this.failOperation(operation, 'HELPER_PROOF_MISMATCH');
-      throw new FileHelperUnavailableError();
-    }
-    const helperEpoch = caps.epoch;
     if (!(await this.sessionStillValid(refreshToken, principal.id, refreshRowId))) {
       await this.failOperation(operation, 'SESSION_REVOKED');
       throw new ConsoleSessionInvalidError();
@@ -1173,6 +1206,20 @@ export class HelperApi {
         body: '{}',
         signal: AbortSignal.timeout(5_000),
       });
+    } catch {
+      return null;
+    }
+  }
+
+  async capacity(): Promise<HelperCapacity | null> {
+    try {
+      const response = await fetch(`${this.baseUrl}/v1/files/capacity`, {
+        headers: this.headers(),
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!response.ok) return null;
+      // SAFETY: helper capacity JSON is a bounded protocol object validated by capacityHasHeadroom.
+      return (await response.json()) as HelperCapacity;
     } catch {
       return null;
     }

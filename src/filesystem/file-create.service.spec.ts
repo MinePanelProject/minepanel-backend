@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
 import { HttpException } from '@nestjs/common';
 import {
+  capacityHasHeadroom,
   FileExistsConflictError,
   FilePreconditionRequiredError,
   FileUnsupportedMediaError,
@@ -152,5 +153,25 @@ describe('files create B2 guards', () => {
     expect(rateLimitRetrySeconds(now - 59_500, 60_000, now)).toBe(1);
     expect(rateLimitRetrySeconds(now - 60_000, 60_000, now)).toBe(1);
     expect(rateLimitRetrySeconds(now - 86_000_000, 86_400_000, now)).toBe(400);
+  });
+
+  it('checks workspace quota headroom arithmetic', () => {
+    const base = {
+      version: 1,
+      quotaBytes: 67108864,
+      usedBytes: 100,
+      quotaInodes: 256,
+      usedInodes: 10,
+      activeFiles: 1,
+      reserveBytes: 8388608,
+      reserveInodes: 32,
+    };
+    expect(capacityHasHeadroom(base)).toBe(true);
+    expect(capacityHasHeadroom({ ...base, usedBytes: 67108864 - 8388608 - 4194304 + 1 })).toBe(
+      false,
+    );
+    expect(capacityHasHeadroom({ ...base, usedInodes: 256 - 32 - 2 + 1 })).toBe(false);
+    expect(capacityHasHeadroom({ ...base, activeFiles: 32 })).toBe(false);
+    expect(capacityHasHeadroom({ ...base, usedBytes: undefined })).toBe(false);
   });
 });
