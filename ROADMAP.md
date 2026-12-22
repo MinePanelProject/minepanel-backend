@@ -183,14 +183,16 @@ MUST NOT gate the core Minecraft management path.
 ## 5. Committed — Core operations (phase `3`)
 
 Item order is the published order in `roadmap.json`; it expresses dependency order, not a schedule.
-Seven features are closed flag-gated behind their default-off flags: console command broker, read-only
+Eight features are closed flag-gated behind their default-off flags: console command broker, read-only
 console log streaming, player telemetry, stopped-server backups, verified download, stopped-server
-restore and controlled filesystem writes (create-only increment B). Restore passed the final
-real-Docker chain on `f940adb` / helper `ed644854…` (happy path,
+restore, controlled filesystem writes (create-only increment B) and the scheduler foundation. Restore
+passed the final real-Docker chain on `f940adb` / helper `ed644854…` (happy path,
 EXTRACTING/post-exchange/EXCHANGE_INTENT restarts, failed-proof rollback, flag-off and idempotency);
 `SERVER_FILESYSTEM_RESTORE_ENABLED=false` and activation restrictions remain documented.
 `SERVER_FILESYSTEM_WRITES_ENABLED=false` and create-only scope restrictions remain documented for
-writes. The remaining Phase 3 features are pending.
+writes. `SERVER_SCHEDULER_ENABLED=false` / `SERVER_SCHEDULER_BACKUP_ENABLED=false` and the scheduler
+enable gates remain documented in `docs/scheduled-tasks.md`. The remaining Phase 3 features are
+pending.
 
 **Delivered prerequisite:** database role separation (break-glass superuser, migration/owner role,
 runtime DML role with append-only SELECT/INSERT-only privileges) is implemented and verified; it
@@ -205,7 +207,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 5 | Verified backup download | `CLOSED` — flag-gated | Unit/e2e and real-Docker download smoke |
 | 6 | Stopped-server restore | `CLOSED` — flag-gated | Final real-Docker chain on `f940adb`/helper `ed644854…` passed: happy path `SUCCEEDED`, EXTRACTING/post-exchange/EXCHANGE_INTENT restarts, failed-proof `NEEDS_ROLLBACK→ROLLED_BACK`, flag-off 404 and idempotency; independent final review PASS. Restrictions: single-backend pilot (multi-instance requires owner sign-off), 422 proof/quota coarse, `0644` unsigned proof trust; `SERVER_FILESYSTEM_RESTORE_ENABLED=false` |
 | 7 | Controlled filesystem writes | `CLOSED` — flag-gated | Increments A+B1+B2 (create-only) merged at `333a0b2`: PG boundary/schema/fences, migration 0028 approved helper proof, separate `files-v1` helper (staging, seal, opaque versioned ETag, quota), create-only NestJS routes with stopped-target/mount/enrollment/run-identity pre-commit rechecks, bounded helper reads, read/IP budgets and crash reconcile. Rust 110 tests, NestJS 1,121 unit + 34 PG e2e, independent review PASS (recheck3 on `6daee33`, cleanup `333a0b2`); `SERVER_FILESYSTEM_WRITES_ENABLED=false`. Remaining enable gates: real kernel project-quota enforcement, increments C (item-10 routes) and D (real-Docker arm64/Pi pilot, runbooks) |
-| 8 | Scheduler foundation | `IMPLEMENTED` | Migrations/tests merged behind `SERVER_SCHEDULER_ENABLED=false`; real-clock/lease/SIGTERM gate pending |
+| 8 | Scheduler foundation | `CLOSED` — flag-gated | Merged at `e7c6b27`: fixed-interval scheduling engine (2 s tick, moving/idle 2/5 s backoff + 30 s DB-failure jitter), planner lease/epoch, claim/lease/retry/reap state machine (3 attempts, 15/60 s retry waits, 10 s attempt deadline), DB-clock anchoring/quotas, persisted fairness cursor, control-row and final-revalidation row locks (`definition FOR SHARE` → `users FOR SHARE` → `run FOR UPDATE`), locked authority detector with deleted-server retirement, missed-range/overlap evidence, retention/tombstones/cleanup, bounded lock/statement timeouts, wall/monotonic/DB >5 s divergence guard, flag-off uniform 404/Swagger/omitted capability and additive migration `0031`. Argus final PASS on `7be2a79` + P2 closure verify on `e7c6b27`; 40 scheduler e2e, 18 app/backup e2e, 1,123 unit. `SERVER_SCHEDULER_ENABLED=false`. Remaining enable gates: real Pi multi-process real-clock, SIGKILL/SIGTERM drain, DB outage, 24 h resource/audit metrics, and item-9 task types |
 | 9 | Scheduled tasks | `IMPLEMENTED` (backup-only) | Backup dispatch/recovery/core safety merged behind `SERVER_SCHEDULER_BACKUP_ENABLED=false`; restart/start/stop/commands and real gate pending |
 | 10 | File manager | `SPECIFIED` / `IMPLEMENTED` A | Boundary behind flags; routes/UI/runtime pending |
 | 11 | Player management | `SPECIFIED` | Design adopted; no implementation |
@@ -239,8 +241,15 @@ Open decisions and accepted engineering items that constrain this phase are list
   counters and single-backend pilot only; remaining enable gates: real kernel project-quota
   enforcement, increments C (item-10 backend routes) and D (real-Docker arm64/Pi pilot, runbooks),
   enablement decisions. `roadmap.json` records item 7 complete; item 10 unchanged.
-- **Items 8–9 scheduler:** foundation and backup-only scheduled tasks are implemented behind flags;
-  real-clock/lease/SIGTERM, planner wiring and restart/start/stop/commands remain.
+- **Item 8 scheduler foundation:** `CLOSED` flag-gated after independent PASS (recheck3 on `7be2a79`,
+  P2 closure verified on `e7c6b27`, merge `e7c6b27`): migrations `0019`–`0021`/`0031`, fixed-interval
+  engine, planner lease/epoch, claim/lease/retry/reap, DB clock + divergence guard, fairness cursor,
+  row-locked final revalidation, authority detector and deleted-server retirement, retention/tombstones,
+  bounded timeouts, flag-off surface. Remaining enable gates: real Pi multi-process real-clock,
+  SIGKILL/SIGTERM drain, DB outage/24 h metrics; item 9 restart/start/stop/commands and backup tasks
+  remain separately gated. `roadmap.json` records item 8 complete.
+- **Item 9 scheduled tasks:** backup-only task dispatch/recovery/core safety implemented behind
+  `SERVER_SCHEDULER_BACKUP_ENABLED=false`; restart/start/stop/commands and its real enable gate remain.
 - **Item 10 file manager:** boundary only; routes, UI and runtime validation remain.
 - **Items 11–14:** player management design adopted but no code; Microsoft/offline linking and
   plugin/mod management have scope only, no design.
