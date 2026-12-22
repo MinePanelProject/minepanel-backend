@@ -477,7 +477,12 @@ class HelperApi {
     }
   }
 
-  async payload(operationId: string, epoch: string, req: Request, length: number): Promise<Response | null> {
+  async payload(
+    operationId: string,
+    epoch: string,
+    req: Request,
+    length: number,
+  ): Promise<Response | null> {
     let sent = 0;
     const body = new ReadableStream<Uint8Array>({
       start: async (controller) => {
