@@ -49,6 +49,7 @@ export class SchedulerPlannerService
   private timer: NodeJS.Timeout | null = null;
   private nextTickAt = 0;
   private consecutiveFailures = 0;
+  private hadWork = false;
   private planning = false;
   private stopping = false;
   private tickPromise: Promise<void> | null = null;
@@ -96,6 +97,7 @@ export class SchedulerPlannerService
     while (this.planning && this.tickPromise !== null) await this.tickPromise;
     if (this.stopping) return;
     this.planning = true;
+    this.hadWork = false;
     this.tickPromise = (async () => {
       try {
         await this.plan();
@@ -108,7 +110,7 @@ export class SchedulerPlannerService
         await this.authorityDetector();
         await this.work();
         this.consecutiveFailures = 0;
-        this.nextTickAt = Date.now() + 2_000;
+        this.nextTickAt = Date.now() + (this.hadWork ? 2_000 : 5_000);
       } catch {
         this.consecutiveFailures += 1;
         const capped = Math.min(30_000, 2_000 * 2 ** Math.min(this.consecutiveFailures, 4));
@@ -272,6 +274,7 @@ export class SchedulerPlannerService
         .orderBy(asc(schedulerDefinitions.nextNominalAt), asc(schedulerDefinitions.id))
         .limit(8)
         .for('update', { skipLocked: true });
+      if (due.length > 0) this.hadWork = true;
       for (const definition of due) {
         await this.materialize(tx, definition, now);
       }
@@ -561,6 +564,7 @@ export class SchedulerPlannerService
         .where(and(eq(schedulerRuns.id, candidate.id), eq(schedulerRuns.state, candidate.state)))
         .returning();
       if (claimed !== null) {
+        this.hadWork = true;
         await tx
           .update(schedulerControl)
           .set({ fairnessCursor: claimed.serverId })
@@ -622,6 +626,34 @@ export class SchedulerPlannerService
       return;
     }
     let result: { code: string; reason?: string };
+    const definition = await this.db
+      .select()
+      .from(schedulerDefinitions)
+      .where(eq(schedulerDefinitions.id, run.scheduleId))
+      .limit(1);
+    const def = definition[0];
+    const stale =
+      def === undefined || def.state !== 'ACTIVE' || def.revision !== run.definitionRevision;
+    const authorityIds = stale ? [] : [run.authorityUserId, def.createdBy, def.authorityUserId];
+    const authorized = stale
+      ? []
+      : await this.db
+          .select({
+            id: users.id,
+            role: users.role,
+            status: users.status,
+            must: users.mustChangePassword,
+          })
+          .from(users)
+          .where(inArray(users.id, authorityIds));
+    const authValid =
+      !stale &&
+      authorityIds.every((id) => {
+        const row = authorized.find((candidate) => candidate.id === id);
+        return row !== undefined && row.role === 'ADMIN' && row.status === 'ACTIVE' && !row.must;
+      });
+    if (stale) result = { code: 'STALE_DEFINITION' };
+    else if (!authValid) result = { code: 'AUTHORITY_LOST' };
     const renew = setInterval(() => {
       void this.db
         .execute(
@@ -646,6 +678,8 @@ export class SchedulerPlannerService
       clearInterval(renew);
     }
     await this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
       const now = await dbNow(tx);
       const [current] = await tx
         .select()
@@ -791,6 +825,7 @@ export class SchedulerPlannerService
         )
         .for('update', { skipLocked: true })
         .limit(8);
+      if (expired.length > 0) this.hadWork = true;
       for (const run of expired) {
         const canRetry = run.attempts < 3 && run.startBy.getTime() > now.getTime();
         await tx

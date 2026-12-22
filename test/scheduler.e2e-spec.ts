@@ -580,6 +580,174 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       .where(eq(schema.schedulerDefinitions.id, definition.id));
   });
 
+  it('summarizes all-stale occurrences without executing anything', async () => {
+    const now = Date.now();
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(now - 370 * 60_000),
+        nextNominalAt: new Date(now - 370 * 60_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const planner = app.get(SchedulerPlannerService);
+    await planner.tick();
+    const runs = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.origin).toBe('MISSED_RANGE');
+    expect(runs[0]?.state).toBe('SKIPPED');
+    expect(runs[0]?.missedCount).toBe(7);
+    await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+  });
+
+  it('executes newest occurrence with no summary when all occurrences are fresh', async () => {
+    const now = Date.now();
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(now - 60_000),
+        nextNominalAt: new Date(now - 60_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const planner = app.get(SchedulerPlannerService);
+    await planner.tick();
+    const runs = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    expect(runs.some((run) => run.origin === 'MISSED_RANGE')).toBe(false);
+    expect(runs.some((run) => run.origin === 'SCHEDULED')).toBe(true);
+    await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+  });
+
+  it('does not emit terminal finish evidence on RETRY_WAIT', async () => {
+    await db
+      .update(schema.servers)
+      .set({ status: 'CREATING' })
+      .where(eq(schema.servers.id, serverId));
+    const [definition] = await db
+      .insert(schema.schedulerDefinitions)
+      .values({
+        serverId,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        input: {},
+        revision: 1,
+        state: 'ACTIVE',
+        createdBy: adminId,
+        authorityUserId: adminId,
+        cadenceKind: 'INTERVAL',
+        intervalMinutes: 60,
+        timeZone: 'UTC',
+        anchorAt: new Date(Date.now() + 3600_000),
+        nextNominalAt: new Date(Date.now() + 3600_000),
+      })
+      .returning();
+    if (definition === undefined) throw new Error('definition missing');
+    const [run] = await db
+      .insert(schema.schedulerRuns)
+      .values({
+        scheduleId: definition.id,
+        serverId,
+        origin: 'MANUAL',
+        definitionRevision: 1,
+        taskType: 'SERVER_CHECK',
+        handlerVersion: 1,
+        inputSnapshot: {},
+        authorityUserId: adminId,
+        nominalAt: new Date(),
+        readyAt: new Date(Date.now() - 1000),
+        startBy: new Date(Date.now() + 300_000),
+        state: 'QUEUED',
+      })
+      .returning();
+    if (run === undefined) throw new Error('run missing');
+    const planner = app.get(SchedulerPlannerService);
+    await planner.tick();
+    const rows = await db
+      .select()
+      .from(schema.schedulerRuns)
+      .where(eq(schema.schedulerRuns.id, run.id));
+    expect(rows[0]?.state).toBe('RETRY_WAIT');
+    const finishes = await db
+      .select()
+      .from(schema.auditLog)
+      .where(
+        and(
+          eq(schema.auditLog.action, 'scheduler.run.finish'),
+          eq(schema.auditLog.targetId, run.id),
+        ),
+      );
+    expect(finishes).toHaveLength(0);
+    const events = await db
+      .select()
+      .from(schema.systemEvents)
+      .where(
+        and(
+          eq(schema.systemEvents.type, 'scheduler.run.finished'),
+          eq(schema.systemEvents.targetId, run.id),
+        ),
+      );
+    expect(events).toHaveLength(0);
+    await db
+      .update(schema.servers)
+      .set({ status: 'RUNNING' })
+      .where(eq(schema.servers.id, serverId));
+    await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.scheduleId, definition.id));
+    await db
+      .delete(schema.schedulerDefinitions)
+      .where(eq(schema.schedulerDefinitions.id, definition.id));
+  });
+
+  it('uses DB clock for preview timestamps even when Node time diverges', async () => {
+    const realNow = Date.now();
+    const spy = jest.spyOn(Date, 'now').mockReturnValue(realNow - 3_600_000);
+    try {
+      const response = await request(app.getHttpServer())
+        .post(`/api/servers/${serverId}/schedules/preview`)
+        .set('Cookie', cookie)
+        .send({ cadence: { kind: 'INTERVAL', minutes: 60 } })
+        .expect(200);
+      // SAFETY: supertest parses the JSON produced by our own preview handler.
+      const asOf = new Date(String((response.body as { asOf?: string }).asOf)).getTime();
+      expect(Math.abs(asOf - realNow)).toBeLessThan(10_000);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('rejects scheduled backup while the backup flag is off', async () => {
     await request(app.getHttpServer())
       .post(`/api/servers/${serverId}/schedules`)

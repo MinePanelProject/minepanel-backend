@@ -207,6 +207,8 @@ export class SchedulerService {
     });
     const hash = createHash('sha256').update(canonical).digest('hex');
     return this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
       await tx
         .select({ id: schedulerControl.id })
         .from(schedulerControl)
@@ -358,6 +360,8 @@ export class SchedulerService {
       if (key !== 'cadence' && key !== 'timeZone') return validation();
     }
     return this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
       const row = await this.getScheduleTx(tx, serverId, scheduleId, false);
       if (row.revision !== expected) return revisionMismatch();
       const patchTask = taskDefinition(row.taskType, row.handlerVersion);
@@ -442,6 +446,8 @@ export class SchedulerService {
     await this.requireAdmin(principal.id, serverId);
     const expected = parseRevision(ifMatch);
     return this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
       const row = await this.getScheduleTx(tx, serverId, scheduleId, false);
       if (row.revision !== expected) return revisionMismatch();
       if (row.state === 'ACTIVE') return view(row);
@@ -499,6 +505,8 @@ export class SchedulerService {
     await this.requireAdmin(principal.id, serverId);
     const expected = parseRevision(ifMatch);
     await this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
       const row = await this.getScheduleTx(tx, serverId, scheduleId, false);
       if (row.revision !== expected) return revisionMismatch();
       const now = await this.sampleDbNow(tx);
@@ -557,6 +565,8 @@ export class SchedulerService {
       task.minimumIntervalMinutes,
     );
     return this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
       await tx
         .select({ id: schedulerControl.id })
         .from(schedulerControl)
@@ -588,6 +598,8 @@ export class SchedulerService {
       .update(JSON.stringify({ operation: 'RUN_NOW', serverId, scheduleId, revision: expected }))
       .digest('hex');
     return this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
       await tx
         .select({ id: schedulerControl.id })
         .from(schedulerControl)
@@ -815,6 +827,8 @@ export class SchedulerService {
       throw new BadRequestException({ error: 'ValidationError', message: 'Validation failed' });
     const expectedRevision = parseRevision(ifMatch);
     return this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
       const [run] = await tx
         .select()
         .from(schedulerRuns)
@@ -883,6 +897,8 @@ export class SchedulerService {
     await this.requireAdmin(principal.id, serverId);
     const expected = parseRevision(ifMatch);
     return this.db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '250ms'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
       const row = await this.getScheduleTx(tx, serverId, scheduleId, false);
       if (row.revision !== expected) return revisionMismatch();
       if (row.state === state) return view(row);
