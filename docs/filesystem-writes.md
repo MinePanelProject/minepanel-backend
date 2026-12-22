@@ -40,19 +40,83 @@ admission refuses an enrolled server under the same lock (existing archives are
 unaffected). Restore admission refuses an enrolled server and enrollment refuses
 an active restore; crossed orders share `7332`.
 
-## Pending owner decisions before increment B
+## Pending owner decisions before enablement
 
 Exact helper/bridge topology and workspace bind, pilot server/profile and
 maintenance exclusivity, host ext4 project quota/attestation, trash disposition
 and recovery ownership, terminal metadata retention choice, workspace export/
-backup policy, and the real-Docker/Pi enable gates remain open. No quota is
-provisioned, no helper instance or overlay is added, and no file-manager claim is
-made.
+backup policy, C/D real-Docker/Pi gates and enablement remain open. No quota is
+provisioned for files, no helper is deployed, no flag is enabled, and item 10 is
+not implemented.
 
-## B2 NestJS create-only (flag off)
+## Increment B1 — files helper (`files-v1`)
 
-Routes are guarded by SERVER_FILESYSTEM_WRITES_ENABLED and implemented in FilesController/FileCreateService: PUT /api/servers/:serverId/files/content and GET /api/servers/:serverId/files/operations/:operationId. Admission runs under lifecycle lock 7332 with enrollment/server/container/busy/idempotency checks; payload streams to files-v1 helper; success requires a valid helper receipt. Startup reconcile marks ADMITTED/RUNNING rows AMBIGUOUS; no replay. Item 10 routes remain 404. B2 unit tests pass; full fake-helper PG e2e remains an open B2 gate.
+The helper runs as a separate mode (`fs-helper files` or
+`FS_HELPER_MODE=files`), requires uid/gid 1000:1000, a canonical workspace root
+owned by 1000:1000, the `files-v1` profile, a valid epoch string and a
+pre-provisioned lock inode. It acquires a process-lifetime `flock`; a second
+instance is refused. Startup validates xattr, `renameat2` and `openat2` support,
+rejects unknown workspace entries, symlinks, hardlinked files, FIFOs and device
+objects, and loads existing operation journals through confined `openat2` reads
+(size-bounded, no symlink following). Terminal journals are retained for lost
+commit reconciliation; unresolved operations keep the active slot closed; no
+startup GC deletes evidence.
 
-## B1 hardening (files helper implemented)
+Protocol: `GET /v1/files/capabilities` returns profile, epoch and workspace
+device/inode; `POST /v1/files/ops` reserves one CREATE intent (name, expected
+absent, deadline ≤30 min); `PUT /v1/files/ops/:id/payload` streams up to 4 MiB
+with 64 KiB write/hash slicing (delivered frames larger than 64 KiB are accepted),
+5 s idle / 30 s total limits, required octet-stream media, exact declared length
+when present, epoch check and no Content-Encoding; `POST .../commit` verifies
+size/digest, sets `user.minepanel.version` to a random generation UUID, writes
+a strong ETag `<digest>.<generation>`, journals `PUBLISH_INTENT`, publishes with
+`renameat2(RENAME_NOREPLACE)`, fsyncs the workspace and writes terminal
+`COMMITTED`; `GET ...` and `POST .../seal` require epoch. `TARGET_EXISTS` maps to
+412 `TARGET_EXISTS`; other post-rename fsync/journal failures mark the operation
+`AMBIGUOUS` and retain the fence. A deadline never unlocks or deletes evidence;
+only `seal` or evidence reconciliation releases the slot, and `seal` clears only
+the matching active operation, refuses while a payload is streaming, and
+refuses `PUBLISH_INTENT`/`AMBIGUOUS`. Control JSON is capped at 4 KiB; unknown
+fields are rejected.
 
-Files helper `files-v1` mode is implemented and tested in `fs-helper/src/files.rs`; it is a real separate helper mode (`fs-helper files` / `FS_HELPER_MODE=files`), not the backup path. B1 hardening retains terminal journals for lost-commit reconciliation, validates published workspace entries on restart, keeps ambiguous/failed rename fences, restricts seal to the matching active op, never expires a fence on time, binds a random generation UUID into ETag and `user.minepanel.version`, enforces epoch on payload/status, rejects Content-Encoding and oversized control JSON, and validates workspace/mount identity from descriptors.
+## Increment B2 — NestJS create-only API (flags off)
+
+`SERVER_FILESYSTEM_ENABLED` plus `SERVER_FILESYSTEM_WRITES_ENABLED` gate
+`FilesController`: `PUT /api/servers/:serverId/files/content` (create-only,
+`X-MinePanel-File-Name`, `Idempotency-Key`, exactly `If-None-Match: *`,
+`application/octet-stream`, at most 4 MiB; returns 202 with
+`{operationId,status}` or 201 shape where replay applies) and
+`GET /api/servers/:serverId/files/operations/:operationId` (same-server, ADMIN,
+bounded status plus entry only while retained). Method-aware ingress allows
+only those two routes/methods while writes are enabled and the manager flag is
+off; every other `/files` subtree request is a bodyless no-store 404 before
+body/guards/DB. When writes are off the entire subtree is 404. `/api/info`
+advertises `filesystemWrites` true and `fileManager` false; no disabled action is
+advertised.
+
+The service verifies a DB-fresh ACTIVE ordinary principal (no forced recovery),
+server visibility (missing/hidden/CREATING or non-pilot target → uniform 404),
+ADMIN, exact active pilot enrollment, then input/eligibility; visible pilot
+MOD/USER gets 403. Admission runs in one short PG transaction under advisory
+lock `7332`: ACTIVE enrollment + exact server, server `STOPPED`, tracked
+container identity, no active backup/restore/file operation, lifecycle fence, and
+idempotent replay lookup before any helper/Docker call (same key+intent returns
+the existing operation; conflicting intent/target returns 409). It persists
+`ADMITTED`, `server.fs.dispatch` audit, event, captured server/container/
+workspace/epoch/proof and expected absence; no helper or Docker call occurs
+inside the transaction.
+
+After commit the request body streams to the helper with 4 MiB hard cap, 64 KiB
+buffering/backpressure, 30 s total / 5 s idle limits, abort on disconnect/short/
+extra and no whole-file buffering; then helper commit. State machine is
+`ADMITTED → RUNNING → SUCCEEDED|FAILED|AMBIGUOUS`; success requires a valid
+helper receipt, known refusal becomes `FAILED`, unknown transport/DB failures
+become `AMBIGUOUS` with lease retained; no automatic mutation retry. Startup
+`onModuleInit` reconciles active rows to `AMBIGUOUS` with reason
+`STARTUP_RECONCILE` and `server.fs.file.reconcile` audit; no replay and no auto-
+clean. `server.fs.file.create` audit/events carry no names, paths, bodies,
+digests or ETags. Error mapping: 400 validation, 412 `FileExists` (helper
+`TARGET_EXISTS`), 413 `FileTooLarge`, 415 `UnsupportedMedia` (wrong media or
+Content-Encoding), 428 `PreconditionRequired`, 409 `FileOperationBusy`/idempotency
+conflict, 503 `FileHelperUnavailable`. C/D real-Docker/Pi gates, quota and item-10
+routes remain open and no gate is passed.

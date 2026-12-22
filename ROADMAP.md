@@ -202,7 +202,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 4 | Stopped-server backups | `CLOSED` — flag-gated | Unit/e2e and trusted stopped-server backup smoke; `SERVER_FILE_MANAGER_ENABLED=false` |
 | 5 | Verified backup download | `CLOSED` — flag-gated | Unit/e2e and real-Docker download smoke |
 | 6 | Stopped-server restore | `CLOSED` — flag-gated | Final real-Docker chain on `f940adb`/helper `ed644854…` passed: happy path `SUCCEEDED`, EXTRACTING/post-exchange/EXCHANGE_INTENT restarts, failed-proof `NEEDS_ROLLBACK→ROLLED_BACK`, flag-off 404 and idempotency; independent final review PASS. Restrictions: single-backend pilot (multi-instance requires owner sign-off), 422 proof/quota coarse, `0644` unsigned proof trust; `SERVER_FILESYSTEM_RESTORE_ENABLED=false` |
-| 7 | Controlled filesystem writes | `IMPLEMENTED` (A only) | PG boundary/schema/fences merged behind flags; writer/routes/host quota and real gate pending |
+| 7 | Controlled filesystem writes | `IMPLEMENTED` (A+B1+B2) | PG boundary/schema/fences, separate `files-v1` Rust helper (`fs-helper/src/files.rs`) and NestJS create-only routes/ingress/admission/durability on `feat/files-b-create`; Rust tests + NestJS unit + PG e2e pass, flags off, no push; C/D real-Docker/Pi gates, quota, enablement and item-10 routes remain |
 | 8 | Scheduler foundation | `IMPLEMENTED` | Migrations/tests merged behind `SERVER_SCHEDULER_ENABLED=false`; real-clock/lease/SIGTERM gate pending |
 | 9 | Scheduled tasks | `IMPLEMENTED` (backup-only) | Backup dispatch/recovery/core safety merged behind `SERVER_SCHEDULER_BACKUP_ENABLED=false`; restart/start/stop/commands and real gate pending |
 | 10 | File manager | `SPECIFIED` / `IMPLEMENTED` A | Boundary behind flags; routes/UI/runtime pending |
@@ -229,8 +229,9 @@ Open decisions and accepted engineering items that constrain this phase are list
 - **Item 6 restore:** `CLOSED` flag-gated after the final real-Docker chain and independent PASS;
   single-backend pilot only (multi-instance requires owner sign-off), 422 proof/quota mapping coarse,
   and the proof is an unsigned `0644` filesystem artifact.
-- **Item 7 filesystem writes:** only increment A (PG boundary/schema/fences) is implemented; writer,
-  routes, host quota and the real gate remain.
+- **Item 7 filesystem writes:** increments A+B1+B2 (PG boundary/schema/fences, `files-v1` helper
+  and create-only NestJS routes) are implemented behind flags; C/D real-Docker/Pi gates, host quota,
+  enablement and item-10 routes remain. Item 7 is not CLOSED and `roadmap.json` stays unchanged.
 - **Items 8–9 scheduler:** foundation and backup-only scheduled tasks are implemented behind flags;
   real-clock/lease/SIGTERM, planner wiring and restart/start/stop/commands remain.
 - **Item 10 file manager:** boundary only; routes, UI and runtime validation remain.
