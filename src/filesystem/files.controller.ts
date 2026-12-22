@@ -6,14 +6,17 @@ import {
   Get,
   Headers,
   HttpCode,
+  HttpException,
   HttpStatus,
   NotFoundException,
   Param,
   PayloadTooLargeException,
+  PreconditionFailedException,
   Put,
   Query,
   Req,
   ServiceUnavailableException,
+  UnsupportedMediaTypeException,
   UseGuards,
 } from '@nestjs/common';
 
@@ -30,28 +33,36 @@ type OperationView = {
 import type { Request } from 'express';
 import {
   FileBusyError,
-  FileExistsConflictError,
-  FileTooLargeError,
   FileCreateService,
+  FileExistsConflictError,
   FileForbiddenError,
   FileHelperUnavailableError,
   FileIdempotencyConflictError,
   FileNotFoundError,
+  FilePreconditionRequiredError,
+  FileTooLargeError,
+  FileUnsupportedMediaError,
   FileValidationError,
 } from './file-create.service';
 import { FileWritesEnabledGuard } from './file-writes-enabled.guard';
 
 type UserPayload = { id: string; username: string; role: string };
 
-const mapError = (error: Error): Error => {
+export const mapError = (error: Error): Error => {
   if (error instanceof FileValidationError) {
     return new BadRequestException({ error: 'ValidationError', message: 'Validation failed' });
   }
   if (error instanceof FileTooLargeError) {
-    return new PayloadTooLargeException({ error: "FileTooLarge", message: "File exceeds 4 MiB" });
+    return new PayloadTooLargeException({ error: 'FileTooLarge', message: 'File exceeds 4 MiB' });
+  }
+  if (error instanceof FilePreconditionRequiredError) {
+    return new HttpException({ error: 'PreconditionRequired' }, HttpStatus.PRECONDITION_REQUIRED);
+  }
+  if (error instanceof FileUnsupportedMediaError) {
+    return new UnsupportedMediaTypeException({ error: 'UnsupportedMedia' });
   }
   if (error instanceof FileExistsConflictError) {
-    return new ConflictException({ error: "FileExists", message: "Target already exists" });
+    return new PreconditionFailedException({ error: 'FileExists' });
   }
   if (error instanceof FileForbiddenError) return new ForbiddenException();
   if (error instanceof FileNotFoundError) return new NotFoundException();

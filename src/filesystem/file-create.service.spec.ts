@@ -1,5 +1,12 @@
-import { validateFileName } from './file-create.service';
+import { HttpException } from '@nestjs/common';
+import {
+  FileExistsConflictError,
+  FilePreconditionRequiredError,
+  FileUnsupportedMediaError,
+  validateFileName,
+} from './file-create.service';
 import { FileWritesEnabledGuard } from './file-writes-enabled.guard';
+import { mapError } from './files.controller';
 
 const configFor = (values: Record<string, string>) =>
   // SAFETY: ConfigService is a narrow get(key) lookup for this guard test.
@@ -42,5 +49,14 @@ describe('files create B2 guards', () => {
         }),
       ).canActivate(),
     ).toBe(true);
+  });
+
+  it('maps preconditions and media to design statuses', () => {
+    // SAFETY: mapError always returns a Nest HttpException for these domain errors.
+    expect((mapError(new FilePreconditionRequiredError()) as HttpException).getStatus()).toBe(428);
+    // SAFETY: mapError always returns a Nest HttpException for these domain errors.
+    expect((mapError(new FileUnsupportedMediaError()) as HttpException).getStatus()).toBe(415);
+    // SAFETY: mapError always returns a Nest HttpException for these domain errors.
+    expect((mapError(new FileExistsConflictError()) as HttpException).getStatus()).toBe(412);
   });
 });

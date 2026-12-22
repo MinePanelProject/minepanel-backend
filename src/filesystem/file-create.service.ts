@@ -40,6 +40,8 @@ export class FileHelperUnavailableError extends Error {}
 export class FileIdempotencyConflictError extends Error {}
 export class FileExistsConflictError extends Error {}
 export class FileTooLargeError extends Error {}
+export class FilePreconditionRequiredError extends Error {}
+export class FileUnsupportedMediaError extends Error {}
 
 type OperationRow = typeof serverFileOperations.$inferSelect;
 type Principal = { id: string; role: string };
@@ -104,10 +106,16 @@ export class FileCreateService implements OnModuleInit {
     const key = this.requireHeader(headers, 'idempotency-key');
     if (!UUID.test(key ?? '')) throw new FileValidationError();
     if (Object.keys(query).length > 0) throw new FileValidationError();
-    const ifNoneMatch = this.requireHeader(headers, 'if-none-match');
+    const rawIfNoneMatch = headers['if-none-match'];
+    if (Array.isArray(rawIfNoneMatch)) throw new FileValidationError();
+    if (rawIfNoneMatch === undefined) throw new FilePreconditionRequiredError();
     const ifMatch = headers['if-match'];
-    if (ifNoneMatch !== '*' || ifMatch !== undefined) throw new FileValidationError();
-    if (headers['content-type'] !== 'application/octet-stream') throw new FileValidationError();
+    if (rawIfNoneMatch !== '*' || ifMatch !== undefined) throw new FileValidationError();
+    const encoding = headers['content-encoding'];
+    if (encoding !== undefined && encoding !== '') throw new FileUnsupportedMediaError();
+    if (headers['content-type'] !== 'application/octet-stream') {
+      throw new FileUnsupportedMediaError();
+    }
     const length = Number(headers['content-length'] ?? 'NaN');
     if (!Number.isSafeInteger(length) || length < 0) throw new FileValidationError();
     if (length > MAX_FILE_BYTES) throw new FileTooLargeError();
@@ -259,6 +267,14 @@ export class FileCreateService implements OnModuleInit {
         await this.ambiguousOperation(operation, 'HELPER_TRANSPORT');
         throw new FileHelperUnavailableError();
       }
+      if (receipt.status === 412) {
+        // SAFETY: helper error body is a bounded protocol object parsed at this boundary.
+        const body = (await receipt.json().catch(() => ({}))) as { error?: string };
+        if (body.error === 'TARGET_EXISTS') {
+          await this.failOperation(operation, 'FILE_EXISTS');
+          throw new FileExistsConflictError();
+        }
+      }
       if (!receipt.ok) {
         await this.failOperation(operation, 'HELPER_REFUSED');
         throw new FileHelperUnavailableError();
@@ -295,7 +311,8 @@ export class FileCreateService implements OnModuleInit {
       });
       return { operationId: operation.id, status: 'SUCCEEDED' };
     } catch (error) {
-      if (error instanceof FileHelperUnavailableError || error instanceof FileExistsConflictError) throw error;
+      if (error instanceof FileHelperUnavailableError || error instanceof FileExistsConflictError)
+        throw error;
       await this.ambiguousOperation(operation, 'HELPER_TRANSPORT');
       throw new FileHelperUnavailableError();
     }

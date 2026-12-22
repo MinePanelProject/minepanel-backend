@@ -457,6 +457,7 @@ pub enum FilesError {
     ActiveOperation,
     Sealed,
     Conflict,
+    TargetExists,
     PayloadTooLarge,
     PayloadMismatch,
     UnsupportedMedia,
@@ -475,6 +476,7 @@ impl FilesError {
             Self::ActiveOperation => (StatusCode::CONFLICT, "ACTIVE_OPERATION"),
             Self::Sealed => (StatusCode::CONFLICT, "HELPER_SEALED"),
             Self::Conflict => (StatusCode::CONFLICT, "STATE_CONFLICT"),
+            Self::TargetExists => (StatusCode::PRECONDITION_FAILED, "TARGET_EXISTS"),
             Self::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE"),
             Self::PayloadMismatch => (StatusCode::BAD_REQUEST, "PAYLOAD_MISMATCH"),
             Self::UnsupportedMedia => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA"),
@@ -760,7 +762,7 @@ impl FilesState {
                 if inner.active.as_deref() == Some(id) {
                     inner.active = None;
                 }
-                return Err(FilesError::Conflict);
+                return Err(FilesError::TargetExists);
             }
             next.state = OperationState::Ambiguous;
             let _ = write_journal(&self.config, &next);
@@ -1527,7 +1529,7 @@ mod tests {
                 .commit(&second.operation_id, "epoch-1")
                 .await
                 .unwrap_err(),
-            FilesError::Conflict
+            FilesError::TargetExists
         );
         assert_eq!(
             fs::read(fixture.workspace.join("notes.txt")).unwrap(),
@@ -1669,7 +1671,7 @@ mod tests {
         fs::write(fixture.workspace.join("notes.txt"), b"old").unwrap();
         assert_eq!(
             state.commit(&op.operation_id, "epoch-1").await.unwrap_err(),
-            FilesError::Conflict
+            FilesError::TargetExists
         );
         assert_eq!(
             state.status(&op.operation_id).await.expect("status").state,

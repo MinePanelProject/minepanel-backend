@@ -139,11 +139,25 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       }
 
       if (req.method === 'GET' && req.url === '/v1/files/capabilities') {
-        send(200, JSON.stringify({ profile: 'files-v1', epoch: 'epoch-1', workspace: { device: '1', inode: '2' }, limits: { maxFileBytes: 4194304 } }));
+        send(
+          200,
+          JSON.stringify({
+            profile: 'files-v1',
+            epoch: 'epoch-1',
+            workspace: { device: '1', inode: '2' },
+            limits: { maxFileBytes: 4194304 },
+          }),
+        );
         return;
       }
       if (req.method === 'POST' && req.url === '/v1/files/ops') {
-        send(201, JSON.stringify({ operationId: '11111111-1111-4111-8111-111111111111', state: 'RESERVED' }));
+        send(
+          201,
+          JSON.stringify({
+            operationId: '11111111-1111-4111-8111-111111111111',
+            state: 'RESERVED',
+          }),
+        );
         return;
       }
       if (req.method === 'PUT' && /\/v1\/files\/ops\/[^/]+\/payload$/.test(req.url ?? '')) {
@@ -157,8 +171,17 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         return;
       }
       if (req.method === 'POST' && /\/v1\/files\/ops\/[^/]+\/commit$/.test(req.url ?? '')) {
-        if (filesHelperMode === 'exists') { send(412, JSON.stringify({ error: 'FILE_EXISTS' })); return; }
-        send(200, JSON.stringify({ state: 'COMMITTED', entry: { name: 'notes.txt', sizeBytes: 5, etag: '"abc"' } }));
+        if (filesHelperMode === 'exists') {
+          send(412, JSON.stringify({ error: 'TARGET_EXISTS' }));
+          return;
+        }
+        send(
+          200,
+          JSON.stringify({
+            state: 'COMMITTED',
+            entry: { name: 'notes.txt', sizeBytes: 5, etag: '"abc"' },
+          }),
+        );
         return;
       }
       if (req.method === 'POST' && req.url === '/v1/backups') {
@@ -1250,7 +1273,12 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   });
 
   it('files create: flag-off 404, helper success and replay/conflict/idempotency', async () => {
-    const filesServerId = await createServerRow({ name: 'files-e2e', port: 25599, containerId: 'files-container-1', status: 'STOPPED' });
+    const filesServerId = await createServerRow({
+      name: 'files-e2e',
+      port: 25599,
+      containerId: 'files-container-1',
+      status: 'STOPPED',
+    });
     process.env.SERVER_FILESYSTEM_ENABLED = 'false';
     process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'false';
     const key = nextKey();
@@ -1262,10 +1290,21 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .set('Content-Type', 'application/octet-stream')
       .send(Buffer.from('hello'))
       .expect(404);
-    await db.insert(schema.serverFileEnrollment).values({
-      id: 'singleton', serverId: filesServerId, workspaceIdentity: '22222222-2222-4222-8222-222222222222',
-      profile: 'files-v1', state: 'ACTIVE', epoch: 1, enrolledBy: adminId,
-    }).onConflictDoUpdate({ target: schema.serverFileEnrollment.id, set: { serverId: filesServerId, state: 'ACTIVE', retiredAt: null } });
+    await db
+      .insert(schema.serverFileEnrollment)
+      .values({
+        id: 'singleton',
+        serverId: filesServerId,
+        workspaceIdentity: '22222222-2222-4222-8222-222222222222',
+        profile: 'files-v1',
+        state: 'ACTIVE',
+        epoch: 1,
+        enrolledBy: adminId,
+      })
+      .onConflictDoUpdate({
+        target: schema.serverFileEnrollment.id,
+        set: { serverId: filesServerId, state: 'ACTIVE', retiredAt: null },
+      });
     process.env.SERVER_FILESYSTEM_ENABLED = 'true';
     process.env.SERVER_FILESYSTEM_WRITES_ENABLED = 'true';
     filesHelperMode = 'ok';
@@ -1295,6 +1334,16 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       .set('Content-Type', 'application/octet-stream')
       .send(Buffer.from('hello'))
       .expect(409);
+    filesHelperMode = 'exists';
+    await adminAgent
+      .put(`/api/servers/${filesServerId}/files/content`)
+      .set('X-MinePanel-File-Name', 'exists.txt')
+      .set('Idempotency-Key', nextKey())
+      .set('If-None-Match', '*')
+      .set('Content-Type', 'application/octet-stream')
+      .send(Buffer.from('hello'))
+      .expect(412);
+    filesHelperMode = 'ok';
     await adminAgent.get(`/api/servers/${filesServerId}/files/entries`).expect(404);
   });
 });
