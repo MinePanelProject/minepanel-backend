@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { performance } from 'node:perf_hooks';
 import postgres from 'postgres';
 import { ConsoleStateUnavailableError } from 'src/console/console.errors';
 import {
@@ -7,6 +8,7 @@ import {
   type ProcessOwnershipLogger,
 } from 'src/servers/process-ownership';
 import { RCON_BOOT_BARRIER_MS, RconAdmissionService } from 'src/servers/rcon-admission.service';
+import { ShutdownCoordinator } from 'src/servers/shutdown-coordinator';
 import { assertSafeTestDatabase } from './test-database';
 
 jest.setTimeout(20_000);
@@ -271,5 +273,77 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     now = admission.bootNotBefore;
     admission.reserveSlot('pre-existing-server', 'console').release({ cooldown: false });
     await expect(first.teardown()).resolves.toEqual({ drained: true });
+  });
+
+  it('holds lock 7334 through the coordinator drain and bars admission before closing Nest', async () => {
+    const now = 1_000;
+    const first = track(makeOwnership(testDatabaseUrl));
+    const second = track(makeOwnership(testDatabaseUrl));
+    await expect(first.startup()).resolves.toEqual({ ok: true });
+    const admission = new RconAdmissionService(first, {
+      now: () => now,
+      bootStartedAt: 1_000 - RCON_BOOT_BARRIER_MS,
+    });
+    const lease = admission.reserveSlot('server-1', 'console');
+    const order: string[] = [];
+    const coordinator = new ShutdownCoordinator({
+      admission,
+      ownership: first,
+      closeApp: async () => {
+        order.push('app:close');
+        expect(await holdingLockCount(sql)).toBe(1);
+      },
+      now: () => now,
+      logger: silentLogger,
+    });
+
+    const shutdown = coordinator.shutdown('signal');
+    expect(admission.isShuttingDown).toBe(true);
+    expect(lease.signal.aborted).toBe(true);
+    expect(() => admission.reserveSlot('server-2', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    expect(await holdingLockCount(sql)).toBe(1);
+    await expect(second.startup()).resolves.toEqual({ ok: false, reason: 'contention' });
+
+    lease.release({ cooldown: true });
+    await expect(shutdown).resolves.toEqual({ drained: true, exitCode: 0 });
+    expect(order).toEqual(['app:close']);
+    expect(first.state).toBe('released');
+    expect(await holdingLockCount(sql)).toBe(0);
+    await expect(second.startup()).resolves.toEqual({ ok: true });
+  });
+
+  it('keeps lock 7334 and refuses Nest close when the coordinator cannot prove drain', async () => {
+    const first = track(makeOwnership(testDatabaseUrl));
+    const second = track(makeOwnership(testDatabaseUrl));
+    await expect(first.startup()).resolves.toEqual({ ok: true });
+    const admission = new RconAdmissionService(first, {
+      now: () => performance.now(),
+      bootStartedAt: performance.now() - RCON_BOOT_BARRIER_MS,
+    });
+    const lease = admission.reserveSlot('server-1', 'console');
+    const closeApp = jest.fn();
+    const coordinator = new ShutdownCoordinator({
+      admission,
+      ownership: first,
+      closeApp,
+      drainBudgetMs: 120,
+      logger: silentLogger,
+    });
+
+    await expect(coordinator.shutdown('signal')).resolves.toEqual({
+      drained: false,
+      exitCode: 1,
+    });
+    expect(closeApp).not.toHaveBeenCalled();
+    expect(first.state).toBe('owned');
+    expect(lease.signal.aborted).toBe(true);
+    expect(() => admission.reserveSlot('server-2', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    expect(await holdingLockCount(sql)).toBe(1);
+    await expect(second.startup()).resolves.toEqual({ ok: false, reason: 'contention' });
+    lease.release({ cooldown: false });
   });
 });

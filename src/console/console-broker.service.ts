@@ -195,6 +195,16 @@ export class ConsoleBrokerService implements ConsoleBroker {
     };
 
     const abortController = new AbortController();
+    const onLeaseAbort = (): void => {
+      if (!abortController.signal.aborted) {
+        abortController.abort(lease.signal.reason);
+      }
+    };
+    if (lease.signal.aborted) {
+      onLeaseAbort();
+    } else {
+      lease.signal.addEventListener('abort', onLeaseAbort, { once: true });
+    }
     const deadline = setTimeout(() => abortController.abort(), CONSOLE_TRANSPORT_BUDGET_MS);
 
     let transportResult: TransportResult;
@@ -212,6 +222,7 @@ export class ConsoleBrokerService implements ConsoleBroker {
       throw error;
     } finally {
       clearTimeout(deadline);
+      lease.signal.removeEventListener('abort', onLeaseAbort);
     }
 
     let cooldown = false;

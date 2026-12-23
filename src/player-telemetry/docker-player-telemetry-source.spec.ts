@@ -168,4 +168,46 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
     expect(dockerCalls).toBe(2);
     admission.onModuleDestroy();
   });
+
+  it('aborts an in-flight sample on shared admission shutdown and releases the grant', async () => {
+    const admission = openAdmission();
+    let entered: () => void = () => {};
+    const enteredPromise = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let signalSeen: AbortSignal | undefined;
+    const docker = {
+      inspectContainer: async () => {
+        throw new Error('unused');
+      },
+      samplePlayerList: async (_serverId: string, _containerId: string, signal: AbortSignal) => {
+        signalSeen = signal;
+        entered();
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) {
+            resolve();
+            return;
+          }
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return { ok: false as const, reason: 'timeout' as const };
+      },
+      openManagedLogStream: async () => ({
+        ok: false as const,
+        reason: 'source_unavailable' as const,
+      }),
+    } satisfies PlayerTelemetryDockerSeam;
+    const source = new DockerPlayerTelemetrySource(docker, admission);
+    const sample = source.sampleList('server-1', 'c', new AbortController().signal);
+    await enteredPromise;
+    expect(signalSeen?.aborted).toBe(false);
+    admission.beginShutdown();
+    expect(signalSeen?.aborted).toBe(true);
+    expect(signalSeen?.reason).toBe('shutdown');
+    await expect(sample).resolves.toEqual({ ok: false, reason: 'timeout' });
+    await expect(admission.drainUntil(Number.POSITIVE_INFINITY)).resolves.toBe(true);
+    await expect(
+      source.sampleList('server-2', 'c2', new AbortController().signal),
+    ).resolves.toEqual({ ok: false, reason: 'admission_busy' });
+  });
 });

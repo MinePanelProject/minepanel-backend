@@ -91,6 +91,38 @@ export const decodePlayerLogLines = async function* (
   }
 };
 
+interface LinkedAbortSignal {
+  readonly signal: AbortSignal;
+  readonly dispose: () => void;
+}
+
+const linkAbortSignals = (primary: AbortSignal, secondary: AbortSignal): LinkedAbortSignal => {
+  const controller = new AbortController();
+  const listeners: Array<{ source: AbortSignal; listener: () => void }> = [];
+  const link = (source: AbortSignal): void => {
+    if (source.aborted) {
+      if (!controller.signal.aborted) controller.abort(source.reason);
+      return;
+    }
+    const listener = (): void => {
+      if (!controller.signal.aborted) controller.abort(source.reason);
+    };
+    source.addEventListener('abort', listener, { once: true });
+    listeners.push({ source, listener });
+  };
+  link(primary);
+  link(secondary);
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      for (const { source, listener } of listeners) {
+        source.removeEventListener('abort', listener);
+      }
+      listeners.length = 0;
+    },
+  };
+};
+
 export type PlayerTelemetryDockerSeam = Pick<
   DockerService,
   'inspectContainer' | 'samplePlayerList' | 'openManagedLogStream'
@@ -121,9 +153,11 @@ export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
       }
       throw error;
     }
+    const linked = linkAbortSignals(signal, lease.signal);
     try {
-      return await this.docker.samplePlayerList(serverId, containerId, signal);
+      return await this.docker.samplePlayerList(serverId, containerId, linked.signal);
     } finally {
+      linked.dispose();
       lease.release({ cooldown: false });
     }
   }

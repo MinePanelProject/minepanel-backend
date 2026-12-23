@@ -73,6 +73,7 @@ describe('ConsoleBrokerService', () => {
   let permissionLimit: jest.Mock;
   let dbTransaction: jest.Mock;
   let monotonicNow: number;
+  let admission: RconAdmissionService;
 
   const setupTransport = (
     implementation?: (
@@ -156,6 +157,7 @@ describe('ConsoleBrokerService', () => {
     }).compile();
 
     broker = module.get<ConsoleBrokerService>(ConsoleBrokerService);
+    admission = module.get<RconAdmissionService>(RconAdmissionService);
     setupTransport();
   });
 
@@ -630,5 +632,42 @@ describe('ConsoleBrokerService', () => {
       broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
     ).rejects.toBeInstanceOf(ConsoleRateLimitError);
     expect(transportExecute).not.toHaveBeenCalled();
+  });
+
+  it('aborts an in-flight transport when shared admission shuts down and releases without cooldown', async () => {
+    let entered: () => void = () => {};
+    const enteredPromise = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let signalSeen: AbortSignal | undefined;
+    setupTransport(async (_target, _command, options) => {
+      await options.beforeStart();
+      signalSeen = options.signal;
+      entered();
+      await new Promise<void>((resolve) => {
+        if (options.signal.aborted) {
+          resolve();
+          return;
+        }
+        options.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      return { ok: false, failure: { reason: 'timeout', phase: 'unknown' } };
+    });
+
+    const execution = broker.execute({ kind: 'USER', userId: adminId }, serverId, {
+      command: 'list',
+    });
+    await enteredPromise;
+    expect(signalSeen?.aborted).toBe(false);
+    admission.beginShutdown();
+    expect(signalSeen?.aborted).toBe(true);
+    expect(signalSeen?.reason).toBe('shutdown');
+    await expect(execution).rejects.toBeInstanceOf(ConsoleTimeoutError);
+    expect(auditRecord).toHaveBeenCalledTimes(2);
+    await expect(admission.drainUntil(Number.POSITIVE_INFINITY)).resolves.toBe(true);
+    await expect(
+      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
+    ).rejects.toBeInstanceOf(ConsoleStateUnavailableError);
+    expect(transportExecute).toHaveBeenCalledTimes(1);
   });
 });

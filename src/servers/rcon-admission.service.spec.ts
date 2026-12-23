@@ -10,6 +10,7 @@ import {
   RCON_ADMISSION_OPTIONS,
   RCON_BOOT_BARRIER_MIN_MS,
   RCON_BOOT_BARRIER_MS,
+  RCON_SHUTDOWN_DRAIN_MS,
   type RconAdmissionOptions,
   RconAdmissionService,
 } from './rcon-admission.service';
@@ -300,5 +301,90 @@ describe('RconAdmissionService', () => {
     expect(() => admission.reserveSlot('server-1', 'console')).toThrow(
       ConsoleStateUnavailableError,
     );
+  });
+
+  it('bars new admission synchronously on shutdown, aborts active grants and drains after release', async () => {
+    monotonicNow = 1_000;
+    const admission = makeAdmission(undefined, 1_000 - RCON_BOOT_BARRIER_MS);
+    const lease = admission.reserveSlot('server-1', 'console');
+    expect(lease.deadline).toBe(1_000 + CONSOLE_TRANSPORT_BUDGET_MS);
+    expect(lease.signal.aborted).toBe(false);
+
+    let drainValue: boolean | undefined;
+    const drain = admission.drainUntil(monotonicNow + RCON_SHUTDOWN_DRAIN_MS);
+    void drain.then((value) => {
+      drainValue = value;
+    });
+
+    monotonicNow = 1_250;
+    admission.beginShutdown();
+    expect(admission.isShuttingDown).toBe(true);
+    expect(lease.signal.aborted).toBe(true);
+    expect(lease.signal.reason).toBe('shutdown');
+    expect(lease.deadline).toBe(1_250);
+    expect(admission.isBootHeld('server-1')).toBe(true);
+    expect(() => admission.reserveSlot('server-1', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    expect(() => admission.reserveSlot('server-2', 'telemetry')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    expect(() => admission.consumeRate('user-a')).toThrow(ConsoleStateUnavailableError);
+    expect(() => admission.assertTargetEligible('server-1')).toThrow(ConsoleStateUnavailableError);
+
+    await Promise.resolve();
+    expect(drainValue).toBeUndefined();
+    lease.release({ cooldown: true });
+    await expect(drain).resolves.toBe(true);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('fails closed when drain deadline elapses with an active grant still held', async () => {
+    monotonicNow = 1_000;
+    const admission = makeAdmission(undefined, 1_000 - RCON_BOOT_BARRIER_MS);
+    const lease = admission.reserveSlot('server-1', 'console');
+    admission.beginShutdown();
+    const deadline = monotonicNow + RCON_SHUTDOWN_DRAIN_MS;
+    const drain = admission.drainUntil(deadline);
+
+    monotonicNow = deadline;
+    jest.advanceTimersByTime(RCON_SHUTDOWN_DRAIN_MS);
+    await expect(drain).resolves.toBe(false);
+    expect(() => admission.reserveSlot('server-2', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+
+    lease.release({ cooldown: false });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('aborts an active grant at its monotonic deadline and clears timers on shutdown', () => {
+    monotonicNow = 1_000;
+    const admission = makeAdmission(undefined, 1_000 - RCON_BOOT_BARRIER_MS);
+    const lease = admission.reserveSlot('server-1', 'console');
+    expect(jest.getTimerCount()).toBe(1);
+
+    monotonicNow = 1_000 + CONSOLE_TRANSPORT_BUDGET_MS;
+    jest.advanceTimersByTime(CONSOLE_TRANSPORT_BUDGET_MS);
+    expect(lease.signal.aborted).toBe(true);
+    expect(lease.signal.reason).toBe('deadline');
+    expect(lease.deadline).toBe(monotonicNow);
+
+    lease.release({ cooldown: true });
+    expect(jest.getTimerCount()).toBe(1);
+    admission.beginShutdown();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('clears cooldown holds synchronously on shutdown so drain completes immediately', async () => {
+    monotonicNow = 1_000;
+    const admission = makeAdmission(undefined, 1_000 - RCON_BOOT_BARRIER_MS);
+    const lease = admission.reserveSlot('server-1', 'console');
+    lease.release({ cooldown: true });
+    expect(jest.getTimerCount()).toBe(1);
+
+    admission.beginShutdown();
+    expect(jest.getTimerCount()).toBe(0);
+    await expect(admission.drainUntil(monotonicNow)).resolves.toBe(true);
   });
 });

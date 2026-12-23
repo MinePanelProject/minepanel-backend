@@ -26,6 +26,8 @@ import { playerTelemetryIngress } from './player-telemetry/player-telemetry-ingr
 import { parseSchedulerFlag } from './scheduler/scheduler.config';
 import { schedulerIngress } from './scheduler/scheduler.ingress';
 import { ProcessOwnership } from './servers/process-ownership';
+import { RconAdmissionService } from './servers/rcon-admission.service';
+import { ShutdownCoordinator } from './servers/shutdown-coordinator';
 import { setupSwagger } from './swagger';
 
 const isTrimmedNonEmptyString = (value: string | undefined): value is string =>
@@ -176,22 +178,27 @@ async function bootstrap() {
 
   app.useGlobalFilters(new DbExceptionFilter());
 
-  const shutdown = async (reason: 'signal' | 'ownership_lost'): Promise<void> => {
-    let exitCode = reason === 'ownership_lost' ? 1 : 0;
-    const result = await ownership.teardown(async () => {
-      await app.close();
-    });
-    if (!result.drained) {
-      Logger.error('Shutdown drain did not complete cleanly', 'Bootstrap');
-      exitCode = 1;
-    }
-    process.exit(exitCode);
-  };
+  const admission = app.get(RconAdmissionService);
+  const shutdownCoordinator = new ShutdownCoordinator({
+    admission,
+    ownership,
+    closeApp: () => app.close(),
+    logger: {
+      error: (message, context) => Logger.error(message, context ?? 'Bootstrap'),
+      warn: (message, context) => Logger.warn(message, context ?? 'Bootstrap'),
+    },
+  });
   let shutdownStarted = false;
   const startShutdown = (reason: 'signal' | 'ownership_lost'): void => {
     if (shutdownStarted) return;
     shutdownStarted = true;
-    void shutdown(reason);
+    void shutdownCoordinator.shutdown(reason).then(
+      (outcome) => process.exit(outcome.exitCode),
+      () => {
+        Logger.error('Shutdown failed unexpectedly', 'Bootstrap');
+        process.exit(1);
+      },
+    );
   };
   ownership.onOwnershipLost(() => {
     Logger.error('Process ownership lost; barring admission and shutting down', 'Bootstrap');
