@@ -680,7 +680,15 @@ fn open_live_entry(
     .map_err(|_| FilesError::NotFound)?;
     let file = File::from(fd);
     let meta2 = file.metadata().map_err(|_| FilesError::Io)?;
-    if meta2.ino() != meta.ino() || meta2.dev() != meta.dev() || meta2.len() != meta.len() {
+    if !meta2.is_file()
+        || meta2.nlink() != 1
+        || meta2.uid() != 1000
+        || meta2.gid() != 1000
+        || meta2.dev() != config.workspace_device
+        || meta2.ino() != meta.ino()
+        || meta2.dev() != meta.dev()
+        || meta2.len() != meta.len()
+    {
         return Err(FilesError::EntriesUnavailable);
     }
     let generation = get_xattr(&file, LOCK_XATTR)
@@ -798,6 +806,64 @@ struct Inner {
 }
 
 #[derive(Debug)]
+pub struct ContentStream {
+    file: File,
+    offset: u64,
+    remaining: u64,
+}
+
+impl ContentStream {
+    fn collect_all(mut self) -> Result<Vec<u8>, FilesError> {
+        let mut out = Vec::with_capacity(self.remaining as usize);
+        while self.remaining > 0 {
+            let chunk = self.next_chunk()?;
+            let Some(bytes) = chunk else {
+                return Err(FilesError::Io);
+            };
+            out.extend_from_slice(&bytes);
+        }
+        Ok(out)
+    }
+
+    fn next_chunk(&mut self) -> Result<Option<axum::body::Bytes>, FilesError> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        let want = std::cmp::min(self.remaining, 64 * 1024) as usize;
+        let mut buf = vec![0u8; want];
+        let n = std::os::unix::fs::FileExt::read_at(&self.file, &mut buf, self.offset)
+            .map_err(|_| FilesError::Io)?;
+        if n == 0 {
+            return Err(FilesError::Io);
+        }
+        buf.truncate(n);
+        self.offset += n as u64;
+        self.remaining -= n as u64;
+        Ok(Some(axum::body::Bytes::from(buf)))
+    }
+}
+
+impl futures_core::Stream for ContentStream {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match self.next_chunk() {
+            Ok(Some(bytes)) => std::task::Poll::Ready(Some(Ok(bytes))),
+            Ok(None) => std::task::Poll::Ready(None),
+            Err(_) => std::task::Poll::Ready(Some(Err(std::io::Error::other("read failed")))),
+        }
+    }
+}
+
+impl std::fmt::Debug for FilesState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FilesState")
+    }
+}
+
 pub struct FilesState {
     pub config: FilesConfig,
     inner: tokio::sync::Mutex<Inner>,
@@ -1356,20 +1422,47 @@ impl FilesState {
         if epoch != self.config.epoch {
             return Err(FilesError::InvalidEpoch);
         }
+        let inner = self.inner.lock().await;
+        if inner.active.is_some() {
+            return Err(FilesError::ReadBlocked);
+        }
         verify_workspace_identity(&self.config)?;
-        let entries = fs::read_dir(&self.config.workspace_path)
-            .map_err(|_| FilesError::EntriesUnavailable)?;
+        let dup = unsafe { libc::dup(self.config.workspace.as_raw_fd()) };
+        if dup < 0 {
+            return Err(FilesError::EntriesUnavailable);
+        }
+        let dir = unsafe { libc::fdopendir(dup) };
+        if dir.is_null() {
+            unsafe { libc::close(dup) };
+            return Err(FilesError::EntriesUnavailable);
+        }
         let mut raw = 0usize;
         let mut items = Vec::new();
-        for entry in entries {
-            raw += 1;
-            if raw > 64 {
-                return Err(FilesError::EntriesUnavailable);
+        loop {
+            unsafe { *libc::__errno_location() = 0 };
+            let dirent = unsafe { libc::readdir(dir) };
+            if dirent.is_null() {
+                let errno = unsafe { *libc::__errno_location() };
+                unsafe { libc::closedir(dir) };
+                if errno != 0 {
+                    return Err(FilesError::EntriesUnavailable);
+                }
+                break;
             }
-            let entry = entry.map_err(|_| FilesError::EntriesUnavailable)?;
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            let c_name = unsafe { std::ffi::CStr::from_ptr((*dirent).d_name.as_ptr()) };
+            let Ok(name) = c_name.to_str() else {
+                unsafe { libc::closedir(dir) };
                 return Err(FilesError::EntriesUnavailable);
             };
+            if name == "." || name == ".." {
+                continue;
+            }
+            raw += 1;
+            if raw > 64 {
+                unsafe { libc::closedir(dir) };
+                return Err(FilesError::EntriesUnavailable);
+            }
+            let name = name.to_string();
             if name == TMP_DIR {
                 let tmp = open_tmp(&self.config).map_err(|_| FilesError::EntriesUnavailable)?;
                 let tmp_file = File::from(tmp);
@@ -1377,11 +1470,15 @@ impl FilesState {
                     .metadata()
                     .map_err(|_| FilesError::EntriesUnavailable)?;
                 if !m.is_dir() || m.uid() != 1000 || m.gid() != 1000 {
+                    unsafe { libc::closedir(dir) };
                     return Err(FilesError::EntriesUnavailable);
                 }
                 continue;
             }
-            validate_name(&name).map_err(|_| FilesError::EntriesUnavailable)?;
+            if validate_name(&name).is_err() {
+                unsafe { libc::closedir(dir) };
+                return Err(FilesError::EntriesUnavailable);
+            }
             let fd = open_beneath(
                 self.config.workspace.as_fd(),
                 &RelativePath::parse(&name).map_err(|_| FilesError::EntriesUnavailable)?,
@@ -1400,6 +1497,7 @@ impl FilesState {
                 || m.dev() != self.config.workspace_device
                 || m.len() > MAX_FILE_BYTES
             {
+                unsafe { libc::closedir(dir) };
                 return Err(FilesError::EntriesUnavailable);
             }
             items.push(serde_json::json!({ "name": name, "sizeBytes": m.len() }));
@@ -1429,12 +1527,12 @@ impl FilesState {
         Ok(entry)
     }
 
-    pub async fn read_content(
+    pub async fn read_content_stream(
         &self,
         name: &str,
         epoch: &str,
         expected: Option<&str>,
-    ) -> Result<(Vec<u8>, EntryReceipt), FilesError> {
+    ) -> Result<(ContentStream, EntryReceipt), FilesError> {
         if epoch != self.config.epoch {
             return Err(FilesError::InvalidEpoch);
         }
@@ -1442,17 +1540,33 @@ impl FilesState {
         if inner.active.is_some() {
             return Err(FilesError::ReadBlocked);
         }
-        let (mut file, entry, _) = open_live_entry(&self.config, name)?;
+        let (file, entry, _) = open_live_entry(&self.config, name)?;
         if let Some(expected) = expected {
             if expected != entry.etag {
                 return Err(FilesError::TargetStale);
             }
         }
-        let mut bytes = Vec::with_capacity(entry.size_bytes as usize);
-        file.read_to_end(&mut bytes).map_err(|_| FilesError::Io)?;
-        if bytes.len() as u64 != entry.size_bytes {
-            return Err(FilesError::Io);
+        if entry.size_bytes > MAX_FILE_BYTES {
+            return Err(FilesError::EntriesUnavailable);
         }
+        Ok((
+            ContentStream {
+                file,
+                offset: 0,
+                remaining: entry.size_bytes,
+            },
+            entry,
+        ))
+    }
+
+    pub async fn read_content(
+        &self,
+        name: &str,
+        epoch: &str,
+        expected: Option<&str>,
+    ) -> Result<(Vec<u8>, EntryReceipt), FilesError> {
+        let (stream, entry) = self.read_content_stream(name, epoch, expected).await?;
+        let bytes = stream.collect_all()?;
         Ok((bytes, entry))
     }
 
@@ -2214,10 +2328,12 @@ async fn content_handler(State(state): State<Arc<FilesState>>, headers: HeaderMa
         Ok(value) => value,
         Err(error) => return error_response(error),
     };
-    match state.read_content(&name, &epoch, expected.as_deref()).await {
-        Ok((bytes, entry)) => {
-            let len = bytes.len();
-            let mut response = Response::new(Body::from(bytes));
+    match state
+        .read_content_stream(&name, &epoch, expected.as_deref())
+        .await
+    {
+        Ok((stream, entry)) => {
+            let mut response = Response::new(Body::from_stream(stream));
             *response.status_mut() = StatusCode::OK;
             let headers = response.headers_mut();
             headers.insert(
@@ -2226,7 +2342,7 @@ async fn content_handler(State(state): State<Arc<FilesState>>, headers: HeaderMa
             );
             headers.insert(
                 header::CONTENT_LENGTH,
-                HeaderValue::from_str(&len.to_string()).unwrap(),
+                HeaderValue::from_str(&entry.size_bytes.to_string()).unwrap(),
             );
             headers.insert(header::ETAG, HeaderValue::from_str(&entry.etag).unwrap());
             response
@@ -3706,6 +3822,74 @@ mod tests {
         assert_eq!(
             FilesError::EntriesUnavailable.status_and_code().1,
             "ENTRIES_UNAVAILABLE"
+        );
+    }
+    #[tokio::test]
+    async fn item10_list_refuses_active_mutation_and_symlink_traversal() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let active = state
+            .reserve(intent("notes.txt"), "epoch-1")
+            .await
+            .expect("reserve");
+        assert_eq!(
+            state.list_entries("epoch-1").await.unwrap_err(),
+            FilesError::ReadBlocked
+        );
+        state
+            .seal(&active.operation_id, "epoch-1")
+            .await
+            .expect("seal");
+        std::os::unix::fs::symlink("/etc/passwd", fixture.workspace.join("link.txt")).unwrap();
+        assert_eq!(
+            state.list_entries("epoch-1").await.unwrap_err(),
+            FilesError::EntriesUnavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn item10_streaming_reads_bounded_chunks_and_refuses_oversize() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let payload = vec![b'x'; 200 * 1024];
+        let op = state
+            .reserve(intent("big.txt"), "epoch-1")
+            .await
+            .expect("reserve");
+        let (file, _) = state.begin_payload(&op.operation_id).await.expect("begin");
+        {
+            use std::io::Write;
+            let mut f = file.try_clone().unwrap();
+            f.write_all(&payload).unwrap();
+        }
+        let digest = format!("{:x}", Sha256::digest(&payload));
+        state
+            .finish_payload(&op.operation_id, file, digest, payload.len() as u64)
+            .await
+            .expect("finish");
+        let receipt = state
+            .commit(&op.operation_id, "epoch-1")
+            .await
+            .expect("commit");
+        let (mut stream, entry) = state
+            .read_content_stream("big.txt", "epoch-1", Some(&receipt.entry.etag))
+            .await
+            .expect("stream");
+        assert_eq!(entry.size_bytes as usize, payload.len());
+        let mut collected = Vec::new();
+        while let Ok(Some(chunk)) = stream.next_chunk() {
+            assert!(chunk.len() <= 64 * 1024);
+            collected.extend_from_slice(&chunk);
+        }
+        assert_eq!(collected, payload);
+        let oversized = vec![b'y'; (MAX_FILE_BYTES + 1) as usize];
+        fs::write(fixture.workspace.join("huge.txt"), oversized).unwrap();
+        assert_eq!(
+            state
+                .read_content("huge.txt", "epoch-1", None)
+                .await
+                .unwrap_err(),
+            FilesError::EntriesUnavailable
         );
     }
 }

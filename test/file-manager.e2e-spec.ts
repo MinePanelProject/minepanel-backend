@@ -56,6 +56,7 @@ describe('File manager API (PostgreSQL e2e)', () => {
   let lowQuota = false;
   let staleDuringPayload = false;
   let slowContent = false;
+  let badContentHeaders = false;
   let dockerFail = false;
   let reserveUncertain = false;
   let reserveRefused = false;
@@ -137,6 +138,11 @@ describe('File manager API (PostgreSQL e2e)', () => {
         return;
       }
       if (req.url === '/v1/files/content') {
+        if (badContentHeaders) {
+          res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': '5' });
+          res.end(Buffer.from('hello'));
+          return;
+        }
         if (slowContent) {
           res.writeHead(200, {
             'content-type': 'application/octet-stream',
@@ -365,6 +371,7 @@ describe('File manager API (PostgreSQL e2e)', () => {
     lowQuota = false;
     staleDuringPayload = false;
     slowContent = false;
+    badContentHeaders = false;
     dockerFail = false;
     reserveUncertain = false;
     reserveRefused = false;
@@ -1064,6 +1071,132 @@ describe('File manager API (PostgreSQL e2e)', () => {
     await expect(
       service.listEntries(adminId, serverId, { ip: '10.0.5.3' } as never, 'tok'),
     ).resolves.toBeDefined();
+  });
+
+  it('rejects invalid helper content headers before audit or streaming', async () => {
+    badContentHeaders = true;
+    const calls: string[] = [];
+    const res = {
+      status: () => undefined,
+      setHeader: (name: string) => {
+        calls.push(name);
+      },
+      write: () => true,
+      end: () => undefined,
+      destroy: () => undefined,
+    };
+    await expect(
+      service.streamContent(
+        adminId,
+        serverId,
+        { 'x-minepanel-file-name': 'notes.txt' },
+        { ip: '10.0.7.1' } as never,
+        res,
+        'tok',
+      ),
+    ).rejects.toBeInstanceOf(FileHelperUnavailableError);
+    expect(calls.length).toBe(0);
+  });
+
+  it('waits for child-socket drain backpressure before continuing to end', async () => {
+    let wrote = 0;
+    let drainListener: (() => void) | undefined;
+    let drained = false;
+    let ended = false;
+    const res = {
+      status: () => undefined,
+      setHeader: () => undefined,
+      write: () => {
+        wrote += 1;
+        setTimeout(() => {
+          drained = true;
+          drainListener?.();
+        }, 20);
+        return false;
+      },
+      end: () => {
+        ended = true;
+      },
+      destroy: () => undefined,
+      once: (_event: string, listener: () => void) => {
+        drainListener = listener;
+      },
+    };
+    await service.streamContent(
+      adminId,
+      serverId,
+      { 'x-minepanel-file-name': 'notes.txt' },
+      { ip: '10.0.7.2' } as never,
+      res,
+      'tok',
+    );
+    expect(wrote).toBe(1);
+    expect(drained).toBe(true);
+    expect(ended).toBe(true);
+  });
+
+  it('enforces mutation 4/min and 60/day actor admission budgets with Retry-After', async () => {
+    const now = new Date();
+    const required = (index: number, createdAt: Date) => ({
+      id: crypto.randomUUID(),
+      serverId,
+      actorId: adminId,
+      idempotencyKey: crypto.randomUUID(),
+      name: `n${index}.txt`,
+      kind: 'CREATE' as const,
+      expectedAbsent: true,
+      capturedServerId: serverId,
+      capturedContainerId: 'fm-container',
+      capturedRunId: 'run-1',
+      capturedWorkspace: 'ws',
+      capturedProof: 'p',
+      stageCount: 1,
+      epoch: 1,
+      state: 'SUCCEEDED' as const,
+      deadlineAt: now,
+      createdAt,
+    });
+    await db
+      .insert(schema.serverFileOperations)
+      .values([0, 1, 2, 3].map((index) => required(index, now)));
+    const minute = await service
+      .deleteEntry(
+        adminId,
+        serverId,
+        {
+          'x-minepanel-file-name': 'notes.txt',
+          'if-match': `"v1.${'a'.repeat(64)}"`,
+          'idempotency-key': crypto.randomUUID(),
+        },
+        { ip: '10.0.7.3' } as never,
+        'tok',
+      )
+      .catch((caught: unknown) => caught);
+    expect(minute).toBeInstanceOf(FileRateLimitedError);
+    await db
+      .update(schema.serverFileOperations)
+      .set({ createdAt: new Date(now.getTime() - 7_200_000) });
+    await db
+      .insert(schema.serverFileOperations)
+      .values(
+        Array.from({ length: 56 }, (_, index) =>
+          required(10 + index, new Date(now.getTime() - 7_200_000)),
+        ),
+      );
+    const daily = await service
+      .deleteEntry(
+        adminId,
+        serverId,
+        {
+          'x-minepanel-file-name': 'notes.txt',
+          'if-match': `"v1.${'a'.repeat(64)}"`,
+          'idempotency-key': crypto.randomUUID(),
+        },
+        { ip: '10.0.7.4' } as never,
+        'tok',
+      )
+      .catch((caught: unknown) => caught);
+    expect(daily).toBeInstanceOf(FileRateLimitedError);
   });
 
   it('ingress flag-off is uniform bodyless 404 including preflight aliases; manager-off keeps item7 only', async () => {
