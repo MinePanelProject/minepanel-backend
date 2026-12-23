@@ -706,6 +706,26 @@ fn open_live_entry(
     ))
 }
 
+fn bounded_list_body(
+    epoch: &str,
+    mut items: Vec<serde_json::Value>,
+) -> Result<serde_json::Value, FilesError> {
+    if items.len() > 64 {
+        return Err(FilesError::EntriesUnavailable);
+    }
+    items.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let body = serde_json::json!({
+        "version": 1,
+        "epoch": epoch,
+        "items": items,
+    });
+    let bytes = serde_json::to_vec(&body).map_err(|_| FilesError::EntriesUnavailable)?;
+    if bytes.len() > 8192 {
+        return Err(FilesError::EntriesUnavailable);
+    }
+    Ok(body)
+}
+
 fn is_canonical_uuid_v4(value: &str) -> bool {
     let b = value.as_bytes();
     b.len() == 36
@@ -1088,6 +1108,7 @@ impl FilesState {
             {
                 let mut next = op.journal.clone();
                 next.state = OperationState::Ambiguous;
+                next.evidence = intent.evidence.clone();
                 let _ = write_journal(&self.config, &next);
                 if let Some(entry) = inner.ops.get_mut(id) {
                     entry.journal = next;
@@ -1106,6 +1127,7 @@ impl FilesState {
             if write_journal(&self.config, &committed).is_err() {
                 let mut next = op.journal.clone();
                 next.state = OperationState::Ambiguous;
+                next.evidence = intent.evidence.clone();
                 let _ = write_journal(&self.config, &next);
                 if let Some(entry) = inner.ops.get_mut(id) {
                     entry.journal = next;
@@ -1287,6 +1309,7 @@ impl FilesState {
         {
             let mut next = op.journal.clone();
             next.state = OperationState::Ambiguous;
+            next.evidence = replaced_evidence.clone();
             let _ = write_journal(&self.config, &next);
             if let Some(entry) = inner.ops.get_mut(id) {
                 entry.journal = next;
@@ -1302,10 +1325,11 @@ impl FilesState {
             &digest,
         ));
         committed.state = OperationState::Committed;
-        committed.evidence = replaced_evidence;
+        committed.evidence = replaced_evidence.clone();
         if write_journal(&self.config, &committed).is_err() {
             let mut next = op.journal.clone();
             next.state = OperationState::Ambiguous;
+            next.evidence = replaced_evidence.clone();
             let _ = write_journal(&self.config, &next);
             if let Some(entry) = inner.ops.get_mut(id) {
                 entry.journal = next;
@@ -1380,17 +1404,7 @@ impl FilesState {
             }
             items.push(serde_json::json!({ "name": name, "sizeBytes": m.len() }));
         }
-        items.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        let body = serde_json::json!({
-            "version": 1,
-            "epoch": self.config.epoch,
-            "items": items,
-        });
-        let bytes = serde_json::to_vec(&body).map_err(|_| FilesError::EntriesUnavailable)?;
-        if bytes.len() > 8192 {
-            return Err(FilesError::EntriesUnavailable);
-        }
-        Ok(body)
+        bounded_list_body(&self.config.epoch, items)
     }
 
     pub async fn read_entry(
@@ -3440,5 +3454,258 @@ mod tests {
         fs::remove_file(fixture.workspace.join("bad.sh")).unwrap();
         let list = state.list_entries("epoch-1").await.expect("clean list");
         assert_eq!(list["items"].as_array().unwrap().len(), 0);
+    }
+    #[tokio::test]
+    async fn item10_list_bounds_64_raw_and_8k_body_overflow() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        for index in 0..64 {
+            fs::write(fixture.workspace.join(format!("a{index}.txt")), b"x").unwrap();
+        }
+        assert_eq!(
+            state.list_entries("epoch-1").await.unwrap_err(),
+            FilesError::EntriesUnavailable
+        );
+        let many: Vec<serde_json::Value> = (0..64)
+            .map(|index| {
+                serde_json::json!({
+                    "name": format!("{index}{}", "a".repeat(190)),
+                    "sizeBytes": 4194304,
+                })
+            })
+            .collect();
+        assert_eq!(
+            bounded_list_body("epoch-1", many).unwrap_err(),
+            FilesError::EntriesUnavailable
+        );
+        let overflow_by_count: Vec<serde_json::Value> = (0..65)
+            .map(|index| serde_json::json!({"name": format!("a{index}.txt"), "sizeBytes": 1}))
+            .collect();
+        assert_eq!(
+            bounded_list_body("epoch-1", overflow_by_count).unwrap_err(),
+            FilesError::EntriesUnavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn item10_quota_counts_displaced_trash_without_active_credit() {
+        let mut fixture = Fixture::new();
+        fixture.config.files_quota_bytes = 1024;
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let first = publish(&state, intent("notes.txt"), b"1234567890").await;
+        let replaced = publish(
+            &state,
+            kind_intent("REPLACE", "notes.txt", Some(first.entry.etag.clone())),
+            b"abcdefghij",
+        )
+        .await;
+        let _ = replaced;
+        let capacity = files_capacity(&fixture.config).expect("capacity");
+        assert!(capacity.used_bytes >= 20);
+        assert!(capacity.used_bytes > capacity.quota_bytes);
+        assert_eq!(capacity.active_files, 1);
+        let op = state
+            .reserve(
+                kind_intent(
+                    "DELETE",
+                    "notes.txt",
+                    Some(replaced_entry_etag(&state, "notes.txt").await),
+                ),
+                "epoch-1",
+            )
+            .await
+            .expect("delete reserve");
+        state
+            .commit(&op.operation_id, "epoch-1")
+            .await
+            .expect("delete commit");
+        let after = files_capacity(&fixture.config).expect("capacity after");
+        assert!(after.used_bytes >= 20);
+        assert_eq!(after.active_files, 0);
+    }
+
+    async fn replaced_entry_etag(state: &FilesState, name: &str) -> String {
+        state
+            .read_entry(name, "epoch-1", None)
+            .await
+            .expect("entry")
+            .etag
+    }
+
+    #[tokio::test]
+    async fn item10_crash_journal_pre_post_and_mixed_retain_evidence() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let first = publish(&state, intent("notes.txt"), b"old").await;
+        let delete_op = state
+            .reserve(
+                kind_intent("DELETE", "notes.txt", Some(first.entry.etag.clone())),
+                "epoch-1",
+            )
+            .await
+            .expect("delete reserve");
+        {
+            let mut inner = state.inner.lock().await;
+            let op = inner.ops.get_mut(&delete_op.operation_id).expect("op");
+            op.journal.state = OperationState::PublishIntent;
+            op.journal.evidence = Some(EvidenceReceipt {
+                entry: op.journal.evidence.clone().map_or_else(
+                    || EntryReceipt {
+                        name: "notes.txt".into(),
+                        size_bytes: 3,
+                        etag: first.entry.etag.clone(),
+                    },
+                    |evidence| evidence.entry,
+                ),
+                digest: Some(format!("{:x}", Sha256::digest(b"old"))),
+                disposition: "trash".into(),
+            });
+            write_journal(&fixture.config, &op.journal).expect("journal");
+        }
+        drop(state);
+        let reloaded = FilesState::new(fixture.config.clone()).expect("reload pre");
+        let status = reloaded
+            .status(&delete_op.operation_id)
+            .await
+            .expect("status pre");
+        assert_eq!(status.state, OperationState::PublishIntent);
+        assert_eq!(status.evidence.expect("evidence pre").disposition, "trash");
+        assert_eq!(
+            reloaded
+                .seal(&delete_op.operation_id, "epoch-1")
+                .await
+                .unwrap_err(),
+            FilesError::Conflict
+        );
+        let _ = reloaded;
+
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state2");
+        let first = publish(&state, intent("notes.txt"), b"old").await;
+        let replace_op = state
+            .reserve(
+                kind_intent("REPLACE", "notes.txt", Some(first.entry.etag.clone())),
+                "epoch-1",
+            )
+            .await
+            .expect("reserve replace");
+        let (file, _) = state
+            .begin_payload(&replace_op.operation_id)
+            .await
+            .expect("begin");
+        {
+            use std::io::Write;
+            let mut f = file.try_clone().unwrap();
+            f.write_all(b"new").unwrap();
+        }
+        state
+            .finish_payload(
+                &replace_op.operation_id,
+                file,
+                format!("{:x}", Sha256::digest(b"new")),
+                3,
+            )
+            .await
+            .expect("finish");
+        FAIL_WORKSPACE_FSYNC.with(|flag| flag.set(true));
+        assert_eq!(
+            state
+                .commit(&replace_op.operation_id, "epoch-1")
+                .await
+                .unwrap_err(),
+            FilesError::Io
+        );
+        let status = state
+            .status(&replace_op.operation_id)
+            .await
+            .expect("status post");
+        assert_eq!(status.state, OperationState::Ambiguous);
+        assert_eq!(
+            status.evidence.expect("evidence post").disposition,
+            "payload"
+        );
+        drop(state);
+        let reloaded = FilesState::new(fixture.config.clone()).expect("reload post");
+        let status = reloaded
+            .status(&replace_op.operation_id)
+            .await
+            .expect("status reload");
+        assert_eq!(status.state, OperationState::Ambiguous);
+        assert_eq!(
+            status.evidence.expect("evidence reload").disposition,
+            "payload"
+        );
+        assert_eq!(
+            fs::read(fixture.workspace.join("notes.txt")).unwrap(),
+            b"new"
+        );
+        let displaced = fixture
+            .workspace
+            .join(TMP_DIR)
+            .join(&replace_op.operation_id)
+            .join("payload");
+        assert_eq!(fs::read(displaced).unwrap(), b"old");
+        assert_eq!(
+            reloaded
+                .seal(&replace_op.operation_id, "epoch-1")
+                .await
+                .unwrap_err(),
+            FilesError::Conflict
+        );
+        drop(reloaded);
+
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state3");
+        let first = publish(&state, intent("notes.txt"), b"old").await;
+        let delete_op = state
+            .reserve(
+                kind_intent("DELETE", "notes.txt", Some(first.entry.etag.clone())),
+                "epoch-1",
+            )
+            .await
+            .expect("reserve delete2");
+        FAIL_WORKSPACE_FSYNC.with(|flag| flag.set(true));
+        assert_eq!(
+            state
+                .commit(&delete_op.operation_id, "epoch-1")
+                .await
+                .unwrap_err(),
+            FilesError::Io
+        );
+        let status = state
+            .status(&delete_op.operation_id)
+            .await
+            .expect("delete status");
+        assert_eq!(status.state, OperationState::Ambiguous);
+        assert_eq!(
+            status.evidence.expect("delete evidence").disposition,
+            "trash"
+        );
+        assert!(!fixture.workspace.join("notes.txt").exists());
+        let trash = fixture
+            .workspace
+            .join(TMP_DIR)
+            .join(&delete_op.operation_id)
+            .join("trash");
+        assert_eq!(fs::read(trash).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn item10_error_and_log_output_never_leaks_names_or_paths() {
+        let sensitive = "secret-name.txt";
+        assert!(validate_name("secret-name.exe").is_err());
+        let response = error_response(FilesError::InvalidName);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("body");
+        let text = String::from_utf8(body.to_vec()).unwrap_or_default();
+        assert!(!text.contains(sensitive));
+        assert!(!text.contains('/'));
+        assert!(!format!("{:?}", FilesError::EntriesUnavailable).contains(sensitive));
+        assert!(!format!("{:?}", FilesError::TargetStale).contains(sensitive));
+        assert_eq!(
+            FilesError::EntriesUnavailable.status_and_code().1,
+            "ENTRIES_UNAVAILABLE"
+        );
     }
 }
