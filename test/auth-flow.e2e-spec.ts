@@ -17,6 +17,7 @@ import { DRIZZLE, type DrizzleDB } from '../src/db/db.module';
 import * as schema from '../src/db/schema';
 import { DOCKERODE } from '../src/docker/docker.constants';
 import { DockerService } from '../src/docker/docker.service';
+import { TestOwnershipModule } from './fixtures/process-ownership';
 import { assertSafeTestDatabase } from './test-database';
 
 const E2E_SETUP_TOKEN = 'e2e-setup-token-9f27c4d1a6b34802';
@@ -67,7 +68,9 @@ describe('Authentication flow (PostgreSQL e2e)', () => {
     // SAFETY: drizzle(sql, { schema }) is the database producer; the NestJS DRIZZLE contract
     // invariant is the exact DrizzleDB query/schema surface consumed by useValue.
     const database = db as DrizzleDB;
-    const moduleFixture: TestingModule = await Test.createTestingModule({ imports: [AppModule] })
+    const moduleFixture: TestingModule = await Test.createTestingModule({
+      imports: [AppModule, TestOwnershipModule],
+    })
       .overrideProvider(DRIZZLE)
       .useValue(database)
       .overrideProvider(DockerService)

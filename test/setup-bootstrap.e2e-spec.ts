@@ -9,6 +9,7 @@ import { DRIZZLE, type DrizzleDB } from '../src/db/db.module';
 import * as schema from '../src/db/schema';
 import { DOCKERODE } from '../src/docker/docker.constants';
 import { DockerService } from '../src/docker/docker.service';
+import { TestOwnershipModule } from './fixtures/process-ownership';
 import { assertSafeTestDatabase } from './test-database';
 
 const E2E_SETUP_TOKEN = 'e2e-setup-token-9f27c4d1a6b34802';
@@ -17,7 +18,9 @@ type Credentials = { email: string; username: string; password: string };
 
 async function createApp(db: PostgresJsDatabase<typeof schema>): Promise<INestApplication> {
   // SAFETY: The test-controlled value satisfies the concrete framework contract used by this assertion.
-  const moduleFixture: TestingModule = await Test.createTestingModule({ imports: [AppModule] })
+  const moduleFixture: TestingModule = await Test.createTestingModule({
+    imports: [AppModule, TestOwnershipModule],
+  })
     .overrideProvider(DRIZZLE)
     // SAFETY: The fixture is constructed from the concrete framework contract exercised by this test.
     .useValue(db as DrizzleDB)

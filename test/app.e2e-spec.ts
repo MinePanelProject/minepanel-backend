@@ -9,6 +9,7 @@ import { AppModule } from '../src/app.module';
 import { DRIZZLE } from '../src/db/db.module';
 import { DOCKERODE } from '../src/docker/docker.constants';
 import { DockerService } from '../src/docker/docker.service';
+import { TestOwnershipModule } from './fixtures/process-ownership';
 import { assertSafeTestDatabase } from './test-database';
 
 describe('AppController health (e2e)', () => {
@@ -45,7 +46,7 @@ describe('AppController health (e2e)', () => {
     };
     const docker = { ping: jest.fn().mockResolvedValue(true) };
     const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
+      imports: [AppModule, TestOwnershipModule],
     })
       .overrideProvider(DRIZZLE)
       .useValue(db)

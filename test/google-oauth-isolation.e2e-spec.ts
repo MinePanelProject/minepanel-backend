@@ -16,6 +16,7 @@ import { runProductionMigrations } from '../src/db/migrate';
 import * as schema from '../src/db/schema';
 import { DOCKERODE } from '../src/docker/docker.constants';
 import { DockerService } from '../src/docker/docker.service';
+import { TestOwnershipModule } from './fixtures/process-ownership';
 import { assertSafeTestDatabase } from './test-database';
 
 type GoogleClaims = { sub: string; email: string; nonce: string };
@@ -67,7 +68,9 @@ describe('Google OAuth cross-backend isolation (PostgreSQL e2e)', () => {
     // satisfies the DrizzleDB contract with the exact live-pg surface used by
     // the NestJS DRIZZLE provider in this e2e harness.
     const drizzleDb = database as DrizzleDB;
-    const moduleFixture: TestingModule = await Test.createTestingModule({ imports: [AppModule] })
+    const moduleFixture: TestingModule = await Test.createTestingModule({
+      imports: [AppModule, TestOwnershipModule],
+    })
       .overrideProvider(DRIZZLE)
       .useValue(drizzleDb)
       .overrideProvider(DockerService)
