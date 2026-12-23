@@ -24,6 +24,12 @@ const appFor = (writesEnabled: boolean, fileManagerEnabled: boolean): express.Ex
   app.get('/api/servers/:serverId/files/operations/:operationId', (_req, res) => {
     res.json({ operationId: 'op-1', status: 'SUCCEEDED' });
   });
+  app.get('/api/servers/:serverId/files/entries', (_req, res) => res.json({ items: [] }));
+  app.get('/api/servers/:serverId/files/entry', (_req, res) => res.json({ entry: {} }));
+  app.get('/api/servers/:serverId/files/content', (_req, res) => res.json({ content: true }));
+  app.delete('/api/servers/:serverId/files/entry', (_req, res) =>
+    res.json({ operationId: 'op-1', status: 'SUCCEEDED' }),
+  );
   app.all('*path', (_req, res) => {
     res.json({ reached: true });
   });
@@ -95,5 +101,65 @@ describe('filesystem writes ingress', () => {
   it('leaves unrelated routes untouched', async () => {
     const app = appFor(false, false);
     await request(app).get('/api/servers/abc').expect(200);
+  });
+  it('manager enabled exposes entries, entry, content, replace and delete while still refusing overrides', async () => {
+    const app = appFor(true, true);
+    await request(app).get('/api/servers/abc/files/entries').expect(200);
+    await request(app).get('/api/servers/abc/files/entry').expect(200);
+    await request(app).get('/api/servers/abc/files/content').expect(200);
+    const replace = await request(app)
+      .put('/api/servers/abc/files/content')
+      .set('If-Match', '"v1.' + 'a'.repeat(64) + '"')
+      .set('If-None-Match', '*');
+    expect(replace.status).toBe(201);
+    await request(app)
+      .delete('/api/servers/abc/files/entry')
+      .set('If-Match', '"v1.' + 'a'.repeat(64) + '"')
+      .expect(200);
+    const override = await request(app)
+      .delete('/api/servers/abc/files/entry')
+      .set('x-http-method-override', 'GET')
+      .expect(400);
+    expect(override.headers['cache-control']).toBe('no-store');
+  });
+
+  it('manager enabled allows only manager methods in preflight and rejects unknown methods', async () => {
+    const app = appFor(true, true);
+    await request(app)
+      .options('/api/servers/abc/files/entries')
+      .set('Access-Control-Request-Method', 'GET')
+      .expect(204);
+    await request(app)
+      .options('/api/servers/abc/files/entry')
+      .set('Access-Control-Request-Method', 'DELETE')
+      .expect(204);
+    const unknown = await request(app)
+      .options('/api/servers/abc/files/entry')
+      .set('Access-Control-Request-Method', 'PATCH');
+    expect(unknown.status).toBe(404);
+    expect(unknown.text).toBe('');
+    const getOnEntry = await request(app).get('/api/servers/abc/files/entry/extra');
+    expect(getOnEntry.status).toBe(404);
+    expect(getOnEntry.text).toBe('');
+  });
+
+  it('manager off keeps entries, entry GET/content and DELETE uniformly bodyless no-store 404', async () => {
+    const app = appFor(true, false);
+    for (const pending of [
+      request(app).get('/api/servers/abc/files/entries'),
+      request(app).get('/api/servers/abc/files/entry'),
+      request(app).get('/api/servers/abc/files/content'),
+      request(app)
+        .delete('/api/servers/abc/files/entry')
+        .set('If-Match', '"v1.' + 'a'.repeat(64) + '"'),
+      request(app)
+        .options('/api/servers/abc/files/entries')
+        .set('Access-Control-Request-Method', 'GET'),
+    ]) {
+      const response = await pending;
+      expect(response.status).toBe(404);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.text).toBe('');
+    }
   });
 });

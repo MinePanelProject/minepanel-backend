@@ -146,3 +146,13 @@ trash/recovery ownership, retention choice, workspace export/backup policy, C/D
 real-Docker/Pi gates, enablement and item-10 routes remain open. No quota is
 provisioned, no helper is deployed, no flag is enabled. Item 7 is not CLOSED and
 `roadmap.json` is unchanged.
+
+## Item-10 file manager (Increment C backend)
+
+Behind `SERVER_FILE_MANAGER_ENABLED` (effective only with writes enabled and an ACTIVE pilot enrollment; both default off). Routes under `/api/servers/:id/files`: `GET entries`, `GET entry`, `GET content`, `PUT content` with strong `If-Match: "v1.<64 hex>"` for replace, `DELETE entry` bodyless with strong `If-Match` and UUID `Idempotency-Key`; item-7 create (`If-None-Match: *`) and `GET operations/:id` remain available when the manager flag is off. Ingress returns uniform bodyless no-store 404 for disabled manager routes/methods/preflights before body/auth/DB; method override headers are rejected.
+
+Reads require ADMIN, same visibility/pilot ordering, stopped target/mount proof and helper capability proof; helper reads refuse with 409 while a mutation operation is active. `GET content` returns `application/octet-stream` attachment with exact length/ETag, no range/compression/304, `Cache-Control: no-store, private`, `Vary: X-MinePanel-File-Name`; download-start audit is written before the first byte and streaming stops on session revocation. List/metadata are IP 20/min and actor 30/min; content IP 6/min; admissions keep existing create budgets.
+
+Replace reserves `REPLACE` with `expectedEtag`, stages payload, then helper verifies live ETag and commits via `RENAME_EXCHANGE`, retaining the displaced old version under `.minepanel-tmp/<op>/payload` as charged trash evidence (never listed/deleted). Delete reserves `DELETE` with `expectedEtag`, needs no payload, and commits via `RENAME_NOREPLACE` live to `.minepanel-tmp/<op>/trash` (never unlink/overwrite). Stale/absent ETag maps to public 412; failures after effect stay AMBIGUOUS and are never auto-retried or exposed as success. Audit actions `server.fs.file.replace`, `server.fs.file.trash`, `server.fs.file.download`; no names/paths/digests/ETags logged. Trash/stage bytes and inodes count in quota/limits and capacity excludes them from active file counts. Swagger omits disabled manager routes.
+
+Enable gates remain open: real Docker/Pi execution, session/SIGTERM drain, flag toggles with pending rows, 24 h resource/audit measurements and design §7 pilot decisions.
