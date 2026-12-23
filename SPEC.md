@@ -866,7 +866,7 @@ and 23 h admission. Authority detector, PENDING seal, drain/health gauge/runbook
 and real-Docker/Pi gates remain pending: keep it off. See
 `docs/scheduled-tasks.md`.
 
-### 17.2.8 Player management — owner decisions 2026-12-23 `[IMPLEMENTED Slice A1 (flag-off); Slice B/C pending]`
+### 17.2.8 Player management — owner decisions 2026-12-23 `[IMPLEMENTED Slice A1 + B1 Phase 1 (flag-off); B1 Phase 2/C/D pending]`
 
 `SERVER_PLAYER_MANAGEMENT_ENABLED=false` and `SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED=false` gate item 11.
 The owner adopted the following product and security direction; it supersedes Vanilla-only pilot
