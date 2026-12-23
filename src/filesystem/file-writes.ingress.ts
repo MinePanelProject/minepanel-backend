@@ -70,6 +70,22 @@ export const fileWritesIngress =
       return;
     }
     if (options.fileManagerEnabled) {
+      if (method === 'DELETE' && isEntryPath(path)) {
+        // SAFETY: Express attaches originalUrl to the request at runtime.
+        const rawUrl = String((req as { originalUrl?: string }).originalUrl ?? req.url);
+        const hasQuery = path.includes('?') || rawUrl.includes('?');
+        const length = req.headers['content-length'];
+        const hasBodySignal =
+          req.headers['transfer-encoding'] !== undefined ||
+          req.headers['content-type'] !== undefined ||
+          req.headers['content-encoding'] !== undefined ||
+          (length !== undefined && length !== '0');
+        if (hasQuery || hasBodySignal) {
+          res.writeHead(400, { 'cache-control': 'no-store' });
+          res.end();
+          return;
+        }
+      }
       const allowed =
         (method === 'GET' &&
           (isEntriesPath(path) ||

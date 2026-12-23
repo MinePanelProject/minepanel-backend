@@ -1,4 +1,4 @@
-/* eslint-disable anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-unsafe-dictionary-type, anti-slop/no-unknown-parameters, anti-slop/no-known-value-widening */
+/* eslint-disable anti-slop/no-unknown-returns, anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-unsafe-dictionary-type, anti-slop/no-unknown-parameters, anti-slop/no-known-value-widening */
 import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
@@ -8,6 +8,8 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Test } from '@nestjs/testing';
+import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import { sql as drizzleSql, eq } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
@@ -39,6 +41,8 @@ import {
 import { FileEnrollmentService } from '../src/filesystem/file-enrollment.service';
 import { FileManagerEnabledGuard } from '../src/filesystem/file-manager-enabled.guard';
 import { fileWritesIngress } from '../src/filesystem/file-writes.ingress';
+import { FileWritesEnabledGuard } from '../src/filesystem/file-writes-enabled.guard';
+import { FilesController } from '../src/filesystem/files.controller';
 import { SystemEventsService } from '../src/system-events/system-events.service';
 
 const TOKEN = 'manager-helper-token';
@@ -62,6 +66,8 @@ describe('File manager API (PostgreSQL e2e)', () => {
   let reserveRefused = false;
   let commitInvalidReceipt = false;
   let secondServerId: string;
+  let httpApp: { getHttpServer: () => object; close: () => Promise<void> };
+  let entryMode: 'ok' | 'not_found' | 'stale' = 'ok';
   let commitCalls = 0;
   let commitAmbiguous = false;
   let commitStale = false;
@@ -126,6 +132,14 @@ describe('File manager API (PostgreSQL e2e)', () => {
         return;
       }
       if (req.url === '/v1/files/entry') {
+        if (entryMode === 'not_found') {
+          send(404, { error: 'NOT_FOUND' });
+          return;
+        }
+        if (entryMode === 'stale') {
+          send(412, { error: 'TARGET_STALE' });
+          return;
+        }
         if (req.headers['if-match'] === '"v1.bad"') {
           send(400, { error: 'PRECONDITION_INVALID' });
           return;
@@ -324,6 +338,32 @@ describe('File manager API (PostgreSQL e2e)', () => {
       verifier as unknown as RefreshSessionVerifier,
       docker as unknown as DockerService,
     );
+    const configService = new ConfigService(process.env);
+    const moduleRef = await Test.createTestingModule({
+      controllers: [FilesController],
+      providers: [
+        { provide: FileCreateService, useValue: service },
+        { provide: ConfigService, useValue: configService },
+        FileWritesEnabledGuard,
+        FileManagerEnabledGuard,
+      ],
+    }).compile();
+    const nestApp = moduleRef.createNestApplication();
+    nestApp.use(
+      (
+        req: { headers: Record<string, string | undefined>; user?: { id: string; role: string } },
+        _res: unknown,
+        next: () => void,
+      ) => {
+        if (req.headers['x-test-user'] !== undefined)
+          req.user = { id: req.headers['x-test-user'], role: 'ADMIN' };
+        next();
+      },
+    );
+    nestApp.use(cookieParser());
+    nestApp.enableCors(buildCorsOptions('https://app.example', true));
+    await nestApp.init();
+    httpApp = nestApp;
     await db.execute(drizzleSql`DELETE FROM server_file_enrollment`);
     await db.execute(drizzleSql`DELETE FROM server_file_operations`);
     const enrollment = new FileEnrollmentService(
@@ -358,6 +398,7 @@ describe('File manager API (PostgreSQL e2e)', () => {
     await db.delete(schema.users).where(eq(schema.users.id, adminId));
     await db.delete(schema.users).where(eq(schema.users.id, modId));
     await db.delete(schema.users).where(eq(schema.users.id, userId));
+    await httpApp.close();
     await new Promise<void>((resolve) => helperServer.close(() => resolve()));
     await fs.rm(tokenDir, { recursive: true, force: true });
     await sql.end({ timeout: 5 });
@@ -366,6 +407,7 @@ describe('File manager API (PostgreSQL e2e)', () => {
   beforeEach(async () => {
     await db.execute(drizzleSql`DELETE FROM server_file_operations`);
     helperCalls = [];
+    entryMode = 'ok';
     service.resetRateBuckets();
     helperDown = false;
     lowQuota = false;
@@ -1197,6 +1239,104 @@ describe('File manager API (PostgreSQL e2e)', () => {
       )
       .catch((caught: unknown) => caught);
     expect(daily).toBeInstanceOf(FileRateLimitedError);
+  });
+
+  it('HTTP controller: headers, ETag, mappings 404/412/503, range 416, auth ordering and CORS exposure', async () => {
+    const base = `/servers/${serverId}/files`;
+    const entries = await request(httpApp.getHttpServer() as never)
+      .get(`${base}/entries`)
+      .set('x-test-user', adminId)
+      .set('Origin', 'https://app.example');
+    expect(entries.status).toBe(200);
+    expect(entries.headers['cache-control']).toBe('no-store, private');
+    expect(entries.body.items[0].name).toBe('notes.txt');
+    expect(String(entries.headers['access-control-expose-headers'])).toContain('ETag');
+    const entry = await request(httpApp.getHttpServer() as never)
+      .get(`${base}/entry`)
+      .set('x-test-user', adminId)
+      .set('x-minepanel-file-name', 'notes.txt');
+    expect(entry.status).toBe(200);
+    expect(entry.headers.etag).toBe(`"v1.${'a'.repeat(64)}"`);
+    entryMode = 'not_found';
+    await request(httpApp.getHttpServer() as never)
+      .get(`${base}/entry`)
+      .set('x-test-user', adminId)
+      .set('x-minepanel-file-name', 'notes.txt')
+      .expect(404);
+    entryMode = 'stale';
+    await request(httpApp.getHttpServer() as never)
+      .get(`${base}/entry`)
+      .set('x-test-user', adminId)
+      .set('x-minepanel-file-name', 'notes.txt')
+      .set('If-Match', `"v1.${'a'.repeat(64)}"`)
+      .expect(412);
+    entryMode = 'ok';
+    const content = await request(httpApp.getHttpServer() as never)
+      .get(`${base}/content`)
+      .set('x-test-user', adminId)
+      .set('x-minepanel-file-name', 'notes.txt');
+    expect(content.status).toBe(200);
+    expect(content.headers['content-length']).toBe('5');
+    expect(content.headers['content-disposition']).toContain('attachment');
+    expect(content.headers['x-content-type-options']).toBe('nosniff');
+    expect(content.headers['cache-control']).toBe('no-store, private');
+    expect(String(content.headers.vary)).toContain('Origin');
+    expect(String(content.headers.vary)).toContain('X-MinePanel-File-Name');
+    expect(Buffer.from(content.body as Buffer).toString()).toBe('hello');
+    await request(httpApp.getHttpServer() as never)
+      .get(`${base}/content`)
+      .set('x-test-user', adminId)
+      .set('x-minepanel-file-name', 'notes.txt')
+      .set('Range', 'bytes=0-1')
+      .expect(416);
+    await request(httpApp.getHttpServer() as never)
+      .get(`${base}/entries`)
+      .set('x-test-user', modId)
+      .expect(403);
+    await request(httpApp.getHttpServer() as never)
+      .get(`/servers/${secondServerId}/files/entries`)
+      .set('x-test-user', modId)
+      .expect(404);
+    await request(httpApp.getHttpServer() as never)
+      .get(`/servers/${crypto.randomUUID()}/files/entries`)
+      .set('x-test-user', adminId)
+      .expect(404);
+    helperDown = true;
+    await request(httpApp.getHttpServer() as never)
+      .get(`${base}/entries`)
+      .set('x-test-user', adminId)
+      .expect(503);
+    helperDown = false;
+    await request(httpApp.getHttpServer() as never)
+      .delete(`${base}/entry`)
+      .set('x-test-user', adminId)
+      .set('x-minepanel-file-name', 'notes.txt')
+      .set('If-Match', `"v1.${'a'.repeat(64)}"`)
+      .set('Idempotency-Key', crypto.randomUUID())
+      .set('Content-Length', '0')
+      .expect(200);
+    await request(httpApp.getHttpServer() as never)
+      .delete(`${base}/entry`)
+      .set('x-test-user', adminId)
+      .query({ alias: '1' })
+      .expect(400);
+    await request(httpApp.getHttpServer() as never)
+      .put(`${base}/content`)
+      .set('x-test-user', adminId)
+      .set('x-minepanel-file-name', 'notes.txt')
+      .set('Idempotency-Key', crypto.randomUUID())
+      .set('Content-Type', 'application/octet-stream')
+      .send('x')
+      .expect(428);
+    const preflight = await request(httpApp.getHttpServer() as never)
+      .options(`${base}/entry`)
+      .set('Origin', 'https://app.example')
+      .set('Access-Control-Request-Method', 'DELETE')
+      .set('Access-Control-Request-Headers', 'if-match, idempotency-key, x-minepanel-file-name');
+    expect([204, 200]).toContain(preflight.status);
+    expect(String(preflight.headers['access-control-allow-headers']).toLowerCase()).toContain(
+      'if-match',
+    );
   });
 
   it('ingress flag-off is uniform bodyless 404 including preflight aliases; manager-off keeps item7 only', async () => {

@@ -1,3 +1,4 @@
+/* eslint-disable anti-slop/no-unsafe-dictionary-type, anti-slop/no-unknown-returns, anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-known-value-widening, anti-slop/no-chained-type-assertions */
 import type { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
@@ -11,6 +12,35 @@ export const resolveSwaggerEnabled = (
   if (configured === 'true') return true;
   if (configured === 'false') return false;
   return nodeEnv !== 'production';
+};
+
+export const filterDocumentForFilesystem = (
+  document: { paths: Record<string, object | undefined> },
+  filesystem: { writesEnabled: boolean; fileManagerEnabled: boolean },
+): void => {
+  for (const filePath of Object.keys(document.paths)) {
+    const lower = filePath.toLowerCase();
+    if (!lower.includes('/files')) continue;
+    const pathItem = document.paths[filePath];
+    if (!filesystem.writesEnabled) {
+      delete document.paths[filePath];
+      continue;
+    }
+    if (filesystem.fileManagerEnabled) continue;
+    const isContent = /\/files\/content$/u.test(lower);
+    const isOperation = /\/files\/operations\/[^/]+$/u.test(lower);
+    if (isContent) {
+      if (pathItem !== undefined) {
+        Reflect.deleteProperty(pathItem, 'get');
+        Reflect.deleteProperty(pathItem, 'delete');
+        Reflect.deleteProperty(pathItem, 'patch');
+        Reflect.deleteProperty(pathItem, 'head');
+      }
+      continue;
+    }
+    if (isOperation) continue;
+    delete document.paths[filePath];
+  }
 };
 
 export const setupSwagger = (app: INestApplication, configService: ConfigService): void => {
@@ -30,26 +60,6 @@ export const setupSwagger = (app: INestApplication, configService: ConfigService
     .build();
 
   const document = SwaggerModule.createDocument(app, config);
-  const filesystem = readFilesystemConfig(configService);
-  for (const filePath of Object.keys(document.paths)) {
-    const lower = filePath.toLowerCase();
-    if (!lower.includes('/files')) continue;
-    if (!filesystem.writesEnabled) {
-      delete document.paths[filePath];
-      continue;
-    }
-    if (filesystem.fileManagerEnabled) continue;
-    const item7 = /\/files\/content$/u.test(lower) || /\/files\/operations\/[^/]+$/u.test(lower);
-    if (!item7) {
-      delete document.paths[filePath];
-      continue;
-    }
-    const pathItem = document.paths[filePath];
-    if (pathItem !== undefined && /\/files\/content$/u.test(lower)) {
-      delete pathItem.delete;
-      delete pathItem.get;
-      delete pathItem.patch;
-    }
-  }
+  filterDocumentForFilesystem(document, readFilesystemConfig(configService));
   SwaggerModule.setup('docs', app, document);
 };

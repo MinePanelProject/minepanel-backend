@@ -1,3 +1,4 @@
+/* eslint-disable anti-slop/no-unsafe-dictionary-type, anti-slop/no-unknown-returns, anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-known-value-widening, anti-slop/no-chained-type-assertions */
 import express from 'express';
 import request from 'supertest';
 import { fileWritesIngress } from './file-writes.ingress';
@@ -161,5 +162,35 @@ describe('filesystem writes ingress', () => {
       expect(response.headers['cache-control']).toBe('no-store');
       expect(response.text).toBe('');
     }
+  });
+  it('rejects DELETE body/query aliases and manager-off preflight if-match before auth', async () => {
+    const enabled = appFor(true, true);
+    const withQuery = await request(enabled).delete('/api/servers/abc/files/entry?x=1');
+    expect(withQuery.status).toBe(400);
+    expect(withQuery.text).toBe('');
+    expect(withQuery.headers['cache-control']).toBe('no-store');
+    const withBody = await request(enabled)
+      .delete('/api/servers/abc/files/entry')
+      .set('Content-Type', 'application/json')
+      .send('{}');
+    expect(withBody.status).toBe(400);
+    expect(withBody.text).toBe('');
+    const zero = await request(enabled)
+      .delete('/api/servers/abc/files/entry')
+      .set('Content-Length', '0');
+    expect(zero.status).toBe(200);
+    const managerOff = appFor(true, false);
+    const preflight = await request(managerOff)
+      .options('/api/servers/abc/files/content')
+      .set('Access-Control-Request-Method', 'PUT')
+      .set('Access-Control-Request-Headers', 'if-match, idempotency-key');
+    expect(preflight.status).toBe(404);
+    expect(preflight.headers['cache-control']).toBe('no-store');
+    expect(preflight.text).toBe('');
+    const replace = await request(managerOff)
+      .put('/api/servers/abc/files/content')
+      .set('If-Match', '"v1.' + 'a'.repeat(64) + '"');
+    expect(replace.status).toBe(404);
+    expect(replace.text).toBe('');
   });
 });

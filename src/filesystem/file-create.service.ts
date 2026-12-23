@@ -951,9 +951,10 @@ export class FileCreateService implements OnModuleInit {
     }
     if (
       headers['content-type'] !== undefined ||
-      headers['content-length'] !== undefined ||
+      (headers['content-length'] !== undefined && headers['content-length'] !== '0') ||
       headers['content-encoding'] !== undefined ||
-      headers['if-none-match'] !== undefined
+      headers['if-none-match'] !== undefined ||
+      headers['transfer-encoding'] !== undefined
     ) {
       throw new FileValidationError();
     }
