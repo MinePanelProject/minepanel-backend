@@ -863,6 +863,7 @@ export class FileCreateService implements OnModuleInit {
       }
       if (
         error instanceof FileHelperUnavailableError ||
+        error instanceof FilePreconditionFailedError ||
         error instanceof FileExistsConflictError ||
         error instanceof ConsoleSessionInvalidError ||
         error instanceof FileTargetDriftError ||
