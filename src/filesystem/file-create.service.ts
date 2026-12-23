@@ -179,10 +179,8 @@ export class FileCreateService implements OnModuleInit {
   private async managerContext(operatorId: string, serverId: string) {
     const principal = await this.loadPrincipal(operatorId);
     if (!principal) throw new FileNotFoundError();
-    const visible =
-      principal.role === 'ADMIN'
-        ? (await this.loadVisibleAdminServer(serverId)) !== null
-        : await this.serverVisible(principal, serverId);
+    if (principal.role !== 'ADMIN') throw new FileForbiddenError();
+    const visible = (await this.loadVisibleAdminServer(serverId)) !== null;
     if (!visible) throw new FileNotFoundError();
     const [pilot] = await this.db
       .select()
@@ -196,7 +194,6 @@ export class FileCreateService implements OnModuleInit {
       )
       .limit(1);
     if (pilot === undefined) throw new FileNotFoundError();
-    if (principal.role !== 'ADMIN') throw new FileForbiddenError();
     const config = readFilesystemConfig(this.configService);
     if (!config.fileManagerEnabled) throw new FileNotFoundError();
     if (config.fsFilesHelperUrl === null || config.fsFilesHelperTokenFile === null) {
@@ -456,10 +453,8 @@ export class FileCreateService implements OnModuleInit {
   ): Promise<CreatedOperation> {
     const principal = await this.loadPrincipal(operatorId);
     if (!principal) throw new FileNotFoundError();
-    const visible =
-      principal.role === 'ADMIN'
-        ? (await this.loadVisibleAdminServer(serverId)) !== null
-        : await this.serverVisible(principal, serverId);
+    if (principal.role !== 'ADMIN') throw new FileForbiddenError();
+    const visible = (await this.loadVisibleAdminServer(serverId)) !== null;
     if (!visible) throw new FileNotFoundError();
     const [pilot] = await this.db
       .select()
@@ -473,7 +468,6 @@ export class FileCreateService implements OnModuleInit {
       )
       .limit(1);
     if (pilot === undefined) throw new FileNotFoundError();
-    if (principal.role !== 'ADMIN') throw new FileForbiddenError();
     const refreshRowId = await this.verifySession(refreshToken, principal.id);
 
     const name = this.requireHeader(headers, 'x-minepanel-file-name');
@@ -1042,7 +1036,8 @@ export class FileCreateService implements OnModuleInit {
       await this.ambiguousOperation(operation, 'CAS_LOST');
       throw new FileHelperUnavailableError();
     }
-    return this.replayResponse(operation, operation.name, serverId, 'DELETE', expected);
+    const terminal = { ...operation, state: 'SUCCEEDED' } as OperationRow;
+    return this.replayResponse(terminal, operation.name, serverId, 'DELETE', expected);
   }
 
   async streamContent(
@@ -1153,7 +1148,6 @@ export class FileCreateService implements OnModuleInit {
       )
       .limit(1);
     if (pilot === undefined) throw new FileNotFoundError();
-    if (principal.role !== 'ADMIN') throw new FileForbiddenError();
     const [row] = await this.db
       .select()
       .from(serverFileOperations)
