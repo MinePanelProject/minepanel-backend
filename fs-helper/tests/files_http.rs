@@ -109,6 +109,7 @@ fn intent(name: &str) -> CreateIntent {
         kind: "CREATE".into(),
         name: name.into(),
         expected_absent: true,
+        expected_etag: None,
         deadline_seconds: 60,
         operation_id: Some(uuid_for(name)),
     }

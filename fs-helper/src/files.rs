@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -481,6 +481,14 @@ pub struct Journal {
     pub etag: Option<String>,
     #[serde(default)]
     pub generation_id: String,
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_etag: Option<String>,
+}
+
+fn default_kind() -> String {
+    "CREATE".to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -510,6 +518,8 @@ pub struct CreateIntent {
     pub kind: String,
     pub name: String,
     pub expected_absent: bool,
+    #[serde(default)]
+    pub expected_etag: Option<String>,
     pub deadline_seconds: u64,
     #[serde(default, rename = "operationId")]
     pub operation_id: Option<String>,
@@ -525,6 +535,10 @@ pub struct OperationView {
     pub size_bytes: Option<u64>,
     pub digest: Option<String>,
     pub etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry: Option<EntryReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -543,6 +557,11 @@ pub enum FilesError {
     PayloadUnavailable,
     WorkspaceIdentity,
     Io,
+    EntriesUnavailable,
+    TargetStale,
+    TargetAbsent,
+    PreconditionInvalid,
+    ReadBlocked,
 }
 
 impl FilesError {
@@ -562,8 +581,111 @@ impl FilesError {
             Self::PayloadUnavailable => (StatusCode::CONFLICT, "PAYLOAD_UNAVAILABLE"),
             Self::WorkspaceIdentity => (StatusCode::CONFLICT, "WORKSPACE_IDENTITY_MISMATCH"),
             Self::Io => (StatusCode::INTERNAL_SERVER_ERROR, "FILES_HELPER_IO"),
+            Self::EntriesUnavailable => (StatusCode::INTERNAL_SERVER_ERROR, "ENTRIES_UNAVAILABLE"),
+            Self::TargetStale => (StatusCode::PRECONDITION_FAILED, "TARGET_STALE"),
+            Self::TargetAbsent => (StatusCode::PRECONDITION_FAILED, "TARGET_ABSENT"),
+            Self::PreconditionInvalid => (StatusCode::BAD_REQUEST, "PRECONDITION_INVALID"),
+            Self::ReadBlocked => (StatusCode::CONFLICT, "READ_BLOCKED"),
         }
     }
+}
+
+fn is_strong_etag(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 69
+        && bytes.starts_with(b"\"v1.")
+        && bytes.ends_with(b"\"")
+        && bytes[4..68]
+            .iter()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn get_xattr(file: &File, key: &str) -> Option<Vec<u8>> {
+    let name = CString::new(key).ok()?;
+    let mut buf = [0u8; 128];
+    let len = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+    Some(buf[..len as usize].to_vec())
+}
+
+fn digest_file(file: &File, size: u64) -> Result<String, FilesError> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut offset = 0u64;
+    while offset < size {
+        let n = std::os::unix::fs::FileExt::read_at(file, &mut buf, offset)
+            .map_err(|_| FilesError::Io)?;
+        if n == 0 {
+            return Err(FilesError::Io);
+        }
+        hasher.update(&buf[..n]);
+        offset += n as u64;
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn open_live_entry(config: &FilesConfig, name: &str) -> Result<(File, EntryReceipt), FilesError> {
+    validate_name(name)?;
+    verify_workspace_identity(config)?;
+    let probe = open_beneath(
+        config.workspace.as_fd(),
+        &RelativePath::parse(name).map_err(|_| FilesError::InvalidName)?,
+        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    )
+    .map_err(|_| FilesError::NotFound)?;
+    let probe_file = File::from(probe);
+    let meta = probe_file.metadata().map_err(|_| FilesError::NotFound)?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != 1000
+        || meta.gid() != 1000
+        || meta.dev() != config.workspace_device
+        || meta.len() > MAX_FILE_BYTES
+    {
+        return Err(FilesError::EntriesUnavailable);
+    }
+    let fd = open_beneath(
+        config.workspace.as_fd(),
+        &RelativePath::parse(name).map_err(|_| FilesError::InvalidName)?,
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        0,
+    )
+    .map_err(|_| FilesError::NotFound)?;
+    let file = File::from(fd);
+    let meta2 = file.metadata().map_err(|_| FilesError::Io)?;
+    if meta2.ino() != meta.ino() || meta2.dev() != meta.dev() || meta2.len() != meta.len() {
+        return Err(FilesError::EntriesUnavailable);
+    }
+    let generation = get_xattr(&file, LOCK_XATTR)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|value| is_canonical_uuid_v4(value))
+        .ok_or(FilesError::EntriesUnavailable)?;
+    let digest = digest_file(&file, meta.len())?;
+    let etag = opaque_etag(
+        config.workspace_device,
+        config.workspace_inode,
+        name,
+        &generation,
+        &digest,
+    );
+    Ok((
+        file,
+        EntryReceipt {
+            name: name.to_string(),
+            size_bytes: meta.len(),
+            etag,
+        },
+    ))
 }
 
 fn is_canonical_uuid_v4(value: &str) -> bool {
@@ -684,12 +806,27 @@ impl FilesState {
         intent: CreateIntent,
         epoch: &str,
     ) -> Result<OperationView, FilesError> {
-        if intent.kind != "CREATE"
-            || !intent.expected_absent
-            || intent.deadline_seconds == 0
-            || intent.deadline_seconds > MAX_DEADLINE_SECONDS
-        {
+        if intent.deadline_seconds == 0 || intent.deadline_seconds > MAX_DEADLINE_SECONDS {
             return Err(FilesError::InvalidIntent);
+        }
+        match intent.kind.as_str() {
+            "CREATE" => {
+                if !intent.expected_absent || intent.expected_etag.is_some() {
+                    return Err(FilesError::InvalidIntent);
+                }
+            }
+            "REPLACE" | "DELETE" => {
+                if intent.expected_absent {
+                    return Err(FilesError::InvalidIntent);
+                }
+                let Some(expected) = intent.expected_etag.as_deref() else {
+                    return Err(FilesError::InvalidIntent);
+                };
+                if !is_strong_etag(expected) {
+                    return Err(FilesError::InvalidIntent);
+                }
+            }
+            _ => return Err(FilesError::InvalidIntent),
         }
         validate_name(&intent.name)?;
         let Some(op_id) = intent.operation_id.clone() else {
@@ -707,6 +844,8 @@ impl FilesState {
         }
         if let Some(existing) = inner.ops.get(&op_id) {
             if existing.journal.name == intent.name
+                && existing.journal.kind == intent.kind
+                && existing.journal.expected_etag == intent.expected_etag
                 && existing.journal.epoch == self.config.epoch
                 && existing.journal.state == OperationState::Reserved
             {
@@ -729,6 +868,8 @@ impl FilesState {
             digest: None,
             etag: None,
             generation_id: String::new(),
+            kind: intent.kind.clone(),
+            expected_etag: intent.expected_etag.clone(),
         };
         create_op_with_journal(&self.config, &journal)?;
         inner.ops.insert(
@@ -749,8 +890,11 @@ impl FilesState {
             return Err(FilesError::Sealed);
         }
         let op = inner.ops.get_mut(id).ok_or(FilesError::NotFound)?;
-        if op.journal.state != OperationState::Reserved || op.payload_in_flight {
-            return Err(FilesError::Conflict);
+        if op.journal.state != OperationState::Reserved
+            || op.payload_in_flight
+            || op.journal.kind == "DELETE"
+        {
+            return Err(FilesError::InvalidIntent);
         }
         if op.deadline < Instant::now() {
             return Err(FilesError::Conflict);
@@ -828,6 +972,126 @@ impl FilesState {
         if op.journal.state == OperationState::Committed {
             return Err(FilesError::Conflict);
         }
+        if op.journal.kind == "DELETE" {
+            if op.journal.state != OperationState::Reserved {
+                return Err(FilesError::Conflict);
+            }
+            verify_workspace_identity(&self.config)?;
+            let name = op.journal.name.clone();
+            let expected = op
+                .journal
+                .expected_etag
+                .clone()
+                .ok_or(FilesError::Conflict)?;
+            let live = match open_live_entry(&self.config, &name) {
+                Ok((file, entry)) => {
+                    if entry.etag != expected {
+                        let mut next = op.journal.clone();
+                        next.state = OperationState::Failed;
+                        let _ = write_journal(&self.config, &next);
+                        if let Some(entry) = inner.ops.get_mut(id) {
+                            entry.journal = next;
+                        }
+                        if inner.active.as_deref() == Some(id) {
+                            inner.active = None;
+                        }
+                        return Err(FilesError::TargetStale);
+                    }
+                    (file, entry)
+                }
+                Err(FilesError::NotFound) => {
+                    let mut next = op.journal.clone();
+                    next.state = OperationState::Failed;
+                    let _ = write_journal(&self.config, &next);
+                    if let Some(entry) = inner.ops.get_mut(id) {
+                        entry.journal = next;
+                    }
+                    if inner.active.as_deref() == Some(id) {
+                        inner.active = None;
+                    }
+                    return Err(FilesError::TargetAbsent);
+                }
+                Err(error) => return Err(error),
+            };
+            let _ = live.0;
+            let tmp = open_tmp(&self.config).map_err(|_| FilesError::Io)?;
+            let tmp_file = File::from(tmp);
+            let op_dir = open_beneath(
+                tmp_file.as_fd(),
+                &RelativePath::parse(id).map_err(|_| FilesError::Io)?,
+                libc::O_RDONLY | libc::O_DIRECTORY,
+                0,
+            )
+            .map_err(|_| FilesError::Io)?;
+            let op_dir = File::from(op_dir);
+            let mut intent = op.journal.clone();
+            intent.state = OperationState::PublishIntent;
+            write_journal(&self.config, &intent)?;
+            let old_name = CString::new(name.clone()).map_err(|_| FilesError::InvalidName)?;
+            let trash = CString::new("trash").map_err(|_| FilesError::Io)?;
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    self.config.workspace.as_raw_fd(),
+                    old_name.as_ptr(),
+                    op_dir.as_raw_fd(),
+                    trash.as_ptr(),
+                    RENAME_NOREPLACE,
+                )
+            };
+            if rc != 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                let mut next = op.journal.clone();
+                if errno == Some(libc::EEXIST) {
+                    next.state = OperationState::Failed;
+                    let _ = write_journal(&self.config, &next);
+                    if let Some(entry) = inner.ops.get_mut(id) {
+                        entry.journal = next;
+                    }
+                    if inner.active.as_deref() == Some(id) {
+                        inner.active = None;
+                    }
+                    return Err(FilesError::Conflict);
+                }
+                next.state = OperationState::Ambiguous;
+                let _ = write_journal(&self.config, &next);
+                if let Some(entry) = inner.ops.get_mut(id) {
+                    entry.journal = next;
+                }
+                return Err(FilesError::Io);
+            }
+            if workspace_fsync(self.config.workspace.as_fd()).is_err() || op_dir.sync_all().is_err()
+            {
+                let mut next = op.journal.clone();
+                next.state = OperationState::Ambiguous;
+                let _ = write_journal(&self.config, &next);
+                if let Some(entry) = inner.ops.get_mut(id) {
+                    entry.journal = next;
+                }
+                return Err(FilesError::Io);
+            }
+            let mut committed = op.journal.clone();
+            committed.state = OperationState::Committed;
+            committed.size_bytes = Some(live.1.size_bytes);
+            committed.etag = Some(live.1.etag.clone());
+            if write_journal(&self.config, &committed).is_err() {
+                let mut next = op.journal.clone();
+                next.state = OperationState::Ambiguous;
+                let _ = write_journal(&self.config, &next);
+                if let Some(entry) = inner.ops.get_mut(id) {
+                    entry.journal = next;
+                }
+                return Err(FilesError::Io);
+            }
+            if let Some(entry) = inner.ops.get_mut(id) {
+                entry.journal = committed.clone();
+            }
+            inner.active = None;
+            return Ok(CommitReceipt {
+                state: OperationState::Committed,
+                entry: live.1,
+            });
+        }
         if op.journal.state != OperationState::Staged {
             return Err(FilesError::Conflict);
         }
@@ -898,6 +1162,43 @@ impl FilesState {
         )?;
         payload_file.sync_all().map_err(|_| FilesError::Io)?;
 
+        let is_replace = op.journal.kind == "REPLACE";
+        if is_replace {
+            let expected = op
+                .journal
+                .expected_etag
+                .clone()
+                .ok_or(FilesError::Conflict)?;
+            match open_live_entry(&self.config, &op.journal.name) {
+                Ok((_, entry)) => {
+                    if entry.etag != expected {
+                        let mut next = op.journal.clone();
+                        next.state = OperationState::Failed;
+                        let _ = write_journal(&self.config, &next);
+                        if let Some(entry) = inner.ops.get_mut(id) {
+                            entry.journal = next;
+                        }
+                        if inner.active.as_deref() == Some(id) {
+                            inner.active = None;
+                        }
+                        return Err(FilesError::TargetStale);
+                    }
+                }
+                Err(FilesError::NotFound) => {
+                    let mut next = op.journal.clone();
+                    next.state = OperationState::Failed;
+                    let _ = write_journal(&self.config, &next);
+                    if let Some(entry) = inner.ops.get_mut(id) {
+                        entry.journal = next;
+                    }
+                    if inner.active.as_deref() == Some(id) {
+                        inner.active = None;
+                    }
+                    return Err(FilesError::TargetAbsent);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let mut intent = op.journal.clone();
         intent.state = OperationState::PublishIntent;
         write_journal(&self.config, &intent)?;
@@ -909,7 +1210,11 @@ impl FilesState {
                 c"payload".as_ptr(),
                 self.config.workspace.as_raw_fd(),
                 name.as_ptr(),
-                RENAME_NOREPLACE,
+                if is_replace {
+                    libc::RENAME_EXCHANGE
+                } else {
+                    RENAME_NOREPLACE
+                },
             )
         };
         if rc != 0 {
@@ -933,7 +1238,9 @@ impl FilesState {
             }
             return Err(FilesError::Io);
         }
-        if workspace_fsync(self.config.workspace.as_fd()).is_err() {
+        if workspace_fsync(self.config.workspace.as_fd()).is_err()
+            || (is_replace && op_dir.sync_all().is_err())
+        {
             let mut next = op.journal.clone();
             next.state = OperationState::Ambiguous;
             let _ = write_journal(&self.config, &next);
@@ -973,6 +1280,120 @@ impl FilesState {
                 etag,
             },
         })
+    }
+
+    pub async fn list_entries(&self, epoch: &str) -> Result<serde_json::Value, FilesError> {
+        if epoch != self.config.epoch {
+            return Err(FilesError::InvalidEpoch);
+        }
+        verify_workspace_identity(&self.config)?;
+        let entries = fs::read_dir(&self.config.workspace_path)
+            .map_err(|_| FilesError::EntriesUnavailable)?;
+        let mut raw = 0usize;
+        let mut items = Vec::new();
+        for entry in entries {
+            raw += 1;
+            if raw > 64 {
+                return Err(FilesError::EntriesUnavailable);
+            }
+            let entry = entry.map_err(|_| FilesError::EntriesUnavailable)?;
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                return Err(FilesError::EntriesUnavailable);
+            };
+            if name == TMP_DIR {
+                let tmp = open_tmp(&self.config).map_err(|_| FilesError::EntriesUnavailable)?;
+                let tmp_file = File::from(tmp);
+                let m = tmp_file
+                    .metadata()
+                    .map_err(|_| FilesError::EntriesUnavailable)?;
+                if !m.is_dir() || m.uid() != 1000 || m.gid() != 1000 {
+                    return Err(FilesError::EntriesUnavailable);
+                }
+                continue;
+            }
+            validate_name(&name).map_err(|_| FilesError::EntriesUnavailable)?;
+            let fd = open_beneath(
+                self.config.workspace.as_fd(),
+                &RelativePath::parse(&name).map_err(|_| FilesError::EntriesUnavailable)?,
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0,
+            )
+            .map_err(|_| FilesError::EntriesUnavailable)?;
+            let file = File::from(fd);
+            let m = file
+                .metadata()
+                .map_err(|_| FilesError::EntriesUnavailable)?;
+            if !m.is_file()
+                || m.nlink() != 1
+                || m.uid() != 1000
+                || m.gid() != 1000
+                || m.dev() != self.config.workspace_device
+                || m.len() > MAX_FILE_BYTES
+            {
+                return Err(FilesError::EntriesUnavailable);
+            }
+            items.push(serde_json::json!({ "name": name, "sizeBytes": m.len() }));
+        }
+        items.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        let body = serde_json::json!({
+            "version": 1,
+            "epoch": self.config.epoch,
+            "items": items,
+        });
+        let bytes = serde_json::to_vec(&body).map_err(|_| FilesError::EntriesUnavailable)?;
+        if bytes.len() > 8192 {
+            return Err(FilesError::EntriesUnavailable);
+        }
+        Ok(body)
+    }
+
+    pub async fn read_entry(
+        &self,
+        name: &str,
+        epoch: &str,
+        expected: Option<&str>,
+    ) -> Result<EntryReceipt, FilesError> {
+        if epoch != self.config.epoch {
+            return Err(FilesError::InvalidEpoch);
+        }
+        let inner = self.inner.lock().await;
+        if inner.active.is_some() {
+            return Err(FilesError::ReadBlocked);
+        }
+        let (_, entry) = open_live_entry(&self.config, name)?;
+        if let Some(expected) = expected {
+            if expected != entry.etag {
+                return Err(FilesError::TargetStale);
+            }
+        }
+        Ok(entry)
+    }
+
+    pub async fn read_content(
+        &self,
+        name: &str,
+        epoch: &str,
+        expected: Option<&str>,
+    ) -> Result<(Vec<u8>, EntryReceipt), FilesError> {
+        if epoch != self.config.epoch {
+            return Err(FilesError::InvalidEpoch);
+        }
+        let inner = self.inner.lock().await;
+        if inner.active.is_some() {
+            return Err(FilesError::ReadBlocked);
+        }
+        let (mut file, entry) = open_live_entry(&self.config, name)?;
+        if let Some(expected) = expected {
+            if expected != entry.etag {
+                return Err(FilesError::TargetStale);
+            }
+        }
+        let mut bytes = Vec::with_capacity(entry.size_bytes as usize);
+        file.read_to_end(&mut bytes).map_err(|_| FilesError::Io)?;
+        if bytes.len() as u64 != entry.size_bytes {
+            return Err(FilesError::Io);
+        }
+        Ok((bytes, entry))
     }
 
     pub async fn status(&self, id: &str) -> Result<OperationView, FilesError> {
@@ -1034,6 +1455,19 @@ fn view(journal: &Journal) -> OperationView {
         size_bytes: journal.size_bytes,
         digest: journal.digest.clone(),
         etag: journal.etag.clone(),
+        kind: (journal.kind != "CREATE").then(|| journal.kind.clone()),
+        entry: if journal.kind != "CREATE" && journal.state == OperationState::Committed {
+            journal
+                .size_bytes
+                .zip(journal.etag.clone())
+                .map(|(size_bytes, etag)| EntryReceipt {
+                    name: journal.name.clone(),
+                    size_bytes,
+                    etag,
+                })
+        } else {
+            None
+        },
     }
 }
 
@@ -1654,8 +2088,97 @@ async fn files_capacity_handler(State(state): State<Arc<FilesState>>) -> Respons
     }
 }
 
+fn single_header(headers: &HeaderMap, name: &str) -> Result<Option<String>, FilesError> {
+    let values: Vec<_> = headers.get_all(name).iter().collect();
+    if values.len() > 1 {
+        return Err(FilesError::PreconditionInvalid);
+    }
+    match values.first() {
+        None => Ok(None),
+        Some(value) => value
+            .to_str()
+            .map(|v| Some(v.to_string()))
+            .map_err(|_| FilesError::PreconditionInvalid),
+    }
+}
+
+fn read_name_header(headers: &HeaderMap) -> Result<String, FilesError> {
+    single_header(headers, "x-minepanel-file-name")?.ok_or(FilesError::InvalidName)
+}
+
+fn read_expected_header(headers: &HeaderMap) -> Result<Option<String>, FilesError> {
+    match single_header(headers, "if-match")? {
+        None => Ok(None),
+        Some(value) if is_strong_etag(&value) => Ok(Some(value)),
+        Some(_) => Err(FilesError::PreconditionInvalid),
+    }
+}
+
+async fn entries_handler(State(state): State<Arc<FilesState>>, headers: HeaderMap) -> Response {
+    let epoch = header_epoch(&headers).unwrap_or_default();
+    match state.list_entries(&epoch).await {
+        Ok(body) => Json(body).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn entry_handler(State(state): State<Arc<FilesState>>, headers: HeaderMap) -> Response {
+    let epoch = header_epoch(&headers).unwrap_or_default();
+    let name = match read_name_header(&headers) {
+        Ok(name) => name,
+        Err(error) => return error_response(error),
+    };
+    let expected = match read_expected_header(&headers) {
+        Ok(value) => value,
+        Err(error) => return error_response(error),
+    };
+    match state.read_entry(&name, &epoch, expected.as_deref()).await {
+        Ok(entry) => Json(serde_json::json!({
+            "version": 1,
+            "epoch": state.config.epoch,
+            "entry": entry,
+        }))
+        .into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn content_handler(State(state): State<Arc<FilesState>>, headers: HeaderMap) -> Response {
+    let epoch = header_epoch(&headers).unwrap_or_default();
+    let name = match read_name_header(&headers) {
+        Ok(name) => name,
+        Err(error) => return error_response(error),
+    };
+    let expected = match read_expected_header(&headers) {
+        Ok(value) => value,
+        Err(error) => return error_response(error),
+    };
+    match state.read_content(&name, &epoch, expected.as_deref()).await {
+        Ok((bytes, entry)) => {
+            let len = bytes.len();
+            let mut response = Response::new(Body::from(bytes));
+            *response.status_mut() = StatusCode::OK;
+            let headers = response.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            headers.insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&len.to_string()).unwrap(),
+            );
+            headers.insert(header::ETAG, HeaderValue::from_str(&entry.etag).unwrap());
+            response
+        }
+        Err(error) => error_response(error),
+    }
+}
+
 pub fn files_router(state: Arc<FilesState>) -> Router {
     Router::new()
+        .route("/v1/files/entries", get(entries_handler))
+        .route("/v1/files/entry", get(entry_handler))
+        .route("/v1/files/content", get(content_handler))
         .route("/v1/files/capabilities", get(capabilities))
         .route("/v1/files/capacity", get(files_capacity_handler))
         .route("/v1/files/ops", post(reserve))
@@ -1763,6 +2286,7 @@ mod tests {
             kind: "CREATE".into(),
             name: name.into(),
             expected_absent: true,
+            expected_etag: None,
             deadline_seconds: 60,
             operation_id: Some(operation_id),
         }
@@ -2585,5 +3109,24 @@ mod tests {
         assert_eq!(sealed.state, OperationState::Sealed);
         let view = state.status(&op.operation_id).await.expect("status");
         assert_eq!(view.state, OperationState::Sealed);
+    }
+
+    #[test]
+    fn strong_etag_grammar_is_strict_for_replace_and_delete() {
+        let valid = format!("{}v1.{}{}", '"', "a".repeat(64), '"');
+        assert!(is_strong_etag(&valid));
+        assert!(!is_strong_etag(&format!("{}v1.short{}", '"', '"')));
+        assert!(!is_strong_etag(&format!(
+            "{}v1.{}{}",
+            '"',
+            "A".repeat(64),
+            '"'
+        )));
+        assert!(!is_strong_etag(&format!(
+            "W/{}v1.{}{}",
+            '"',
+            "a".repeat(64),
+            '"'
+        )));
     }
 }
