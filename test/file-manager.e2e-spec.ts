@@ -6,6 +6,7 @@ import { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import cors from 'cors';
 import { sql as drizzleSql, eq } from 'drizzle-orm';
@@ -30,11 +31,13 @@ import {
   FileQuotaExceededError,
   FileRangeNotSatisfiableError,
   FileRateLimitedError,
+  FileTargetDriftError,
   FileTooLargeError,
   FileUnsupportedMediaError,
   FileValidationError,
 } from '../src/filesystem/file-create.service';
 import { FileEnrollmentService } from '../src/filesystem/file-enrollment.service';
+import { FileManagerEnabledGuard } from '../src/filesystem/file-manager-enabled.guard';
 import { fileWritesIngress } from '../src/filesystem/file-writes.ingress';
 import { SystemEventsService } from '../src/system-events/system-events.service';
 
@@ -52,6 +55,12 @@ describe('File manager API (PostgreSQL e2e)', () => {
   let helperDown = false;
   let lowQuota = false;
   let staleDuringPayload = false;
+  let slowContent = false;
+  let dockerFail = false;
+  let reserveUncertain = false;
+  let reserveRefused = false;
+  let commitInvalidReceipt = false;
+  let secondServerId: string;
   let commitCalls = 0;
   let commitAmbiguous = false;
   let commitStale = false;
@@ -128,6 +137,17 @@ describe('File manager API (PostgreSQL e2e)', () => {
         return;
       }
       if (req.url === '/v1/files/content') {
+        if (slowContent) {
+          res.writeHead(200, {
+            'content-type': 'application/octet-stream',
+            'content-length': '5',
+            etag: `"v1.${'a'.repeat(64)}"`,
+          });
+          res.flushHeaders();
+          res.write(Buffer.from('he'));
+
+          return;
+        }
         if (
           req.headers['if-match'] !== undefined &&
           req.headers['if-match'] !== `"v1.${'a'.repeat(64)}"`
@@ -176,6 +196,14 @@ describe('File manager API (PostgreSQL e2e)', () => {
             kind: body.kind,
             expectedEtag: body.expectedEtag,
           });
+          if (reserveRefused) {
+            send(400, { error: 'INVALID_INTENT' });
+            return;
+          }
+          if (reserveUncertain) {
+            req.socket.destroy();
+            return;
+          }
           send(201, { operationId: body.operationId, state: 'RESERVED' });
         });
         return;
@@ -189,6 +217,10 @@ describe('File manager API (PostgreSQL e2e)', () => {
         }
         if (commitStale) {
           send(412, { error: 'TARGET_STALE' });
+          return;
+        }
+        if (commitInvalidReceipt) {
+          send(200, { state: 'COMMITTED' });
           return;
         }
         const intent = intents.get(id);
@@ -208,6 +240,10 @@ describe('File manager API (PostgreSQL e2e)', () => {
             disposition: intent?.kind === 'DELETE' ? 'trash' : 'payload',
           },
         });
+        return;
+      }
+      if (req.method === 'GET' && req.url?.startsWith('/v1/files/ops/')) {
+        send(500, { error: 'UNAVAILABLE' });
         return;
       }
       if (req.method === 'POST' && req.url?.endsWith('/seal')) {
@@ -271,7 +307,8 @@ describe('File manager API (PostgreSQL e2e)', () => {
     });
     const verifier = { verify: async (token: string | undefined, id: string) => verify(token, id) };
     const docker = {
-      verifyStoppedDataMount: async () => ({ ok: true, runId: 'run-1' }),
+      verifyStoppedDataMount: async () =>
+        dockerFail ? { ok: false, runId: 'wrong' } : { ok: true, runId: 'run-1' },
     };
     service = new FileCreateService(
       db,
@@ -289,12 +326,29 @@ describe('File manager API (PostgreSQL e2e)', () => {
       new SystemEventsService(db),
     );
     await enrollment.enroll(adminId, serverId, crypto.randomUUID(), proof);
+    await db.insert(schema.serverAccess).values([
+      { userId: modId, serverId, status: 'APPROVED', approvedAt: new Date() },
+      { userId: userId, serverId, status: 'APPROVED', approvedAt: new Date() },
+    ]);
+    secondServerId = crypto.randomUUID();
+    await db.insert(schema.servers).values({
+      id: secondServerId,
+      name: 'fm-server-2',
+      provider: 'VANILLA',
+      version: '1.21.1',
+      port: 45502,
+      status: 'STOPPED',
+      containerId: 'fm-container-2',
+      ownerId: adminId,
+      accessType: 'OPEN',
+    });
   }, 60_000);
 
   afterAll(async () => {
     await db.execute(drizzleSql`DELETE FROM server_file_enrollment`);
     await db.execute(drizzleSql`DELETE FROM server_file_operations`);
     await db.delete(schema.servers).where(eq(schema.servers.id, serverId));
+    await db.delete(schema.servers).where(eq(schema.servers.id, secondServerId));
     await db.delete(schema.users).where(eq(schema.users.id, adminId));
     await db.delete(schema.users).where(eq(schema.users.id, modId));
     await db.delete(schema.users).where(eq(schema.users.id, userId));
@@ -306,9 +360,15 @@ describe('File manager API (PostgreSQL e2e)', () => {
   beforeEach(async () => {
     await db.execute(drizzleSql`DELETE FROM server_file_operations`);
     helperCalls = [];
+    service.resetRateBuckets();
     helperDown = false;
     lowQuota = false;
     staleDuringPayload = false;
+    slowContent = false;
+    dockerFail = false;
+    reserveUncertain = false;
+    reserveRefused = false;
+    commitInvalidReceipt = false;
     commitCalls = 0;
     commitAmbiguous = false;
     commitStale = false;
@@ -799,6 +859,184 @@ describe('File manager API (PostgreSQL e2e)', () => {
       .set('Origin', 'https://app.example')
       .set('Access-Control-Request-Method', 'DELETE');
     expect(deniedPreflight.headers['access-control-allow-methods'] ?? '').not.toContain('DELETE');
+  });
+
+  it('refuses manager reads while RUNNING, target drift, or active file operation', async () => {
+    await db
+      .update(schema.servers)
+      .set({ status: 'RUNNING' })
+      .where(eq(schema.servers.id, serverId));
+    await expect(
+      service.listEntries(adminId, serverId, { ip: '10.0.1.1' } as never),
+    ).rejects.toBeInstanceOf(FileBusyError);
+    await db
+      .update(schema.servers)
+      .set({ status: 'STOPPED' })
+      .where(eq(schema.servers.id, serverId));
+    dockerFail = true;
+    await expect(
+      service.listEntries(adminId, serverId, { ip: '10.0.1.2' } as never),
+    ).rejects.toBeInstanceOf(FileTargetDriftError);
+    dockerFail = false;
+    const reserve = await service.deleteEntry(
+      adminId,
+      serverId,
+      {
+        'x-minepanel-file-name': 'notes.txt',
+        'if-match': `"v1.${'a'.repeat(64)}"`,
+        'idempotency-key': crypto.randomUUID(),
+      },
+      { ip: '10.0.1.3' } as never,
+      'tok',
+    );
+    void reserve;
+    commitAmbiguous = true;
+    const ambiguous = await service
+      .deleteEntry(
+        adminId,
+        serverId,
+        {
+          'x-minepanel-file-name': 'notes.txt',
+          'if-match': `"v1.${'a'.repeat(64)}"`,
+          'idempotency-key': crypto.randomUUID(),
+        },
+        { ip: '10.0.1.4' } as never,
+        'tok',
+      )
+      .catch((caught: unknown) => caught);
+    expect(ambiguous).toBeInstanceOf(FileHelperUnavailableError);
+    await db.execute(
+      drizzleSql`UPDATE server_file_operations SET state = 'ADMITTED' WHERE state = 'AMBIGUOUS'`,
+    );
+    await expect(
+      service.listEntries(adminId, serverId, { ip: '10.0.1.5' } as never),
+    ).rejects.toBeInstanceOf(FileBusyError);
+  });
+
+  it('returns 404 before 403 for non-admin on hidden/missing/non-pilot and enforces ADMIN on operations get', async () => {
+    await expect(
+      service.listEntries(modId, crypto.randomUUID(), { ip: '10.0.2.1' } as never),
+    ).rejects.toBeInstanceOf(FileNotFoundError);
+    await expect(
+      service.listEntries(modId, secondServerId, { ip: '10.0.2.2' } as never),
+    ).rejects.toBeInstanceOf(FileNotFoundError);
+    await expect(
+      service.listEntries(modId, serverId, { ip: '10.0.2.3' } as never),
+    ).rejects.toBeInstanceOf(FileForbiddenError);
+    const opId = crypto.randomUUID();
+    const headers = {
+      'x-minepanel-file-name': 'notes.txt',
+      'if-match': `"v1.${'a'.repeat(64)}"`,
+      'idempotency-key': crypto.randomUUID(),
+    };
+    const op = await service.deleteEntry(
+      adminId,
+      serverId,
+      headers,
+      { ip: '10.0.2.4' } as never,
+      'tok',
+    );
+    await expect(service.get(modId, serverId, op.operationId)).rejects.toBeInstanceOf(
+      FileForbiddenError,
+    );
+    await expect(service.get(adminId, secondServerId, op.operationId)).rejects.toBeInstanceOf(
+      FileNotFoundError,
+    );
+    await expect(service.get(adminId, serverId, opId)).rejects.toBeInstanceOf(FileNotFoundError);
+  });
+
+  it('handles DELETE uncertain reserve as AMBIGUOUS and known refusal as FAILED; invalid receipt fails closed', async () => {
+    const headers = () => ({
+      'x-minepanel-file-name': 'notes.txt',
+      'if-match': `"v1.${'a'.repeat(64)}"`,
+      'idempotency-key': crypto.randomUUID(),
+    });
+    reserveUncertain = true;
+    const uncertain = await service
+      .deleteEntry(adminId, serverId, headers(), { ip: '10.0.3.1' } as never, 'tok')
+      .catch((caught: unknown) => caught);
+    expect(uncertain).toBeInstanceOf(FileHelperUnavailableError);
+    let rows = await db.select().from(schema.serverFileOperations);
+    expect(rows.some((row) => row.state === 'AMBIGUOUS')).toBe(true);
+    reserveUncertain = false;
+    reserveRefused = true;
+    await db.execute(drizzleSql`DELETE FROM server_file_operations`);
+    const refused = await service
+      .deleteEntry(adminId, serverId, headers(), { ip: '10.0.3.2' } as never, 'tok')
+      .catch((caught: unknown) => caught);
+    expect(refused).toBeInstanceOf(FileHelperUnavailableError);
+    rows = await db.select().from(schema.serverFileOperations);
+    expect(rows.some((row) => row.state === 'FAILED')).toBe(true);
+    reserveRefused = false;
+    await db.execute(drizzleSql`DELETE FROM server_file_operations`);
+    commitInvalidReceipt = true;
+    const invalid = await service
+      .deleteEntry(adminId, serverId, headers(), { ip: '10.0.3.3' } as never, 'tok')
+      .catch((caught: unknown) => caught);
+    expect(invalid).toBeInstanceOf(FileHelperUnavailableError);
+    rows = await db.select().from(schema.serverFileOperations);
+    expect(rows.some((row) => row.state === 'AMBIGUOUS')).toBe(true);
+  });
+
+  it('stops mid-download stream when target changes during idle poll', async () => {
+    slowContent = true;
+    let writes = 0;
+    let destroyed = false;
+    let ended = false;
+    const res = {
+      status: () => undefined,
+      setHeader: () => undefined,
+      write: () => {
+        writes += 1;
+        dockerFail = true;
+        return true;
+      },
+      end: () => {
+        ended = true;
+      },
+      destroy: () => {
+        destroyed = true;
+      },
+    };
+    await service.streamContent(
+      adminId,
+      serverId,
+      { 'x-minepanel-file-name': 'notes.txt' },
+      { ip: '10.0.4.1' } as never,
+      res,
+      'tok',
+    );
+    expect(writes).toBe(1);
+    expect(destroyed).toBe(true);
+    expect(ended).toBe(false);
+  }, 15_000);
+
+  it('manager guard is 404 at flag off and preflight if-match request header is manager-only', async () => {
+    const guardOn = new FileManagerEnabledGuard(
+      new ConfigService({
+        SERVER_FILESYSTEM_ENABLED: 'true',
+        SERVER_FILESYSTEM_WRITES_ENABLED: 'true',
+        SERVER_FILE_MANAGER_ENABLED: 'true',
+      }),
+    );
+    expect(guardOn.canActivate()).toBe(true);
+    const guardOff = new FileManagerEnabledGuard(
+      new ConfigService({
+        SERVER_FILESYSTEM_ENABLED: 'true',
+        SERVER_FILESYSTEM_WRITES_ENABLED: 'true',
+        SERVER_FILE_MANAGER_ENABLED: 'false',
+      }),
+    );
+    expect(() => guardOff.canActivate()).toThrow(NotFoundException);
+    const app = express();
+    app.use(fileWritesIngress({ writesEnabled: true, fileManagerEnabled: false }));
+    app.use((_req, res) => res.status(200).json({ reached: true }));
+    const response = await request(app)
+      .options('/api/servers/abc/files/content')
+      .set('Access-Control-Request-Method', 'PUT')
+      .set('Access-Control-Request-Headers', 'if-match, idempotency-key');
+    expect(response.status).toBe(404);
+    expect(response.text).toBe('');
   });
 
   it('ingress flag-off is uniform bodyless 404 including preflight aliases; manager-off keeps item7 only', async () => {

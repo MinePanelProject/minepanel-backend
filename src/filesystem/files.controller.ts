@@ -57,6 +57,7 @@ import {
   FileUnsupportedMediaError,
   FileValidationError,
 } from './file-create.service';
+import { FileManagerEnabledGuard } from './file-manager-enabled.guard';
 import { FileWritesEnabledGuard } from './file-writes-enabled.guard';
 
 type UserPayload = { id: string; username: string; role: string };
@@ -130,6 +131,7 @@ export class FilesController {
   constructor(private readonly service: FileCreateService) {}
 
   @Get('entries')
+  @UseGuards(FileManagerEnabledGuard)
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   async entries(
     @Param('serverId') serverId: string,
@@ -147,6 +149,7 @@ export class FilesController {
   }
 
   @Get('entry')
+  @UseGuards(FileManagerEnabledGuard)
   async entry(
     @Param('serverId') serverId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -155,7 +158,10 @@ export class FilesController {
   ) {
     res.setHeader('Cache-Control', 'no-store, private');
     try {
-      return await this.service.readEntry(this.extractUser(req).id, serverId, headers, req);
+      const result = await this.service.readEntry(this.extractUser(req).id, serverId, headers, req);
+      const entry = result['entry'] as { etag?: string } | undefined;
+      if (entry?.etag !== undefined) res.setHeader('ETag', entry.etag);
+      return result;
     } catch (error) {
       if (error instanceof FileRateLimitedError)
         res.setHeader('Retry-After', String(error.retryAfterSeconds));
@@ -164,6 +170,7 @@ export class FilesController {
   }
 
   @Get('content')
+  @UseGuards(FileManagerEnabledGuard)
   async content(
     @Param('serverId') serverId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -195,6 +202,7 @@ export class FilesController {
   }
 
   @Delete('entry')
+  @UseGuards(FileManagerEnabledGuard)
   async remove(
     @Param('serverId') serverId: string,
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -203,6 +211,15 @@ export class FilesController {
   ) {
     // SAFETY: cookie-parser attaches the cookies dictionary before this handler.
     const cookies = (req as Request & { cookies?: Record<string, string | undefined> }).cookies;
+    if (
+      headers['transfer-encoding'] !== undefined ||
+      (headers['content-length'] !== undefined && headers['content-length'] !== '0') ||
+      headers['content-type'] !== undefined ||
+      headers['content-encoding'] !== undefined ||
+      Object.keys(req.query).length > 0
+    ) {
+      throw mapError(new FileValidationError());
+    }
     try {
       const result = await this.service.deleteEntry(
         this.extractUser(req).id,

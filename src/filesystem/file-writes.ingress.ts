@@ -53,7 +53,14 @@ export const fileWritesIngress =
               isOperationRead(path))) ||
           (requested === 'PUT' && isContentPath(path)) ||
           (requested === 'DELETE' && isEntryPath(path))
-        : (requested === 'PUT' && isContentPath(path) && req.headers['if-match'] === undefined) ||
+        : (requested === 'PUT' &&
+            isContentPath(path) &&
+            req.headers['if-match'] === undefined &&
+            !String(req.headers['access-control-request-headers'] ?? '')
+              .toLowerCase()
+              .split(',')
+              .map((header) => header.trim())
+              .includes('if-match')) ||
           (requested === 'GET' && isOperationRead(path));
       if (allowed) {
         next();

@@ -1,4 +1,4 @@
-/* eslint-disable anti-slop/no-runtime-typeof, anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-unknown-returns, anti-slop/no-conditional-empty-object-spread, anti-slop/no-unsafe-dictionary-type anti-slop/no-known-value-widening, */
+/* eslint-disable anti-slop/no-runtime-typeof, anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-unknown-returns, anti-slop/no-conditional-empty-object-spread, anti-slop/no-unsafe-dictionary-type anti-slop/no-known-value-widening, anti-slop/no-chained-type-assertions, */
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
@@ -31,7 +31,9 @@ import {
 import {
   ACTIVE_FILE_OPERATION_STATES,
   hasActiveBackup,
+  hasActiveFileLease,
   hasActiveFileOperation,
+  hasActiveLifecycle,
   hasActiveRestore,
   hasAnyActiveBackup,
   hasAnyActiveFileOperation,
@@ -179,8 +181,7 @@ export class FileCreateService implements OnModuleInit {
   private async managerContext(operatorId: string, serverId: string) {
     const principal = await this.loadPrincipal(operatorId);
     if (!principal) throw new FileNotFoundError();
-    if (principal.role !== 'ADMIN') throw new FileForbiddenError();
-    const visible = (await this.loadVisibleAdminServer(serverId)) !== null;
+    const visible = await this.serverVisible(principal, serverId);
     if (!visible) throw new FileNotFoundError();
     const [pilot] = await this.db
       .select()
@@ -194,6 +195,7 @@ export class FileCreateService implements OnModuleInit {
       )
       .limit(1);
     if (pilot === undefined) throw new FileNotFoundError();
+    if (principal.role !== 'ADMIN') throw new FileForbiddenError();
     const config = readFilesystemConfig(this.configService);
     if (!config.fileManagerEnabled) throw new FileNotFoundError();
     if (config.fsFilesHelperUrl === null || config.fsFilesHelperTokenFile === null) {
@@ -219,6 +221,61 @@ export class FileCreateService implements OnModuleInit {
     return { principal, pilot, config, helper, helperEpoch: caps.epoch };
   }
 
+  private async managerReadPreflight(
+    context: {
+      config: { dataPathHost: string | null };
+      helper: HelperApi;
+      helperEpoch: string;
+      pilot: {
+        helperEpoch: string | null;
+        workspaceDevice: string | null;
+        workspaceInode: string | null;
+      };
+    },
+    serverId: string,
+  ): Promise<{ containerId: string; runId: string }> {
+    const [serverRow] = await this.db
+      .select({ status: servers.status, containerId: servers.containerId })
+      .from(servers)
+      .where(eq(servers.id, serverId))
+      .limit(1);
+    if (serverRow === undefined) throw new FileNotFoundError();
+    if (serverRow.status !== 'STOPPED' || serverRow.containerId === null) throw new FileBusyError();
+    if (context.config.dataPathHost === null) throw new FileTargetDriftError();
+    const mount = await this.docker.verifyStoppedDataMount(
+      serverId,
+      serverRow.containerId,
+      context.config.dataPathHost,
+    );
+    if (!mount.ok) throw new FileTargetDriftError();
+    const busy = await this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      return (
+        (await hasActiveBackup(tx, serverId)) ||
+        (await hasActiveRestore(tx, serverId)) ||
+        (await hasActiveFileOperation(tx, serverId)) ||
+        (await hasAnyActiveBackup(tx)) ||
+        (await hasAnyActiveRestore(tx)) ||
+        (await hasAnyActiveFileOperation(tx)) ||
+        (await hasActiveFileLease(tx, serverId)) ||
+        (await hasActiveLifecycle(tx, serverId))
+      );
+    });
+    if (busy) throw new FileBusyError();
+    const caps = await context.helper.capabilities();
+    if (
+      caps === null ||
+      caps.profile !== 'files-v1' ||
+      caps.epoch !== (context.pilot.helperEpoch ?? '') ||
+      caps.workspace?.device !== (context.pilot.workspaceDevice ?? '') ||
+      caps.workspace?.inode !== (context.pilot.workspaceInode ?? '') ||
+      caps.probes?.nodev !== true
+    ) {
+      throw new FileHelperUnavailableError();
+    }
+    return { containerId: serverRow.containerId, runId: mount.runId };
+  }
+
   private requireManagerName(headers: Record<string, string | string[] | undefined>): string {
     const raw = headers['x-minepanel-file-name'];
     if (typeof raw !== 'string' || !validateFileName(raw)) throw new FileValidationError();
@@ -239,6 +296,7 @@ export class FileCreateService implements OnModuleInit {
     const context = await this.managerContext(operatorId, serverId);
     this.consumeReadBudget(`ip:${req.ip ?? 'unknown'}`, 20);
     this.consumeReadBudget(`actor:${operatorId}`, 30);
+    await this.managerReadPreflight(context, serverId);
     const body = await context.helper.entries(context.helperEpoch);
     if (body === null) throw new FileHelperUnavailableError();
     return body;
@@ -255,15 +313,19 @@ export class FileCreateService implements OnModuleInit {
     const expected = this.optionalStrongIfMatch(headers);
     this.consumeReadBudget(`ip:${req.ip ?? 'unknown'}`, 20);
     this.consumeReadBudget(`actor:${operatorId}`, 30);
-    const body = await context.helper.entry(context.helperEpoch, name, expected);
-    if (body === null) throw new FileHelperUnavailableError();
-    return body;
+    await this.managerReadPreflight(context, serverId);
+    const outcome = await context.helper.entryOutcome(context.helperEpoch, name, expected);
+    if (outcome.kind === 'not_found') throw new FileNotFoundError();
+    if (outcome.kind === 'stale') throw new FilePreconditionFailedError();
+    if (outcome.kind !== 'ok') throw new FileHelperUnavailableError();
+    return outcome.body;
   }
 
   private readonly memoryRates = new Map<string, number[]>();
 
   public resetRateBuckets(): void {
     this.memoryRates.clear();
+    this.readBuckets.clear();
   }
 
   private rateRetry(key: string, limit: number, record: boolean): number | null {
@@ -453,7 +515,6 @@ export class FileCreateService implements OnModuleInit {
   ): Promise<CreatedOperation> {
     const principal = await this.loadPrincipal(operatorId);
     if (!principal) throw new FileNotFoundError();
-    if (principal.role !== 'ADMIN') throw new FileForbiddenError();
     const visible = (await this.loadVisibleAdminServer(serverId)) !== null;
     if (!visible) throw new FileNotFoundError();
     const [pilot] = await this.db
@@ -468,6 +529,7 @@ export class FileCreateService implements OnModuleInit {
       )
       .limit(1);
     if (pilot === undefined) throw new FileNotFoundError();
+    if (principal.role !== 'ADMIN') throw new FileForbiddenError();
     const refreshRowId = await this.verifySession(refreshToken, principal.id);
 
     const name = this.requireHeader(headers, 'x-minepanel-file-name');
@@ -491,6 +553,9 @@ export class FileCreateService implements OnModuleInit {
       throw new FilePreconditionRequiredError();
     } else {
       throw new FileValidationError();
+    }
+    if (kind === 'REPLACE' && !readFilesystemConfig(this.configService).fileManagerEnabled) {
+      throw new FileNotFoundError();
     }
     const encoding = headers['content-encoding'];
     if (encoding !== undefined && encoding !== '') throw new FileUnsupportedMediaError();
@@ -1003,8 +1068,12 @@ export class FileCreateService implements OnModuleInit {
       'DELETE',
       expected,
     );
-    if (reserved.kind !== 'ok') {
-      await this.failOperation(operation, 'HELPER_RESERVE_FAILED');
+    if (reserved.kind === 'refused') {
+      await this.failOperation(operation, 'HELPER_RESERVE_REFUSED');
+      throw new FileHelperUnavailableError();
+    }
+    if (reserved.kind === 'uncertain') {
+      await this.resolveUncertainReserve(context.helper, operation, context.helperEpoch);
       throw new FileHelperUnavailableError();
     }
     const receipt = await context.helper.commit(operation.id, context.helperEpoch);
@@ -1030,10 +1099,13 @@ export class FileCreateService implements OnModuleInit {
       throw new FileHelperUnavailableError();
     }
     const body = await readHelperJson(receipt);
-    const etag = validateCommitReceipt(body, operation.name, 0);
-    const evidence = body?.evidence as { entry?: { etag?: string }; digest?: string } | undefined;
+    const parsedReceipt = validateDeleteReceipt(body, operation.name);
+    if (parsedReceipt === null) {
+      await this.ambiguousOperation(operation, 'HELPER_INVALID_RECEIPT');
+      throw new FileHelperUnavailableError();
+    }
     const persisted = await this.casTerminal(operation, 'SUCCEEDED', null, {
-      stageDigest: evidence?.entry?.etag?.slice(1, -1) ?? (etag ?? '"v1."').slice(1, -1),
+      stageDigest: parsedReceipt.evidenceDigest,
       stageCount: 0,
     });
     if (!persisted) {
@@ -1068,10 +1140,19 @@ export class FileCreateService implements OnModuleInit {
     const expected = this.optionalStrongIfMatch(headers);
     this.consumeReadBudget(`ip:${req.ip ?? 'unknown'}`, 6);
     this.consumeReadBudget(`actor:${operatorId}`, 30);
+    const target = await this.managerReadPreflight(context, serverId);
     const opened = await context.helper.openContent(context.helperEpoch, name, expected);
     if (opened === null) throw new FileHelperUnavailableError();
     const helperResponse = opened.response;
     if (helperResponse.status === 416) throw new FileRangeNotSatisfiableError();
+    if (helperResponse.status === 404) {
+      opened.abort();
+      throw new FileNotFoundError();
+    }
+    if (helperResponse.status === 412) {
+      opened.abort();
+      throw new FilePreconditionFailedError();
+    }
     if (!helperResponse.ok || helperResponse.body === null) {
       opened.abort();
       throw new FileHelperUnavailableError();
@@ -1094,24 +1175,35 @@ export class FileCreateService implements OnModuleInit {
     if (length !== null) res.setHeader('Content-Length', length);
     res.status(200);
     const reader = helperResponse.body.getReader();
-    let lastCheck = Date.now();
     try {
       for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        if (Date.now() - lastCheck >= 4500) {
-          lastCheck = Date.now();
+        const chunk = await Promise.race([
+          reader.read(),
+          new Promise<{ timeout: true }>((resolve) =>
+            setTimeout(() => resolve({ timeout: true }), 4500),
+          ),
+        ]);
+        if ('timeout' in chunk) {
           const valid = await this.sessionStillValid(
             refreshToken,
             context.principal.id,
             refreshRowId,
           );
-          if (!valid) {
-            await reader.cancel().catch(() => undefined);
+          let targetOk = false;
+          try {
+            const current = await this.managerReadPreflight(context, serverId);
+            targetOk = current.containerId === target.containerId && current.runId === target.runId;
+          } catch {
+            targetOk = false;
+          }
+          if (!valid || !targetOk) {
+            void reader.cancel().catch(() => undefined);
             res.destroy();
             return;
           }
+          continue;
         }
+        if (chunk.done) break;
         res.write(Buffer.from(chunk.value));
       }
       res.end();
@@ -1152,6 +1244,7 @@ export class FileCreateService implements OnModuleInit {
       )
       .limit(1);
     if (pilot === undefined) throw new FileNotFoundError();
+    if (principal.role !== 'ADMIN') throw new FileForbiddenError();
     const [row] = await this.db
       .select()
       .from(serverFileOperations)
@@ -1168,7 +1261,12 @@ export class FileCreateService implements OnModuleInit {
       createdAt: row.createdAt,
       finishedAt: row.finishedAt,
     };
-    if (row.state === 'SUCCEEDED' && row.stageDigest && row.stageCount !== null) {
+    if (
+      row.kind !== 'DELETE' &&
+      row.state === 'SUCCEEDED' &&
+      row.stageDigest &&
+      row.stageCount !== null
+    ) {
       return {
         ...base,
         entry: {
@@ -1715,7 +1813,40 @@ type HelperBody = {
   error?: string;
   state?: string;
   entry?: { name?: string; sizeBytes?: number; etag?: string };
-  evidence?: { entry?: { etag?: string }; digest?: string; disposition?: string };
+  evidence?: { entry?: { name?: string; etag?: string }; digest?: string; disposition?: string };
+};
+
+const validateDeleteReceipt = (
+  body: HelperBody | null,
+  name: string,
+): { evidenceDigest: string } | null => {
+  if (body === null || body.state !== 'COMMITTED') return null;
+  const entry = body.entry;
+  const evidence = body.evidence;
+  if (
+    entry === undefined ||
+    entry.name !== name ||
+    typeof entry.sizeBytes !== 'number' ||
+    !Number.isSafeInteger(entry.sizeBytes) ||
+    entry.sizeBytes < 0 ||
+    entry.sizeBytes > MAX_FILE_BYTES ||
+    typeof entry.etag !== 'string' ||
+    !/^"v1\.[0-9a-f]{64}"$/u.test(entry.etag)
+  ) {
+    return null;
+  }
+  if (
+    evidence === undefined ||
+    evidence.disposition !== 'trash' ||
+    evidence.entry === undefined ||
+    evidence.entry.name !== name ||
+    evidence.entry.etag !== entry.etag ||
+    typeof evidence.digest !== 'string' ||
+    !/^[0-9a-f]{64}$/u.test(evidence.digest)
+  ) {
+    return null;
+  }
+  return { evidenceDigest: evidence.digest };
 };
 
 export const validateCommitReceipt = (
@@ -2007,7 +2138,11 @@ export class HelperApi {
     }
   }
 
-  async entries(epoch: string): Promise<Record<string, unknown> | null> {
+  async entries(epoch: string): Promise<{
+    version: number;
+    epoch: string;
+    items: { name: string; sizeBytes: number }[];
+  } | null> {
     try {
       const response = await fetch(`${this.baseUrl}/v1/files/entries`, {
         headers: this.headers(epoch),
@@ -2015,24 +2150,55 @@ export class HelperApi {
       });
       if (!response.ok) return null;
       const body = await readBoundedFetchJson(response);
+      if (body === null) return null;
+      const record = body as unknown as Record<string, unknown>;
+      if (Object.keys(record).sort().join(',') !== 'epoch,items,version') return null;
       if (
-        body === null ||
         body.version !== 1 ||
         body.epoch !== epoch ||
-        !Array.isArray(body['items'])
+        !Array.isArray(record['items'] as unknown[])
       )
         return null;
-      return body;
+      const rawItems = record['items'] as unknown[];
+      if (rawItems.length > 64) return null;
+      const items: { name: string; sizeBytes: number }[] = [];
+      for (const item of rawItems) {
+        if (typeof item !== 'object' || item === null) return null;
+        const entry = item as Record<string, unknown>;
+        if (Object.keys(entry).sort().join(',') !== 'name,sizeBytes') return null;
+        const name = entry['name'];
+        const size = entry['sizeBytes'];
+        if (typeof name !== 'string' || !validateFileName(name)) return null;
+        if (
+          typeof size !== 'number' ||
+          !Number.isSafeInteger(size) ||
+          size < 0 ||
+          size > MAX_FILE_BYTES
+        )
+          return null;
+        items.push({ name, sizeBytes: size });
+      }
+      return { version: 1, epoch, items };
     } catch {
       return null;
     }
   }
 
-  async entry(
+  async entryOutcome(
     epoch: string,
     name: string,
     ifMatch?: string,
-  ): Promise<Record<string, unknown> | null> {
+  ): Promise<
+    | {
+        kind: 'ok';
+        body: {
+          version: number;
+          epoch: string;
+          entry: { name: string; sizeBytes: number; etag: string };
+        };
+      }
+    | { kind: 'not_found' | 'stale' | 'invalid' }
+  > {
     try {
       const extra: Record<string, string> = { 'x-minepanel-file-name': name };
       if (ifMatch !== undefined) extra['if-match'] = ifMatch;
@@ -2040,10 +2206,40 @@ export class HelperApi {
         headers: { ...this.headers(epoch), ...extra },
         signal: AbortSignal.timeout(5_000),
       });
-      if (!response.ok) return null;
-      return await readBoundedFetchJson(response);
+      if (response.status === 404) return { kind: 'not_found' };
+      if (response.status === 412) return { kind: 'stale' };
+      if (!response.ok) return { kind: 'invalid' };
+      const body = await readBoundedFetchJson(response);
+      if (body === null) return { kind: 'invalid' };
+      const record = body as unknown as Record<string, unknown>;
+      if (Object.keys(record).sort().join(',') !== 'entry,epoch,version')
+        return { kind: 'invalid' };
+      const entry = (record['entry'] ?? null) as Record<string, unknown> | null;
+      if (entry === null || Object.keys(entry).sort().join(',') !== 'etag,name,sizeBytes')
+        return { kind: 'invalid' };
+      if (
+        body.version !== 1 ||
+        body.epoch !== epoch ||
+        entry['name'] !== name ||
+        typeof entry['sizeBytes'] !== 'number' ||
+        !Number.isSafeInteger(entry['sizeBytes']) ||
+        entry['sizeBytes'] < 0 ||
+        entry['sizeBytes'] > MAX_FILE_BYTES ||
+        typeof entry['etag'] !== 'string' ||
+        !/^"v1\.[0-9a-f]{64}"$/u.test(entry['etag'])
+      ) {
+        return { kind: 'invalid' };
+      }
+      return {
+        kind: 'ok',
+        body: {
+          version: 1,
+          epoch,
+          entry: { name, sizeBytes: entry['sizeBytes'], etag: entry['etag'] },
+        },
+      };
     } catch {
-      return null;
+      return { kind: 'invalid' };
     }
   }
 
