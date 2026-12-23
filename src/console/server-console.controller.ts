@@ -26,6 +26,7 @@ import { Roles } from 'src/common/decorators/roles.decorator';
 import {
   ConsoleAuditUnavailableError,
   ConsoleBusyError,
+  ConsoleCapacityError,
   ConsoleDockerUnavailableError,
   ConsoleForbiddenError,
   ConsoleNotFoundError,
@@ -142,7 +143,14 @@ export class ServerConsoleController {
     try {
       return await this.consoleBroker.execute({ kind: 'USER', userId: user.id }, param.id, body);
     } catch (error) {
-      throw parseConsoleHttpError(error);
+      const mapped = parseConsoleHttpError(error);
+      if (error instanceof ConsoleRateLimitError && !(error instanceof ConsoleCapacityError)) {
+        const retryAfter = error.retryAfterSeconds;
+        if (retryAfter !== undefined && Number.isSafeInteger(retryAfter) && retryAfter > 0) {
+          res.setHeader('Retry-After', String(retryAfter));
+        }
+      }
+      throw mapped;
     }
   }
 

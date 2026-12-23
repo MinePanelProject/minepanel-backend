@@ -36,6 +36,8 @@ import { DOCKERODE } from '../src/docker/docker.constants';
 import { DockerModule } from '../src/docker/docker.module';
 import { DockerService } from '../src/docker/docker.service';
 import { GatewayModule } from '../src/gateway/gateway.module';
+import type { ExecutionTicket } from '../src/servers/execution-receipt';
+import { mintExecutionReceipt } from '../src/servers/execution-receipt-registry';
 import { RconAdmissionService } from '../src/servers/rcon-admission.service';
 import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
@@ -52,6 +54,20 @@ type RegisteredUser = {
   agent: ReturnType<typeof request.agent>;
 };
 type ConsoleBody = { command?: string; extra?: string };
+
+const successTransportResult = (ticket: ExecutionTicket, output = 'ok\n'): TransportResult => ({
+  ok: true,
+  value: { output, truncated: false },
+  receipt: mintExecutionReceipt({
+    ticket,
+    runIdentity: 'run-e2e',
+    execId: 'exec-e2e',
+    inspectionSequence: 1,
+    phase: 'EXIT_CONFIRMED',
+    startInvoked: true,
+    exitCode: 0,
+  }),
+});
 
 const makeDockerDouble = () => ({
   ping: jest.fn().mockResolvedValue(true),
@@ -229,7 +245,7 @@ describe('Console broker MOD authorization (PostgreSQL e2e, mocked Docker transp
         options: ConsoleTransportOptions,
       ): Promise<TransportResult> => {
         await options.beforeStart();
-        return { ok: true, value: { output: 'ok\n', truncated: false } };
+        return successTransportResult(options.ticket);
       },
     );
   };
@@ -454,7 +470,7 @@ describe('Console broker MOD authorization (PostgreSQL e2e, mocked Docker transp
       ): Promise<TransportResult> => {
         expect(command).toEqual({ verb: 'say', text: sentinel });
         await options.beforeStart();
-        return { ok: true, value: { output: `${responseSentinel}\n`, truncated: false } };
+        return successTransportResult(options.ticket, `${responseSentinel}\n`);
       },
     );
     const requestId = nextRequestId('global-open');

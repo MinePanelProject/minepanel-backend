@@ -192,6 +192,11 @@ export class ConsoleBrokerService implements ConsoleBroker {
         throw new ConsoleAdmissionError('audit_unavailable');
       }
       dispatchRecorded = true;
+      try {
+        this.admissionService.handoff(lease);
+      } catch {
+        throw new ConsoleAdmissionError('state_unavailable');
+      }
     };
 
     const abortController = new AbortController();
@@ -213,9 +218,12 @@ export class ConsoleBrokerService implements ConsoleBroker {
         signal: abortController.signal,
         stdoutLimitBytes: CONSOLE_STDOUT_LIMIT_BYTES,
         beforeStart,
+        ticket: lease,
       });
     } catch (error) {
-      lease.release({ cooldown: false });
+      if (!this.admissionService.cancelUnused(lease)) {
+        this.admissionService.finish(lease);
+      }
       if (error instanceof ConsoleAdmissionError) {
         throw this.mapAdmissionError(error);
       }
@@ -225,7 +233,6 @@ export class ConsoleBrokerService implements ConsoleBroker {
       lease.signal.removeEventListener('abort', onLeaseAbort);
     }
 
-    let cooldown = false;
     try {
       if (transportResult.ok) {
         const durationMs = measureDurationMs(startedAt);
@@ -244,7 +251,6 @@ export class ConsoleBrokerService implements ConsoleBroker {
         };
       }
 
-      cooldown = dispatchRecorded && transportResult.failure.phase === 'unknown';
       if (dispatchRecorded) {
         await this.recordFailureBestEffort(
           principal,
@@ -257,7 +263,7 @@ export class ConsoleBrokerService implements ConsoleBroker {
       }
       throw this.mapFailure(transportResult.failure.reason);
     } finally {
-      lease.release({ cooldown });
+      this.admissionService.finish(lease, transportResult.receipt);
     }
   }
 

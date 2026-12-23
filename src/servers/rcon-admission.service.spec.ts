@@ -1,10 +1,14 @@
+/* eslint-disable anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-chained-type-assertions */
 import { Test } from '@nestjs/testing';
 import { CONSOLE_COOLDOWN_MS, CONSOLE_TRANSPORT_BUDGET_MS } from 'src/console/console.constants';
 import {
   ConsoleBusyError,
+  ConsoleCapacityError,
   ConsoleRateLimitError,
   ConsoleStateUnavailableError,
 } from 'src/console/console.errors';
+import { type ExecutionReceipt, verifyExecutionReceipt } from './execution-receipt';
+import { mintExecutionReceipt } from './execution-receipt-registry';
 import { PROCESS_OWNERSHIP, type ProcessOwnershipGuard } from './process-ownership';
 import {
   RCON_ADMISSION_OPTIONS,
@@ -13,7 +17,26 @@ import {
   RCON_SHUTDOWN_DRAIN_MS,
   type RconAdmissionOptions,
   RconAdmissionService,
+  RconHandoffError,
+  type RconReservation,
 } from './rcon-admission.service';
+
+type ReceiptOverrides = Partial<Parameters<typeof mintExecutionReceipt>[0]>;
+
+const receiptFor = (
+  reservation: RconReservation,
+  overrides: ReceiptOverrides = {},
+): ExecutionReceipt =>
+  mintExecutionReceipt({
+    ticket: reservation,
+    runIdentity: 'run-1',
+    execId: 'exec-1',
+    inspectionSequence: 1,
+    phase: 'OUTCOME_UNKNOWN',
+    startInvoked: true,
+    exitCode: null,
+    ...overrides,
+  });
 
 describe('RconAdmissionService', () => {
   let monotonicNow: number;
@@ -38,12 +61,20 @@ describe('RconAdmissionService', () => {
     jest.useRealTimers();
   });
 
-  it('allows 6 commands per user per 60 seconds and resets the window', () => {
+  it('allows 6 commands per user per 60 seconds with a bounded rate Retry-After hint', () => {
     const admission = makeAdmission();
     for (let attempt = 0; attempt < 6; attempt += 1) {
       expect(() => admission.consumeRate('user-a')).not.toThrow();
     }
-    expect(() => admission.consumeRate('user-a')).toThrow(ConsoleRateLimitError);
+    let caught: unknown;
+    try {
+      admission.consumeRate('user-a');
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ConsoleRateLimitError);
+    expect((caught as ConsoleRateLimitError).retryAfterSeconds).toBeGreaterThan(0);
+    expect((caught as ConsoleRateLimitError).retryAfterSeconds).toBeLessThanOrEqual(60);
     expect(() => admission.consumeRate('user-b')).not.toThrow();
 
     jest.setSystemTime(new Date('2026-12-18T12:01:00Z'));
@@ -89,39 +120,111 @@ describe('RconAdmissionService', () => {
     expect(() => admission.consumeRate('bucket-new')).not.toThrow();
   });
 
-  it('enforces one slot per server and four global slots', () => {
+  it('enforces one slot per server and four global slots without finite Retry-After on capacity', () => {
     const admission = makeAdmission();
     const leases = ['server-1', 'server-2', 'server-3', 'server-4'].map((id) =>
       admission.reserveSlot(id),
     );
     expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
-    expect(() => admission.reserveSlot('server-5')).toThrow(ConsoleRateLimitError);
+    expect(() => admission.reserveSlot('server-5')).toThrow(ConsoleCapacityError);
+    let capacity: unknown;
+    try {
+      admission.reserveSlot('server-5');
+    } catch (error) {
+      capacity = error;
+    }
+    expect(capacity).toBeInstanceOf(ConsoleRateLimitError);
+    expect((capacity as ConsoleRateLimitError).retryAfterSeconds).toBeUndefined();
 
-    leases[0]?.release({ cooldown: false });
+    leases[0]?.cancelUnused();
     expect(() => admission.reserveSlot('server-5')).not.toThrow();
     expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleRateLimitError);
 
-    leases[1]?.release({ cooldown: false });
+    leases[1]?.cancelUnused();
     expect(() => admission.reserveSlot('server-1')).not.toThrow();
   });
 
-  it('holds server and global slots through the 10 second cooldown', () => {
+  it('holds server and slot beyond 10 s on unknown outcome until a newer terminal proof', () => {
     const admission = makeAdmission();
     const first = admission.reserveSlot('server-1');
-    first.release({ cooldown: true });
-    first.release({ cooldown: false });
+    admission.handoff(first);
+    admission.finish(first, receiptFor(first));
 
     expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
 
     const others = ['server-2', 'server-3', 'server-4'].map((id) => admission.reserveSlot(id));
-    expect(() => admission.reserveSlot('server-5')).toThrow(ConsoleRateLimitError);
+    expect(() => admission.reserveSlot('server-5')).toThrow(ConsoleCapacityError);
+    let capacity: unknown;
+    try {
+      admission.reserveSlot('server-5');
+    } catch (error) {
+      capacity = error;
+    }
+    expect(capacity).toBeInstanceOf(ConsoleCapacityError);
+    expect((capacity as ConsoleRateLimitError).retryAfterSeconds).toBeUndefined();
 
-    jest.advanceTimersByTime(10_000);
+    jest.advanceTimersByTime(CONSOLE_COOLDOWN_MS);
+    monotonicNow += CONSOLE_COOLDOWN_MS;
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+
+    admission.finish(
+      first,
+      receiptFor(first, {
+        inspectionSequence: 2,
+        phase: 'EXIT_CONFIRMED',
+        exitCode: 0,
+      }),
+    );
     expect(() => admission.reserveSlot('server-1')).not.toThrow();
-    for (const lease of others) lease.release({ cooldown: false });
+    for (const lease of others) lease.cancelUnused();
   });
 
-  it('shares four foreground slots, limits playerRead/telemetry to one each and blocks same server across lanes including cooldown', () => {
+  it('keeps a drain hold at 10 s when proof arrived before the minimum, then releases at the minimum', () => {
+    const admission = makeAdmission();
+    const first = admission.reserveSlot('server-1');
+    admission.handoff(first);
+    admission.finish(first, receiptFor(first));
+
+    monotonicNow += CONSOLE_COOLDOWN_MS / 2;
+    jest.advanceTimersByTime(CONSOLE_COOLDOWN_MS / 2);
+    admission.finish(
+      first,
+      receiptFor(first, {
+        inspectionSequence: 2,
+        phase: 'EXIT_CONFIRMED',
+        exitCode: 0,
+      }),
+    );
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+
+    monotonicNow = RCON_BOOT_BARRIER_MS + CONSOLE_COOLDOWN_MS;
+    jest.advanceTimersByTime(CONSOLE_COOLDOWN_MS / 2);
+    expect(() => admission.reserveSlot('server-1')).not.toThrow();
+  });
+
+  it('keeps a drain hold after proof before 10 s and releases on the minimum boundary', () => {
+    const admission = makeAdmission();
+    const first = admission.reserveSlot('server-1');
+    admission.handoff(first);
+    admission.finish(first, receiptFor(first));
+    admission.finish(
+      first,
+      receiptFor(first, {
+        inspectionSequence: 2,
+        phase: 'EXIT_CONFIRMED',
+        exitCode: 0,
+      }),
+    );
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    monotonicNow += CONSOLE_COOLDOWN_MS - 1;
+    jest.advanceTimersByTime(CONSOLE_COOLDOWN_MS - 1);
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    monotonicNow += 1;
+    jest.advanceTimersByTime(1);
+    expect(() => admission.reserveSlot('server-1')).not.toThrow();
+  });
+
+  it('shares four foreground slots, limits playerRead/telemetry to one each and blocks same server across lanes including drain', () => {
     const admission = makeAdmission();
     const firstRead = admission.reserveSlot('player-1', 'playerRead');
     expect(() => admission.reserveSlot('player-2', 'playerRead')).toThrow(ConsoleRateLimitError);
@@ -132,16 +235,27 @@ describe('RconAdmissionService', () => {
     const c2 = admission.reserveSlot('console-2', 'console');
     const c3 = admission.reserveSlot('console-3', 'console');
     expect(() => admission.reserveSlot('console-4', 'console')).toThrow(ConsoleRateLimitError);
-    telemetry.release({ cooldown: false });
+    telemetry.cancelUnused();
     const c4 = admission.reserveSlot('console-4', 'console');
     expect(() => admission.reserveSlot('tele-1', 'telemetry')).toThrow(ConsoleRateLimitError);
-    firstRead.release({ cooldown: true });
+    admission.handoff(firstRead);
+    admission.finish(firstRead, receiptFor(firstRead));
     expect(() => admission.reserveSlot('player-1', 'telemetry')).toThrow(ConsoleBusyError);
     expect(() => admission.reserveSlot('player-2', 'playerRead')).toThrow(ConsoleRateLimitError);
-    c2.release({ cooldown: false });
-    c3.release({ cooldown: false });
-    c4.release({ cooldown: false });
-    jest.advanceTimersByTime(10_000);
+    c2.cancelUnused();
+    c3.cancelUnused();
+    c4.cancelUnused();
+    monotonicNow += CONSOLE_COOLDOWN_MS;
+    jest.advanceTimersByTime(CONSOLE_COOLDOWN_MS);
+    expect(() => admission.reserveSlot('player-1', 'telemetry')).toThrow(ConsoleBusyError);
+    admission.finish(
+      firstRead,
+      receiptFor(firstRead, {
+        inspectionSequence: 2,
+        phase: 'EXIT_CONFIRMED',
+        exitCode: 0,
+      }),
+    );
     expect(() => admission.reserveSlot('player-2', 'playerRead')).not.toThrow();
   });
 
@@ -150,17 +264,107 @@ describe('RconAdmissionService', () => {
     const a = admission.reserveSlot('server-a', 'telemetry');
     const b = admission.reserveSlot('server-b', 'console');
     expect(() => admission.reserveSlot('server-c', 'playerRead')).not.toThrow();
-    a.release({ cooldown: false });
+    a.cancelUnused();
     expect(() => admission.reserveSlot('server-a', 'telemetry')).not.toThrow();
-    b.release({ cooldown: false });
+    b.cancelUnused();
   });
 
-  it('clears cooldown timers on module destroy', () => {
+  it('keeps reservations held for missing, forged, mismatched and stale receipts', () => {
     const admission = makeAdmission();
-    admission.reserveSlot('server-1').release({ cooldown: true });
-    expect(jest.getTimerCount()).toBe(1);
+    const reservation = admission.reserveSlot('server-1');
+    admission.handoff(reservation);
+
+    const forged = Object.freeze({ phase: 'NEVER_INVOKED' });
+    admission.finish(reservation, forged as unknown as ExecutionReceipt);
+    expect(verifyExecutionReceipt(forged)).toBeNull();
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+
+    const other = admission.reserveSlot('server-2');
+    admission.handoff(other);
+    const otherReceipt = receiptFor(other);
+    admission.finish(reservation, otherReceipt);
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+
+    const wrongSequence = receiptFor(reservation, { inspectionSequence: 2 });
+    admission.finish(reservation, otherReceipt);
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    admission.finish(reservation, wrongSequence);
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+
+    admission.finish(reservation);
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+
+    const stale = receiptFor(reservation, {
+      inspectionSequence: 1,
+      phase: 'EXIT_CONFIRMED',
+      exitCode: 0,
+    });
+    admission.finish(reservation, stale);
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+
+    const staleAfterUnknown = receiptFor(reservation, {
+      inspectionSequence: 2,
+      phase: 'EXIT_CONFIRMED',
+      exitCode: 0,
+    });
+    admission.finish(reservation, staleAfterUnknown);
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    admission.finish(reservation, otherReceipt);
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+
+    other.cancelUnused();
     admission.onModuleDestroy();
-    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('rejects duplicate handoff and cancels unused only before any handoff', () => {
+    const admission = makeAdmission();
+    const cancelled = admission.reserveSlot('server-1');
+    expect(cancelled.cancelUnused()).toBe(true);
+    expect(() => admission.handoff(cancelled)).toThrow(RconHandoffError);
+    expect(() => admission.reserveSlot('server-1')).not.toThrow();
+
+    const handed = admission.reserveSlot('server-2');
+    admission.handoff(handed);
+    expect(() => admission.handoff(handed)).toThrow(RconHandoffError);
+    expect(handed.cancelUnused()).toBe(false);
+    expect(() => admission.reserveSlot('server-2')).toThrow(ConsoleBusyError);
+    admission.onModuleDestroy();
+  });
+
+  it('releases a valid NEVER_INVOKED or EXIT_CONFIRMED receipt immediately', () => {
+    const admission = makeAdmission();
+    const unused = admission.reserveSlot('server-1');
+    admission.handoff(unused);
+    admission.finish(
+      unused,
+      receiptFor(unused, {
+        phase: 'NEVER_INVOKED',
+        startInvoked: false,
+        execId: null,
+        runIdentity: 'run-1',
+      }),
+    );
+    expect(() => admission.reserveSlot('server-1')).not.toThrow();
+
+    const exited = admission.reserveSlot('server-2');
+    admission.handoff(exited);
+    admission.finish(
+      exited,
+      receiptFor(exited, {
+        phase: 'EXIT_CONFIRMED',
+        exitCode: 1,
+      }),
+    );
+    expect(() => admission.reserveSlot('server-2')).not.toThrow();
+  });
+
+  it('clears drain hold timers on module destroy', () => {
+    const admission = makeAdmission();
+    const lease = admission.reserveSlot('server-1');
+    admission.handoff(lease);
+    admission.finish(lease, receiptFor(lease));
+    admission.onModuleDestroy();
+    expect(admission.isShuttingDown).toBe(true);
   });
 
   it('denies admission while process ownership is unavailable', () => {
@@ -230,7 +434,7 @@ describe('RconAdmissionService', () => {
     expect(admission.isBootHeld('old-1')).toBe(false);
     for (const lane of ['console', 'playerRead', 'telemetry'] as const) {
       const lease = admission.reserveSlot('old-1', lane);
-      lease.release({ cooldown: false });
+      lease.cancelUnused();
     }
     expect(() => admission.reserveSlot('old-2', 'console')).not.toThrow();
   });
@@ -243,7 +447,7 @@ describe('RconAdmissionService', () => {
     expect(admission.isBootHeld('new-1')).toBe(false);
     expect(admission.isBootHeld('old-1')).toBe(true);
     const lease = admission.reserveSlot('new-1', 'console');
-    lease.release({ cooldown: false });
+    lease.cancelUnused();
     expect(() => admission.reserveSlot('old-1', 'console')).toThrow(ConsoleStateUnavailableError);
     expect(() => admission.reserveSlot('old-2', 'telemetry')).toThrow(ConsoleStateUnavailableError);
   });
@@ -281,7 +485,7 @@ describe('RconAdmissionService', () => {
     expect(() => restarted.reserveSlot('old-1', 'console')).toThrow(ConsoleStateUnavailableError);
     monotonicNow = restarted.bootNotBefore;
     expect(restarted.isBootHeld('old-1')).toBe(false);
-    restarted.reserveSlot('old-1', 'console').release({ cooldown: false });
+    restarted.reserveSlot('old-1', 'console').cancelUnused();
   });
 
   it('injects the boot start timestamp from the shared runtime options', async () => {
@@ -303,7 +507,7 @@ describe('RconAdmissionService', () => {
     );
   });
 
-  it('bars new admission synchronously on shutdown, aborts active grants and drains after release', async () => {
+  it('bars new admission synchronously on shutdown, aborts active grants and drains after unused cancel', async () => {
     monotonicNow = 1_000;
     const admission = makeAdmission(undefined, 1_000 - RCON_BOOT_BARRIER_MS);
     const lease = admission.reserveSlot('server-1', 'console');
@@ -334,7 +538,7 @@ describe('RconAdmissionService', () => {
 
     await Promise.resolve();
     expect(drainValue).toBeUndefined();
-    lease.release({ cooldown: true });
+    expect(lease.cancelUnused()).toBe(true);
     await expect(drain).resolves.toBe(true);
     expect(jest.getTimerCount()).toBe(0);
   });
@@ -354,8 +558,54 @@ describe('RconAdmissionService', () => {
       ConsoleStateUnavailableError,
     );
 
-    lease.release({ cooldown: false });
+    lease.cancelUnused();
     expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('keeps an unproven drain hold counted through shutdown until proof arrives', async () => {
+    monotonicNow = 1_000;
+    const admission = makeAdmission(undefined, 1_000 - RCON_BOOT_BARRIER_MS);
+    const lease = admission.reserveSlot('server-1', 'console');
+    admission.handoff(lease);
+    admission.finish(lease, receiptFor(lease));
+    monotonicNow += CONSOLE_COOLDOWN_MS;
+    jest.advanceTimersByTime(CONSOLE_COOLDOWN_MS);
+    expect(() => admission.reserveSlot('server-1', 'console')).toThrow(ConsoleBusyError);
+    admission.beginShutdown();
+    const drain = admission.drainUntil(monotonicNow + RCON_SHUTDOWN_DRAIN_MS);
+
+    admission.finish(
+      lease,
+      receiptFor(lease, {
+        inspectionSequence: 2,
+        phase: 'EXIT_CONFIRMED',
+        exitCode: 0,
+      }),
+    );
+    await expect(drain).resolves.toBe(true);
+  });
+
+  it('clears a drain hold only at the later of proof and the minimum cooldown', async () => {
+    monotonicNow = 1_000;
+    const admission = makeAdmission(undefined, 1_000 - RCON_BOOT_BARRIER_MS);
+    const lease = admission.reserveSlot('server-1', 'console');
+    admission.handoff(lease);
+    admission.finish(lease, receiptFor(lease));
+    const drain = admission.drainUntil(monotonicNow + RCON_SHUTDOWN_DRAIN_MS);
+    admission.beginShutdown();
+    admission.finish(
+      lease,
+      receiptFor(lease, {
+        inspectionSequence: 2,
+        phase: 'EXIT_CONFIRMED',
+        exitCode: 0,
+      }),
+    );
+    await Promise.resolve();
+    expect(admission.isShuttingDown).toBe(true);
+    monotonicNow += CONSOLE_COOLDOWN_MS;
+    jest.advanceTimersByTime(CONSOLE_COOLDOWN_MS);
+    await expect(drain).resolves.toBe(true);
   });
 
   it('aborts an active grant at its monotonic deadline and clears timers on shutdown', () => {
@@ -370,21 +620,53 @@ describe('RconAdmissionService', () => {
     expect(lease.signal.reason).toBe('deadline');
     expect(lease.deadline).toBe(monotonicNow);
 
-    lease.release({ cooldown: true });
-    expect(jest.getTimerCount()).toBe(1);
+    expect(lease.cancelUnused()).toBe(true);
+    expect(jest.getTimerCount()).toBe(0);
     admission.beginShutdown();
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  it('clears cooldown holds synchronously on shutdown so drain completes immediately', async () => {
-    monotonicNow = 1_000;
-    const admission = makeAdmission(undefined, 1_000 - RCON_BOOT_BARRIER_MS);
-    const lease = admission.reserveSlot('server-1', 'console');
-    lease.release({ cooldown: true });
-    expect(jest.getTimerCount()).toBe(1);
+  it('ignores late finish and handoff calls after cancellation or generation replacement', () => {
+    const admission = makeAdmission();
+    const lease = admission.reserveSlot('server-1');
+    const receipt = receiptFor(lease);
+    expect(lease.cancelUnused()).toBe(true);
+    expect(lease.cancelUnused()).toBe(false);
+    admission.finish(lease, receipt);
+    expect(() => admission.handoff(lease)).toThrow(RconHandoffError);
 
-    admission.beginShutdown();
-    expect(jest.getTimerCount()).toBe(0);
-    await expect(admission.drainUntil(monotonicNow)).resolves.toBe(true);
+    const replacement = admission.reserveSlot('server-1');
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    admission.finish(lease, receipt);
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    expect(() => admission.handoff(replacement)).not.toThrow();
+    admission.finish(replacement, receiptFor(replacement, { inspectionSequence: 1 }));
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    admission.onModuleDestroy();
+  });
+
+  it('rejects finish for a stale ownership epoch and rejects handoff after deadline expiry', () => {
+    let epoch: number | null = 1;
+    const admitting = true;
+    const ownership: ProcessOwnershipGuard = {
+      canAdmit: () => admitting,
+      get ownerEpoch() {
+        return epoch;
+      },
+    };
+    const admission = makeAdmission(ownership);
+    const lease = admission.reserveSlot('server-1');
+    admission.handoff(lease);
+    epoch = 2;
+    admission.finish(lease, receiptFor(lease, { phase: 'EXIT_CONFIRMED', exitCode: 0 }));
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+
+    epoch = 1;
+    const second = admission.reserveSlot('server-2');
+    monotonicNow += CONSOLE_TRANSPORT_BUDGET_MS;
+    jest.advanceTimersByTime(CONSOLE_TRANSPORT_BUDGET_MS);
+    expect(() => admission.handoff(second)).toThrow(RconHandoffError);
+    expect(second.cancelUnused()).toBe(true);
+    admission.onModuleDestroy();
   });
 });

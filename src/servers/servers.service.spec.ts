@@ -41,6 +41,7 @@ import {
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { CreateServerDto } from './dto/create-server.dto';
 import { ListServersQueryDto } from './dto/list-servers-query.dto';
+import { mintExecutionReceipt } from './execution-receipt-registry';
 import { RconAdmissionService } from './rcon-admission.service';
 import { type ServerPrincipal } from './server-access';
 import { ServersService } from './servers.service';
@@ -1784,7 +1785,7 @@ describe('ServersService', () => {
         response: expect.objectContaining({ error: 'ServerBusy' }),
       });
       expect(docker.startContainer).not.toHaveBeenCalled();
-      startLease.release({ cooldown: false });
+      startLease.cancelUnused();
 
       const stopLease = admission.reserveSlot('server-1', 'telemetry');
       selectResults.push([makeServer({ status: 'RUNNING' })]);
@@ -1793,7 +1794,7 @@ describe('ServersService', () => {
         response: expect.objectContaining({ error: 'ServerBusy' }),
       });
       expect(docker.stopContainer).not.toHaveBeenCalled();
-      stopLease.release({ cooldown: false });
+      stopLease.cancelUnused();
 
       const restartLease = admission.reserveSlot('server-1', 'playerRead');
       selectResults.push([makeServer({ status: 'RUNNING' })]);
@@ -1801,7 +1802,7 @@ describe('ServersService', () => {
         status: 409,
         response: expect.objectContaining({ error: 'ServerBusy' }),
       });
-      restartLease.release({ cooldown: false });
+      restartLease.cancelUnused();
 
       const deleteLease = admission.reserveSlot('server-1', 'console');
       selectResults.push([makeServer({ status: 'STOPPED' })]);
@@ -1810,7 +1811,37 @@ describe('ServersService', () => {
         response: expect.objectContaining({ error: 'ServerBusy' }),
       });
       expect(docker.removeContainer).not.toHaveBeenCalled();
-      deleteLease.release({ cooldown: false });
+      deleteLease.cancelUnused();
+    });
+
+    it('rejects lifecycle claims with 409 ServerBusy while an unproven drain hold exists', async () => {
+      const lease = admission.reserveSlot('server-1', 'console');
+      admission.handoff(lease);
+      admission.finish(
+        lease,
+        mintExecutionReceipt({
+          ticket: lease,
+          runIdentity: 'run-1',
+          execId: 'exec-1',
+          inspectionSequence: 1,
+          phase: 'OUTCOME_UNKNOWN',
+          startInvoked: true,
+        }),
+      );
+      selectResults.push([makeServer({ status: 'STOPPED' })]);
+      await expect(service.startServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ServerBusy' }),
+      });
+      expect(docker.startContainer).not.toHaveBeenCalled();
+
+      selectResults.push([makeServer({ status: 'RUNNING' })]);
+      await expect(service.stopServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ServerBusy' }),
+      });
+      expect(docker.stopContainer).not.toHaveBeenCalled();
+      admission.onModuleDestroy();
     });
 
     it('fails closed with 503 ServerStateUnavailable for a boot-held target', async () => {
@@ -1831,7 +1862,7 @@ describe('ServersService', () => {
       const lease = admission.reserveSlot('server-1', 'console');
       await service.onModuleInit();
       expect(updatedValues).toHaveLength(0);
-      lease.release({ cooldown: false });
+      lease.cancelUnused();
     });
   });
 

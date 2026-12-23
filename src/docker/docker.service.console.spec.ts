@@ -9,6 +9,8 @@ import type {
   ConsoleTransportOptions,
   TransportResult,
 } from 'src/console/console.types';
+import type { ExecutionTicket } from 'src/servers/execution-receipt';
+import { verifyExecutionReceipt } from 'src/servers/execution-receipt';
 import { DOCKERODE } from './docker.constants';
 import { DockerService } from './docker.service';
 
@@ -42,6 +44,7 @@ const containerInspect = (overrides?: {
     Running: overrides?.running ?? true,
     Paused: overrides?.paused ?? false,
     Restarting: overrides?.restarting ?? false,
+    StartedAt: '2026-01-01T00:00:00.000Z',
   },
 });
 
@@ -68,10 +71,20 @@ describe('DockerService console transport', () => {
   let execTerminalInspect: jest.Mock;
   let controller: AbortController;
 
+  const makeTicket = (): ExecutionTicket => ({
+    serverId: target.serverId,
+    lane: 'console',
+    generation: 1,
+    ownerEpoch: null,
+    deadline: 1_000_000,
+    signal: controller.signal,
+  });
+
   const options = (overrides?: Partial<ConsoleTransportOptions>): ConsoleTransportOptions => ({
     signal: controller.signal,
     stdoutLimitBytes: 16 * 1024,
     beforeStart: jest.fn().mockResolvedValue(undefined),
+    ticket: makeTicket(),
     ...overrides,
   });
 
@@ -81,10 +94,14 @@ describe('DockerService console transport', () => {
   ): Promise<TransportResult> =>
     service.executeConsoleTransport(target, command, transportOptions ?? options());
 
-  const setExec = (exec: { start?: jest.Mock; inspect?: jest.Mock }): void => {
+  const setExec = (exec: { id?: string; start?: jest.Mock; inspect?: jest.Mock }): void => {
     execStart = exec.start ?? jest.fn();
     execTerminalInspect = exec.inspect ?? jest.fn();
-    execCreate.mockResolvedValue({ start: execStart, inspect: execTerminalInspect });
+    execCreate.mockResolvedValue({
+      id: exec.id ?? 'exec-1',
+      start: execStart,
+      inspect: execTerminalInspect,
+    });
   };
 
   beforeEach(async () => {
@@ -117,7 +134,7 @@ describe('DockerService console transport', () => {
 
     const result = await run({ verb: 'list' }, options({ beforeStart }));
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
       value: { output: 'There are 0 players online.\n', truncated: false },
     });
@@ -189,7 +206,7 @@ describe('DockerService console transport', () => {
     containerInspections.mockResolvedValue(inspected);
     const beforeStart = jest.fn();
     const result = await run({ verb: 'list' }, options({ beforeStart }));
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: false,
       failure: { reason: 'target_changed', phase: 'not_started' },
     });
@@ -199,43 +216,43 @@ describe('DockerService console transport', () => {
 
   it('maps inspect 404 to target_changed and daemon failures to daemon_unavailable', async () => {
     containerInspections.mockRejectedValueOnce(statusError(404));
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'target_changed', phase: 'not_started' },
     });
 
     containerInspections.mockRejectedValueOnce(daemonError());
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'daemon_unavailable', phase: 'not_started' },
     });
 
     containerInspections.mockRejectedValueOnce(statusError(503));
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'daemon_unavailable', phase: 'not_started' },
     });
     expect(execCreate).not.toHaveBeenCalled();
   });
 
-  it.each([
-    404, 409,
-  ])('maps Docker %s from exec create and exec start to target_changed not_started', async (statusCode) => {
-    execCreate.mockRejectedValueOnce(statusError(statusCode));
-    await expect(run({ verb: 'list' })).resolves.toEqual({
-      ok: false,
-      failure: { reason: 'target_changed', phase: 'not_started' },
-    });
+  it('maps Docker 404/409 from exec create to not_started and from exec start to unknown', async () => {
+    for (const statusCode of [404, 409]) {
+      execCreate.mockRejectedValueOnce(statusError(statusCode));
+      await expect(run({ verb: 'list' })).resolves.toMatchObject({
+        ok: false,
+        failure: { reason: 'target_changed', phase: 'not_started' },
+      });
 
-    setExec({
-      start: jest.fn().mockRejectedValue(statusError(statusCode)),
-      inspect: jest.fn(),
-    });
-    await expect(run({ verb: 'list' })).resolves.toEqual({
-      ok: false,
-      failure: { reason: 'target_changed', phase: 'not_started' },
-    });
-    expect(execStart).toHaveBeenCalledTimes(1);
+      setExec({
+        start: jest.fn().mockRejectedValue(statusError(statusCode)),
+        inspect: jest.fn(),
+      });
+      await expect(run({ verb: 'list' })).resolves.toMatchObject({
+        ok: false,
+        failure: { reason: 'target_changed', phase: 'unknown' },
+      });
+      expect(execStart).toHaveBeenCalledTimes(1);
+    }
   });
 
   it('maps a daemon 500 on exec start to target_changed unknown for cooldown, while exec create stays not_started', async () => {
@@ -243,14 +260,14 @@ describe('DockerService console transport', () => {
       start: jest.fn().mockRejectedValue(statusError(500)),
       inspect: jest.fn(),
     });
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'target_changed', phase: 'unknown' },
     });
     expect(execStart).toHaveBeenCalledTimes(1);
 
     execCreate.mockRejectedValueOnce(statusError(500));
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'target_changed', phase: 'not_started' },
     });
@@ -278,7 +295,7 @@ describe('DockerService console transport', () => {
     expect(execCreate).toHaveBeenCalledTimes(1);
     expect(execStart).not.toHaveBeenCalled();
     gate.resolve();
-    await expect(execution).resolves.toEqual({
+    await expect(execution).resolves.toMatchObject({
       ok: true,
       value: { output: 'ok\n', truncated: false },
     });
@@ -295,7 +312,7 @@ describe('DockerService console transport', () => {
         },
       }),
     );
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: false,
       failure: { reason: 'timeout', phase: 'not_started' },
     });
@@ -308,7 +325,7 @@ describe('DockerService console transport', () => {
     const execution = run({ verb: 'list' });
     await Promise.resolve();
     controller.abort();
-    await expect(execution).resolves.toEqual({
+    await expect(execution).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'timeout', phase: 'not_started' },
     });
@@ -329,7 +346,7 @@ describe('DockerService console transport', () => {
     }
     expect(execStart).toHaveBeenCalledTimes(1);
     controller.abort();
-    await expect(execution).resolves.toEqual({
+    await expect(execution).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'timeout', phase: 'unknown' },
     });
@@ -346,7 +363,7 @@ describe('DockerService console transport', () => {
       start: jest.fn().mockResolvedValue(makeStream([frame(1, '\n')])),
       inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 0 }),
     });
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: true,
       value: { output: '\n', truncated: false },
     });
@@ -355,7 +372,7 @@ describe('DockerService console transport', () => {
       start: jest.fn().mockResolvedValue(makeStream([])),
       inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 0 }),
     });
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'rcon_failed', phase: 'finished' },
     });
@@ -364,7 +381,7 @@ describe('DockerService console transport', () => {
       start: jest.fn().mockResolvedValue(makeStream([frame(1, 'ok\n'), frame(2, 'stderr')])),
       inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 0 }),
     });
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'rcon_failed', phase: 'finished' },
     });
@@ -377,7 +394,7 @@ describe('DockerService console transport', () => {
         ),
       inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 0 }),
     });
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'rcon_failed', phase: 'finished' },
     });
@@ -386,7 +403,7 @@ describe('DockerService console transport', () => {
       start: jest.fn().mockResolvedValue(makeStream([frame(1, 'error\n')])),
       inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 1 }),
     });
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'rcon_failed', phase: 'finished' },
     });
@@ -396,7 +413,7 @@ describe('DockerService console transport', () => {
         start: jest.fn().mockResolvedValue(makeStream([frame(1, 'slow\n')])),
         inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: exitCode }),
       });
-      await expect(run({ verb: 'list' })).resolves.toEqual({
+      await expect(run({ verb: 'list' })).resolves.toMatchObject({
         ok: false,
         failure: { reason: 'timeout', phase: 'finished' },
       });
@@ -414,7 +431,7 @@ describe('DockerService console transport', () => {
         start: jest.fn().mockResolvedValue(makeStream([frame(1, 'ok\n')])),
         inspect: jest.fn().mockResolvedValue(inspected),
       });
-      await expect(run({ verb: 'list' })).resolves.toEqual({
+      await expect(run({ verb: 'list' })).resolves.toMatchObject({
         ok: false,
         failure: { reason: 'rcon_failed', phase: 'unknown' },
       });
@@ -424,7 +441,7 @@ describe('DockerService console transport', () => {
       start: jest.fn().mockResolvedValue(makeStream([frame(1, 'ok\n')])),
       inspect: jest.fn().mockRejectedValue(statusError(503)),
     });
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'daemon_unavailable', phase: 'unknown' },
     });
@@ -435,7 +452,7 @@ describe('DockerService console transport', () => {
       start: jest.fn().mockResolvedValue(makeStream([frame(1, 'partial').subarray(0, 10)])),
       inspect: jest.fn(),
     });
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'invalid_stream', phase: 'unknown' },
     });
@@ -446,7 +463,7 @@ describe('DockerService console transport', () => {
       inspect: jest.fn(),
     });
     setTimeout(() => earlyClose.destroy(), 0);
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'invalid_stream', phase: 'unknown' },
     });
@@ -457,7 +474,7 @@ describe('DockerService console transport', () => {
       inspect: jest.fn(),
     });
     setTimeout(() => errored.emit('error', new Error('stream boom')), 0);
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'invalid_stream', phase: 'unknown' },
     });
@@ -472,7 +489,7 @@ describe('DockerService console transport', () => {
     const execution = run({ verb: 'list' });
     await new Promise((resolve) => setTimeout(resolve, 5));
     controller.abort();
-    await expect(execution).resolves.toEqual({
+    await expect(execution).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'timeout', phase: 'unknown' },
     });
@@ -485,9 +502,33 @@ describe('DockerService console transport', () => {
       start: jest.fn().mockResolvedValue(makeStream([frame(1, huge)])),
       inspect: jest.fn(),
     });
-    await expect(run({ verb: 'list' })).resolves.toEqual({
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
       ok: false,
       failure: { reason: 'invalid_stream', phase: 'unknown' },
     });
+  });
+
+  it('issues opaque receipts bound to the ticket, run, exec id and inspection sequence', async () => {
+    const ticket = makeTicket();
+    setExec({
+      start: jest.fn().mockResolvedValue(makeStream([frame(1, 'ok\n')])),
+      inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 0 }),
+    });
+    const result = await run({ verb: 'list' }, options({ ticket }));
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error('expected successful console transport');
+    expect(verifyExecutionReceipt(result.receipt)).toMatchObject({
+      ticket,
+      serverId: target.serverId,
+      generation: 1,
+      ownerEpoch: null,
+      runIdentity: '2026-01-01T00:00:00.000Z',
+      execId: 'exec-1',
+      inspectionSequence: 1,
+      phase: 'EXIT_CONFIRMED',
+      startInvoked: true,
+      exitCode: 0,
+    });
+    expect(verifyExecutionReceipt({ ...result.receipt })).toBeNull();
   });
 });

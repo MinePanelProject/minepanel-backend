@@ -65,7 +65,7 @@ describe('ShutdownCoordinator', () => {
 
     await Promise.resolve();
     expect(ownership.teardown).not.toHaveBeenCalled();
-    lease.release({ cooldown: true });
+    lease.cancelUnused();
     await expect(shutdown).resolves.toEqual({ drained: true, exitCode: 0 });
 
     expect(order).toEqual(['ownership:teardown:start', 'app:close', 'ownership:teardown:release']);
@@ -247,7 +247,7 @@ describe('ShutdownCoordinator', () => {
 
     const pending = coordinator.shutdown('signal');
     expect(lease.signal.reason).toBe('shutdown');
-    lease.release({ cooldown: false });
+    lease.cancelUnused();
     await expect(pending).resolves.toEqual({ drained: true, exitCode: 0 });
   });
 });

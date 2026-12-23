@@ -34,9 +34,16 @@ export class ConsoleBusyError extends Error {
 }
 
 export class ConsoleRateLimitError extends Error {
-  constructor() {
+  constructor(readonly retryAfterSeconds?: number) {
     super('Console rate limit exceeded');
     this.name = 'ConsoleRateLimitError';
+  }
+}
+
+export class ConsoleCapacityError extends ConsoleRateLimitError {
+  constructor() {
+    super();
+    this.name = 'ConsoleCapacityError';
   }
 }
 

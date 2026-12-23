@@ -1,10 +1,27 @@
 import { APPROVED_MINECRAFT_IMAGE } from 'src/docker/docker.service';
+import type { ExecutionReceipt, ExecutionTicket } from 'src/servers/execution-receipt';
+import { mintExecutionReceipt } from 'src/servers/execution-receipt-registry';
 import { RCON_BOOT_BARRIER_MS, RconAdmissionService } from 'src/servers/rcon-admission.service';
 import {
   DockerPlayerTelemetrySource,
   decodePlayerLogLines,
   type PlayerTelemetryDockerSeam,
 } from './docker-player-telemetry-source';
+
+const receiptFor = (
+  ticket: ExecutionTicket,
+  overrides: Partial<Parameters<typeof mintExecutionReceipt>[0]> = {},
+): ExecutionReceipt =>
+  mintExecutionReceipt({
+    ticket,
+    runIdentity: 'run-1',
+    execId: 'exec-1',
+    inspectionSequence: 1,
+    phase: 'EXIT_CONFIRMED',
+    startInvoked: true,
+    exitCode: 0,
+    ...overrides,
+  });
 
 const frame = (payload: Buffer): Buffer => {
   const header = Buffer.alloc(8);
@@ -58,8 +75,26 @@ describe('DockerPlayerTelemetrySource profile fence', () => {
         exitCode: 0,
         oomKilled: false,
       }),
-      samplePlayerList: async () => ({ ok: false, reason: 'unavailable' as const }),
-      openManagedLogStream: async () => ({ ok: false, reason: 'source_unavailable' as const }),
+      samplePlayerList: async (
+        _serverId: string,
+        _containerId: string,
+        _signal: AbortSignal,
+        ticket: ExecutionTicket,
+      ) => ({
+        ok: false as const,
+        reason: 'unavailable' as const,
+        receipt: receiptFor(ticket, {
+          runIdentity: null,
+          execId: null,
+          phase: 'NEVER_INVOKED',
+          startInvoked: false,
+          exitCode: null,
+        }),
+      }),
+      openManagedLogStream: async () => ({
+        ok: false as const,
+        reason: 'source_unavailable' as const,
+      }),
     } satisfies PlayerTelemetryDockerSeam;
     return new DockerPlayerTelemetrySource(docker, openAdmission());
   };
@@ -85,14 +120,32 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
   it('returns admission_busy without calling Docker when the target lane is occupied and releases after sampling', async () => {
     const admission = openAdmission();
     const consoleLease = admission.reserveSlot('server-1', 'console');
+    admission.handoff(consoleLease);
+    admission.finish(
+      consoleLease,
+      receiptFor(consoleLease, {
+        phase: 'OUTCOME_UNKNOWN',
+        exitCode: null,
+      }),
+    );
     let dockerCalls = 0;
     const docker = {
       inspectContainer: async () => {
         throw new Error('unused');
       },
-      samplePlayerList: async () => {
+      samplePlayerList: async (
+        _serverId: string,
+        _containerId: string,
+        _signal: AbortSignal,
+        ticket: ExecutionTicket,
+      ) => {
         dockerCalls += 1;
-        return { ok: true as const, count: 2, observedAt: new Date() };
+        return {
+          ok: true as const,
+          count: 2,
+          observedAt: new Date(),
+          receipt: receiptFor(ticket),
+        };
       },
       openManagedLogStream: async () => ({
         ok: false as const,
@@ -107,13 +160,13 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
       },
     );
     expect(dockerCalls).toBe(0);
-    consoleLease.release({ cooldown: true });
     await expect(source.sampleList('server-1', 'c', new AbortController().signal)).resolves.toEqual(
       {
         ok: false,
         reason: 'admission_busy',
       },
     );
+    expect(dockerCalls).toBe(0);
     await expect(
       source.sampleList('server-2', 'c2', new AbortController().signal),
     ).resolves.toMatchObject({
@@ -135,9 +188,19 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
       inspectContainer: async () => {
         throw new Error('unused');
       },
-      samplePlayerList: async () => {
+      samplePlayerList: async (
+        _serverId: string,
+        _containerId: string,
+        _signal: AbortSignal,
+        ticket: ExecutionTicket,
+      ) => {
         dockerCalls += 1;
-        return { ok: true as const, count: 1, observedAt: new Date() };
+        return {
+          ok: true as const,
+          count: 1,
+          observedAt: new Date(),
+          receipt: receiptFor(ticket),
+        };
       },
       openManagedLogStream: async () => ({
         ok: false as const,
@@ -169,7 +232,7 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
     admission.onModuleDestroy();
   });
 
-  it('aborts an in-flight sample on shared admission shutdown and releases the grant', async () => {
+  it('aborts an in-flight sample on shared admission shutdown and keeps an unproven outcome held', async () => {
     const admission = openAdmission();
     let entered: () => void = () => {};
     const enteredPromise = new Promise<void>((resolve) => {
@@ -180,7 +243,12 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
       inspectContainer: async () => {
         throw new Error('unused');
       },
-      samplePlayerList: async (_serverId: string, _containerId: string, signal: AbortSignal) => {
+      samplePlayerList: async (
+        _serverId: string,
+        _containerId: string,
+        signal: AbortSignal,
+        ticket: ExecutionTicket,
+      ) => {
         signalSeen = signal;
         entered();
         await new Promise<void>((resolve) => {
@@ -190,7 +258,14 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
           }
           signal.addEventListener('abort', () => resolve(), { once: true });
         });
-        return { ok: false as const, reason: 'timeout' as const };
+        return {
+          ok: false as const,
+          reason: 'timeout' as const,
+          receipt: receiptFor(ticket, {
+            phase: 'OUTCOME_UNKNOWN',
+            exitCode: null,
+          }),
+        };
       },
       openManagedLogStream: async () => ({
         ok: false as const,
@@ -205,9 +280,10 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
     expect(signalSeen?.aborted).toBe(true);
     expect(signalSeen?.reason).toBe('shutdown');
     await expect(sample).resolves.toEqual({ ok: false, reason: 'timeout' });
-    await expect(admission.drainUntil(Number.POSITIVE_INFINITY)).resolves.toBe(true);
+    await expect(admission.drainUntil(RCON_BOOT_BARRIER_MS)).resolves.toBe(false);
     await expect(
       source.sampleList('server-2', 'c2', new AbortController().signal),
     ).resolves.toEqual({ ok: false, reason: 'admission_busy' });
+    admission.onModuleDestroy();
   });
 });

@@ -298,7 +298,7 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
       expectedTarget: tupleOf(server),
     });
     expect(successor.granted).toBe(true);
-    if (successor.granted) successor.reservation.release({ cooldown: false });
+    if (successor.granted) successor.reservation.cancelUnused();
   });
 
   it('charges an installed provisional record until rollback settles, then revokes it', async () => {
@@ -377,8 +377,8 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
     });
     expect(extra).toEqual({ granted: false, reason: 'capacity' });
 
-    for (const lease of prefilled) lease.release({ cooldown: false });
-    if (granted[0]?.granted) granted[0].reservation.release({ cooldown: false });
+    for (const lease of prefilled) lease.cancelUnused();
+    if (granted[0]?.granted) granted[0].reservation.cancelUnused();
   });
 
   it('installs one entry when two lanes on the same server race behind the real lock', async () => {
@@ -408,7 +408,7 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
       { granted: false, reason: 'busy' },
     ]);
     for (const outcome of outcomes) {
-      if (outcome.granted) outcome.reservation.release({ cooldown: false });
+      if (outcome.granted) outcome.reservation.cancelUnused();
     }
   });
 
@@ -491,8 +491,8 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
     expect(docker.stopContainer).not.toHaveBeenCalled();
     expect(docker.removeContainer).not.toHaveBeenCalled();
 
-    stoppedLease.release({ cooldown: false });
-    if (granted.granted) granted.reservation.release({ cooldown: false });
+    stoppedLease.cancelUnused();
+    if (granted.granted) granted.reservation.cancelUnused();
 
     // After release the same claims proceed normally.
     await expect(servers.stopServer(running.id, principal)).resolves.toMatchObject({
@@ -520,7 +520,7 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
       status: 409,
       response: expect.objectContaining({ error: 'FileEnrollmentBusy' }),
     });
-    lease.release({ cooldown: false });
+    lease.cancelUnused();
   });
 
   it('does not hold 7332 across blocked Docker I/O and excludes reads through the transitional status', async () => {
@@ -571,7 +571,7 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
       expectedTarget: tupleOf(running),
     });
     expect(granted.granted).toBe(true);
-    if (granted.granted) granted.reservation.release({ cooldown: false });
+    if (granted.granted) granted.reservation.cancelUnused();
   });
 
   it('keeps reads excluded for RUNNING targets with an active durable fence until it is settled', async () => {
@@ -606,7 +606,7 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
       expectedTarget: tupleOf(server),
     });
     expect(granted.granted).toBe(true);
-    if (granted.granted) granted.reservation.release({ cooldown: false });
+    if (granted.granted) granted.reservation.cancelUnused();
   });
 
   it('rejects drift in each DB tuple field and ignores excluded display/timestamp fields', async () => {
@@ -674,7 +674,7 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
       expectedTarget: expected,
     });
     expect(unchanged.granted).toBe(true);
-    if (unchanged.granted) unchanged.reservation.release({ cooldown: false });
+    if (unchanged.granted) unchanged.reservation.cancelUnused();
   });
 
   it('enforces the boot barrier and ownership loss on both admission and conflicting claims', async () => {

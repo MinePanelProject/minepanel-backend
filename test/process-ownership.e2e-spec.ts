@@ -155,7 +155,7 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
       ConsoleStateUnavailableError,
     );
     const firstLease = firstAdmission.reserveSlot('server-1', 'console');
-    firstLease.release({ cooldown: false });
+    firstLease.cancelUnused();
 
     expect(probeAdvisoryLockInSecondProcess(testDatabaseUrl)).toBe(false);
 
@@ -170,7 +170,7 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     expect(second.ownerEpoch).toBe(1);
     expect(await holdingLockCount(sql)).toBe(1);
     const secondLease = secondAdmission.reserveSlot('server-1', 'console');
-    secondLease.release({ cooldown: false });
+    secondLease.cancelUnused();
 
     await expect(second.teardown()).resolves.toEqual({ drained: true });
     expect(await holdingLockCount(sql)).toBe(0);
@@ -268,10 +268,10 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
       ConsoleStateUnavailableError,
     );
     admission.markProvisionedAfterBoot('brand-new-server');
-    admission.reserveSlot('brand-new-server', 'console').release({ cooldown: false });
+    admission.reserveSlot('brand-new-server', 'console').cancelUnused();
 
     now = admission.bootNotBefore;
-    admission.reserveSlot('pre-existing-server', 'console').release({ cooldown: false });
+    admission.reserveSlot('pre-existing-server', 'console').cancelUnused();
     await expect(first.teardown()).resolves.toEqual({ drained: true });
   });
 
@@ -306,7 +306,7 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     expect(await holdingLockCount(sql)).toBe(1);
     await expect(second.startup()).resolves.toEqual({ ok: false, reason: 'contention' });
 
-    lease.release({ cooldown: true });
+    lease.cancelUnused();
     await expect(shutdown).resolves.toEqual({ drained: true, exitCode: 0 });
     expect(order).toEqual(['app:close']);
     expect(first.state).toBe('released');
@@ -344,6 +344,6 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     );
     expect(await holdingLockCount(sql)).toBe(1);
     await expect(second.startup()).resolves.toEqual({ ok: false, reason: 'contention' });
-    lease.release({ cooldown: false });
+    lease.cancelUnused();
   });
 });

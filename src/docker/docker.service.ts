@@ -22,6 +22,7 @@ import type {
   ConsoleFailurePhase,
   ConsoleTarget,
   ConsoleTransportOptions,
+  TransportFailure,
   TransportResult,
 } from 'src/console/console.types';
 import { buildConsoleExecArgv, serializeConsoleCommand } from 'src/console/console-command';
@@ -32,6 +33,11 @@ import {
 } from 'src/console/console-output';
 import type { Server } from 'src/db/schema';
 import { parsePlayerListReply } from 'src/player-telemetry/player-list-parser';
+import type { ExecutionReceipt, ExecutionTicket } from 'src/servers/execution-receipt';
+import {
+  type ExecutionReceiptPhase,
+  mintExecutionReceipt,
+} from 'src/servers/execution-receipt-registry';
 import {
   DOCKERODE,
   MAX_STOP_TIMEOUT_SECONDS,
@@ -180,6 +186,7 @@ type ConsoleContainerInspect = {
     Running?: unknown;
     Paused?: unknown;
     Restarting?: unknown;
+    StartedAt?: string;
   };
   HostConfig?: {
     LogConfig?: {
@@ -194,6 +201,8 @@ const isSupportedLogDriver = (value: unknown): value is string =>
 
 @Injectable()
 export class DockerService {
+  private readonly receiptSequenceByTicket = new WeakMap<object, number>();
+
   constructor(
     @Inject(DOCKERODE) private docker: Dockerode,
     private configService: ConfigService,
@@ -338,27 +347,45 @@ export class DockerService {
     serverId: string,
     containerId: string,
     signal: AbortSignal,
+    ticket: ExecutionTicket,
   ): Promise<
-    | Readonly<{ ok: true; count: number; observedAt: Date }>
-    | Readonly<{ ok: false; reason: 'timeout' | 'target_changed' | 'unavailable' | 'malformed' }>
+    | Readonly<{
+        ok: true;
+        count: number;
+        observedAt: Date;
+        receipt: ExecutionReceipt;
+      }>
+    | Readonly<{
+        ok: false;
+        reason: 'timeout' | 'target_changed' | 'unavailable' | 'malformed';
+        receipt: ExecutionReceipt;
+      }>
   > {
     const result = await this.executeConsoleTransport(
       { serverId, localContainerId: containerId },
       { verb: 'list' },
-      { signal, stdoutLimitBytes: 4096, beforeStart: async () => undefined },
+      { signal, stdoutLimitBytes: 4096, beforeStart: async () => undefined, ticket },
     );
     if (!result.ok) {
-      if (result.failure.reason === 'timeout') return { ok: false, reason: 'timeout' };
-      if (result.failure.reason === 'target_changed')
-        return { ok: false, reason: 'target_changed' };
-      return { ok: false, reason: 'unavailable' };
+      if (result.failure.reason === 'timeout') {
+        return { ok: false, reason: 'timeout', receipt: result.receipt };
+      }
+      if (result.failure.reason === 'target_changed') {
+        return { ok: false, reason: 'target_changed', receipt: result.receipt };
+      }
+      return { ok: false, reason: 'unavailable', receipt: result.receipt };
     }
     if (result.value.truncated || hasReservedRconWarning(result.value.output)) {
-      return { ok: false, reason: 'malformed' };
+      return { ok: false, reason: 'malformed', receipt: result.receipt };
     }
     const parsed = parsePlayerListReply(result.value.output);
-    if (!parsed.ok) return { ok: false, reason: 'malformed' };
-    return { ok: true, count: parsed.count, observedAt: new Date() };
+    if (!parsed.ok) return { ok: false, reason: 'malformed', receipt: result.receipt };
+    return {
+      ok: true,
+      count: parsed.count,
+      observedAt: new Date(),
+      receipt: result.receipt,
+    };
   }
 
   async executeConsoleTransport(
@@ -367,21 +394,60 @@ export class DockerService {
     options: ConsoleTransportOptions,
   ): Promise<TransportResult> {
     const signal = options.signal;
+    const ticket = options.ticket;
     const argv = buildConsoleExecArgv(serializeConsoleCommand(command));
     const container = this.docker.getContainer(target.localContainerId);
+    let runIdentity: string | null = null;
+    let execId: string | null = null;
+
+    const issueReceipt = (
+      phase: ExecutionReceiptPhase,
+      startInvoked: boolean,
+      exitCode: number | null = null,
+    ): ExecutionReceipt => {
+      const prior = this.receiptSequenceByTicket.get(ticket) ?? 0;
+      const inspectionSequence = prior + 1;
+      this.receiptSequenceByTicket.set(ticket, inspectionSequence);
+      return mintExecutionReceipt({
+        ticket,
+        runIdentity,
+        execId,
+        inspectionSequence,
+        phase,
+        startInvoked,
+        exitCode,
+      });
+    };
 
     try {
       // SAFETY: Dockerode Container.inspect produces the narrow target-state fields read
-      // below; only id, managed/server labels and running flags are consumed.
+      // below; only id, managed/server labels, running flags and StartedAt are consumed.
       const info = (await this.awaitWithTransportSignal(
         container.inspect({ abortSignal: signal }),
         signal,
       )) as ConsoleContainerInspect;
       if (!this.isMatchingConsoleContainer(info, target)) {
-        return { ok: false, failure: { reason: 'target_changed', phase: 'not_started' } };
+        return {
+          ok: false,
+          failure: { reason: 'target_changed', phase: 'not_started' },
+          receipt: issueReceipt('NEVER_INVOKED', false),
+        };
       }
+      const startedAt = info.State?.StartedAt;
+      if (startedAt === undefined || startedAt === '') {
+        return {
+          ok: false,
+          failure: { reason: 'target_changed', phase: 'not_started' },
+          receipt: issueReceipt('NEVER_INVOKED', false),
+        };
+      }
+      runIdentity = startedAt;
     } catch (error) {
-      return this.parseConsoleTransportFailure(error, 'not_started', 'not_started');
+      return {
+        ok: false,
+        failure: this.parseConsoleTransportFailure(error, 'not_started', 'not_started'),
+        receipt: issueReceipt('NEVER_INVOKED', false),
+      };
     }
 
     let exec: Dockerode.Exec;
@@ -399,14 +465,32 @@ export class DockerService {
         }),
         signal,
       );
+      // SAFETY: Dockerode Exec exposes the daemon-local exec id consumed as receipt binding.
+      const rawId = (exec as { id?: string }).id;
+      execId = rawId !== undefined && rawId.length > 0 ? rawId : null;
+      if (execId === null) {
+        return {
+          ok: false,
+          failure: { reason: 'target_changed', phase: 'not_started' },
+          receipt: issueReceipt('NEVER_INVOKED', false),
+        };
+      }
     } catch (error) {
-      return this.parseConsoleTransportFailure(error, 'not_started', 'not_started');
+      return {
+        ok: false,
+        failure: this.parseConsoleTransportFailure(error, 'not_started', 'not_started'),
+        receipt: issueReceipt('NEVER_INVOKED', false),
+      };
     }
 
     await options.beforeStart();
 
     if (signal.aborted) {
-      return { ok: false, failure: { reason: 'timeout', phase: 'not_started' } };
+      return {
+        ok: false,
+        failure: { reason: 'timeout', phase: 'not_started' },
+        receipt: issueReceipt('NEVER_INVOKED', false),
+      };
     }
 
     let stream: Readable;
@@ -427,24 +511,40 @@ export class DockerService {
       );
       stream = await this.awaitWithTransportSignal(startOperation, signal);
     } catch (error) {
-      return this.parseConsoleTransportFailure(error, 'unknown', 'not_started');
+      return {
+        ok: false,
+        failure: this.parseConsoleTransportFailure(error, 'unknown', 'unknown'),
+        receipt: issueReceipt('OUTCOME_UNKNOWN', true),
+      };
     }
 
     const parser = new DockerMultiplexParser(options.stdoutLimitBytes, CONSOLE_RAW_LIMIT_BYTES);
     try {
       const consumption = await this.consumeConsoleStream(stream, parser, signal);
       if (consumption.status === 'timeout') {
-        return { ok: false, failure: { reason: 'timeout', phase: 'unknown' } };
+        return {
+          ok: false,
+          failure: { reason: 'timeout', phase: 'unknown' },
+          receipt: issueReceipt('OUTCOME_UNKNOWN', true),
+        };
       }
       if (consumption.status === 'invalid') {
-        return { ok: false, failure: { reason: 'invalid_stream', phase: 'unknown' } };
+        return {
+          ok: false,
+          failure: { reason: 'invalid_stream', phase: 'unknown' },
+          receipt: issueReceipt('OUTCOME_UNKNOWN', true),
+        };
       }
 
       let parsed: ReturnType<DockerMultiplexParser['finish']>;
       try {
         parsed = parser.finish();
       } catch {
-        return { ok: false, failure: { reason: 'invalid_stream', phase: 'unknown' } };
+        return {
+          ok: false,
+          failure: { reason: 'invalid_stream', phase: 'unknown' },
+          receipt: issueReceipt('OUTCOME_UNKNOWN', true),
+        };
       }
 
       let inspect: ConsoleExecInspect;
@@ -456,7 +556,11 @@ export class DockerService {
           signal,
         )) as ConsoleExecInspect;
       } catch (error) {
-        return this.parseConsoleTransportFailure(error, 'unknown', 'unknown');
+        return {
+          ok: false,
+          failure: this.parseConsoleTransportFailure(error, 'unknown', 'unknown'),
+          receipt: issueReceipt('OUTCOME_UNKNOWN', true),
+        };
       }
 
       const exitCode = inspect.ExitCode;
@@ -466,23 +570,44 @@ export class DockerService {
         exitCode === undefined ||
         !Number.isInteger(exitCode)
       ) {
-        return { ok: false, failure: { reason: 'rcon_failed', phase: 'unknown' } };
+        return {
+          ok: false,
+          failure: { reason: 'rcon_failed', phase: 'unknown' },
+          receipt: issueReceipt('OUTCOME_UNKNOWN', true),
+        };
       }
+      const receipt = issueReceipt('EXIT_CONFIRMED', true, exitCode);
       if (exitCode === 124 || exitCode === 137) {
-        return { ok: false, failure: { reason: 'timeout', phase: 'finished' } };
+        return {
+          ok: false,
+          failure: { reason: 'timeout', phase: 'finished' },
+          receipt,
+        };
       }
       if (exitCode !== 0) {
-        return { ok: false, failure: { reason: 'rcon_failed', phase: 'finished' } };
+        return {
+          ok: false,
+          failure: { reason: 'rcon_failed', phase: 'finished' },
+          receipt,
+        };
       }
       if (parsed.stderrBytes > 0 || parsed.stdoutBytes === 0) {
-        return { ok: false, failure: { reason: 'rcon_failed', phase: 'finished' } };
+        return {
+          ok: false,
+          failure: { reason: 'rcon_failed', phase: 'finished' },
+          receipt,
+        };
       }
 
       const formatted = formatConsoleOutput(parsed);
       if (hasReservedRconWarning(formatted.output)) {
-        return { ok: false, failure: { reason: 'rcon_failed', phase: 'finished' } };
+        return {
+          ok: false,
+          failure: { reason: 'rcon_failed', phase: 'finished' },
+          receipt,
+        };
       }
-      return { ok: true, value: formatted };
+      return { ok: true, value: formatted, receipt };
     } finally {
       this.destroyConsoleStream(stream);
     }
@@ -703,9 +828,9 @@ export class DockerService {
     error: unknown,
     phase: ConsoleFailurePhase,
     notFoundPhase: ConsoleFailurePhase,
-  ): TransportResult {
+  ): TransportFailure {
     if (error instanceof ConsoleDeadlineSignal) {
-      return { ok: false, failure: { reason: 'timeout', phase } };
+      return { reason: 'timeout', phase };
     }
     if (
       this.isDaemonUnreachable(error) ||
@@ -713,15 +838,15 @@ export class DockerService {
       this.isStatusCode(error, 503) ||
       this.isStatusCode(error, 504)
     ) {
-      return { ok: false, failure: { reason: 'daemon_unavailable', phase } };
+      return { reason: 'daemon_unavailable', phase };
     }
     if (this.isStatusCode(error, 404) || this.isStatusCode(error, 409)) {
-      return { ok: false, failure: { reason: 'target_changed', phase: notFoundPhase } };
+      return { reason: 'target_changed', phase: notFoundPhase };
     }
     if (this.isStatusCode(error, 500)) {
-      return { ok: false, failure: { reason: 'target_changed', phase } };
+      return { reason: 'target_changed', phase };
     }
-    return { ok: false, failure: { reason: 'rcon_failed', phase } };
+    return { reason: 'rcon_failed', phase };
   }
 
   private validateRconCommand(command: readonly string[]): void {

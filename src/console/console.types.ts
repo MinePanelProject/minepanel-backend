@@ -1,3 +1,5 @@
+import type { ExecutionReceipt, ExecutionTicket } from 'src/servers/execution-receipt';
+
 export type AuthenticatedConsoleUser = Readonly<{ kind: 'USER'; userId: string }>;
 
 export type ConsoleCommand = Readonly<{ verb: 'list' }> | Readonly<{ verb: 'say'; text: string }>;
@@ -25,13 +27,14 @@ export type TransportFailure = Readonly<{
 }>;
 
 export type TransportResult =
-  | { ok: true; value: ConsoleOutput }
-  | { ok: false; failure: TransportFailure };
+  | { ok: true; value: ConsoleOutput; receipt: ExecutionReceipt }
+  | { ok: false; failure: TransportFailure; receipt: ExecutionReceipt };
 
 export interface ConsoleTransportOptions {
   signal: AbortSignal;
   stdoutLimitBytes: number;
   beforeStart: () => Promise<void>;
+  ticket: ExecutionTicket;
 }
 
 export interface ConsoleTransport {

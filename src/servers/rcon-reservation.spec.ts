@@ -3,6 +3,8 @@ import type { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { DrizzleDB } from 'src/db/db.module';
 import type { Server } from 'src/db/schema';
+import { type ExecutionReceipt } from './execution-receipt';
+import { mintExecutionReceipt } from './execution-receipt-registry';
 import type { ProcessOwnershipGuard } from './process-ownership';
 import {
   RCON_ADMISSION_LOCK_TIMEOUT_MS,
@@ -10,6 +12,7 @@ import {
   RCON_BOOT_BARRIER_MS,
   type RconAdmissionOptions,
   RconAdmissionService,
+  type RconReservation,
   RconStateUnavailableError,
   RconTargetBusyError,
 } from './rcon-admission.service';
@@ -138,6 +141,16 @@ const build = (
 ): RconAdmissionService =>
   new RconAdmissionService(ownership, { now: () => 1_000_000, bootStartedAt: 0, ...extra }, db);
 
+const receiptFor = (reservation: RconReservation): ExecutionReceipt =>
+  mintExecutionReceipt({
+    ticket: reservation,
+    runIdentity: 'run-1',
+    execId: 'exec-1',
+    inspectionSequence: 1,
+    phase: 'OUTCOME_UNKNOWN',
+    startInvoked: true,
+  });
+
 describe('RconAdmissionService ordered reservation', () => {
   beforeEach(() => {
     jest.useRealTimers();
@@ -193,7 +206,7 @@ describe('RconAdmissionService ordered reservation', () => {
       RconTargetBusyError,
     );
     if (!outcome.granted) throw new Error('expected grant');
-    outcome.reservation.release({ cooldown: false });
+    outcome.reservation.cancelUnused();
   });
 
   it('keeps the provisional record counted until commit acknowledgement and returns a handle only after it', async () => {
@@ -223,7 +236,7 @@ describe('RconAdmissionService ordered reservation', () => {
     const outcome = await pending;
     expect(outcome.granted).toBe(true);
     if (!outcome.granted) throw new Error('expected grant');
-    outcome.reservation.release({ cooldown: false });
+    outcome.reservation.cancelUnused();
     expect(() => admission.assertTargetIdleInTx({} as never, SERVER_A)).not.toThrow();
   });
 
@@ -277,8 +290,8 @@ describe('RconAdmissionService ordered reservation', () => {
     expect(() => admission.reserveSlot(fourthServer, 'console')).toThrow(
       'Console rate limit exceeded',
     );
-    for (const lease of prefilled) lease.release({ cooldown: false });
-    if (admitted[0]?.granted) admitted[0].reservation.release({ cooldown: false });
+    for (const lease of prefilled) lease.cancelUnused();
+    if (admitted[0]?.granted) admitted[0].reservation.cancelUnused();
   });
 
   it('denies a second lane on the same server after awaits and installs exactly one entry', async () => {
@@ -318,7 +331,7 @@ describe('RconAdmissionService ordered reservation', () => {
     const denied = outcomes.filter((outcome) => !outcome.granted);
     expect(granted).toHaveLength(1);
     expect(denied).toEqual([{ granted: false, reason: 'busy' }]);
-    if (granted[0]?.granted) granted[0].reservation.release({ cooldown: false });
+    if (granted[0]?.granted) granted[0].reservation.cancelUnused();
   });
 
   it('revokes the generation and removes its own record on transaction rollback with no handle', async () => {
@@ -381,7 +394,7 @@ describe('RconAdmissionService ordered reservation', () => {
       deadline: 1_001_000,
     });
     expect(successor.granted).toBe(true);
-    if (successor.granted) successor.reservation.release({ cooldown: false });
+    if (successor.granted) successor.reservation.cancelUnused();
   });
 
   it('does not install a provisional record when ownership epoch changes or shutdown begins while waiting', async () => {
@@ -476,7 +489,7 @@ describe('RconAdmissionService ordered reservation', () => {
     gate.resolve();
     const firstOutcome = await first;
     expect(firstOutcome.granted).toBe(true);
-    if (firstOutcome.granted) firstOutcome.reservation.release({ cooldown: false });
+    if (firstOutcome.granted) firstOutcome.reservation.cancelUnused();
 
     await expect(
       admission.reserve({
@@ -540,17 +553,18 @@ describe('RconAdmissionService ordered reservation', () => {
       expectedTarget: tupleFor(row),
     });
     expect(granted.granted).toBe(true);
-    if (granted.granted) granted.reservation.release({ cooldown: false });
+    if (granted.granted) granted.reservation.cancelUnused();
   });
 
-  it('assertTargetIdleInTx sees cooldown holds and never waits or touches the database', () => {
+  it('assertTargetIdleInTx sees drain holds and never waits or touches the database', () => {
     const fake = makeFakeDb();
     const admission = build(fake.db);
     const lease = admission.reserveSlot(SERVER_A, 'console');
     expect(() => admission.assertTargetIdleInTx({} as never, SERVER_A)).toThrow(
       RconTargetBusyError,
     );
-    lease.release({ cooldown: true });
+    admission.handoff(lease);
+    admission.finish(lease, receiptFor(lease));
     expect(() => admission.assertTargetIdleInTx({} as never, SERVER_A)).toThrow(
       RconTargetBusyError,
     );

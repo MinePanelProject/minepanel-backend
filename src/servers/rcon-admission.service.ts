@@ -1,14 +1,21 @@
-/* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/require-safety-comment-for-type-assertion */
+/* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-chained-type-assertions */
 import { performance } from 'node:perf_hooks';
-import { Inject, Injectable, type OnModuleDestroy, Optional } from '@nestjs/common';
+import { Inject, Injectable, Logger, type OnModuleDestroy, Optional } from '@nestjs/common';
 import { eq } from 'drizzle-orm';
 import {
   ConsoleBusyError,
+  ConsoleCapacityError,
   ConsoleRateLimitError,
   ConsoleStateUnavailableError,
 } from 'src/console/console.errors';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { type Server, servers } from 'src/db/schema';
+import {
+  type ExecutionReceipt,
+  type ExecutionReceiptView,
+  type ExecutionTicket,
+  verifyExecutionReceipt,
+} from './execution-receipt';
 import {
   type FenceTx,
   hasActiveBackup,
@@ -80,12 +87,15 @@ export interface RconReservationRequest {
 
 export type RconPolicyRecheck = (tx: FenceTx, lockedServer: Server) => Promise<void>;
 
-export interface RconReservation {
+export interface RconReservation extends ExecutionTicket {
   readonly lane: RconAdmissionLane;
   readonly serverId: string;
+  readonly generation: number;
+  readonly ownerEpoch: number | null;
   readonly deadline: number;
   readonly signal: AbortSignal;
-  release(options: RconSlotReleaseOptions): void;
+  cancelUnused(): boolean;
+  finish(receipt?: ExecutionReceipt): void;
 }
 
 export type RconReservationOutcome =
@@ -110,6 +120,16 @@ export class RconStateUnavailableError extends Error {
   }
 }
 
+export type RconHandoffFailure = 'invalid' | 'duplicate' | 'expired';
+
+/** Single-use ticket handoff was invalid, duplicated or already expired. */
+export class RconHandoffError extends Error {
+  constructor(readonly reason: RconHandoffFailure) {
+    super(`RCON handoff rejected: ${reason}`);
+    this.name = 'RconHandoffError';
+  }
+}
+
 class ReservationDenial extends Error {
   constructor(readonly reason: RconReservationDenialReason) {
     super(`reservation denied: ${reason}`);
@@ -129,14 +149,28 @@ interface RateBucket {
   count: number;
 }
 
-type SlotState = 'GRANTED' | 'PROVISIONAL';
+type SlotState = 'PROVISIONAL' | 'GRANTED' | 'HANDED_OFF' | 'DRAIN_HOLD' | 'RELEASED';
+type HandoffState = 'UNUSED' | 'HANDED_OFF' | 'INVALIDATED';
 
 interface SlotRecord {
   readonly recordId: number;
+  readonly serverId: string;
   readonly lane: RconAdmissionLane;
+  readonly generation: number;
+  readonly ownerEpoch: number | null;
+  ticket: RconReservation;
   released: boolean;
   provisional: boolean;
   state: SlotState;
+  handoffState: HandoffState;
+  handoffAt?: number;
+  drainHeld: boolean;
+  drainHoldStartedAt?: number;
+  drainMinReleaseAt?: number;
+  drainProvenAt?: number;
+  lastReceiptSequence: number;
+  runIdentity?: string | null;
+  execId?: string | null;
   timer?: ReturnType<typeof setTimeout>;
   deadlineTimer?: ReturnType<typeof setTimeout>;
   readonly controller: AbortController;
@@ -164,15 +198,9 @@ export interface RconSlotReleaseOptions {
   cooldown: boolean;
 }
 
-export interface RconSlotLease {
-  readonly lane: RconAdmissionLane;
-  readonly signal: AbortSignal;
-  readonly deadline: number;
-  release(options: RconSlotReleaseOptions): void;
-}
-
 export type ConsoleSlotReleaseOptions = RconSlotReleaseOptions;
-export type ConsoleSlotLease = RconSlotLease;
+export type RconSlotLease = RconReservation;
+export type ConsoleSlotLease = RconReservation;
 
 const sqlErrorCode = (error: unknown): string | undefined => {
   if (typeof error !== 'object' || error === null) return undefined;
@@ -193,9 +221,11 @@ const boundedOption = (value: number | undefined, fallback: number, max: number)
  */
 @Injectable()
 export class RconAdmissionService implements OnModuleDestroy {
+  private readonly logger = new Logger(RconAdmissionService.name);
   private readonly userBuckets = new Map<string, RateBucket>();
   private globalBucket: RateBucket | undefined;
   private readonly activeSlots = new Map<string, SlotRecord>();
+  private readonly reservationRecords = new WeakMap<object, SlotRecord>();
   private readonly drainWaiters = new Set<() => void>();
   private readonly monotonicNow: () => number;
   private readonly provisionedAfterBoot = new Set<string>();
@@ -311,13 +341,21 @@ export class RconAdmissionService implements OnModuleDestroy {
     let userBucket = this.userBuckets.get(userId);
     if (userBucket === undefined) {
       if (this.userBuckets.size >= RCON_MAX_RATE_BUCKETS) {
-        throw new ConsoleRateLimitError();
+        throw new ConsoleRateLimitError(Math.ceil(RCON_RATE_WINDOW_MS / 1000));
       }
       userBucket = { windowStartedAt: now, count: 0 };
     }
 
     if (userBucket.count >= RCON_USER_RATE_LIMIT || globalBucket.count >= RCON_GLOBAL_RATE_LIMIT) {
-      throw new ConsoleRateLimitError();
+      const userRetry = Math.max(
+        1,
+        Math.ceil((userBucket.windowStartedAt + RCON_RATE_WINDOW_MS - now) / 1000),
+      );
+      const globalRetry = Math.max(
+        1,
+        Math.ceil((globalBucket.windowStartedAt + RCON_RATE_WINDOW_MS - now) / 1000),
+      );
+      throw new ConsoleRateLimitError(Math.max(userRetry, globalRetry));
     }
 
     userBucket.count += 1;
@@ -333,39 +371,137 @@ export class RconAdmissionService implements OnModuleDestroy {
       throw new ConsoleBusyError();
     }
     if (this.activeSlots.size >= RCON_MAX_SLOTS) {
-      throw new ConsoleRateLimitError();
+      throw new ConsoleCapacityError();
     }
     if (lane === 'playerRead' && this.laneCount('playerRead') >= RCON_MAX_PLAYER_READ_SLOTS) {
-      throw new ConsoleRateLimitError();
+      throw new ConsoleCapacityError();
     }
     if (lane === 'telemetry' && this.laneCount('telemetry') >= RCON_MAX_TELEMETRY_SLOTS) {
-      throw new ConsoleRateLimitError();
+      throw new ConsoleCapacityError();
     }
 
-    const record: SlotRecord = {
-      recordId: ++this.recordCounter,
+    const record = this.createSlotRecord({
+      serverId,
       lane,
-      released: false,
-      provisional: false,
-      state: 'GRANTED',
+      generation: ++this.generationCounter,
+      ownerEpoch: this.currentOwnerEpoch(),
       controller: new AbortController(),
       deadline: this.monotonicNow() + RCON_TRANSPORT_BUDGET_MS,
-    };
+      provisional: false,
+      state: 'GRANTED',
+    });
     this.activeSlots.set(serverId, record);
     this.armDeadlineTimer(serverId, record);
 
-    return {
-      lane,
-      get signal(): AbortSignal {
-        return record.controller.signal;
-      },
-      get deadline(): number {
-        return record.deadline;
-      },
-      release: (options: RconSlotReleaseOptions): void => {
-        this.releaseRecord(serverId, record, options.cooldown);
-      },
-    };
+    return record.ticket;
+  }
+
+  /**
+   * Marks the single-use ticket handoff to the trusted transport. A second handoff,
+   * an invalidated/expired ticket or a non-granted record is rejected.
+   */
+  handoff(reservation: RconReservation): void {
+    const record = this.reservationRecords.get(reservation);
+    if (
+      record === undefined ||
+      record.ticket !== reservation ||
+      this.activeSlots.get(record.serverId) !== record ||
+      record.released ||
+      record.state !== 'GRANTED'
+    ) {
+      throw new RconHandoffError('invalid');
+    }
+    if (record.handoffState !== 'UNUSED') {
+      throw new RconHandoffError('duplicate');
+    }
+    if (this.shuttingDown) throw new RconStateUnavailableError('shutdown');
+    if (this.ownership !== undefined && !this.ownership.canAdmit()) {
+      throw new RconStateUnavailableError('ownership');
+    }
+    const now = this.monotonicNow();
+    if (now >= record.deadline || record.controller.signal.aborted) {
+      if (!record.controller.signal.aborted) record.controller.abort('deadline');
+      throw new RconHandoffError('expired');
+    }
+    record.handoffState = 'HANDED_OFF';
+    record.handoffAt = now;
+    record.state = 'HANDED_OFF';
+  }
+
+  /**
+   * Releases only a ticket that was never handed to a transport. Atomically
+   * invalidates it so a late handoff/finish cannot use or revive it.
+   */
+  cancelUnused(reservation: RconReservation): boolean {
+    const record = this.reservationRecords.get(reservation);
+    if (
+      record === undefined ||
+      record.ticket !== reservation ||
+      this.activeSlots.get(record.serverId) !== record ||
+      record.released ||
+      record.state !== 'GRANTED'
+    ) {
+      return false;
+    }
+    if (record.handoffState !== 'UNUSED') return false;
+    record.handoffState = 'INVALIDATED';
+    record.released = true;
+    record.state = 'RELEASED';
+    this.clearRecordTimers(record);
+    if (!record.controller.signal.aborted) record.controller.abort('cancelled');
+    this.removeRecord(record.serverId, record);
+    return true;
+  }
+
+  /**
+   * Terminal completion. Only a valid, matching receipt from the exact handed-off
+   * transition can release capacity. Missing, forged, stale or mismatched evidence
+   * keeps the reservation counted in a drain hold; proof arriving after the 10 s
+   * minimum releases it, but never produces a terminal-success audit or event here.
+   */
+  finish(reservation: RconReservation, receipt?: ExecutionReceipt): void {
+    const record = this.resolveReservation(reservation);
+    if (record === undefined) return;
+    if (record.handoffState === 'INVALIDATED') return;
+
+    const view = receipt === undefined ? null : verifyExecutionReceipt(receipt);
+    if (view === null || !this.receiptMatches(record, view)) {
+      this.enterDrainHold(record, 'invalid_receipt');
+      return;
+    }
+    if (view.inspectionSequence <= record.lastReceiptSequence) return;
+    if (record.lastReceiptSequence > 0 && view.phase === 'NEVER_INVOKED') return;
+    if (record.drainHeld && view.phase === 'NEVER_INVOKED') return;
+    if (
+      record.handoffState !== 'HANDED_OFF' &&
+      !(view.phase === 'NEVER_INVOKED' && !view.startInvoked)
+    ) {
+      this.enterDrainHold(record, 'missing_handoff');
+      return;
+    }
+    if (record.state === 'PROVISIONAL') {
+      this.enterDrainHold(record, 'missing_handoff');
+      return;
+    }
+
+    record.lastReceiptSequence = view.inspectionSequence;
+    if (view.runIdentity !== null) record.runIdentity = view.runIdentity;
+    record.execId = view.execId;
+
+    if (view.phase === 'NEVER_INVOKED') {
+      this.releaseRecordNow(record);
+      return;
+    }
+    if (view.phase === 'EXIT_CONFIRMED') {
+      record.drainProvenAt = this.monotonicNow();
+      if (record.drainHeld) {
+        this.tryReleaseAfterMinimum(record);
+      } else {
+        this.releaseRecordNow(record);
+      }
+      return;
+    }
+    if (!record.drainHeld) this.enterDrainHold(record, 'outcome_unknown');
   }
 
   /**
@@ -522,8 +658,9 @@ export class RconAdmissionService implements OnModuleDestroy {
   }
 
   /**
-   * Synchronously bars new tickets/admissions, aborts in-flight grants with
-   * monotonic deadlines and clears cooldown holds so timers cannot hold the process.
+   * Synchronously bars new tickets/admissions and aborts in-flight grants with
+   * monotonic deadlines. Drain holds stay charged until proof arrives; the shutdown
+   * drain budget bounds how long the process waits before exiting unclean.
    */
   beginShutdown(): void {
     if (this.shuttingDown) return;
@@ -601,13 +738,167 @@ export class RconAdmissionService implements OnModuleDestroy {
   onModuleDestroy(): void {
     this.beginShutdown();
     for (const record of this.activeSlots.values()) {
-      if (record.timer !== undefined) clearTimeout(record.timer);
-      if (record.deadlineTimer !== undefined) clearTimeout(record.deadlineTimer);
+      this.clearRecordTimers(record);
     }
     this.activeSlots.clear();
     this.userBuckets.clear();
     this.globalBucket = undefined;
     this.provisionedAfterBoot.clear();
+  }
+
+  private createSlotRecord(input: {
+    readonly serverId: string;
+    readonly lane: RconAdmissionLane;
+    readonly generation: number;
+    readonly ownerEpoch: number | null;
+    readonly controller: AbortController;
+    readonly deadline: number;
+    readonly provisional: boolean;
+    readonly state: SlotState;
+  }): SlotRecord {
+    // SAFETY: ticket is assigned immediately below before the record is stored or exposed.
+    const record = {
+      recordId: ++this.recordCounter,
+      serverId: input.serverId,
+      lane: input.lane,
+      generation: input.generation,
+      ownerEpoch: input.ownerEpoch,
+      ticket: undefined,
+      released: false,
+      provisional: input.provisional,
+      state: input.state,
+      handoffState: 'UNUSED',
+      drainHeld: false,
+      lastReceiptSequence: 0,
+      controller: input.controller,
+      deadline: input.deadline,
+    } as unknown as SlotRecord;
+    const ticket = Object.freeze({
+      lane: record.lane,
+      serverId: record.serverId,
+      generation: record.generation,
+      ownerEpoch: record.ownerEpoch,
+      get deadline(): number {
+        return record.deadline;
+      },
+      get signal(): AbortSignal {
+        return record.controller.signal;
+      },
+      cancelUnused: (): boolean => this.cancelUnused(record.ticket),
+      finish: (receipt?: ExecutionReceipt): void => this.finish(record.ticket, receipt),
+    }) as RconReservation;
+    record.ticket = ticket;
+    this.reservationRecords.set(ticket, record);
+    return record;
+  }
+
+  private resolveReservation(reservation: RconReservation): SlotRecord | undefined {
+    const record = this.reservationRecords.get(reservation);
+    if (record === undefined || record.ticket !== reservation) return undefined;
+    if (this.activeSlots.get(record.serverId) !== record) return undefined;
+    if (record.released || record.state === 'RELEASED' || record.state === 'PROVISIONAL') {
+      return undefined;
+    }
+    return record;
+  }
+
+  private receiptMatches(record: SlotRecord, view: ExecutionReceiptView): boolean {
+    if (view.ticket !== record.ticket) return false;
+    if (view.serverId !== record.serverId) return false;
+    if (view.generation !== record.generation) return false;
+    if (view.ownerEpoch !== record.ownerEpoch) return false;
+    if (record.ownerEpoch !== this.currentOwnerEpoch()) return false;
+    if (record.runIdentity !== undefined && record.runIdentity !== view.runIdentity) return false;
+    if (record.execId !== undefined && record.execId !== view.execId) return false;
+    return true;
+  }
+
+  private enterDrainHold(
+    record: SlotRecord,
+    reason: 'outcome_unknown' | 'invalid_receipt' | 'missing_handoff',
+  ): void {
+    if (record.released || record.drainHeld) return;
+    const now = this.monotonicNow();
+    record.drainHeld = true;
+    record.state = 'DRAIN_HOLD';
+    record.drainHoldStartedAt = now;
+    record.drainMinReleaseAt = now + RCON_COOLDOWN_MS;
+    if (record.deadlineTimer !== undefined) {
+      clearTimeout(record.deadlineTimer);
+      record.deadlineTimer = undefined;
+    }
+    this.armDrainMinimumTimer(record);
+    this.logger.warn(
+      JSON.stringify({ event: 'rcon.start_outcome_unknown', lane: record.lane, reason }),
+    );
+    this.logger.warn(JSON.stringify({ event: 'rcon.drain_hold', lane: record.lane }));
+  }
+
+  private armDrainMinimumTimer(record: SlotRecord): void {
+    if (record.released) return;
+    if (record.timer !== undefined) {
+      clearTimeout(record.timer);
+      record.timer = undefined;
+    }
+    const minimumAt = record.drainMinReleaseAt;
+    if (minimumAt === undefined) return;
+    const remaining = minimumAt - this.monotonicNow();
+    if (remaining <= 0) {
+      this.onDrainMinimumElapsed(record);
+      return;
+    }
+    const timer = setTimeout(() => {
+      record.timer = undefined;
+      this.onDrainMinimumElapsed(record);
+    }, remaining);
+    timer.unref();
+    record.timer = timer;
+  }
+
+  private onDrainMinimumElapsed(record: SlotRecord): void {
+    if (record.released) return;
+    const now = this.monotonicNow();
+    if (record.drainMinReleaseAt !== undefined && now < record.drainMinReleaseAt) {
+      this.armDrainMinimumTimer(record);
+      return;
+    }
+    if (record.drainProvenAt !== undefined) {
+      this.releaseRecordNow(record);
+      return;
+    }
+    this.logger.warn(
+      JSON.stringify({ event: 'rcon.drain_hold', lane: record.lane, minimumElapsed: true }),
+    );
+  }
+
+  private tryReleaseAfterMinimum(record: SlotRecord): void {
+    if (record.released) return;
+    const now = this.monotonicNow();
+    if (record.drainMinReleaseAt !== undefined && now < record.drainMinReleaseAt) return;
+    if (record.timer !== undefined) {
+      clearTimeout(record.timer);
+      record.timer = undefined;
+    }
+    this.releaseRecordNow(record);
+  }
+
+  private releaseRecordNow(record: SlotRecord): void {
+    if (record.released) return;
+    record.released = true;
+    record.state = 'RELEASED';
+    this.clearRecordTimers(record);
+    this.removeRecord(record.serverId, record);
+  }
+
+  private clearRecordTimers(record: SlotRecord): void {
+    if (record.timer !== undefined) {
+      clearTimeout(record.timer);
+      record.timer = undefined;
+    }
+    if (record.deadlineTimer !== undefined) {
+      clearTimeout(record.deadlineTimer);
+      record.deadlineTimer = undefined;
+    }
   }
 
   private installProvisional(
@@ -637,15 +928,16 @@ export class RconAdmissionService implements OnModuleDestroy {
       return 'capacity';
     }
 
-    const record: SlotRecord = {
-      recordId: ++this.recordCounter,
+    const record = this.createSlotRecord({
+      serverId: invocation.serverId,
       lane: invocation.lane,
-      released: false,
-      provisional: true,
-      state: 'PROVISIONAL',
+      generation: invocation.generation,
+      ownerEpoch: invocation.ownerEpoch,
       controller: invocation.controller,
       deadline: invocation.deadline,
-    };
+      provisional: true,
+      state: 'PROVISIONAL',
+    });
     invocation.record = record;
     this.activeSlots.set(invocation.serverId, record);
     this.armDeadlineTimer(invocation.serverId, record);
@@ -675,20 +967,7 @@ export class RconAdmissionService implements OnModuleDestroy {
   private buildReservationHandle(invocation: ReservationInvocation): RconReservation {
     const record = invocation.record;
     if (record === undefined) throw new Error('reservation record missing');
-    const serverId = invocation.serverId;
-    return Object.freeze({
-      lane: invocation.lane,
-      serverId,
-      get deadline(): number {
-        return record.deadline;
-      },
-      get signal(): AbortSignal {
-        return record.controller.signal;
-      },
-      release: (options: RconSlotReleaseOptions): void => {
-        this.releaseRecord(serverId, record, options.cooldown);
-      },
-    });
+    return record.ticket;
   }
 
   private raceReservation(
@@ -765,34 +1044,14 @@ export class RconAdmissionService implements OnModuleDestroy {
       if (invocation.txSettled && invocation.callbackFinished) {
         const record = invocation.record;
         invocation.record = undefined;
-        this.removeRecord(invocation.serverId, record);
+        record.handoffState = 'INVALIDATED';
+        this.releaseRecordNow(record);
       }
     }
     if (invocation.txSettled && invocation.callbackFinished && !invocation.semaphoreReleased) {
       invocation.semaphoreReleased = true;
       this.pendingAdmissions = Math.max(this.pendingAdmissions - 1, 0);
     }
-  }
-
-  private releaseRecord(serverId: string, record: SlotRecord, cooldown: boolean): void {
-    if (record.released) return;
-    record.released = true;
-    if (record.deadlineTimer !== undefined) {
-      clearTimeout(record.deadlineTimer);
-      record.deadlineTimer = undefined;
-    }
-
-    if (this.shuttingDown || !cooldown) {
-      this.removeRecord(serverId, record);
-      return;
-    }
-
-    const timer = setTimeout(() => {
-      record.timer = undefined;
-      this.removeRecord(serverId, record);
-    }, RCON_COOLDOWN_MS);
-    timer.unref();
-    record.timer = timer;
   }
 
   private removeRecord(serverId: string, record: SlotRecord): void {

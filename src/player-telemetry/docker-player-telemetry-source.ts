@@ -1,12 +1,13 @@
 import { Inject, Injectable } from '@nestjs/common';
 import {
   ConsoleBusyError,
+  ConsoleCapacityError,
   ConsoleRateLimitError,
   ConsoleStateUnavailableError,
 } from 'src/console/console.errors';
 import { APPROVED_MINECRAFT_IMAGE, DockerService } from 'src/docker/docker.service';
 import { DockerLogFrameDecoder } from 'src/realtime/stream-output';
-import { RconAdmissionService, type RconSlotLease } from 'src/servers/rcon-admission.service';
+import { RconAdmissionService, type RconReservation } from 'src/servers/rcon-admission.service';
 
 export type PlayerTelemetrySourceFailure =
   | 'target_changed'
@@ -140,12 +141,13 @@ export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
     containerId: string,
     signal: AbortSignal,
   ): Promise<PlayerTelemetryListResult> {
-    let lease: RconSlotLease;
+    let reservation: RconReservation;
     try {
-      lease = this.admission.reserveSlot(serverId, 'telemetry');
+      reservation = this.admission.reserveSlot(serverId, 'telemetry');
     } catch (error) {
       if (
         error instanceof ConsoleBusyError ||
+        error instanceof ConsoleCapacityError ||
         error instanceof ConsoleRateLimitError ||
         error instanceof ConsoleStateUnavailableError
       ) {
@@ -153,12 +155,31 @@ export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
       }
       throw error;
     }
-    const linked = linkAbortSignals(signal, lease.signal);
+    const linked = linkAbortSignals(signal, reservation.signal);
+    let handedOff = false;
     try {
-      return await this.docker.samplePlayerList(serverId, containerId, linked.signal);
+      this.admission.handoff(reservation);
+      handedOff = true;
+      const sampled = await this.docker.samplePlayerList(
+        serverId,
+        containerId,
+        linked.signal,
+        reservation,
+      );
+      this.admission.finish(reservation, sampled.receipt);
+      if (sampled.ok) {
+        return { ok: true, count: sampled.count, observedAt: sampled.observedAt };
+      }
+      return { ok: false, reason: sampled.reason };
+    } catch (error) {
+      if (!handedOff) {
+        this.admission.cancelUnused(reservation);
+      } else {
+        this.admission.finish(reservation);
+      }
+      throw error;
     } finally {
       linked.dispose();
-      lease.release({ cooldown: false });
     }
   }
 

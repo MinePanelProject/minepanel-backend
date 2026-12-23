@@ -4,10 +4,13 @@ import { AuditService } from 'src/audit/audit.service';
 import { AUDIT_ACTIONS, SYSTEM_EVENT_TYPES } from 'src/audit/audit-actions';
 import { DRIZZLE } from 'src/db/db.module';
 import { modPermissions, users } from 'src/db/schema';
+import type { ExecutionTicket } from 'src/servers/execution-receipt';
+import { mintExecutionReceipt } from 'src/servers/execution-receipt-registry';
 import {
   RCON_ADMISSION_OPTIONS,
   RCON_BOOT_BARRIER_MS,
   RconAdmissionService,
+  type RconReservation,
 } from 'src/servers/rcon-admission.service';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
@@ -28,6 +31,7 @@ import {
   type ConsoleFailureReason,
   type ConsoleTransport,
   type ConsoleTransportOptions,
+  type TransportFailure,
   type TransportResult,
 } from './console.types';
 import { ConsoleBrokerService } from './console-broker.service';
@@ -45,9 +49,49 @@ const serverRow = {
   containerId: 'container-1',
 };
 
-const successResponse = (output = 'ok\n'): TransportResult => ({
+const receiptFor = (
+  ticket: ExecutionTicket,
+  overrides: Partial<Parameters<typeof mintExecutionReceipt>[0]> = {},
+) =>
+  mintExecutionReceipt({
+    ticket,
+    runIdentity: 'run-1',
+    execId: 'exec-1',
+    inspectionSequence: 1,
+    phase: 'OUTCOME_UNKNOWN',
+    startInvoked: true,
+    exitCode: null,
+    ...overrides,
+  });
+
+const successResponse = (ticket: ExecutionTicket, output = 'ok\n'): TransportResult => ({
   ok: true,
   value: { output, truncated: false },
+  receipt: receiptFor(ticket, { phase: 'EXIT_CONFIRMED', exitCode: 0 }),
+});
+
+const failureResponse = (
+  ticket: ExecutionTicket,
+  failure: TransportFailure,
+  sequence = 1,
+): TransportResult => ({
+  ok: false,
+  failure,
+  receipt:
+    failure.phase === 'not_started'
+      ? receiptFor(ticket, {
+          inspectionSequence: sequence,
+          phase: 'NEVER_INVOKED',
+          startInvoked: false,
+          execId: null,
+        })
+      : failure.phase === 'finished'
+        ? receiptFor(ticket, {
+            inspectionSequence: sequence,
+            phase: 'EXIT_CONFIRMED',
+            exitCode: 0,
+          })
+        : receiptFor(ticket, { inspectionSequence: sequence }),
 });
 
 const transportFailureCases: ReadonlyArray<readonly [ConsoleFailureReason, new () => Error]> = [
@@ -86,7 +130,7 @@ describe('ConsoleBrokerService', () => {
       implementation ??
         (async (_target, _command, options) => {
           await options.beforeStart();
-          return successResponse();
+          return successResponse(options.ticket);
         }),
     );
   };
@@ -172,7 +216,7 @@ describe('ConsoleBrokerService', () => {
       // SAFETY: Mock call inputs are produced by the broker fixture and match the audit shape asserted below.
       const lastAuditInput = auditRecord.mock.calls.at(-1)?.[0] as { action?: string } | undefined;
       expect(lastAuditInput?.action).toBe(AUDIT_ACTIONS.serverConsoleDispatch);
-      return successResponse('Hello\n');
+      return successResponse(options.ticket, 'Hello\n');
     });
 
     const result = await broker.execute({ kind: 'USER', userId: adminId }, serverId, {
@@ -391,7 +435,7 @@ describe('ConsoleBrokerService', () => {
     setupTransport(async (_target, _command, options) => {
       permissionRows = [];
       await options.beforeStart();
-      return successResponse();
+      return successResponse(options.ticket);
     });
     await expect(
       broker.execute({ kind: 'USER', userId: modId }, serverId, { command: 'list' }),
@@ -468,11 +512,10 @@ describe('ConsoleBrokerService', () => {
     expect(eventsEmit).not.toHaveBeenCalled();
   });
 
-  it('does not audit a failure before dispatch and releases the slot', async () => {
-    setupTransport(async () => ({
-      ok: false,
-      failure: { reason: 'target_changed', phase: 'not_started' },
-    }));
+  it('does not audit a failure before dispatch and cancels the unused ticket', async () => {
+    setupTransport(async (_target, _command, options) =>
+      failureResponse(options.ticket, { reason: 'target_changed', phase: 'not_started' }),
+    );
     await expect(
       broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
     ).rejects.toBeInstanceOf(ConsoleTargetUnavailableError);
@@ -488,25 +531,23 @@ describe('ConsoleBrokerService', () => {
   it.each(
     transportFailureCases,
   )('maps transport failure %s when dispatch was not persisted', async (reason, errorType) => {
-    setupTransport(async () => ({
-      ok: false,
-      failure: { reason, phase: 'not_started' },
-    }));
+    setupTransport(async (_target, _command, options) =>
+      failureResponse(options.ticket, { reason, phase: 'not_started' }),
+    );
     await expect(
       broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
     ).rejects.toBeInstanceOf(errorType);
     expect(auditRecord).not.toHaveBeenCalled();
   });
 
-  it('records FAILURE after dispatch, masks no original error and keeps cooldown on unknown phase', async () => {
+  it('records FAILURE after dispatch, keeps the slot held on unknown outcome and requires proof after 10 s', async () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+    let capturedTicket: ExecutionTicket | undefined;
     setupTransport(async (_target, _command, options) => {
       await options.beforeStart();
-      return {
-        ok: false,
-        failure: { reason: 'invalid_stream', phase: 'unknown' },
-      };
+      capturedTicket = options.ticket;
+      return failureResponse(options.ticket, { reason: 'invalid_stream', phase: 'unknown' });
     });
 
     await expect(
@@ -543,20 +584,79 @@ describe('ConsoleBrokerService', () => {
     expect(transportExecute).not.toHaveBeenCalled();
 
     jest.advanceTimersByTime(10_000);
+    monotonicNow += 10_000;
+    await expect(
+      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
+    ).rejects.toBeInstanceOf(ConsoleBusyError);
+    expect(transportExecute).not.toHaveBeenCalled();
+
+    if (capturedTicket === undefined) throw new Error('missing captured ticket');
+    // SAFETY: the broker passes the admission reservation object in options.ticket; the fixture captured that exact object.
+    const reservation = capturedTicket as RconReservation;
+    admission.finish(
+      reservation,
+      receiptFor(capturedTicket, {
+        inspectionSequence: 2,
+        phase: 'EXIT_CONFIRMED',
+        exitCode: 0,
+      }),
+    );
     jest.useRealTimers();
     setupTransport();
     await expect(
       broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
     ).resolves.toMatchObject({ output: 'ok\n' });
+    expect(eventsEmit).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a proof-before-10s console hold until the minimum boundary without success audit or event', async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+    let capturedTicket: ExecutionTicket | undefined;
+    setupTransport(async (_target, _command, options) => {
+      await options.beforeStart();
+      capturedTicket = options.ticket;
+      return failureResponse(options.ticket, { reason: 'timeout', phase: 'unknown' });
+    });
+
+    await expect(
+      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
+    ).rejects.toBeInstanceOf(ConsoleTimeoutError);
+    expect(auditRecord).toHaveBeenCalledTimes(2);
+    expect(eventsEmit).not.toHaveBeenCalled();
+
+    if (capturedTicket === undefined) throw new Error('missing captured ticket');
+    // SAFETY: the broker passes the admission reservation object in options.ticket; the fixture captured that exact object.
+    const reservation = capturedTicket as RconReservation;
+    admission.finish(
+      reservation,
+      receiptFor(capturedTicket, {
+        inspectionSequence: 2,
+        phase: 'EXIT_CONFIRMED',
+        exitCode: 0,
+      }),
+    );
+    await expect(
+      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
+    ).rejects.toBeInstanceOf(ConsoleBusyError);
+    expect(eventsEmit).not.toHaveBeenCalled();
+
+    monotonicNow += 10_000;
+    jest.advanceTimersByTime(10_000);
+    expect(eventsEmit).not.toHaveBeenCalled();
+
+    jest.useRealTimers();
+    setupTransport();
+    await expect(
+      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
+    ).resolves.toMatchObject({ output: 'ok\n' });
+    expect(eventsEmit).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the original transport error when failure audit persistence fails', async () => {
     setupTransport(async (_target, _command, options) => {
       await options.beforeStart();
-      return {
-        ok: false,
-        failure: { reason: 'rcon_failed', phase: 'finished' },
-      };
+      return failureResponse(options.ticket, { reason: 'rcon_failed', phase: 'finished' });
     });
     auditRecord
       .mockResolvedValueOnce({})
@@ -634,7 +734,7 @@ describe('ConsoleBrokerService', () => {
     expect(transportExecute).not.toHaveBeenCalled();
   });
 
-  it('aborts an in-flight transport when shared admission shuts down and releases without cooldown', async () => {
+  it('aborts an in-flight transport when shared admission shuts down and keeps the unproven outcome held', async () => {
     let entered: () => void = () => {};
     const enteredPromise = new Promise<void>((resolve) => {
       entered = resolve;
@@ -651,7 +751,7 @@ describe('ConsoleBrokerService', () => {
         }
         options.signal.addEventListener('abort', () => resolve(), { once: true });
       });
-      return { ok: false, failure: { reason: 'timeout', phase: 'unknown' } };
+      return failureResponse(options.ticket, { reason: 'timeout', phase: 'unknown' });
     });
 
     const execution = broker.execute({ kind: 'USER', userId: adminId }, serverId, {
@@ -664,7 +764,7 @@ describe('ConsoleBrokerService', () => {
     expect(signalSeen?.reason).toBe('shutdown');
     await expect(execution).rejects.toBeInstanceOf(ConsoleTimeoutError);
     expect(auditRecord).toHaveBeenCalledTimes(2);
-    await expect(admission.drainUntil(Number.POSITIVE_INFINITY)).resolves.toBe(true);
+    await expect(admission.drainUntil(monotonicNow)).resolves.toBe(false);
     await expect(
       broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
     ).rejects.toBeInstanceOf(ConsoleStateUnavailableError);

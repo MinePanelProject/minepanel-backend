@@ -41,6 +41,8 @@ import { DOCKERODE } from '../src/docker/docker.constants';
 import { DockerModule } from '../src/docker/docker.module';
 import { DockerService } from '../src/docker/docker.service';
 import { GatewayModule } from '../src/gateway/gateway.module';
+import type { ExecutionTicket } from '../src/servers/execution-receipt';
+import { mintExecutionReceipt } from '../src/servers/execution-receipt-registry';
 import { RconAdmissionService } from '../src/servers/rcon-admission.service';
 import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
@@ -61,6 +63,50 @@ type RegisteredUser = {
 type CaptureLogs = {
   calls: string[];
 };
+
+const receiptFor = (
+  ticket: ExecutionTicket,
+  overrides: Partial<Parameters<typeof mintExecutionReceipt>[0]> = {},
+) =>
+  mintExecutionReceipt({
+    ticket,
+    runIdentity: 'run-e2e',
+    execId: 'exec-e2e',
+    inspectionSequence: 1,
+    phase: 'OUTCOME_UNKNOWN',
+    startInvoked: true,
+    exitCode: null,
+    ...overrides,
+  });
+
+const successTransportResult = (
+  ticket: ExecutionTicket,
+  output = 'ok\n',
+  truncated = false,
+): TransportResult => ({
+  ok: true,
+  value: { output, truncated },
+  receipt: receiptFor(ticket, { phase: 'EXIT_CONFIRMED', exitCode: 0 }),
+});
+
+const failureTransportResult = (
+  ticket: ExecutionTicket,
+  reason: 'target_changed' | 'daemon_unavailable' | 'rcon_failed' | 'timeout' | 'invalid_stream',
+  phase: 'not_started' | 'unknown' | 'finished',
+): TransportResult => ({
+  ok: false,
+  failure: { reason, phase },
+  receipt:
+    phase === 'not_started'
+      ? receiptFor(ticket, {
+          phase: 'NEVER_INVOKED',
+          startInvoked: false,
+          execId: null,
+        })
+      : phase === 'finished'
+        ? receiptFor(ticket, { phase: 'EXIT_CONFIRMED', exitCode: 0 })
+        : receiptFor(ticket),
+});
 
 const makeDockerDouble = () => ({
   ping: jest.fn().mockResolvedValue(true),
@@ -178,7 +224,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
         options: ConsoleTransportOptions,
       ): Promise<TransportResult> => {
         await options.beforeStart();
-        return { ok: true, value: { output: 'ok\n', truncated: false } };
+        return successTransportResult(options.ticket);
       },
     );
   };
@@ -568,10 +614,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
         });
         expect(dispatch[0]?.metadata).not.toHaveProperty('text');
         dispatchSeenBeforeStart = true;
-        return {
-          ok: true,
-          value: { output: `${responseSentinel}\n`, truncated: true },
-        };
+        return successTransportResult(options.ticket, `${responseSentinel}\n`, true);
       },
     );
 
@@ -666,7 +709,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
       ): Promise<TransportResult> => {
         await options.beforeStart();
         startAttempted = true;
-        return { ok: true, value: { output: 'should-not-return', truncated: false } };
+        return successTransportResult(options.ticket, 'should-not-return', false);
       },
     );
     const auditService = app.get(AuditService);
@@ -700,7 +743,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
       ): Promise<TransportResult> => {
         await options.beforeStart();
         startAttempted = true;
-        return { ok: true, value: { output: 'SENTINEL_OUTPUT_DISCARDED', truncated: false } };
+        return successTransportResult(options.ticket, 'SENTINEL_OUTPUT_DISCARDED', false);
       },
     );
     const auditService = app.get(AuditService);
@@ -778,7 +821,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
             .where(eq(schema.servers.id, runningServerId));
         }
         startAttempted = true;
-        return { ok: true, value: { output: 'should-not-return', truncated: false } };
+        return successTransportResult(options.ticket, 'should-not-return', false);
       },
     );
 
@@ -806,7 +849,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
         options: ConsoleTransportOptions,
       ): Promise<TransportResult> => {
         await options.beforeStart();
-        return { ok: false, failure: { reason: 'rcon_failed', phase: 'finished' } };
+        return failureTransportResult(options.ticket, 'rcon_failed', 'finished');
       },
     );
 
@@ -846,10 +889,13 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
     ['timeout', 504, 'ConsoleTimeout'],
   ] as const)('maps pre-dispatch transport failure %s to %i %s without audit', async (reason, status, errorCode) => {
     const requestId = nextRequestId(`pre-failure-${reason}`);
-    transportExecute.mockImplementation(async () => ({
-      ok: false,
-      failure: { reason, phase: 'not_started' },
-    }));
+    transportExecute.mockImplementation(
+      async (
+        _target: ConsoleTarget,
+        _command: ConsoleCommand,
+        options: ConsoleTransportOptions,
+      ): Promise<TransportResult> => failureTransportResult(options.ticket, reason, 'not_started'),
+    );
 
     const response = await sendConsole(adminAgent, runningServerId, requestId, {
       command: 'list',
@@ -859,7 +905,71 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
     expect(await auditRows(requestId)).toHaveLength(0);
   });
 
-  it('enforces 6 attempts per user per 60 seconds and returns RATE_LIMITED without transport', async () => {
+  it('returns 429 without Retry-After when capacity is exhausted by held slots', async () => {
+    const admission = app.get(RconAdmissionService);
+    const held: Array<ReturnType<RconAdmissionService['reserveSlot']>> = [];
+    for (let index = 0; index < 4; index += 1) {
+      const id = crypto.randomUUID();
+      admission.markProvisionedAfterBoot(id);
+      held.push(admission.reserveSlot(id, 'console'));
+    }
+    const requestId = nextRequestId('capacity');
+    const response = await sendConsole(adminAgent, runningServerId, requestId, {
+      command: 'list',
+    }).expect(429);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.headers['retry-after']).toBeUndefined();
+    expect(response.body).toEqual({
+      statusCode: 429,
+      error: 'RATE_LIMITED',
+      message: 'Too many requests',
+      details: {},
+      requestId,
+    });
+    expect(transportExecute).not.toHaveBeenCalled();
+    for (const lease of held) lease.cancelUnused();
+  });
+
+  it('keeps same-server retries busy after an unknown outcome and leaves audit phase unknown', async () => {
+    const requestId = nextRequestId('unknown-hold');
+    transportExecute.mockImplementation(
+      async (
+        _target: ConsoleTarget,
+        _command: ConsoleCommand,
+        options: ConsoleTransportOptions,
+      ): Promise<TransportResult> => {
+        await options.beforeStart();
+        return failureTransportResult(options.ticket, 'rcon_failed', 'unknown');
+      },
+    );
+    const response = await sendConsole(adminAgent, runningServerId, requestId, {
+      command: 'list',
+    }).expect(503);
+    expect(response.headers['cache-control']).toBe('no-store');
+    const audits = await auditRows(requestId);
+    expect(audits).toHaveLength(2);
+    expect(audits[1]).toMatchObject({
+      action: 'server.console.execute',
+      outcome: 'FAILURE',
+      metadata: { phase: 'unknown' },
+    });
+    expect(await eventRows(requestId)).toHaveLength(0);
+
+    const busyId = nextRequestId('unknown-busy');
+    const busy = await sendConsole(adminAgent, runningServerId, busyId, {
+      command: 'list',
+    }).expect(409);
+    expect(busy.body).toEqual({
+      statusCode: 409,
+      error: 'ConsoleBusy',
+      message: 'Console busy',
+      details: {},
+      requestId: busyId,
+    });
+    expect(transportExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces 6 attempts per user per 60 seconds and returns RATE_LIMITED with Retry-After without transport', async () => {
     for (let attempt = 0; attempt < 6; attempt += 1) {
       await sendConsole(adminAgent, runningServerId, nextRequestId(`rate-${attempt}`), {
         command: 'list',
@@ -878,6 +988,10 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
       details: {},
       requestId,
     });
+    expect(response.headers['retry-after']).toEqual(expect.stringMatching(/^\d+$/u));
+    const retryAfter = Number(response.headers['retry-after']);
+    expect(retryAfter).toBeGreaterThan(0);
+    expect(retryAfter).toBeLessThanOrEqual(60);
     expect(transportExecute).not.toHaveBeenCalled();
     expect(await auditRows(requestId)).toHaveLength(0);
   });
@@ -900,7 +1014,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
         await options.beforeStart();
         firstStarted = true;
         await gate.promise;
-        return { ok: true, value: { output: 'first\n', truncated: false } };
+        return successTransportResult(options.ticket, 'first\n', false);
       },
     );
     const firstRequestId = nextRequestId('busy-first');
