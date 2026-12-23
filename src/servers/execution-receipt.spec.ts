@@ -21,7 +21,7 @@ describe('ExecutionReceipt', () => {
     const ticket = ticketFor();
     const receipt = await trustedExecutionReceipt(ticket, {
       phase: 'EXIT_CONFIRMED',
-      runIdentity: '2026-01-01T00:00:00.000Z',
+      runIdentity: '2026-01-01T00:00:00.000000000Z',
       execId: 'exec-1',
       exitCode: 0,
     });
@@ -30,7 +30,7 @@ describe('ExecutionReceipt', () => {
       serverId: 'server-1',
       generation: 3,
       ownerEpoch: 1,
-      runIdentity: '2026-01-01T00:00:00.000Z',
+      runIdentity: '2026-01-01T00:00:00.000000000Z',
       execId: 'exec-1',
       inspectionSequence: 1,
       phase: 'EXIT_CONFIRMED',
@@ -44,7 +44,7 @@ describe('ExecutionReceipt', () => {
     const ticket = ticketFor();
     const valid = await trustedExecutionReceipt(ticket, {
       phase: 'EXIT_CONFIRMED',
-      runIdentity: 'run-1',
+      runIdentity: '2026-01-01T00:00:00.000000000Z',
       execId: 'exec-1',
       exitCode: 0,
     });
@@ -53,7 +53,7 @@ describe('ExecutionReceipt', () => {
       serverId: 'server-1',
       generation: 3,
       ownerEpoch: 1,
-      runIdentity: 'run-1',
+      runIdentity: '2026-01-01T00:00:00.000000000Z',
       execId: 'exec-1',
       inspectionSequence: 1,
       phase: 'EXIT_CONFIRMED',
@@ -110,21 +110,21 @@ describe('ExecutionReceipt', () => {
     const unknown = ticketFor({ generation: 2 });
     const outcomeUnknown = await trustedExecutionReceipt(unknown, {
       phase: 'OUTCOME_UNKNOWN',
-      runIdentity: 'run-1',
+      runIdentity: '2026-01-01T00:00:00.000000000Z',
       execId: 'exec-1',
     });
     expect(verifyExecutionReceipt(outcomeUnknown)).toMatchObject({
       phase: 'OUTCOME_UNKNOWN',
       startInvoked: true,
       exitCode: null,
-      runIdentity: 'run-1',
+      runIdentity: '2026-01-01T00:00:00.000000000Z',
       execId: 'exec-1',
     });
 
     const exited = ticketFor({ generation: 3 });
     const exitConfirmed = await trustedExecutionReceipt(exited, {
       phase: 'EXIT_CONFIRMED',
-      runIdentity: 'run-1',
+      runIdentity: '2026-01-01T00:00:00.000000000Z',
       execId: 'exec-1',
       exitCode: 137,
     });
@@ -132,7 +132,7 @@ describe('ExecutionReceipt', () => {
       phase: 'EXIT_CONFIRMED',
       startInvoked: true,
       exitCode: 137,
-      runIdentity: 'run-1',
+      runIdentity: '2026-01-01T00:00:00.000000000Z',
       execId: 'exec-1',
     });
   });
@@ -140,7 +140,7 @@ describe('ExecutionReceipt', () => {
   it('does not let a forged receipt mutate stored evidence', async () => {
     const receipt = await trustedExecutionReceipt(ticketFor(), {
       phase: 'EXIT_CONFIRMED',
-      runIdentity: 'run-1',
+      runIdentity: '2026-01-01T00:00:00.000000000Z',
       execId: 'exec-1',
       exitCode: 0,
     });

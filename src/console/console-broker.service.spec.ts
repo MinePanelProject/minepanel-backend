@@ -57,6 +57,20 @@ type SnapshotRow = {
   containerId: string | null;
   visible: boolean;
   hasPermission: boolean;
+  provider: string | null;
+  version: string | null;
+  port: number | null;
+  maxPlayers: number | null;
+  difficulty: string | null;
+  gamemode: string | null;
+  pvp: boolean | null;
+  memoryLimitMb: number | null;
+  motd: string | null;
+  levelSeed: string | null;
+  onlineMode: boolean | null;
+  viewDistance: number | null;
+  allowFlight: boolean | null;
+  worldPath: string | null;
 };
 
 const serverId = '11111111-1111-4111-8111-111111111111';
@@ -108,7 +122,7 @@ const receiptFor = (
 ): Promise<ExecutionReceipt> =>
   trustedExecutionReceipt(ticket, {
     phase: 'OUTCOME_UNKNOWN',
-    runIdentity: 'run-1',
+    runIdentity: '2026-01-01T00:00:00.000000000Z',
     execId: 'exec-1',
     exitCode: null,
     ...overrides,
@@ -193,6 +207,20 @@ describe('ConsoleBrokerService', () => {
     containerId: serverContainerId,
     visible: true,
     hasPermission: true,
+    provider: serverRow.provider,
+    version: serverRow.version,
+    port: serverRow.port,
+    maxPlayers: serverRow.maxPlayers,
+    difficulty: serverRow.difficulty,
+    gamemode: serverRow.gamemode,
+    pvp: serverRow.pvp,
+    memoryLimitMb: serverRow.memoryLimitMb,
+    motd: serverRow.motd,
+    levelSeed: serverRow.levelSeed,
+    onlineMode: serverRow.onlineMode,
+    viewDistance: serverRow.viewDistance,
+    allowFlight: serverRow.allowFlight,
+    worldPath: serverRow.worldPath,
     ...overrides,
   });
 

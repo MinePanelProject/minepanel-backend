@@ -28,7 +28,11 @@ import {
   RconTargetBusyError,
 } from 'src/servers/rcon-admission.service';
 import { ServersService } from 'src/servers/servers.service';
-import { buildServerTargetTuple } from 'src/servers/target-identity';
+import {
+  buildServerTargetTuple,
+  type ServerTargetTuple,
+  sameServerTargetTuple,
+} from 'src/servers/target-identity';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { CONSOLE_STDOUT_LIMIT_BYTES, CONSOLE_TRANSPORT_BUDGET_MS } from './console.constants';
 import {
@@ -189,11 +193,14 @@ export class ConsoleBrokerService implements ConsoleBroker {
               throw new ConsoleAdmissionError('session_expired');
             }
             if (snapshot.kind === 'forbidden') throw new ConsoleAdmissionError('forbidden');
+            const lockedTuple = buildServerTargetTuple(locked);
+            const snapshotTuple = snapshot.target;
             if (
-              locked.status !== 'RUNNING' ||
+              lockedTuple === null ||
+              snapshotTuple === null ||
+              !sameServerTargetTuple(lockedTuple, expectedTarget) ||
+              !sameServerTargetTuple(snapshotTuple, expectedTarget) ||
               locked.containerId !== target.localContainerId ||
-              snapshot.server.id !== serverId ||
-              snapshot.server.status !== 'RUNNING' ||
               snapshot.server.containerId !== target.localContainerId
             ) {
               throw new ConsoleAdmissionError('target_changed');
@@ -285,7 +292,12 @@ export class ConsoleBrokerService implements ConsoleBroker {
     }
 
     try {
-      const postReplyDenial = await this.recheckCallerPolicyAfterReply(principal, serverId, target);
+      const postReplyDenial = await this.recheckCallerPolicyAfterReply(
+        principal,
+        serverId,
+        target,
+        expectedTarget,
+      );
       if (postReplyDenial !== null) {
         await this.recordWithheldBestEffort(
           principal,
@@ -336,6 +348,7 @@ export class ConsoleBrokerService implements ConsoleBroker {
     principal: AuthenticatedConsoleUser,
     serverId: string,
     target: ConsoleTarget,
+    expectedTarget: ServerTargetTuple,
   ): Promise<ConsoleAdmissionError | null> {
     let snapshot: CallerPolicySnapshot;
     try {
@@ -352,9 +365,10 @@ export class ConsoleBrokerService implements ConsoleBroker {
       return new ConsoleAdmissionError('session_expired');
     }
     if (snapshot.kind === 'forbidden') return new ConsoleAdmissionError('forbidden');
+    const actual = snapshot.target;
     if (
-      snapshot.server.id !== serverId ||
-      snapshot.server.status !== 'RUNNING' ||
+      actual === null ||
+      !sameServerTargetTuple(actual, expectedTarget) ||
       snapshot.server.containerId !== target.localContainerId
     ) {
       return new ConsoleAdmissionError('target_changed');

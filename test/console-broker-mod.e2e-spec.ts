@@ -65,7 +65,7 @@ const successTransportResult = async (
   ok: true,
   value: { output, truncated: false },
   receipt: await trustedExecutionReceipt(ticket, {
-    runIdentity: 'run-e2e',
+    runIdentity: '2026-01-01T00:00:00.000000000Z',
     execId: 'exec-e2e',
     phase: 'EXIT_CONFIRMED',
     exitCode: 0,

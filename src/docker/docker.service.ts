@@ -50,6 +50,14 @@ import {
   STOP_TIMEOUT_SECONDS,
 } from './docker.constants';
 import type { ManagedLogStreamHandle, ManagedLogStreamOpenResult } from './docker-log-stream.types';
+import {
+  evaluateRuntimeTarget,
+  parseDockerStartedAtUtcNanos,
+  type RuntimeTargetEvaluation,
+  type RuntimeTargetExpectation,
+  type RuntimeTargetTuple,
+  sameRuntimeTargetTuple,
+} from './runtime-target-identity';
 
 /* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion */
 
@@ -343,27 +351,11 @@ type ConsoleStreamConsumption = { status: 'ended' } | { status: 'invalid' } | { 
 
 type ConsoleExecInspect = { Running?: boolean; ExitCode?: number | null };
 
-type ConsoleContainerInspect = {
-  Id?: unknown;
-  Config?: {
-    Labels?: {
-      'minepanel.managed'?: string;
-      'minepanel.server-id'?: string;
-    };
-    Tty?: unknown;
-  };
-  State?: {
-    Running?: unknown;
-    Paused?: unknown;
-    Restarting?: unknown;
-    StartedAt?: string;
-  };
-  HostConfig?: {
-    LogConfig?: {
-      Type?: unknown;
-    };
-  };
-};
+export type RuntimeTargetInspectResult =
+  | Readonly<{ ok: true; tuple: RuntimeTargetTuple }>
+  | Readonly<{ ok: false; reason: 'target_changed' | 'unsupported' | 'unavailable' }>;
+
+const CANONICAL_IMAGE_ID = /^sha256:[0-9a-f]{64}$/u;
 
 const SUPPORTED_LOG_DRIVERS = new Set(['json-file', 'journald', 'local']);
 const isSupportedLogDriver = (value: unknown): value is string =>
@@ -619,36 +611,51 @@ export class DockerService {
       };
     }
 
+    let expectation: RuntimeTargetExpectation;
     try {
-      // SAFETY: Dockerode Container.inspect produces the narrow target-state fields read
-      // below; only id, managed/server labels, running flags and StartedAt are consumed.
-      const info = (await this.awaitWithTransportSignal(
-        container.inspect({ abortSignal: signal }),
+      const resolved = await this.buildRuntimeExpectation(
+        target.serverId,
+        target.localContainerId,
         signal,
-      )) as ConsoleContainerInspect;
-      if (!this.isMatchingConsoleContainer(info, target)) {
+      );
+      if (!resolved.ok) {
         return {
           ok: false,
           failure: { reason: 'target_changed', phase: 'not_started' },
           receipt: issueReceipt('NEVER_INVOKED', false),
         };
       }
-      const startedAt = info.State?.StartedAt;
-      if (startedAt === undefined || startedAt === '') {
+      expectation = resolved.expectation;
+    } catch (error) {
+      return {
+        ok: false,
+        failure: this.parseConsoleTransportFailure(error, 'not_started', 'not_started'),
+        receipt: issueReceipt('NEVER_INVOKED', false),
+      };
+    }
+
+    let boundTuple: RuntimeTargetTuple;
+    try {
+      const evaluated = await this.inspectRuntimeTuple(container, expectation, signal);
+      if (!evaluated.ok) {
         return {
           ok: false,
           failure: { reason: 'target_changed', phase: 'not_started' },
           receipt: issueReceipt('NEVER_INVOKED', false),
         };
       }
-      if (options.expectedRunIdentity !== undefined && startedAt !== options.expectedRunIdentity) {
-        return {
-          ok: false,
-          failure: { reason: 'target_changed', phase: 'not_started' },
-          receipt: issueReceipt('NEVER_INVOKED', false),
-        };
+      boundTuple = evaluated.tuple;
+      if (options.expectedRunIdentity !== undefined) {
+        const expectedNanos = parseDockerStartedAtUtcNanos(options.expectedRunIdentity);
+        if (expectedNanos === null || expectedNanos !== boundTuple.startedAt) {
+          return {
+            ok: false,
+            failure: { reason: 'target_changed', phase: 'not_started' },
+            receipt: issueReceipt('NEVER_INVOKED', false),
+          };
+        }
       }
-      runIdentity = startedAt;
+      runIdentity = boundTuple.startedAt;
     } catch (error) {
       return {
         ok: false,
@@ -701,16 +708,8 @@ export class DockerService {
     }
 
     try {
-      // SAFETY: Dockerode Container.inspect produces the narrow target-state fields read
-      // below; only id, managed/server labels, running flags and StartedAt are consumed.
-      const finalInfo = (await this.awaitWithTransportSignal(
-        container.inspect({ abortSignal: signal }),
-        signal,
-      )) as ConsoleContainerInspect;
-      if (
-        !this.isMatchingConsoleContainer(finalInfo, target) ||
-        finalInfo.State?.StartedAt !== runIdentity
-      ) {
+      const rechecked = await this.inspectRuntimeTuple(container, expectation, signal);
+      if (!rechecked.ok || !sameRuntimeTargetTuple(boundTuple, rechecked.tuple)) {
         return {
           ok: false,
           failure: { reason: 'target_changed', phase: 'not_started' },
@@ -857,9 +856,61 @@ export class DockerService {
           receipt,
         };
       }
+      // Post-reply runtime identity: a fresh inspect with the exact same tuple
+      // (including StartedAt run identity) is required before releasing output.
+      try {
+        const postReply = await this.inspectRuntimeTuple(container, expectation, signal);
+        if (!postReply.ok || !sameRuntimeTargetTuple(boundTuple, postReply.tuple)) {
+          return {
+            ok: false,
+            failure: { reason: 'target_changed', phase: 'finished' },
+            receipt,
+          };
+        }
+      } catch (error) {
+        return {
+          ok: false,
+          failure: this.parseConsoleTransportFailure(error, 'finished', 'finished'),
+          receipt,
+        };
+      }
       return { ok: true, value: formatted, receipt };
     } finally {
       this.destroyConsoleStream(stream);
+    }
+  }
+
+  /**
+   * Runtime target identity inspection used by the telemetry lane. Runs the
+   * same shared matcher as the console transport against the trusted bind
+   * derivation and the daemon image ID of the configured image reference.
+   */
+  async inspectRuntimeTarget(
+    serverId: string,
+    containerId: string,
+    signal?: AbortSignal,
+  ): Promise<RuntimeTargetInspectResult> {
+    const effectiveSignal = signal ?? new AbortController().signal;
+    let expectation: RuntimeTargetExpectation;
+    try {
+      const resolved = await this.buildRuntimeExpectation(serverId, containerId, effectiveSignal);
+      if (!resolved.ok) return { ok: false, reason: 'unsupported' };
+      expectation = resolved.expectation;
+    } catch {
+      return { ok: false, reason: 'unavailable' };
+    }
+    try {
+      const container = this.docker.getContainer(containerId);
+      const evaluated = await this.inspectRuntimeTuple(container, expectation, effectiveSignal);
+      if (!evaluated.ok) {
+        return {
+          ok: false,
+          reason: evaluated.reason === 'image_unapproved' ? 'unsupported' : 'target_changed',
+        };
+      }
+      return { ok: true, tuple: evaluated.tuple };
+    } catch {
+      return { ok: false, reason: 'unavailable' };
     }
   }
 
@@ -868,30 +919,34 @@ export class DockerService {
     signal: AbortSignal,
   ): Promise<ManagedLogStreamOpenResult> {
     const container = this.docker.getContainer(target.localContainerId);
+    let runIdentity: string;
 
     try {
-      // SAFETY: Dockerode Container.inspect produces the narrow fields read below
-      // (identity, managed/server labels, Running/Paused/Restarting, Tty, log driver).
-      const info = (await this.awaitWithTransportSignal(
+      const resolved = await this.buildRuntimeExpectation(
+        target.serverId,
+        target.localContainerId,
+        signal,
+      );
+      if (!resolved.ok) return { ok: false, reason: 'source_unavailable' };
+      const raw = await this.awaitWithTransportSignal(
         container.inspect({ abortSignal: signal }),
         signal,
-      )) as ConsoleContainerInspect;
-      const labels = info.Config?.Labels;
-      const matches =
-        info.Id === target.localContainerId &&
-        labels?.['minepanel.managed'] === 'true' &&
-        labels?.['minepanel.server-id'] === target.serverId &&
-        info.State?.Running === true &&
-        info.State?.Paused !== true &&
-        info.State?.Restarting !== true &&
-        info.Config?.Tty === false;
-      if (!matches) {
-        return { ok: false, reason: 'target_changed' };
+      );
+      const evaluated = evaluateRuntimeTarget(raw, resolved.expectation);
+      if (!evaluated.ok) {
+        return {
+          ok: false,
+          reason: evaluated.reason === 'image_unapproved' ? 'unsupported' : 'target_changed',
+        };
       }
-      const driver = info.HostConfig?.LogConfig?.Type;
+      // SAFETY: the shared matcher validated HostConfig.LogConfig.Type is a
+      // non-empty string; the supported-driver gate reads only that field.
+      const driver = (raw as { HostConfig?: { LogConfig?: { Type?: unknown } } }).HostConfig
+        ?.LogConfig?.Type;
       if (!isSupportedLogDriver(driver)) {
         return { ok: false, reason: 'source_unavailable' };
       }
+      runIdentity = evaluated.tuple.startedAt;
     } catch (error) {
       return { ok: false, reason: this.parseLogStreamOpenFailure(error) };
     }
@@ -935,7 +990,7 @@ export class DockerService {
         this.destroyConsoleStream(stream);
       },
     });
-    return { ok: true, handle };
+    return { ok: true, handle, runIdentity };
   }
 
   private decodeDockerLogPayload(buffer: Buffer): string {
@@ -969,19 +1024,45 @@ export class DockerService {
     return 'source_unavailable';
   }
 
-  private isMatchingConsoleContainer(
-    info: ConsoleContainerInspect,
-    target: ConsoleTarget,
-  ): boolean {
-    const labels = info.Config?.Labels;
-    return (
-      info.Id === target.localContainerId &&
-      labels?.['minepanel.managed'] === 'true' &&
-      labels?.['minepanel.server-id'] === target.serverId &&
-      info.State?.Running === true &&
-      info.State?.Paused !== true &&
-      info.State?.Restarting !== true
+  /* eslint-disable anti-slop/no-runtime-typeof, anti-slop/require-safety-comment-for-type-assertion */
+  private async inspectRuntimeTuple(
+    container: Dockerode.Container,
+    expectation: RuntimeTargetExpectation,
+    signal: AbortSignal,
+  ): Promise<RuntimeTargetEvaluation> {
+    const raw = await this.awaitWithTransportSignal(
+      container.inspect({ abortSignal: signal }),
+      signal,
     );
+    return evaluateRuntimeTarget(raw, expectation);
+  }
+
+  private async resolveApprovedImageId(signal: AbortSignal): Promise<string | null> {
+    const dockerConfig = this.readDockerConfig();
+    const raw = await this.awaitWithTransportSignal(
+      Promise.resolve(this.docker.getImage(dockerConfig.image).inspect()),
+      signal,
+    );
+    if (typeof raw !== 'object' || raw === null) return null;
+    // SAFETY: Dockerode Image.inspect resolves the daemon image inspect whose
+    // Id is the immutable sha256 image ID; only that field is read here.
+    const id = (raw as { Id?: unknown }).Id;
+    return typeof id === 'string' && CANONICAL_IMAGE_ID.test(id) ? id : null;
+  }
+
+  private async buildRuntimeExpectation(
+    serverId: string,
+    containerId: string,
+    signal: AbortSignal,
+  ): Promise<
+    | Readonly<{ ok: true; expectation: RuntimeTargetExpectation }>
+    | Readonly<{ ok: false; reason: 'unsupported' }>
+  > {
+    const dockerConfig = this.readDockerConfig();
+    const dataBindSource = this.resolveDataDir(dockerConfig.mcDataBindSource, serverId);
+    const approvedImageId = await this.resolveApprovedImageId(signal);
+    if (approvedImageId === null) return { ok: false, reason: 'unsupported' };
+    return { ok: true, expectation: { serverId, containerId, dataBindSource, approvedImageId } };
   }
 
   private awaitWithTransportSignal<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {

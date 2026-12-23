@@ -37,7 +37,7 @@ const receiptFor = (
 ): Promise<ExecutionReceipt> =>
   trustedExecutionReceipt(reservation, {
     phase: 'OUTCOME_UNKNOWN',
-    runIdentity: 'run-1',
+    runIdentity: '2026-01-01T00:00:00.000000000Z',
     execId: 'exec-1',
     exitCode: null,
     ...overrides,
@@ -327,7 +327,7 @@ describe('RconAdmissionService', () => {
       });
       return trustedExecutionReceipt(ticket, {
         phase: 'OUTCOME_UNKNOWN',
-        runIdentity: 'run-1',
+        runIdentity: '2026-01-01T00:00:00.000000000Z',
         execId: 'exec-1',
       });
     };
@@ -348,7 +348,7 @@ describe('RconAdmissionService', () => {
       lease,
       await receiptFor(lease, {
         phase: 'OUTCOME_UNKNOWN',
-        runIdentity: 'run-1',
+        runIdentity: '2026-01-01T00:00:00.000000000Z',
         execId: 'exec-1',
       }),
     );
@@ -357,7 +357,7 @@ describe('RconAdmissionService', () => {
       lease,
       await receiptFor(lease, {
         phase: 'EXIT_CONFIRMED',
-        runIdentity: 'run-2',
+        runIdentity: '2026-01-01T00:00:01.000000000Z',
         execId: 'exec-1',
         exitCode: 0,
       }),
@@ -367,7 +367,7 @@ describe('RconAdmissionService', () => {
       lease,
       await receiptFor(lease, {
         phase: 'EXIT_CONFIRMED',
-        runIdentity: 'run-1',
+        runIdentity: '2026-01-01T00:00:00.000000000Z',
         execId: 'exec-2',
         exitCode: 0,
       }),
@@ -377,7 +377,7 @@ describe('RconAdmissionService', () => {
       lease,
       await receiptFor(lease, {
         phase: 'EXIT_CONFIRMED',
-        runIdentity: 'run-1',
+        runIdentity: '2026-01-01T00:00:00.000000000Z',
         execId: 'exec-1',
         exitCode: 0,
       }),
@@ -443,7 +443,7 @@ describe('RconAdmissionService', () => {
       await receiptFor(unused, {
         phase: 'NEVER_INVOKED',
         execId: null,
-        runIdentity: 'run-1',
+        runIdentity: '2026-01-01T00:00:00.000000000Z',
       }),
     );
     expect(() => admission.reserveSlot('server-1')).not.toThrow();

@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { ConsoleStartGateError } from 'src/console/console.errors';
 import type { Server } from 'src/db/schema';
-import { APPROVED_MINECRAFT_IMAGE, DockerService } from 'src/docker/docker.service';
+import { DockerService } from 'src/docker/docker.service';
 import { DockerLogFrameDecoder } from 'src/realtime/stream-output';
 import type { FenceTx } from 'src/servers/lifecycle-fence';
 import {
@@ -151,7 +151,7 @@ class TelemetryAdmissionError extends Error {
 
 export type PlayerTelemetryDockerSeam = Pick<
   DockerService,
-  'inspectContainer' | 'samplePlayerList' | 'openManagedLogStream'
+  'inspectRuntimeTarget' | 'samplePlayerList' | 'openManagedLogStream'
 >;
 
 @Injectable()
@@ -245,21 +245,22 @@ export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
   }
 
   async inspectRun(
-    _serverId: string,
+    serverId: string,
     containerId: string,
-    _signal: AbortSignal,
+    signal: AbortSignal,
   ): Promise<
     | Readonly<{ ok: true; runIdentity: string }>
     | Readonly<{ ok: false; reason: PlayerTelemetrySourceFailure }>
   > {
     try {
-      const info = await this.docker.inspectContainer(containerId);
-      if (!info.running || info.id !== containerId) {
-        return { ok: false, reason: 'target_changed' };
+      const inspected = await this.docker.inspectRuntimeTarget(serverId, containerId, signal);
+      if (!inspected.ok) {
+        return {
+          ok: false,
+          reason: inspected.reason === 'unavailable' ? 'source_unavailable' : inspected.reason,
+        };
       }
-      if (info.status === 'paused') return { ok: false, reason: 'target_changed' };
-      if (info.image !== APPROVED_MINECRAFT_IMAGE) return { ok: false, reason: 'unsupported' };
-      return { ok: true, runIdentity: info.startedAt };
+      return { ok: true, runIdentity: inspected.tuple.startedAt };
     } catch {
       return { ok: false, reason: 'source_unavailable' };
     }
@@ -270,17 +271,6 @@ export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
     containerId: string,
     signal: AbortSignal,
   ): Promise<PlayerTelemetryLogOpen> {
-    let runIdentity: string;
-    try {
-      const info = await this.docker.inspectContainer(containerId);
-      if (!info.running || info.id !== containerId || info.status === 'paused') {
-        return { ok: false, reason: 'target_changed' };
-      }
-      if (info.image !== APPROVED_MINECRAFT_IMAGE) return { ok: false, reason: 'unsupported' };
-      runIdentity = info.startedAt;
-    } catch {
-      return { ok: false, reason: 'source_unavailable' };
-    }
     const opened = await this.docker.openManagedLogStream(
       { serverId, localContainerId: containerId },
       signal,
@@ -289,7 +279,7 @@ export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
     // SAFETY: Dockerode log handles expose Readable; the bounded multiplex
     // decoder above validates every frame before any line is emitted.
     const lines = decodePlayerLogLines(opened.handle.stream as AsyncIterable<Buffer>);
-    return { ok: true, runIdentity, lines };
+    return { ok: true, runIdentity: opened.runIdentity, lines };
   }
 
   /**

@@ -1,11 +1,29 @@
-/* eslint-disable anti-slop/require-safety-comment-for-type-assertion */
+/* eslint-disable anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-unsafe-dictionary-type, anti-slop/no-chained-type-assertions, anti-slop/no-known-value-widening */
 import crypto from 'node:crypto';
+import { Readable } from 'node:stream';
+import { ConfigService } from '@nestjs/config';
 import type { DrizzleDB } from 'src/db/db.module';
 import type { Server } from 'src/db/schema';
-import { APPROVED_MINECRAFT_IMAGE } from 'src/docker/docker.service';
+import { DockerService } from 'src/docker/docker.service';
+import {
+  evaluateRuntimeTarget,
+  type RuntimeTargetExpectation,
+} from 'src/docker/runtime-target-identity';
 import type { ExecutionReceipt, ExecutionTicket } from 'src/servers/execution-receipt';
 import { RCON_BOOT_BARRIER_MS, RconAdmissionService } from 'src/servers/rcon-admission.service';
 import { buildServerTargetTuple, type ServerTargetTuple } from 'src/servers/target-identity';
+import {
+  runtimeDriftCases,
+  runtimeExcludedFieldCases,
+  runtimeMalformedCases,
+} from '../../test/support/runtime-drift-cases';
+import {
+  makeRuntimeContainerInspect,
+  RUNTIME_TEST_IMAGE_ID,
+  RUNTIME_TEST_STARTED_AT_CANONICAL,
+  type RuntimeInspectRecord,
+  runtimeBindSource,
+} from '../../test/support/runtime-inspect-fixture';
 import {
   type TrustedReceiptSpec,
   trustedExecutionReceipt,
@@ -24,7 +42,7 @@ const receiptFor = (
 ): Promise<ExecutionReceipt> =>
   trustedExecutionReceipt(ticket, {
     phase: 'EXIT_CONFIRMED',
-    runIdentity: 'run-1',
+    runIdentity: '2026-01-01T00:00:00.000000000Z',
     execId: 'exec-1',
     exitCode: 0,
     ...overrides,
@@ -159,7 +177,7 @@ const openAdmission = (state: {
 const contextFor = (
   row: Server,
   lease: CollectorLease,
-  expectedRunIdentity = '2026-12-20T00:00:00Z',
+  expectedRunIdentity = '2026-12-20T00:00:00.000000000Z',
 ): TelemetrySampleContext => ({
   expectedTarget: tupleOf(row),
   expectedRunIdentity,
@@ -167,23 +185,36 @@ const contextFor = (
 });
 
 describe('DockerPlayerTelemetrySource profile fence', () => {
-  const sourceFor = (image: string, status = 'running') => {
+  const expectationFor = (row: Server & { containerId: string }): RuntimeTargetExpectation => ({
+    serverId: row.id,
+    containerId: row.containerId,
+    dataBindSource: runtimeBindSource(row.id),
+    approvedImageId: RUNTIME_TEST_IMAGE_ID,
+  });
+
+  const sourceFor = (overrides: { imageId?: string; paused?: boolean; startedAt?: string }) => {
     const row = serverRow(crypto.randomUUID(), containerId('profile'));
     const lease = makeLease();
     const state = { locked: row, leaseCurrent: true, lease };
     const docker = {
-      inspectContainer: async (id: string) => ({
-        id,
-        name: 'test',
-        image,
-        status,
-        running: true,
-        restartCount: 0,
-        startedAt: '2026-12-20T00:00:00Z',
-        finishedAt: '',
-        exitCode: 0,
-        oomKilled: false,
-      }),
+      inspectRuntimeTarget: async () => {
+        const evaluated = evaluateRuntimeTarget(
+          makeRuntimeContainerInspect({
+            serverId: row.id,
+            containerId: row.containerId,
+            imageId: overrides.imageId ?? RUNTIME_TEST_IMAGE_ID,
+            paused: overrides.paused ?? false,
+            startedAt: overrides.startedAt ?? RUNTIME_TEST_STARTED_AT_CANONICAL,
+          }),
+          expectationFor(row),
+        );
+        return evaluated.ok
+          ? { ok: true as const, tuple: evaluated.tuple }
+          : {
+              ok: false as const,
+              reason: evaluated.reason === 'image_unapproved' ? 'unsupported' : 'target_changed',
+            };
+      },
       samplePlayerList: async (
         _serverId: string,
         _containerId: string,
@@ -208,20 +239,20 @@ describe('DockerPlayerTelemetrySource profile fence', () => {
     return { source, row, lease };
   };
 
-  it('accepts only the approved pinned image and rejects paused targets', async () => {
-    const approved = sourceFor(APPROVED_MINECRAFT_IMAGE);
+  it('accepts only the daemon image ID resolved from the approved reference and rejects paused targets', async () => {
+    const approved = sourceFor({});
     await expect(
       approved.source.inspectRun(
         approved.row.id,
         approved.row.containerId,
         new AbortController().signal,
       ),
-    ).resolves.toEqual({ ok: true, runIdentity: '2026-12-20T00:00:00Z' });
-    const other = sourceFor('other-image');
+    ).resolves.toEqual({ ok: true, runIdentity: RUNTIME_TEST_STARTED_AT_CANONICAL });
+    const other = sourceFor({ imageId: `sha256:${'f'.repeat(64)}` });
     await expect(
       other.source.inspectRun(other.row.id, other.row.containerId, new AbortController().signal),
     ).resolves.toEqual({ ok: false, reason: 'unsupported' });
-    const paused = sourceFor(APPROVED_MINECRAFT_IMAGE, 'paused');
+    const paused = sourceFor({ paused: true });
     await expect(
       paused.source.inspectRun(paused.row.id, paused.row.containerId, new AbortController().signal),
     ).resolves.toEqual({ ok: false, reason: 'target_changed' });
@@ -256,7 +287,7 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
 
     let dockerCalls = 0;
     const docker = {
-      inspectContainer: async () => {
+      inspectRuntimeTarget: async () => {
         throw new Error('unused');
       },
       samplePlayerList: async (
@@ -334,7 +365,7 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
     const seen: string[] = [];
     let capturedRunIdentity: string | undefined;
     const docker = {
-      inspectContainer: async () => {
+      inspectRuntimeTarget: async () => {
         throw new Error('unused');
       },
       samplePlayerList: async (
@@ -376,7 +407,7 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
       ),
     ).resolves.toMatchObject({ ok: true, count: 3 });
     expect(seen).toEqual(['confirmed', 'gate']);
-    expect(capturedRunIdentity).toBe('2026-12-20T00:00:00Z');
+    expect(capturedRunIdentity).toBe('2026-12-20T00:00:00.000000000Z');
 
     // Ownership/shutdown loss between reservation and start denies with zero start.
     state.locked = row;
@@ -443,7 +474,7 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
     );
     let dockerCalls = 0;
     const docker = {
-      inspectContainer: async () => {
+      inspectRuntimeTarget: async () => {
         throw new Error('unused');
       },
       samplePlayerList: async (
@@ -515,7 +546,7 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
     });
     let signalSeen: AbortSignal | undefined;
     const docker = {
-      inspectContainer: async () => {
+      inspectRuntimeTarget: async () => {
         throw new Error('unused');
       },
       samplePlayerList: async (
@@ -576,5 +607,131 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
       ),
     ).resolves.toEqual({ ok: false, reason: 'admission_busy' });
     admission.onModuleDestroy();
+  });
+});
+
+describe('DockerPlayerTelemetrySource runtime target drift at the Docker boundary', () => {
+  const telemetryReply = (): Readable =>
+    Readable.from([frame(Buffer.from('There are 0 of a max of 20 players online:'))]);
+
+  const dockerServiceFor = (inspections: ReadonlyArray<RuntimeInspectRecord>) => {
+    const queue = [...inspections];
+    const execStart = jest.fn().mockImplementation(async () => telemetryReply());
+    const exec = jest.fn(async () => ({
+      id: 'exec-1',
+      start: execStart,
+      inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 0 }),
+    }));
+    const inspect = jest.fn(async () => {
+      if (queue.length > 1) return queue.shift();
+      return queue[0];
+    });
+    const fakeDocker = {
+      getContainer: jest.fn(() => ({ inspect, exec })),
+      getImage: jest.fn(() => ({
+        inspect: jest.fn().mockResolvedValue({ Id: RUNTIME_TEST_IMAGE_ID }),
+      })),
+    };
+    const docker = new DockerService(
+      // SAFETY: DockerService only calls getContainer().inspect/exec and
+      // getImage().inspect on the telemetry sample transport path.
+      fakeDocker as unknown as ConstructorParameters<typeof DockerService>[0],
+      new ConfigService({}),
+    );
+    return { docker, inspect, exec, execStart };
+  };
+
+  const sampleWith = async (
+    row: Server & { containerId: string },
+    docker: DockerService,
+  ): Promise<Awaited<ReturnType<DockerPlayerTelemetrySource['sampleList']>>> => {
+    const lease = makeLease();
+    const admission = openAdmission({ locked: row, leaseCurrent: true, lease });
+    const source = new DockerPlayerTelemetrySource(
+      docker,
+      admission,
+      leasesFor({ leaseCurrent: true }),
+    );
+    try {
+      return await source.sampleList(
+        row.id,
+        row.containerId,
+        new AbortController().signal,
+        contextFor(row, lease, RUNTIME_TEST_STARTED_AT_CANONICAL),
+      );
+    } finally {
+      admission.onModuleDestroy();
+    }
+  };
+
+  const rowFor = (): Server & { containerId: string } =>
+    serverRow(
+      crypto.randomUUID(),
+      crypto.createHash('sha256').update(crypto.randomUUID()).digest('hex'),
+    );
+
+  const driftContextFor = (row: Server & { containerId: string }) => ({
+    serverId: row.id,
+    containerId: row.containerId,
+    otherContainerId: crypto.randomBytes(32).toString('hex'),
+    bindSource: runtimeBindSource(row.id),
+  });
+
+  it('rejects every included runtime field drift before exec.start with zero dispatch', async () => {
+    const row = rowFor();
+    const base = makeRuntimeContainerInspect({ serverId: row.id, containerId: row.containerId });
+    for (const [name, mutate] of runtimeDriftCases(driftContextFor(row))) {
+      const drifted = structuredClone(base);
+      mutate(drifted);
+      const { docker, exec, execStart } = dockerServiceFor([base, drifted]);
+      const result = await sampleWith(row, docker);
+      if (result.ok) throw new Error(`telemetry accepted pre-start drift on ${name}`);
+      expect(result).toEqual({ ok: false, reason: 'target_changed' });
+      expect(exec).toHaveBeenCalledTimes(1);
+      expect(execStart).not.toHaveBeenCalled();
+    }
+  });
+
+  it('withholds every included runtime field drift after reply before releasing a count', async () => {
+    const row = rowFor();
+    const base = makeRuntimeContainerInspect({ serverId: row.id, containerId: row.containerId });
+    for (const [name, mutate] of runtimeDriftCases(driftContextFor(row))) {
+      const drifted = structuredClone(base);
+      mutate(drifted);
+      const { docker, execStart } = dockerServiceFor([base, base, drifted]);
+      const result = await sampleWith(row, docker);
+      if (result.ok) throw new Error(`telemetry released count on post-reply drift on ${name}`);
+      expect(result).toEqual({ ok: false, reason: 'target_changed' });
+      expect(execStart).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(result)).not.toContain('count');
+    }
+  });
+
+  it('rejects every malformed or ambiguous runtime inspect with zero exec', async () => {
+    const row = rowFor();
+    const base = makeRuntimeContainerInspect({ serverId: row.id, containerId: row.containerId });
+    for (const [name, mutate] of runtimeMalformedCases(runtimeBindSource(row.id))) {
+      const malformed = structuredClone(base);
+      mutate(malformed);
+      const { docker, exec } = dockerServiceFor([malformed]);
+      const result = await sampleWith(row, docker);
+      if (result.ok) throw new Error(`telemetry accepted malformed inspect on ${name}`);
+      expect(result).toEqual({ ok: false, reason: 'target_changed' });
+      expect(exec).not.toHaveBeenCalled();
+    }
+  });
+
+  it('accepts excluded display/timestamp field changes without false conflict', async () => {
+    const row = rowFor();
+    const base = makeRuntimeContainerInspect({ serverId: row.id, containerId: row.containerId });
+    for (const [name, mutate] of runtimeExcludedFieldCases()) {
+      const displayChanged = structuredClone(base);
+      mutate(displayChanged);
+      const { docker, execStart } = dockerServiceFor([base, displayChanged, displayChanged]);
+      const result = await sampleWith(row, docker);
+      if (!result.ok) throw new Error(`telemetry false conflict on excluded field ${name}`);
+      expect(result.count).toBe(0);
+      expect(execStart).toHaveBeenCalledTimes(1);
+    }
   });
 });

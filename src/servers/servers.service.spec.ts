@@ -1822,7 +1822,7 @@ describe('ServersService', () => {
       admission.finish(
         lease,
         await trustedExecutionReceipt(lease, {
-          runIdentity: 'run-1',
+          runIdentity: '2026-01-01T00:00:00.000000000Z',
           execId: 'exec-1',
           phase: 'OUTCOME_UNKNOWN',
         }),

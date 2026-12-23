@@ -1,3 +1,4 @@
+/* eslint-disable anti-slop/no-unsafe-dictionary-type, anti-slop/no-unknown-parameters */
 import { PassThrough, type Readable } from 'node:stream';
 import { ConfigService } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
@@ -11,10 +12,24 @@ import type {
 } from 'src/console/console.types';
 import type { ExecutionTicket } from 'src/servers/execution-receipt';
 import { verifyExecutionReceipt } from 'src/servers/execution-receipt';
+import type { InspectMutator } from '../../test/support/runtime-drift-cases';
+import {
+  deleteInspectPath,
+  makeRuntimeContainerInspect,
+  RUNTIME_TEST_IMAGE_ID,
+  RUNTIME_TEST_STARTED_AT_CANONICAL,
+  type RuntimeInspectRecord,
+  runtimeBindSource,
+  setInspectPath,
+} from '../../test/support/runtime-inspect-fixture';
 import { DOCKERODE } from './docker.constants';
 import { DockerService } from './docker.service';
 
-const target: ConsoleTarget = { serverId: 'server-uuid-1', localContainerId: 'container-id-1' };
+const target: ConsoleTarget = {
+  serverId: '11111111-1111-4111-8111-111111111111',
+  localContainerId: 'a'.repeat(64),
+};
+const OTHER_CONTAINER_ID = 'b'.repeat(64);
 
 const frame = (type: number, payload: Buffer | string): Buffer => {
   const body = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');
@@ -33,11 +48,18 @@ const containerInspect = (overrides?: {
   restarting?: boolean;
 }) => ({
   Id: overrides?.id ?? target.localContainerId,
+  Image: RUNTIME_TEST_IMAGE_ID,
   Config: {
     Labels: {
       'minepanel.managed': overrides?.managed ?? 'true',
       'minepanel.server-id': overrides?.serverId ?? target.serverId,
     },
+    Tty: false,
+    OpenStdin: false,
+    User: '',
+    WorkingDir: '',
+    Entrypoint: ['/entrypoint.sh'],
+    Cmd: null,
     Env: ['SECRET_SHOULD_NOT_LEAK=1'],
   },
   State: {
@@ -46,7 +68,34 @@ const containerInspect = (overrides?: {
     Restarting: overrides?.restarting ?? false,
     StartedAt: '2026-01-01T00:00:00.000Z',
   },
+  HostConfig: {
+    Binds: [`${runtimeBindSource(target.serverId)}:/data`],
+    Memory: 1024 * 1024 * 1024,
+    NanoCpus: 2_000_000_000,
+    PidsLimit: 512,
+    Privileged: false,
+    ReadonlyRootfs: false,
+    NetworkMode: 'minepanel_network',
+    RestartPolicy: { Name: 'unless-stopped' },
+    PortBindings: { '25565/tcp': [{ HostIp: '', HostPort: '25565' }] },
+    LogConfig: { Type: 'json-file' },
+  },
+  Mounts: [
+    {
+      Type: 'bind',
+      Source: runtimeBindSource(target.serverId),
+      Destination: '/data',
+      Mode: 'rw',
+      RW: true,
+    },
+  ],
 });
+
+const makeRuntimeInspect = (): RuntimeInspectRecord =>
+  makeRuntimeContainerInspect({
+    serverId: target.serverId,
+    containerId: target.localContainerId,
+  });
 
 const statusError = (statusCode: number): Error =>
   Object.assign(new Error(`docker status ${statusCode}`), { statusCode });
@@ -66,6 +115,7 @@ const makeStream = (chunks: Buffer[]): PassThrough => {
 describe('DockerService console transport', () => {
   let service: DockerService;
   let containerInspections: jest.Mock;
+  let imageInspections: jest.Mock;
   let execCreate: jest.Mock;
   let execStart: jest.Mock;
   let execTerminalInspect: jest.Mock;
@@ -108,17 +158,24 @@ describe('DockerService console transport', () => {
   beforeEach(async () => {
     controller = new AbortController();
     containerInspections = jest.fn().mockResolvedValue(containerInspect());
+    imageInspections = jest.fn().mockResolvedValue({ Id: RUNTIME_TEST_IMAGE_ID });
     execCreate = jest.fn();
     const container = {
       inspect: containerInspections,
       exec: execCreate,
     };
-    const fakeDocker = { getContainer: jest.fn(() => container) };
+    const fakeDocker = {
+      getContainer: jest.fn(() => container),
+      getImage: jest.fn(() => ({ inspect: imageInspections })),
+    };
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         DockerService,
         { provide: DOCKERODE, useValue: fakeDocker },
-        { provide: ConfigService, useValue: { get: jest.fn() } },
+        {
+          provide: ConfigService,
+          useValue: { get: (_key: string, defaultValue?: string | number) => defaultValue },
+        },
       ],
     }).compile();
 
@@ -197,7 +254,7 @@ describe('DockerService console transport', () => {
   });
 
   it.each([
-    ['wrong container id', containerInspect({ id: 'other-container' })],
+    ['wrong container id', containerInspect({ id: OTHER_CONTAINER_ID })],
     ['missing managed label', containerInspect({ managed: 'false' })],
     ['wrong server label', containerInspect({ serverId: 'other-server' })],
     ['not running', containerInspect({ running: false })],
@@ -291,8 +348,9 @@ describe('DockerService console transport', () => {
       inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 0 }),
     });
     const execution = run({ verb: 'list' }, options({ beforeStart: () => gate.promise }));
-    await Promise.resolve();
-    await Promise.resolve();
+    for (let attempt = 0; attempt < 20 && execCreate.mock.calls.length === 0; attempt += 1) {
+      await Promise.resolve();
+    }
     expect(execCreate).toHaveBeenCalledTimes(1);
     expect(execStart).not.toHaveBeenCalled();
     gate.resolve();
@@ -568,7 +626,7 @@ describe('DockerService console transport', () => {
       serverId: target.serverId,
       generation: 1,
       ownerEpoch: null,
-      runIdentity: '2026-01-01T00:00:00.000Z',
+      runIdentity: RUNTIME_TEST_STARTED_AT_CANONICAL,
       execId: 'exec-1',
       inspectionSequence: 1,
       phase: 'EXIT_CONFIRMED',
@@ -628,5 +686,265 @@ describe('DockerService console transport', () => {
       failure: { reason: 'authorization_unavailable', phase: 'not_started' },
     });
     expect(execStart).toHaveBeenCalledTimes(1);
+  });
+
+  const set =
+    (path: readonly string[], value: unknown): InspectMutator =>
+    (inspect) => {
+      setInspectPath(inspect, path, value);
+    };
+
+  const preStartDriftCases: ReadonlyArray<readonly [string, InspectMutator]> = [
+    ['containerId', set(['Id'], OTHER_CONTAINER_ID)],
+    ['managedLabel', set(['Config', 'Labels', 'minepanel.managed'], 'false')],
+    [
+      'serverLabel',
+      set(['Config', 'Labels', 'minepanel.server-id'], '22222222-2222-4222-8222-222222222222'),
+    ],
+    ['running', set(['State', 'Running'], false)],
+    ['paused', set(['State', 'Paused'], true)],
+    ['restarting', set(['State', 'Restarting'], true)],
+    ['imageId', set(['Image'], `sha256:${'c'.repeat(64)}`)],
+    ['effectiveConfigDigest memory', set(['HostConfig', 'Memory'], 512 * 1024 * 1024)],
+    ['effectiveConfigDigest network', set(['HostConfig', 'NetworkMode'], 'bridge')],
+    ['effectiveConfigDigest user', set(['Config', 'User'], 'root')],
+    ['effectiveConfigDigest stdin', set(['Config', 'OpenStdin'], true)],
+    ['effectiveConfigDigest entrypoint', set(['Config', 'Entrypoint'], ['/bin/sh'])],
+    ['effectiveConfigDigest cmd', set(['Config', 'Cmd'], ['true'])],
+    ['effectiveConfigDigest readonlyRootfs', set(['HostConfig', 'ReadonlyRootfs'], true)],
+    ['effectiveConfigDigest privileged', set(['HostConfig', 'Privileged'], true)],
+    ['effectiveConfigDigest pids', set(['HostConfig', 'PidsLimit'], 1024)],
+    ['effectiveConfigDigest logType', set(['HostConfig', 'LogConfig', 'Type'], 'journald')],
+    ['effectiveConfigDigest portBindings', set(['HostConfig', 'PortBindings'], null)],
+    [
+      'effectiveConfigDigest restartPolicy',
+      set(['HostConfig', 'RestartPolicy'], { Name: 'always' }),
+    ],
+    ['binds', set(['HostConfig', 'Binds'], ['/other/:/data'])],
+    [
+      'dataMountKind',
+      set(
+        ['Mounts'],
+        [
+          {
+            Type: 'volume',
+            Source: runtimeBindSource(target.serverId),
+            Destination: '/data',
+            Mode: 'rw',
+            RW: true,
+          },
+        ],
+      ),
+    ],
+    [
+      'dataMountDestination',
+      set(
+        ['Mounts'],
+        [
+          {
+            Type: 'bind',
+            Source: runtimeBindSource(target.serverId),
+            Destination: '/other',
+            Mode: 'rw',
+            RW: true,
+          },
+        ],
+      ),
+    ],
+    [
+      'dataMountSource',
+      set(
+        ['Mounts'],
+        [{ Type: 'bind', Source: '/other', Destination: '/data', Mode: 'rw', RW: true }],
+      ),
+    ],
+    [
+      'dataMountMode',
+      set(
+        ['Mounts'],
+        [
+          {
+            Type: 'bind',
+            Source: runtimeBindSource(target.serverId),
+            Destination: '/data',
+            Mode: 'ro',
+            RW: false,
+          },
+        ],
+      ),
+    ],
+    ['startedAt', set(['State', 'StartedAt'], '2026-01-02T00:00:00.000Z')],
+  ];
+
+  it.each(
+    preStartDriftCases,
+  )('rejects pre-start runtime drift on %s before exec.start', async (_name, mutate) => {
+    const drifted = makeRuntimeInspect();
+    mutate(drifted);
+    containerInspections.mockResolvedValueOnce(makeRuntimeInspect()).mockResolvedValueOnce(drifted);
+    setExec({
+      start: jest.fn().mockResolvedValue(makeStream([frame(1, 'ok\n')])),
+      inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 0 }),
+    });
+    const beforeStart = jest.fn().mockResolvedValue(undefined);
+    const result = await run({ verb: 'list' }, options({ beforeStart }));
+    expect(result).toMatchObject({
+      ok: false,
+      failure: { reason: 'target_changed', phase: 'not_started' },
+    });
+    expect(execCreate).toHaveBeenCalledTimes(1);
+    expect(beforeStart).toHaveBeenCalledTimes(1);
+    expect(execStart).not.toHaveBeenCalled();
+    if (result.ok) throw new Error('expected refused console transport');
+    expect(verifyExecutionReceipt(result.receipt)).toMatchObject({
+      phase: 'NEVER_INVOKED',
+      startInvoked: false,
+    });
+  });
+
+  it.each(
+    preStartDriftCases,
+  )('withholds output on post-reply runtime drift on %s', async (_name, mutate) => {
+    const drifted = makeRuntimeInspect();
+    mutate(drifted);
+    containerInspections
+      .mockResolvedValueOnce(makeRuntimeInspect())
+      .mockResolvedValueOnce(makeRuntimeInspect())
+      .mockResolvedValueOnce(drifted);
+    setExec({
+      start: jest.fn().mockResolvedValue(makeStream([frame(1, 'secret-output\n')])),
+      inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 0 }),
+    });
+    const result = await run({ verb: 'list' });
+    expect(result).toMatchObject({
+      ok: false,
+      failure: { reason: 'target_changed', phase: 'finished' },
+    });
+    if (result.ok) throw new Error('output released despite post-reply drift');
+    expect(JSON.stringify(result)).not.toContain('secret-output');
+    expect(verifyExecutionReceipt(result.receipt)).toMatchObject({
+      phase: 'EXIT_CONFIRMED',
+      runIdentity: RUNTIME_TEST_STARTED_AT_CANONICAL,
+      startInvoked: true,
+      exitCode: 0,
+    });
+    expect(execStart).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<readonly [string, InspectMutator]>([
+    ['container Name', set(['Name'], '/renamed-display')],
+    ['Config.Hostname', set(['Config', 'Hostname'], 'other-hostname')],
+    ['Created timestamp', set(['Created'], '2024-01-01T00:00:00.000Z')],
+    ['FinishedAt timestamp', set(['State', 'FinishedAt'], '2026-01-01T00:00:05.000Z')],
+    ['State.Pid', set(['State', 'Pid'], 9999)],
+    ['State.Status', set(['State', 'Status'], 'running')],
+    ['RestartCount', set(['RestartCount'], 7)],
+    ['Config.Env', set(['Config', 'Env'], ['OTHER=1'])],
+    ['extra label', set(['Config', 'Labels', 'display'], 'ignored')],
+    ['declared Config.Image name', set(['Config', 'Image'], 'unapproved/name:1')],
+  ])('ignores excluded display/timestamp field %s without false conflict', async (_name, mutate) => {
+    const displayChanged = makeRuntimeInspect();
+    mutate(displayChanged);
+    containerInspections
+      .mockResolvedValueOnce(makeRuntimeInspect())
+      .mockResolvedValueOnce(displayChanged)
+      .mockResolvedValueOnce(displayChanged);
+    setExec({
+      start: jest.fn().mockResolvedValue(makeStream([frame(1, 'ok\n')])),
+      inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 0 }),
+    });
+    const result = await run({ verb: 'list' });
+    expect(result).toMatchObject({ ok: true, value: { output: 'ok\n', truncated: false } });
+  });
+
+  it.each<readonly [string, InspectMutator]>([
+    ['missing Tty', (inspect) => deleteInspectPath(inspect, ['Config', 'Tty'])],
+    ['missing Image', (inspect) => deleteInspectPath(inspect, ['Image'])],
+    ['missing Mounts', (inspect) => deleteInspectPath(inspect, ['Mounts'])],
+    ['missing Binds', (inspect) => deleteInspectPath(inspect, ['HostConfig', 'Binds'])],
+    ['missing StartedAt', (inspect) => deleteInspectPath(inspect, ['State', 'StartedAt'])],
+    ['missing Memory', (inspect) => deleteInspectPath(inspect, ['HostConfig', 'Memory'])],
+    ['Tty true', set(['Config', 'Tty'], true)],
+    ['zero StartedAt', set(['State', 'StartedAt'], '0001-01-01T00:00:00Z')],
+    ['offset StartedAt', set(['State', 'StartedAt'], '2026-01-01T00:00:00+01:00')],
+    ['malformed Image', set(['Image'], 'sha256:abc')],
+    [
+      'duplicate data mounts',
+      set(
+        ['Mounts'],
+        [
+          {
+            Type: 'bind',
+            Source: runtimeBindSource(target.serverId),
+            Destination: '/data',
+            Mode: 'rw',
+            RW: true,
+          },
+          {
+            Type: 'bind',
+            Source: runtimeBindSource(target.serverId),
+            Destination: '/data',
+            Mode: 'rw',
+            RW: true,
+          },
+        ],
+      ),
+    ],
+    [
+      'extra bind under managed data dir',
+      set(
+        ['Mounts'],
+        [
+          {
+            Type: 'bind',
+            Source: runtimeBindSource(target.serverId),
+            Destination: '/data',
+            Mode: 'rw',
+            RW: true,
+          },
+          {
+            Type: 'bind',
+            Source: `${runtimeBindSource(target.serverId)}/world`,
+            Destination: '/elsewhere',
+            Mode: 'rw',
+            RW: true,
+          },
+        ],
+      ),
+    ],
+  ])('rejects malformed or ambiguous runtime inspect (%s) before exec create', async (_name, mutate) => {
+    const malformed = makeRuntimeInspect();
+    mutate(malformed);
+    containerInspections.mockResolvedValue(malformed);
+    setExec({ start: jest.fn(), inspect: jest.fn() });
+    const result = await run({ verb: 'list' });
+    expect(result).toMatchObject({
+      ok: false,
+      failure: { reason: 'target_changed', phase: 'not_started' },
+    });
+    expect(execCreate).not.toHaveBeenCalled();
+    expect(execStart).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the trusted image reference does not resolve to a canonical daemon image ID', async () => {
+    imageInspections.mockResolvedValueOnce({ Id: 'sha256:not-unique' });
+    setExec({ start: jest.fn(), inspect: jest.fn() });
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
+      ok: false,
+      failure: { reason: 'target_changed', phase: 'not_started' },
+    });
+    expect(containerInspections).not.toHaveBeenCalled();
+    expect(execCreate).not.toHaveBeenCalled();
+
+    imageInspections.mockRejectedValueOnce(statusError(404));
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
+      ok: false,
+      failure: { reason: 'target_changed', phase: 'not_started' },
+    });
+    imageInspections.mockRejectedValueOnce(daemonError());
+    await expect(run({ verb: 'list' })).resolves.toMatchObject({
+      ok: false,
+      failure: { reason: 'daemon_unavailable', phase: 'not_started' },
+    });
   });
 });

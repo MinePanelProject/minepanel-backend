@@ -1,4 +1,5 @@
-/* eslint-disable anti-slop/no-chained-type-assertions, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, anti-slop/require-safety-comment-for-type-assertion */
+/* eslint-disable anti-slop/no-unsafe-dictionary-type, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-chained-type-assertions */
+/* eslint-disable anti-slop/require-safety-comment-for-type-assertion */
 /**
  * Test-only trusted receipt factory (outside the production import graph and
  * build: `test/` is excluded from `tsconfig.build.json`). Receipts are never
@@ -12,15 +13,22 @@ import { ConfigService } from '@nestjs/config';
 import { ConsoleStartGateError } from 'src/console/console.errors';
 import type { TransportResult } from 'src/console/console.types';
 import { DockerService } from 'src/docker/docker.service';
+import { parseDockerStartedAtUtcNanos } from 'src/docker/runtime-target-identity';
 import {
   type ExecutionReceipt,
   type ExecutionReceiptPhase,
   type ExecutionTicket,
   verifyExecutionReceipt,
 } from 'src/servers/execution-receipt';
+import {
+  makeRuntimeContainerInspect,
+  RUNTIME_TEST_IMAGE_ID,
+  RUNTIME_TEST_STARTED_AT,
+} from './runtime-inspect-fixture';
 
-const DEFAULT_RUN_IDENTITY = 'run-1';
+const DEFAULT_RUN_IDENTITY = RUNTIME_TEST_STARTED_AT;
 const DEFAULT_EXEC_ID = 'exec-1';
+export const TRUSTED_TEST_RUN_IDENTITY = '2026-01-01T00:00:00.000000000Z';
 
 export interface TrustedReceiptSpec {
   readonly phase: ExecutionReceiptPhase;
@@ -72,9 +80,12 @@ const makeService = (container: {
   exec: () => Promise<unknown>;
 }) =>
   new DockerService(
-    // SAFETY: DockerService only calls getContainer().inspect/exec on the
-    // scripted console transport path driven by this test factory.
-    { getContainer: () => container } as unknown as ConstructorParameters<typeof DockerService>[0],
+    // SAFETY: DockerService only calls getContainer().inspect/exec and
+    // getImage().inspect on the scripted console transport path driven here.
+    {
+      getContainer: () => container,
+      getImage: () => ({ inspect: async () => ({ Id: RUNTIME_TEST_IMAGE_ID }) }),
+    } as unknown as ConstructorParameters<typeof DockerService>[0],
     new ConfigService({}),
   );
 
@@ -97,22 +108,12 @@ const runTransport = (
   );
 };
 
-const matchingInspect = (ticket: ExecutionTicket, startedAt: string) => async () => ({
-  Id: containerIdFor(ticket),
-  Config: {
-    Labels: {
-      'minepanel.managed': 'true',
-      'minepanel.server-id': ticket.serverId,
-    },
-    Tty: false,
-  },
-  State: {
-    Running: true,
-    Paused: false,
-    Restarting: false,
-    StartedAt: startedAt,
-  },
-});
+const matchingInspect = (ticket: ExecutionTicket, startedAt: string) => async () =>
+  makeRuntimeContainerInspect({
+    serverId: ticket.serverId,
+    containerId: containerIdFor(ticket),
+    startedAt,
+  });
 
 /**
  * Produces a genuine transport receipt for the exact ticket object. The
@@ -123,7 +124,11 @@ export const trustedExecutionReceipt = async (
   ticket: ExecutionTicket,
   spec: TrustedReceiptSpec,
 ): Promise<ExecutionReceipt> => {
-  const runIdentity = spec.runIdentity === undefined ? DEFAULT_RUN_IDENTITY : spec.runIdentity;
+  const rawRun = spec.runIdentity === undefined ? DEFAULT_RUN_IDENTITY : spec.runIdentity;
+  const runIdentity = rawRun === null ? null : (parseDockerStartedAtUtcNanos(rawRun) ?? null);
+  if (rawRun !== null && runIdentity === null) {
+    throw new Error('trusted factory requires a UTC nanosecond StartedAt run identity');
+  }
   const execId = spec.execId === undefined ? DEFAULT_EXEC_ID : spec.execId;
 
   let result: TransportResult;
@@ -244,7 +249,7 @@ export const trustedNeverInvokedReceipt = (
 ): Promise<ExecutionReceipt> =>
   trustedExecutionReceipt(ticket, {
     phase: 'NEVER_INVOKED',
-    runIdentity: 'run-1',
+    runIdentity: '2026-01-01T00:00:00.000000000Z',
     execId: null,
     ...overrides,
   });

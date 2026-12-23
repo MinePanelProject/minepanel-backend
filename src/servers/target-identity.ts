@@ -1,4 +1,4 @@
-/* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/require-safety-comment-for-type-assertion */
+/* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-chained-type-assertions */
 import type { Server } from 'src/db/schema';
 
 /**
@@ -25,6 +25,8 @@ export const SERVER_TARGET_TUPLE_FIELDS = [
   'allowFlight',
   'worldPath',
 ] as const;
+
+export type ServerTargetSource = Pick<Server, (typeof SERVER_TARGET_TUPLE_FIELDS)[number]>;
 
 export type ServerTargetTuple = Readonly<{
   id: string;
@@ -63,41 +65,73 @@ const isExactString = (value: unknown): value is string => typeof value === 'str
 const isNullableExactString = (value: unknown): value is string | null =>
   value === null || typeof value === 'string';
 
-/** Builds the frozen tuple from a server row; null when the row is not a valid RUNNING target. */
-export const buildServerTargetTuple = (row: Server): ServerTargetTuple | null => {
-  if (!isCanonicalUuid(row.id)) return null;
-  if (!isCanonicalDockerId(row.containerId)) return null;
-  if (row.status !== 'RUNNING') return null;
-  if (!isExactString(row.provider) || !isExactString(row.version)) return null;
-  if (!isSafeInteger(row.port) || !isSafeInteger(row.maxPlayers)) return null;
-  if (!isSafeInteger(row.memoryLimitMb) || !isSafeInteger(row.viewDistance)) return null;
-  if (!isExactString(row.difficulty) || !isExactString(row.gamemode)) return null;
-  if (typeof row.pvp !== 'boolean' || typeof row.onlineMode !== 'boolean') return null;
-  if (typeof row.allowFlight !== 'boolean') return null;
-  if (!isNullableExactString(row.motd)) return null;
-  if (!isNullableExactString(row.levelSeed)) return null;
-  if (!isNullableExactString(row.worldPath)) return null;
+/** Builds the frozen tuple from a validated record; null when not a valid RUNNING target. */
+const tupleFromRecord = (row: Record<string, unknown>): ServerTargetTuple | null => {
+  const id = row.id;
+  const containerId = row.containerId;
+  const status = row.status;
+  const provider = row.provider;
+  const version = row.version;
+  const port = row.port;
+  const maxPlayers = row.maxPlayers;
+  const difficulty = row.difficulty;
+  const gamemode = row.gamemode;
+  const pvp = row.pvp;
+  const memoryLimitMb = row.memoryLimitMb;
+  const motd = row.motd;
+  const levelSeed = row.levelSeed;
+  const onlineMode = row.onlineMode;
+  const viewDistance = row.viewDistance;
+  const allowFlight = row.allowFlight;
+  const worldPath = row.worldPath;
+
+  if (!isCanonicalUuid(id)) return null;
+  if (!isCanonicalDockerId(containerId)) return null;
+  if (status !== 'RUNNING') return null;
+  if (!isExactString(provider) || !isExactString(version)) return null;
+  if (!isSafeInteger(port) || !isSafeInteger(maxPlayers)) return null;
+  if (!isSafeInteger(memoryLimitMb) || !isSafeInteger(viewDistance)) return null;
+  if (!isExactString(difficulty) || !isExactString(gamemode)) return null;
+  if (typeof pvp !== 'boolean' || typeof onlineMode !== 'boolean') return null;
+  if (typeof allowFlight !== 'boolean') return null;
+  if (!isNullableExactString(motd)) return null;
+  if (!isNullableExactString(levelSeed)) return null;
+  if (!isNullableExactString(worldPath)) return null;
 
   return Object.freeze({
-    id: row.id,
-    containerId: row.containerId,
-    status: 'RUNNING',
-    provider: row.provider,
-    version: row.version,
-    port: row.port,
-    maxPlayers: row.maxPlayers,
-    difficulty: row.difficulty,
-    gamemode: row.gamemode,
-    pvp: row.pvp,
-    memoryLimitMb: row.memoryLimitMb,
-    motd: row.motd,
-    levelSeed: row.levelSeed,
-    onlineMode: row.onlineMode,
-    viewDistance: row.viewDistance,
-    allowFlight: row.allowFlight,
-    worldPath: row.worldPath,
+    id,
+    containerId,
+    status: 'RUNNING' as const,
+    provider,
+    version,
+    port,
+    maxPlayers,
+    difficulty,
+    gamemode,
+    pvp,
+    memoryLimitMb,
+    motd,
+    levelSeed,
+    onlineMode,
+    viewDistance,
+    allowFlight,
+    worldPath,
   });
 };
+
+/** Parses a raw server-row projection; extra non-tuple columns are ignored. */
+export const buildServerTargetTupleFromFields = (input: unknown): ServerTargetTuple | null => {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) return null;
+  const row = input as Record<string, unknown>;
+  for (const field of SERVER_TARGET_TUPLE_FIELDS) {
+    if (!Object.hasOwn(row, field)) return null;
+  }
+  return tupleFromRecord(row);
+};
+
+/** Builds the frozen tuple from a server row; null when the row is not a valid RUNNING target. */
+export const buildServerTargetTuple = (row: ServerTargetSource): ServerTargetTuple | null =>
+  tupleFromRecord(row as unknown as Record<string, unknown>);
 
 /**
  * Validates an externally captured expected tuple: exact key set, canonical

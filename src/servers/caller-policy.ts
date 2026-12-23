@@ -1,6 +1,10 @@
 import { sql } from 'drizzle-orm';
 import type { DrizzleDB } from 'src/db/db.module';
 import { type ModPermission, modPermissions, serverAccess, servers, users } from 'src/db/schema';
+import {
+  buildServerTargetTupleFromFields,
+  type ServerTargetTuple,
+} from 'src/servers/target-identity';
 
 export type CallerPolicyExecutor = Pick<DrizzleDB, 'execute'>;
 
@@ -24,6 +28,7 @@ export type CallerPolicySnapshot =
       kind: 'allowed';
       role: 'ADMIN' | 'MOD';
       server: CallerPolicyServer;
+      target: ServerTargetTuple | null;
     }>;
 
 type CallerPolicyRow = {
@@ -36,6 +41,20 @@ type CallerPolicyRow = {
   containerId: string | null;
   visible: boolean;
   hasPermission: boolean;
+  provider: string | null;
+  version: string | null;
+  port: number | null;
+  maxPlayers: number | null;
+  difficulty: string | null;
+  gamemode: string | null;
+  pvp: boolean | null;
+  memoryLimitMb: number | null;
+  motd: string | null;
+  levelSeed: string | null;
+  onlineMode: boolean | null;
+  viewDistance: number | null;
+  allowFlight: boolean | null;
+  worldPath: string | null;
 };
 
 /**
@@ -70,6 +89,20 @@ export const queryCallerPolicySnapshot = async (
       s.id AS "serverId",
       s.status AS "serverStatus",
       s.container_id AS "containerId",
+      s.provider AS "provider",
+      s.version AS "version",
+      s.port AS "port",
+      s.max_players AS "maxPlayers",
+      s.difficulty AS "difficulty",
+      s.gamemode AS "gamemode",
+      s.pvp AS "pvp",
+      s.memory_limit_mb AS "memoryLimitMb",
+      s.motd AS "motd",
+      s.level_seed AS "levelSeed",
+      s.online_mode AS "onlineMode",
+      s.view_distance AS "viewDistance",
+      s.allow_flight AS "allowFlight",
+      s.world_path AS "worldPath",
       (s.id IS NOT NULL AND s.status <> 'CREATING' AND (
         u.role = 'ADMIN'
         OR s.access_type = 'OPEN'
@@ -100,6 +133,28 @@ export const queryCallerPolicySnapshot = async (
     return { kind: 'forbidden' };
   }
 
+  // SAFETY: the SQL projection selects the exact servers target-tuple columns;
+  // buildServerTargetTupleFromFields validates the raw values before any decision.
+  const target = buildServerTargetTupleFromFields({
+    id: row.serverId,
+    containerId: row.containerId,
+    status: row.serverStatus,
+    provider: row.provider,
+    version: row.version,
+    port: row.port,
+    maxPlayers: row.maxPlayers,
+    difficulty: row.difficulty,
+    gamemode: row.gamemode,
+    pvp: row.pvp,
+    memoryLimitMb: row.memoryLimitMb,
+    motd: row.motd,
+    levelSeed: row.levelSeed,
+    onlineMode: row.onlineMode,
+    viewDistance: row.viewDistance,
+    allowFlight: row.allowFlight,
+    worldPath: row.worldPath,
+  });
+
   return {
     kind: 'allowed',
     role: row.role,
@@ -108,6 +163,7 @@ export const queryCallerPolicySnapshot = async (
       status: row.serverStatus,
       containerId: row.containerId,
     },
+    target,
   };
 };
 
