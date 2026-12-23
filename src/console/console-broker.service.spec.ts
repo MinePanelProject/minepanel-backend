@@ -1,5 +1,8 @@
+/* eslint-disable anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-runtime-typeof */
 import { ConfigService } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { AuditService } from 'src/audit/audit.service';
 import { AUDIT_ACTIONS, SYSTEM_EVENT_TYPES } from 'src/audit/audit-actions';
 import { DRIZZLE } from 'src/db/db.module';
@@ -22,6 +25,7 @@ import {
   ConsoleNotFoundError,
   ConsoleRateLimitError,
   ConsoleRconUnavailableError,
+  ConsoleSessionExpiredError,
   ConsoleStateUnavailableError,
   ConsoleTargetUnavailableError,
   ConsoleTimeoutError,
@@ -39,6 +43,17 @@ import { ConsoleBrokerService } from './console-broker.service';
 type FreshRow = { role: string; status: string; mustChangePassword: boolean };
 type PermissionRow = { id: string; permission: string; serverId: string | null };
 type SelectableTable = typeof users | typeof modPermissions;
+type SnapshotRow = {
+  userId: string;
+  role: string;
+  status: string;
+  mustChangePassword: boolean;
+  serverId: string | null;
+  serverStatus: string | null;
+  containerId: string | null;
+  visible: boolean;
+  hasPermission: boolean;
+};
 
 const serverId = '11111111-1111-4111-8111-111111111111';
 const adminId = '22222222-2222-4222-8222-222222222222';
@@ -48,6 +63,18 @@ const serverRow = {
   status: 'RUNNING',
   containerId: 'container-1',
 };
+
+const asAdmin = () => ({
+  kind: 'USER' as const,
+  userId: adminId,
+  accessExpiresAtEpochMs: Date.now() + 900_000,
+});
+
+const asMod = () => ({
+  kind: 'USER' as const,
+  userId: modId,
+  accessExpiresAtEpochMs: Date.now() + 900_000,
+});
 
 const receiptFor = (
   ticket: ExecutionTicket,
@@ -101,6 +128,12 @@ const transportFailureCases: ReadonlyArray<readonly [ConsoleFailureReason, new (
   ['timeout', ConsoleTimeoutError],
 ];
 
+const dialect = new PgDialect();
+const statementText = (statement: SQL | string): string => {
+  if (typeof statement === 'string') return statement;
+  return dialect.sqlToQuery(statement).sql;
+};
+
 describe('ConsoleBrokerService', () => {
   let broker: ConsoleBrokerService;
   let configGet: jest.Mock;
@@ -112,12 +145,31 @@ describe('ConsoleBrokerService', () => {
   let freshError: Error | undefined;
   let permissionRows: PermissionRow[];
   let permissionError: Error | undefined;
+  let snapshotRow: SnapshotRow | undefined;
+  let snapshotError: Error | undefined;
   let dbSelect: jest.Mock;
+  let dbExecute: jest.Mock;
   let dbLimit: jest.Mock;
   let permissionLimit: jest.Mock;
+  let txExecute: jest.Mock;
+  let txSelect: jest.Mock;
+  let txObject = { tag: 'terminal-tx', execute: jest.fn(), select: jest.fn() };
   let dbTransaction: jest.Mock;
   let monotonicNow: number;
   let admission: RconAdmissionService;
+
+  const allowedSnapshot = (overrides: Partial<SnapshotRow> = {}): SnapshotRow => ({
+    userId: adminId,
+    role: 'ADMIN',
+    status: 'ACTIVE',
+    mustChangePassword: false,
+    serverId,
+    serverStatus: 'RUNNING',
+    containerId: 'container-1',
+    visible: true,
+    hasPermission: true,
+    ...overrides,
+  });
 
   const setupTransport = (
     implementation?: (
@@ -130,6 +182,7 @@ describe('ConsoleBrokerService', () => {
       implementation ??
         (async (_target, _command, options) => {
           await options.beforeStart();
+          options.assertStartAllowed?.();
           return successResponse(options.ticket);
         }),
     );
@@ -147,6 +200,8 @@ describe('ConsoleBrokerService', () => {
     freshError = undefined;
     permissionRows = [];
     permissionError = undefined;
+    snapshotRow = allowedSnapshot();
+    snapshotError = undefined;
     dbLimit = jest.fn(async () => {
       if (freshError) throw freshError;
       return freshRows;
@@ -174,13 +229,32 @@ describe('ConsoleBrokerService', () => {
         table === modPermissions ? permissionChain : freshChain,
       ),
     }));
-    dbTransaction = jest.fn(async (callback: (tx: { tag: string }) => Promise<void>) => {
-      const tx = { tag: 'terminal-tx' };
-      await callback(tx);
-      return tx;
+    dbExecute = jest.fn(async () => {
+      if (snapshotError) throw snapshotError;
+      return snapshotRow === undefined ? [] : [snapshotRow];
     });
+    txExecute = jest.fn(async (statement: SQL | string) => {
+      const text = statementText(statement);
+      if (text.includes('must_change_password')) {
+        if (snapshotError) throw snapshotError;
+        return snapshotRow === undefined ? [] : [snapshotRow];
+      }
+      return [];
+    });
+    txSelect = jest.fn(() => ({
+      from: jest.fn(() => ({
+        where: jest.fn(() => ({
+          for: jest.fn(async () => [serverRow]),
+        })),
+      })),
+    }));
+    txObject = { tag: 'terminal-tx', execute: txExecute, select: txSelect };
+    dbTransaction = jest.fn(
+      async (callback: (tx: typeof txObject) => Promise<number | undefined>) => callback(txObject),
+    );
     const db = {
       select: dbSelect,
+      execute: dbExecute,
       transaction: dbTransaction,
     };
     const module: TestingModule = await Test.createTestingModule({
@@ -213,13 +287,14 @@ describe('ConsoleBrokerService', () => {
     const sentinelCommand = 'SENTINEL_SAY_TEXT_DO_NOT_PERSIST';
     transportExecute.mockImplementation(async (_target, _command, options) => {
       await options.beforeStart();
+      options.assertStartAllowed?.();
       // SAFETY: Mock call inputs are produced by the broker fixture and match the audit shape asserted below.
       const lastAuditInput = auditRecord.mock.calls.at(-1)?.[0] as { action?: string } | undefined;
       expect(lastAuditInput?.action).toBe(AUDIT_ACTIONS.serverConsoleDispatch);
       return successResponse(options.ticket, 'Hello\n');
     });
 
-    const result = await broker.execute({ kind: 'USER', userId: adminId }, serverId, {
+    const result = await broker.execute(asAdmin(), serverId, {
       command: `say ${sentinelCommand}`,
     });
 
@@ -228,10 +303,11 @@ describe('ConsoleBrokerService', () => {
     );
     expect(result.output).toBe('Hello\n');
     expect(result.truncated).toBe(false);
-    expect(findVisible).toHaveBeenCalledTimes(2);
-    expect(findVisible).toHaveBeenNthCalledWith(1, serverId, { id: adminId, role: 'ADMIN' });
-    expect(findVisible).toHaveBeenNthCalledWith(2, serverId, { id: adminId, role: 'ADMIN' });
+    expect(findVisible).toHaveBeenCalledTimes(1);
+    expect(findVisible).toHaveBeenCalledWith(serverId, { id: adminId, role: 'ADMIN' });
     expect(permissionLimit).not.toHaveBeenCalled();
+    expect(txExecute).toHaveBeenCalled();
+    expect(dbExecute).toHaveBeenCalledTimes(1);
     expect(transportExecute).toHaveBeenCalledTimes(1);
     const transportCall = transportExecute.mock.calls[0];
     expect(transportCall?.[0]).toEqual({
@@ -242,6 +318,7 @@ describe('ConsoleBrokerService', () => {
     expect(transportCall?.[2]?.stdoutLimitBytes).toBe(16 * 1024);
     expect(transportCall?.[2]?.signal).toBeInstanceOf(AbortSignal);
     expect(transportCall?.[2]?.beforeStart).toBeInstanceOf(Function);
+    expect(transportCall?.[2]?.assertStartAllowed).toBeInstanceOf(Function);
 
     expect(auditRecord).toHaveBeenCalledTimes(2);
     // SAFETY: The mock captures the exact audit input object constructed by the broker under test.
@@ -257,7 +334,7 @@ describe('ConsoleBrokerService', () => {
         transport: string;
       };
     };
-    expect(auditRecord.mock.calls[0]).toHaveLength(1);
+    expect(auditRecord.mock.calls[0]?.[1]).toBe(txObject);
     expect(dispatchInput).toEqual({
       actor: { type: 'USER', id: adminId },
       action: AUDIT_ACTIONS.serverConsoleDispatch,
@@ -271,7 +348,7 @@ describe('ConsoleBrokerService', () => {
       },
     });
 
-    // SAFETY: The mock captures the exact terminal audit input object constructed by the broker.
+    // SAFETY: The mock captures the exact terminal audit input object constructed by the broker under test.
     const executeInput = auditRecord.mock.calls[1]?.[0] as {
       action: string;
       outcome: string;
@@ -292,9 +369,9 @@ describe('ConsoleBrokerService', () => {
     expect(Number.isInteger(executeInput.metadata.durationMs)).toBe(true);
     expect(executeInput.metadata.durationMs).toEqual(expect.any(Number));
     expect(executeInput.metadata.truncated).toBe(false);
-    expect(terminalTx).toEqual({ tag: 'terminal-tx' });
+    expect(terminalTx).toBe(txObject);
     expect(eventsEmit).toHaveBeenCalledTimes(1);
-    // SAFETY: The mock captures the exact completed-event input constructed by the broker.
+    // SAFETY: The mock captures the exact completed-event input constructed by the broker under test.
     const eventInput = eventsEmit.mock.calls[0]?.[0] as {
       type: string;
       actor: unknown;
@@ -325,9 +402,9 @@ describe('ConsoleBrokerService', () => {
     expect(persistedAuditAndEvents).not.toContain(sentinelCommand);
 
     setupTransport();
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).resolves.toMatchObject({ output: 'ok\n' });
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).resolves.toMatchObject({
+      output: 'ok\n',
+    });
     expect(transportExecute).toHaveBeenCalledTimes(2);
   });
 
@@ -336,9 +413,9 @@ describe('ConsoleBrokerService', () => {
       key === 'SERVER_CONSOLE_ENABLED' ? 'false' : undefined,
     );
     for (const command of ['list', 'LIST', 'say ', 'bad\ncommand']) {
-      await expect(
-        broker.execute({ kind: 'USER', userId: adminId }, serverId, { command }),
-      ).rejects.toBeInstanceOf(ConsoleNotFoundError);
+      await expect(broker.execute(asAdmin(), serverId, { command })).rejects.toBeInstanceOf(
+        ConsoleNotFoundError,
+      );
     }
     expect(dbSelect).not.toHaveBeenCalled();
     expect(findVisible).not.toHaveBeenCalled();
@@ -351,9 +428,9 @@ describe('ConsoleBrokerService', () => {
     );
     freshRows = [{ role: 'MOD', status: 'ACTIVE', mustChangePassword: false }];
     permissionRows = [{ id: 'perm-1', permission: 'SERVER_CONSOLE_EXECUTE', serverId: null }];
-    await expect(
-      broker.execute({ kind: 'USER', userId: modId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleNotFoundError);
+    await expect(broker.execute(asMod(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleNotFoundError,
+    );
     expect(dbSelect).not.toHaveBeenCalled();
     expect(findVisible).not.toHaveBeenCalled();
     expect(permissionLimit).not.toHaveBeenCalled();
@@ -368,14 +445,14 @@ describe('ConsoleBrokerService', () => {
       { role: 'ADMIN', status: 'ACTIVE', mustChangePassword: true },
     ]) {
       freshRows = [row];
-      await expect(
-        broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-      ).rejects.toBeInstanceOf(ConsoleForbiddenError);
+      await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+        ConsoleForbiddenError,
+      );
     }
     freshRows = [];
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleForbiddenError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleForbiddenError,
+    );
     expect(findVisible).not.toHaveBeenCalled();
     expect(transportExecute).not.toHaveBeenCalled();
   });
@@ -383,14 +460,13 @@ describe('ConsoleBrokerService', () => {
   it('allows a MOD with SERVER_CONSOLE_EXECUTE on a visible target and rechecks role, visibility and grant before start', async () => {
     freshRows = [{ role: 'MOD', status: 'ACTIVE', mustChangePassword: false }];
     permissionRows = [{ id: 'perm-1', permission: 'SERVER_CONSOLE_EXECUTE', serverId: null }];
-    const result = await broker.execute({ kind: 'USER', userId: modId }, serverId, {
-      command: 'list',
-    });
+    snapshotRow = allowedSnapshot({ userId: modId, role: 'MOD', hasPermission: true });
+    const result = await broker.execute(asMod(), serverId, { command: 'list' });
     expect(result).toMatchObject({ output: 'ok\n', truncated: false });
-    expect(findVisible).toHaveBeenCalledTimes(2);
-    expect(findVisible).toHaveBeenNthCalledWith(1, serverId, { id: modId, role: 'MOD' });
-    expect(findVisible).toHaveBeenNthCalledWith(2, serverId, { id: modId, role: 'MOD' });
-    expect(permissionLimit).toHaveBeenCalledTimes(2);
+    expect(findVisible).toHaveBeenCalledTimes(1);
+    expect(findVisible).toHaveBeenCalledWith(serverId, { id: modId, role: 'MOD' });
+    expect(permissionLimit).toHaveBeenCalledTimes(1);
+    expect(txExecute).toHaveBeenCalled();
     expect(transportExecute).toHaveBeenCalledTimes(1);
     expect(auditRecord).toHaveBeenCalledTimes(2);
   });
@@ -399,9 +475,9 @@ describe('ConsoleBrokerService', () => {
     freshRows = [{ role: 'MOD', status: 'ACTIVE', mustChangePassword: false }];
     permissionRows = [{ id: 'perm-1', permission: 'SERVER_CONSOLE_EXECUTE', serverId }];
     findVisible.mockResolvedValueOnce(null);
-    await expect(
-      broker.execute({ kind: 'USER', userId: modId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleNotFoundError);
+    await expect(broker.execute(asMod(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleNotFoundError,
+    );
     expect(permissionLimit).not.toHaveBeenCalled();
     expect(transportExecute).not.toHaveBeenCalled();
     expect(auditRecord).not.toHaveBeenCalled();
@@ -411,9 +487,9 @@ describe('ConsoleBrokerService', () => {
     freshRows = [{ role: 'MOD', status: 'ACTIVE', mustChangePassword: false }];
     permissionRows = [];
     findVisible.mockResolvedValueOnce(serverRow);
-    await expect(
-      broker.execute({ kind: 'USER', userId: modId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleForbiddenError);
+    await expect(broker.execute(asMod(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleForbiddenError,
+    );
     expect(permissionLimit).toHaveBeenCalledTimes(1);
     expect(transportExecute).not.toHaveBeenCalled();
     expect(auditRecord).not.toHaveBeenCalled();
@@ -423,24 +499,25 @@ describe('ConsoleBrokerService', () => {
     freshRows = [{ role: 'MOD', status: 'ACTIVE', mustChangePassword: false }];
     permissionError = new Error('permission db down');
     findVisible.mockResolvedValueOnce(serverRow);
-    await expect(
-      broker.execute({ kind: 'USER', userId: modId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleStateUnavailableError);
+    await expect(broker.execute(asMod(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleStateUnavailableError,
+    );
     expect(transportExecute).not.toHaveBeenCalled();
   });
 
   it('aborts before start when a MOD grant is revoked between preflight and beforeStart', async () => {
     freshRows = [{ role: 'MOD', status: 'ACTIVE', mustChangePassword: false }];
     permissionRows = [{ id: 'perm-1', permission: 'SERVER_CONSOLE_EXECUTE', serverId: null }];
+    snapshotRow = allowedSnapshot({ userId: modId, role: 'MOD', hasPermission: true });
     setupTransport(async (_target, _command, options) => {
-      permissionRows = [];
+      snapshotRow = allowedSnapshot({ userId: modId, role: 'MOD', hasPermission: false });
       await options.beforeStart();
       return successResponse(options.ticket);
     });
-    await expect(
-      broker.execute({ kind: 'USER', userId: modId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleTargetUnavailableError);
-    expect(permissionLimit).toHaveBeenCalledTimes(2);
+    await expect(broker.execute(asMod(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleForbiddenError,
+    );
+    expect(permissionLimit).toHaveBeenCalledTimes(1);
     expect(transportExecute).toHaveBeenCalledTimes(1);
     expect(auditRecord).not.toHaveBeenCalled();
     expect(eventsEmit).not.toHaveBeenCalled();
@@ -448,24 +525,24 @@ describe('ConsoleBrokerService', () => {
 
   it('fails closed with ConsoleStateUnavailable when fresh user or visibility DB reads fail', async () => {
     freshError = new Error('db down');
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleStateUnavailableError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleStateUnavailableError,
+    );
     expect(findVisible).not.toHaveBeenCalled();
 
     freshError = undefined;
     findVisible.mockRejectedValueOnce(new Error('db down'));
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleStateUnavailableError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleStateUnavailableError,
+    );
     expect(transportExecute).not.toHaveBeenCalled();
   });
 
   it('maps absent/CREATING visibility to NOT_FOUND and non-RUNNING state to ConsoleTargetUnavailable', async () => {
     findVisible.mockResolvedValueOnce(null);
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleNotFoundError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleNotFoundError,
+    );
 
     for (const row of [
       { ...serverRow, status: 'STOPPED' },
@@ -474,40 +551,33 @@ describe('ConsoleBrokerService', () => {
       { ...serverRow, containerId: null },
     ]) {
       findVisible.mockResolvedValueOnce(row);
-      await expect(
-        broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-      ).rejects.toBeInstanceOf(ConsoleTargetUnavailableError);
+      await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+        ConsoleTargetUnavailableError,
+      );
     }
     expect(transportExecute).not.toHaveBeenCalled();
   });
 
   it('rejects a changed target or principal in beforeStart and maps admission errors without terminal audit', async () => {
-    findVisible
-      .mockResolvedValueOnce(serverRow)
-      .mockResolvedValueOnce({ ...serverRow, containerId: 'other-container' });
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleTargetUnavailableError);
+    snapshotRow = allowedSnapshot({ containerId: 'other-container' });
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleTargetUnavailableError,
+    );
     expect(auditRecord).not.toHaveBeenCalled();
     expect(eventsEmit).not.toHaveBeenCalled();
 
-    findVisible.mockClear();
-    findVisible.mockResolvedValue(serverRow);
-    freshRows = [{ role: 'ADMIN', status: 'ACTIVE', mustChangePassword: false }];
-    dbLimit
-      .mockResolvedValueOnce([{ role: 'ADMIN', status: 'ACTIVE', mustChangePassword: false }])
-      .mockRejectedValueOnce(new Error('db unavailable'));
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleStateUnavailableError);
+    snapshotRow = allowedSnapshot();
+    snapshotError = new Error('db unavailable');
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleStateUnavailableError,
+    );
     expect(auditRecord).not.toHaveBeenCalled();
 
-    freshError = undefined;
-    dbLimit.mockResolvedValue(freshRows);
+    snapshotError = undefined;
     auditRecord.mockRejectedValueOnce(new Error('audit insert failed'));
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleAuditUnavailableError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleAuditUnavailableError,
+    );
     expect(auditRecord).toHaveBeenCalledTimes(1);
     expect(eventsEmit).not.toHaveBeenCalled();
   });
@@ -516,16 +586,16 @@ describe('ConsoleBrokerService', () => {
     setupTransport(async (_target, _command, options) =>
       failureResponse(options.ticket, { reason: 'target_changed', phase: 'not_started' }),
     );
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleTargetUnavailableError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleTargetUnavailableError,
+    );
     expect(auditRecord).not.toHaveBeenCalled();
     expect(findVisible).toHaveBeenCalledTimes(1);
 
     setupTransport();
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).resolves.toMatchObject({ output: 'ok\n' });
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).resolves.toMatchObject({
+      output: 'ok\n',
+    });
   });
 
   it.each(
@@ -534,10 +604,24 @@ describe('ConsoleBrokerService', () => {
     setupTransport(async (_target, _command, options) =>
       failureResponse(options.ticket, { reason, phase: 'not_started' }),
     );
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(errorType);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      errorType,
+    );
     expect(auditRecord).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['authorization_stale', ConsoleStateUnavailableError],
+    ['authorization_unavailable', ConsoleStateUnavailableError],
+    ['session_expired', ConsoleSessionExpiredError],
+  ] as const)('maps start-gate failure %s to %s', async (reason, errorType) => {
+    setupTransport(async (_target, _command, options) => {
+      await options.beforeStart();
+      return failureResponse(options.ticket, { reason, phase: 'not_started' });
+    });
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      errorType,
+    );
   });
 
   it('records FAILURE after dispatch, keeps the slot held on unknown outcome and requires proof after 10 s', async () => {
@@ -550,9 +634,9 @@ describe('ConsoleBrokerService', () => {
       return failureResponse(options.ticket, { reason: 'invalid_stream', phase: 'unknown' });
     });
 
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleRconUnavailableError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleRconUnavailableError,
+    );
 
     expect(auditRecord).toHaveBeenCalledTimes(2);
     // SAFETY: The mock captures the exact terminal failure audit input constructed by the broker.
@@ -578,16 +662,16 @@ describe('ConsoleBrokerService', () => {
     expect(eventsEmit).not.toHaveBeenCalled();
 
     transportExecute.mockClear();
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleBusyError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleBusyError,
+    );
     expect(transportExecute).not.toHaveBeenCalled();
 
     jest.advanceTimersByTime(10_000);
     monotonicNow += 10_000;
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleBusyError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleBusyError,
+    );
     expect(transportExecute).not.toHaveBeenCalled();
 
     if (capturedTicket === undefined) throw new Error('missing captured ticket');
@@ -603,9 +687,9 @@ describe('ConsoleBrokerService', () => {
     );
     jest.useRealTimers();
     setupTransport();
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).resolves.toMatchObject({ output: 'ok\n' });
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).resolves.toMatchObject({
+      output: 'ok\n',
+    });
     expect(eventsEmit).toHaveBeenCalledTimes(1);
   });
 
@@ -619,9 +703,9 @@ describe('ConsoleBrokerService', () => {
       return failureResponse(options.ticket, { reason: 'timeout', phase: 'unknown' });
     });
 
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleTimeoutError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleTimeoutError,
+    );
     expect(auditRecord).toHaveBeenCalledTimes(2);
     expect(eventsEmit).not.toHaveBeenCalled();
 
@@ -636,9 +720,9 @@ describe('ConsoleBrokerService', () => {
         exitCode: 0,
       }),
     );
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleBusyError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleBusyError,
+    );
     expect(eventsEmit).not.toHaveBeenCalled();
 
     monotonicNow += 10_000;
@@ -647,9 +731,9 @@ describe('ConsoleBrokerService', () => {
 
     jest.useRealTimers();
     setupTransport();
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).resolves.toMatchObject({ output: 'ok\n' });
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).resolves.toMatchObject({
+      output: 'ok\n',
+    });
     expect(eventsEmit).toHaveBeenCalledTimes(1);
   });
 
@@ -662,9 +746,9 @@ describe('ConsoleBrokerService', () => {
       .mockResolvedValueOnce({})
       .mockRejectedValueOnce(new Error('audit failure write failed'));
 
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleRconUnavailableError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleRconUnavailableError,
+    );
     expect(auditRecord).toHaveBeenCalledTimes(2);
   });
 
@@ -672,9 +756,9 @@ describe('ConsoleBrokerService', () => {
     auditRecord
       .mockResolvedValueOnce({})
       .mockRejectedValueOnce(new Error('terminal insert failed'));
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleAuditUnavailableError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleAuditUnavailableError,
+    );
     expect(eventsEmit).not.toHaveBeenCalled();
     expect(auditRecord).toHaveBeenCalledTimes(2);
     expect(auditRecord.mock.calls[1]?.[0]).toMatchObject({
@@ -684,28 +768,28 @@ describe('ConsoleBrokerService', () => {
 
     auditRecord.mockReset().mockResolvedValue({});
     eventsEmit.mockRejectedValueOnce(new Error('event insert failed'));
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleAuditUnavailableError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleAuditUnavailableError,
+    );
 
     setupTransport();
     auditRecord.mockResolvedValue({});
     eventsEmit.mockResolvedValue({});
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).resolves.toMatchObject({ output: 'ok\n' });
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).resolves.toMatchObject({
+      output: 'ok\n',
+    });
   });
 
   it('enforces the per-user rate limit before reserving a slot or calling transport', async () => {
     for (let attempt = 0; attempt < 6; attempt += 1) {
-      await expect(
-        broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-      ).resolves.toMatchObject({ output: 'ok\n' });
+      await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).resolves.toMatchObject(
+        { output: 'ok\n' },
+      );
     }
     transportExecute.mockClear();
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleRateLimitError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleRateLimitError,
+    );
     expect(transportExecute).not.toHaveBeenCalled();
     expect(auditRecord).toHaveBeenCalledTimes(12);
   });
@@ -713,9 +797,9 @@ describe('ConsoleBrokerService', () => {
   it('fails closed with ConsoleStateUnavailable during boot hold without rate, audit, transaction or transport', async () => {
     monotonicNow = 0;
     for (let attempt = 0; attempt < 6; attempt += 1) {
-      await expect(
-        broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-      ).rejects.toBeInstanceOf(ConsoleStateUnavailableError);
+      await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+        ConsoleStateUnavailableError,
+      );
     }
     expect(transportExecute).not.toHaveBeenCalled();
     expect(auditRecord).not.toHaveBeenCalled();
@@ -723,14 +807,14 @@ describe('ConsoleBrokerService', () => {
 
     monotonicNow = RCON_BOOT_BARRIER_MS;
     for (let attempt = 0; attempt < 6; attempt += 1) {
-      await expect(
-        broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-      ).resolves.toMatchObject({ output: 'ok\n' });
+      await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).resolves.toMatchObject(
+        { output: 'ok\n' },
+      );
     }
     transportExecute.mockClear();
-    await expect(
-      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleRateLimitError);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleRateLimitError,
+    );
     expect(transportExecute).not.toHaveBeenCalled();
   });
 
@@ -754,9 +838,7 @@ describe('ConsoleBrokerService', () => {
       return failureResponse(options.ticket, { reason: 'timeout', phase: 'unknown' });
     });
 
-    const execution = broker.execute({ kind: 'USER', userId: adminId }, serverId, {
-      command: 'list',
-    });
+    const execution = broker.execute(asAdmin(), serverId, { command: 'list' });
     await enteredPromise;
     expect(signalSeen?.aborted).toBe(false);
     admission.beginShutdown();
@@ -765,9 +847,183 @@ describe('ConsoleBrokerService', () => {
     await expect(execution).rejects.toBeInstanceOf(ConsoleTimeoutError);
     expect(auditRecord).toHaveBeenCalledTimes(2);
     await expect(admission.drainUntil(monotonicNow)).resolves.toBe(false);
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleStateUnavailableError,
+    );
+    expect(transportExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a missing or expired access credential before dispatch', async () => {
     await expect(
       broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
-    ).rejects.toBeInstanceOf(ConsoleStateUnavailableError);
-    expect(transportExecute).toHaveBeenCalledTimes(1);
+    ).rejects.toBeInstanceOf(ConsoleSessionExpiredError);
+    await expect(
+      broker.execute(
+        {
+          kind: 'USER',
+          userId: adminId,
+          accessExpiresAtEpochMs: Date.now() - 1,
+        },
+        serverId,
+        { command: 'list' },
+      ),
+    ).rejects.toBeInstanceOf(ConsoleSessionExpiredError);
+    expect(findVisible).not.toHaveBeenCalled();
+    expect(transportExecute).not.toHaveBeenCalled();
+  });
+
+  it('denies hidden and visible-but-forbidden targets at the final start snapshot without audit', async () => {
+    snapshotRow = allowedSnapshot({ visible: false });
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleNotFoundError,
+    );
+    expect(auditRecord).not.toHaveBeenCalled();
+
+    freshRows = [{ role: 'MOD', status: 'ACTIVE', mustChangePassword: false }];
+    permissionRows = [{ id: 'perm-1', permission: 'SERVER_CONSOLE_EXECUTE', serverId: null }];
+    snapshotRow = allowedSnapshot({ userId: modId, role: 'MOD', hasPermission: false });
+    await expect(broker.execute(asMod(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleForbiddenError,
+    );
+    expect(auditRecord).not.toHaveBeenCalled();
+    expect(transportExecute).toHaveBeenCalledTimes(2);
+  });
+
+  it('allows one already-confirmed start after revocation but withholds the reply output with fixed audit', async () => {
+    const sentinelOutput = 'SENTINEL_WITHHELD_OUTPUT_AND_NAME';
+    let startAllowed = false;
+    setupTransport(async (_target, _command, options) => {
+      await options.beforeStart();
+      snapshotRow = allowedSnapshot({ role: 'USER', hasPermission: false });
+      options.assertStartAllowed?.();
+      startAllowed = true;
+      return successResponse(options.ticket, sentinelOutput);
+    });
+    // The second assertion is still inside the same start window; only one start is allowed.
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleForbiddenError,
+    );
+    expect(startAllowed).toBe(true);
+    expect(auditRecord).toHaveBeenCalledTimes(2);
+    const failureAudit = auditRecord.mock.calls[1]?.[0] as {
+      outcome: string;
+      metadata: { reason: string; phase: string };
+    };
+    expect(failureAudit.outcome).toBe('FAILURE');
+    expect(failureAudit.metadata).toMatchObject({
+      reason: 'result_withheld',
+      phase: 'finished',
+    });
+    expect(JSON.stringify(auditRecord.mock.calls)).not.toContain(sentinelOutput);
+    expect(eventsEmit).not.toHaveBeenCalled();
+  });
+
+  it('withholds output for hidden, expired, uncertain and drifted targets after reply', async () => {
+    const output = 'SENTINEL_AFTER_REPLY_OUTPUT';
+    const cases: Array<{
+      label: string;
+      mutate: () => void;
+      restore: () => void;
+      expected: new () => Error;
+    }> = [
+      {
+        label: 'hidden',
+        mutate: () => {
+          snapshotRow = allowedSnapshot({ visible: false });
+        },
+        restore: () => {
+          snapshotRow = allowedSnapshot();
+        },
+        expected: ConsoleNotFoundError,
+      },
+      {
+        label: 'uncertain',
+        mutate: () => {
+          snapshotError = new Error('db down');
+        },
+        restore: () => {
+          snapshotError = undefined;
+        },
+        expected: ConsoleStateUnavailableError,
+      },
+      {
+        label: 'drift',
+        mutate: () => {
+          snapshotRow = allowedSnapshot({ containerId: 'other-container' });
+        },
+        restore: () => {
+          snapshotRow = allowedSnapshot();
+        },
+        expected: ConsoleTargetUnavailableError,
+      },
+    ];
+
+    for (const testCase of cases) {
+      auditRecord.mockClear();
+      eventsEmit.mockClear();
+      setupTransport(async (_target, _command, options) => {
+        await options.beforeStart();
+        options.assertStartAllowed?.();
+        testCase.mutate();
+        return successResponse(options.ticket, output);
+      });
+      await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+        testCase.expected,
+      );
+      expect(auditRecord).toHaveBeenCalledTimes(2);
+      const withheld = auditRecord.mock.calls[1]?.[0] as {
+        outcome: string;
+        metadata: { reason: string; phase: string };
+      };
+      expect(withheld.outcome).toBe('FAILURE');
+      expect(withheld.metadata).toMatchObject({
+        reason: 'result_withheld',
+        phase: 'finished',
+      });
+      expect(JSON.stringify(auditRecord.mock.calls)).not.toContain(output);
+      expect(eventsEmit).not.toHaveBeenCalled();
+      testCase.restore();
+    }
+  });
+
+  it('withholds output with 401 when the access credential expires after reply', async () => {
+    const expiresAt = Date.now() + 1000;
+    const principal = { kind: 'USER' as const, userId: adminId, accessExpiresAtEpochMs: expiresAt };
+    let nowSpy: jest.SpyInstance | undefined;
+    setupTransport(async (_target, _command, options) => {
+      await options.beforeStart();
+      options.assertStartAllowed?.();
+      nowSpy = jest.spyOn(Date, 'now').mockReturnValue(expiresAt + 1);
+      return successResponse(options.ticket, 'SENTINEL_EXPIRED_OUTPUT');
+    });
+    try {
+      await expect(broker.execute(principal, serverId, { command: 'list' })).rejects.toBeInstanceOf(
+        ConsoleSessionExpiredError,
+      );
+    } finally {
+      nowSpy?.mockRestore();
+    }
+    expect(auditRecord).toHaveBeenCalledTimes(2);
+    expect(auditRecord.mock.calls[1]?.[0]).toMatchObject({
+      outcome: 'FAILURE',
+      metadata: { reason: 'result_withheld', phase: 'finished' },
+    });
+    expect(eventsEmit).not.toHaveBeenCalled();
+  });
+
+  it('does not emit a withheld audit when terminal exit is not proven', async () => {
+    setupTransport(async (_target, _command, options) => {
+      await options.beforeStart();
+      snapshotRow = allowedSnapshot({ visible: false });
+      return failureResponse(options.ticket, { reason: 'target_changed', phase: 'not_started' });
+    });
+    await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
+      ConsoleNotFoundError,
+    );
+    expect(auditRecord).toHaveBeenCalledTimes(1);
+    expect(auditRecord.mock.calls[0]?.[0]).toMatchObject({
+      action: AUDIT_ACTIONS.serverConsoleDispatch,
+    });
+    expect(eventsEmit).not.toHaveBeenCalled();
   });
 });

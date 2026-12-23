@@ -14,6 +14,8 @@ type GuardedUser = { id: string; username: string; role: string; temporaryAuth?:
 type GuardedRequest = Request & {
   cookies?: { access_token?: unknown };
   user?: GuardedUser;
+  /** Verified access-token exp epoch-ms; kept off req.user for profile compatibility. */
+  accessTokenExpiresAtMs?: number;
 };
 
 const isNonEmptyString = (value: unknown): value is string =>
@@ -66,6 +68,7 @@ export class JwtAuthGuard implements CanActivate {
         authenticatedUser.temporaryAuth = true;
       }
       request.user = authenticatedUser;
+      request.accessTokenExpiresAtMs = principal.exp;
     } catch (error) {
       if (error instanceof ForbiddenException) throw error;
       throw new UnauthorizedException();

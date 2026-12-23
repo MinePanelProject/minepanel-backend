@@ -1,6 +1,11 @@
 import type { ExecutionReceipt, ExecutionTicket } from 'src/servers/execution-receipt';
 
-export type AuthenticatedConsoleUser = Readonly<{ kind: 'USER'; userId: string }>;
+export type AuthenticatedConsoleUser = Readonly<{
+  kind: 'USER';
+  userId: string;
+  /** Trusted AccessTokenPrincipal.exp epoch-ms carried from JwtAuthGuard. */
+  accessExpiresAtEpochMs?: number;
+}>;
 
 export type ConsoleCommand = Readonly<{ verb: 'list' }> | Readonly<{ verb: 'say'; text: string }>;
 
@@ -17,7 +22,10 @@ export type ConsoleFailureReason =
   | 'daemon_unavailable'
   | 'rcon_failed'
   | 'timeout'
-  | 'invalid_stream';
+  | 'invalid_stream'
+  | 'authorization_stale'
+  | 'authorization_unavailable'
+  | 'session_expired';
 
 export type ConsoleFailurePhase = 'not_started' | 'unknown' | 'finished';
 
@@ -34,6 +42,8 @@ export interface ConsoleTransportOptions {
   signal: AbortSignal;
   stdoutLimitBytes: number;
   beforeStart: () => Promise<void>;
+  /** Synchronous start-edge authority check immediately before exec.start. */
+  assertStartAllowed?: () => void;
   ticket: ExecutionTicket;
 }
 

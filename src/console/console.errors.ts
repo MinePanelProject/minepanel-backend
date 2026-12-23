@@ -82,11 +82,34 @@ export class ConsoleAuditUnavailableError extends Error {
   }
 }
 
-export type ConsoleAdmissionReason = 'target_changed' | 'state_unavailable' | 'audit_unavailable';
+export class ConsoleSessionExpiredError extends Error {
+  constructor() {
+    super('Console session expired');
+    this.name = 'ConsoleSessionExpiredError';
+  }
+}
+
+export type ConsoleAdmissionReason =
+  | 'target_changed'
+  | 'state_unavailable'
+  | 'audit_unavailable'
+  | 'not_found'
+  | 'forbidden'
+  | 'session_expired'
+  | 'busy';
 
 export class ConsoleAdmissionError extends Error {
   constructor(readonly reason: ConsoleAdmissionReason) {
     super(`Console admission failed: ${reason}`);
     this.name = 'ConsoleAdmissionError';
+  }
+}
+
+export type ConsoleStartGateReason = 'stale_authorization' | 'session_expired' | 'unavailable';
+
+export class ConsoleStartGateError extends Error {
+  constructor(readonly reason: ConsoleStartGateReason) {
+    super(`Console start gate denied: ${reason}`);
+    this.name = 'ConsoleStartGateError';
   }
 }

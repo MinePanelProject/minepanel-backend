@@ -24,6 +24,7 @@ type FakeRequest = {
   url: string;
   method: string;
   user?: { id: string; username: string; role: string; temporaryAuth?: boolean };
+  accessTokenExpiresAtMs?: number;
 };
 
 const makeContext = (
@@ -115,6 +116,7 @@ describe('JwtAuthGuard', () => {
 
   it('delegates the cookie token to the shared verifier', async () => {
     const context = makeContext('/api/info', { access_token: 'signed-token' });
+    verify.mockResolvedValue(principal({ exp: 1_900_000_000_000 }));
 
     await expect(guard.canActivate(context)).resolves.toBe(true);
     expect(verify).toHaveBeenCalledWith('signed-token');
@@ -123,6 +125,7 @@ describe('JwtAuthGuard', () => {
       username: 'player',
       role: 'ADMIN',
     });
+    expect(context.request.accessTokenExpiresAtMs).toBe(1_900_000_000_000);
   });
 
   it('maps unexpected verifier failures to UnauthorizedException', async () => {

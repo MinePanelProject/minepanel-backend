@@ -2,7 +2,7 @@ import { PassThrough, type Readable } from 'node:stream';
 import { ConfigService } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { deferred } from 'src/common/deferred';
-import { ConsoleAdmissionError } from 'src/console/console.errors';
+import { ConsoleAdmissionError, ConsoleStartGateError } from 'src/console/console.errors';
 import type {
   ConsoleCommand,
   ConsoleTarget,
@@ -506,6 +506,51 @@ describe('DockerService console transport', () => {
       ok: false,
       failure: { reason: 'invalid_stream', phase: 'unknown' },
     });
+  });
+
+  it('rejects post-confirmation runtime drift before exec.start with a never-invoked receipt', async () => {
+    const original = containerInspect();
+    containerInspections.mockResolvedValueOnce(original).mockResolvedValueOnce({
+      ...original,
+      State: { ...original.State, StartedAt: '2026-01-02T00:00:00.000Z' },
+    });
+    setExec({
+      start: jest.fn().mockResolvedValue(makeStream([frame(1, 'ok\n')])),
+      inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 0 }),
+    });
+    const result = await run({ verb: 'list' });
+    expect(result).toMatchObject({
+      ok: false,
+      failure: { reason: 'target_changed', phase: 'not_started' },
+    });
+    expect(containerInspections).toHaveBeenCalledTimes(2);
+    expect(execStart).not.toHaveBeenCalled();
+    if (result.ok) throw new Error('expected refused console transport');
+    expect(verifyExecutionReceipt(result.receipt)).toMatchObject({
+      phase: 'NEVER_INVOKED',
+      startInvoked: false,
+    });
+  });
+
+  it.each([
+    ['stale_authorization', 'authorization_stale'],
+    ['session_expired', 'session_expired'],
+    ['unavailable', 'authorization_unavailable'],
+  ] as const)('turns a synchronous start-gate denial %s into not_started without exec.start', async (gateReason, transportReason) => {
+    setExec({
+      start: jest.fn().mockResolvedValue(makeStream([frame(1, 'ok\n')])),
+      inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 0 }),
+    });
+    const assertStartAllowed = jest.fn(() => {
+      throw new ConsoleStartGateError(gateReason);
+    });
+    const result = await run({ verb: 'list' }, options({ assertStartAllowed }));
+    expect(result).toMatchObject({
+      ok: false,
+      failure: { reason: transportReason, phase: 'not_started' },
+    });
+    expect(assertStartAllowed).toHaveBeenCalledTimes(1);
+    expect(execStart).not.toHaveBeenCalled();
   });
 
   it('issues opaque receipts bound to the ticket, run, exec id and inspection sequence', async () => {

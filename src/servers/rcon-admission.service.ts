@@ -10,6 +10,7 @@ import {
 } from 'src/console/console.errors';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { type Server, servers } from 'src/db/schema';
+import { isCallerCredentialExpired } from './caller-policy';
 import {
   type ExecutionReceipt,
   type ExecutionReceiptView,
@@ -47,6 +48,7 @@ export const RCON_ADMISSION_WALL_DEADLINE_MS = 2_000;
 export const RCON_MAX_PENDING_ADMISSIONS = 8;
 
 export const RCON_BOOT_BARRIER_MIN_MS = RCON_TRANSPORT_BUDGET_MS + RCON_COOLDOWN_MS;
+export const RCON_START_POLICY_MAX_AGE_MS = 250;
 // No larger tested drain bound exists yet; future shutdown/drain evidence may raise this floor.
 export const RCON_TESTED_DRAIN_BOUND_MS = 0;
 export const RCON_BOOT_BARRIER_MS = Math.max(RCON_BOOT_BARRIER_MIN_MS, RCON_TESTED_DRAIN_BOUND_MS);
@@ -130,6 +132,26 @@ export class RconHandoffError extends Error {
   }
 }
 
+export type RconStartConfirmationFailure = 'target_missing' | 'invalid' | 'unavailable';
+
+/** Foreground start confirmation did not produce an acknowledged commit. */
+export class RconStartConfirmationError extends Error {
+  constructor(readonly reason: RconStartConfirmationFailure) {
+    super(`RCON start confirmation failed: ${reason}`);
+    this.name = 'RconStartConfirmationError';
+  }
+}
+
+export type RconStartDeniedReason = 'stale_authorization' | 'session_expired' | 'unavailable';
+
+/** Synchronous start-edge denial before transport invokes exec.start. */
+export class RconStartDeniedError extends Error {
+  constructor(readonly reason: RconStartDeniedReason) {
+    super(`RCON start denied: ${reason}`);
+    this.name = 'RconStartDeniedError';
+  }
+}
+
 class ReservationDenial extends Error {
   constructor(readonly reason: RconReservationDenialReason) {
     super(`reservation denied: ${reason}`);
@@ -175,6 +197,8 @@ interface SlotRecord {
   deadlineTimer?: ReturnType<typeof setTimeout>;
   readonly controller: AbortController;
   deadline: number;
+  confirming?: boolean;
+  startConfirmation?: { readonly policyObservedAt: number };
 }
 
 interface ReservationInvocation {
@@ -426,6 +450,151 @@ export class RconAdmissionService implements OnModuleDestroy {
     record.handoffState = 'HANDED_OFF';
     record.handoffAt = now;
     record.state = 'HANDED_OFF';
+  }
+
+  /**
+   * Final foreground policy/audit confirmation before start (design §2.2).
+   * Repeats the ordered target/fence locks, records monotonic time immediately
+   * before the policy query, and keeps the authorization only after the
+   * transaction commit is acknowledged. No start authority exists before ACK.
+   */
+  async confirmBeforeStart(
+    reservation: RconReservation,
+    checkPolicyInTx: RconPolicyRecheck,
+    recordIntentInTx?: RconPolicyRecheck,
+  ): Promise<void> {
+    const record = this.reservationRecords.get(reservation);
+    if (
+      record === undefined ||
+      record.ticket !== reservation ||
+      this.activeSlots.get(record.serverId) !== record ||
+      record.released ||
+      record.state !== 'GRANTED' ||
+      record.handoffState !== 'UNUSED' ||
+      record.startConfirmation !== undefined ||
+      record.confirming === true
+    ) {
+      throw new RconStartConfirmationError('invalid');
+    }
+    if (this.db === undefined) throw new RconStartConfirmationError('unavailable');
+    if (this.shuttingDown || !this.processAdmits()) {
+      throw new RconStartConfirmationError('unavailable');
+    }
+    if (this.isBootHeld(record.serverId)) throw new RconStartConfirmationError('unavailable');
+    if (record.controller.signal.aborted || reservation.signal.aborted) {
+      throw new RconStartConfirmationError('unavailable');
+    }
+    const startedAt = this.monotonicNow();
+    if (startedAt >= record.deadline) throw new RconStartConfirmationError('unavailable');
+    const wallDeadline = startedAt + this.wallDeadlineMs;
+    record.confirming = true;
+    const db = this.db;
+
+    const txPromise = db.transaction(async (tx) => {
+      await setClaimLockBudget(tx, this.lockTimeoutMs, this.statementTimeoutMs);
+      await lockLifecycle(tx);
+      const [locked] = await tx
+        .select()
+        .from(servers)
+        .where(eq(servers.id, record.serverId))
+        .for('update');
+      if (locked === undefined) throw new RconStartConfirmationError('target_missing');
+      const fenced =
+        (await hasActiveBackup(tx, record.serverId)) ||
+        (await hasActiveRestore(tx, record.serverId)) ||
+        (await hasActiveFileOperation(tx, record.serverId));
+      if (fenced) throw new RconTargetBusyError();
+      const observedAt = this.monotonicNow();
+      try {
+        await checkPolicyInTx(tx, locked);
+      } catch (error) {
+        throw new PolicyRejection(error);
+      }
+      if (recordIntentInTx !== undefined) {
+        try {
+          await recordIntentInTx(tx, locked);
+        } catch (error) {
+          throw new PolicyRejection(error);
+        }
+      }
+      return observedAt;
+    });
+
+    const raced = await this.raceConfirmation(txPromise, record, wallDeadline);
+    record.confirming = false;
+    if (raced.kind === 'rejected') {
+      const error = raced.error;
+      if (error instanceof PolicyRejection) throw error.causeError;
+      if (error instanceof RconStartConfirmationError || error instanceof RconTargetBusyError) {
+        throw error;
+      }
+      if (sqlErrorCode(error) === '55P03') throw new RconTargetBusyError();
+      throw new RconStartConfirmationError('unavailable');
+    }
+    if (raced.kind !== 'ack') throw new RconStartConfirmationError('unavailable');
+
+    const now = this.monotonicNow();
+    if (
+      record.released ||
+      record.state !== 'GRANTED' ||
+      record.handoffState !== 'UNUSED' ||
+      this.activeSlots.get(record.serverId) !== record ||
+      this.shuttingDown ||
+      !this.processAdmits() ||
+      this.currentOwnerEpoch() !== record.ownerEpoch ||
+      this.isBootHeld(record.serverId) ||
+      record.controller.signal.aborted ||
+      reservation.signal.aborted ||
+      now >= record.deadline ||
+      now >= wallDeadline
+    ) {
+      throw new RconStartConfirmationError('unavailable');
+    }
+    record.startConfirmation = { policyObservedAt: raced.value };
+  }
+
+  /**
+   * Synchronous check at the single exec.start call edge. Requires the
+   * acknowledged confirmation, unexpired trusted credential and <=250 ms since
+   * the pre-policy monotonic timestamp, including commit ACK and final
+   * outside-PG runtime/proof checks. Denial never rewrites or retries the start.
+   */
+  assertStartAllowed(
+    reservation: RconReservation,
+    accessExpiresAtEpochMs: number | undefined,
+  ): void {
+    const record = this.reservationRecords.get(reservation);
+    const confirmation = record?.startConfirmation;
+    if (
+      record === undefined ||
+      record.ticket !== reservation ||
+      this.activeSlots.get(record.serverId) !== record ||
+      record.released ||
+      confirmation === undefined ||
+      record.state !== 'HANDED_OFF' ||
+      record.handoffState !== 'HANDED_OFF'
+    ) {
+      throw new RconStartDeniedError('unavailable');
+    }
+    if (
+      this.shuttingDown ||
+      !this.processAdmits() ||
+      this.currentOwnerEpoch() !== record.ownerEpoch ||
+      this.isBootHeld(record.serverId) ||
+      record.controller.signal.aborted ||
+      reservation.signal.aborted
+    ) {
+      throw new RconStartDeniedError('unavailable');
+    }
+    const now = this.monotonicNow();
+    if (now >= record.deadline) throw new RconStartDeniedError('unavailable');
+    const policyAge = now - confirmation.policyObservedAt;
+    if (policyAge < 0 || policyAge > RCON_START_POLICY_MAX_AGE_MS) {
+      throw new RconStartDeniedError('stale_authorization');
+    }
+    if (isCallerCredentialExpired(accessExpiresAtEpochMs)) {
+      throw new RconStartDeniedError('session_expired');
+    }
   }
 
   /**
@@ -744,6 +913,59 @@ export class RconAdmissionService implements OnModuleDestroy {
     this.userBuckets.clear();
     this.globalBucket = undefined;
     this.provisionedAfterBoot.clear();
+  }
+
+  private raceConfirmation<T>(
+    txPromise: Promise<T>,
+    record: SlotRecord,
+    wallDeadline: number,
+  ): Promise<
+    | { kind: 'ack'; value: T }
+    | { kind: 'rejected'; error: unknown }
+    | { kind: 'timeout' }
+    | { kind: 'aborted' }
+  > {
+    const remaining = wallDeadline - this.monotonicNow();
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const signal = record.controller.signal;
+      const cleanup = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        signal.removeEventListener('abort', onAbort);
+      };
+      const finish = (
+        result:
+          | { kind: 'ack'; value: T }
+          | { kind: 'rejected'; error: unknown }
+          | { kind: 'timeout' }
+          | { kind: 'aborted' },
+      ): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      };
+      const onAbort = (): void => finish({ kind: 'aborted' });
+      if (signal.aborted) {
+        finish({ kind: 'aborted' });
+        return;
+      }
+      if (remaining <= 0) {
+        finish({ kind: 'timeout' });
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+      timer = setTimeout(() => finish({ kind: 'timeout' }), remaining);
+      timer.unref();
+      void txPromise.then(
+        (value) => finish({ kind: 'ack', value }),
+        (error) => finish({ kind: 'rejected', error }),
+      );
+    });
   }
 
   private createSlotRecord(input: {

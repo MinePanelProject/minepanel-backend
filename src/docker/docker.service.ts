@@ -17,9 +17,11 @@ import { ConfigService } from '@nestjs/config';
 import type Dockerode from 'dockerode';
 import { deferred } from 'src/common/deferred';
 import { CONSOLE_RAW_LIMIT_BYTES, CONSOLE_RCON_EXEC_USER } from 'src/console/console.constants';
+import { ConsoleStartGateError } from 'src/console/console.errors';
 import type {
   ConsoleCommand,
   ConsoleFailurePhase,
+  ConsoleFailureReason,
   ConsoleTarget,
   ConsoleTransportOptions,
   TransportFailure,
@@ -491,6 +493,51 @@ export class DockerService {
         failure: { reason: 'timeout', phase: 'not_started' },
         receipt: issueReceipt('NEVER_INVOKED', false),
       };
+    }
+
+    try {
+      // SAFETY: Dockerode Container.inspect produces the narrow target-state fields read
+      // below; only id, managed/server labels, running flags and StartedAt are consumed.
+      const finalInfo = (await this.awaitWithTransportSignal(
+        container.inspect({ abortSignal: signal }),
+        signal,
+      )) as ConsoleContainerInspect;
+      if (
+        !this.isMatchingConsoleContainer(finalInfo, target) ||
+        finalInfo.State?.StartedAt !== runIdentity
+      ) {
+        return {
+          ok: false,
+          failure: { reason: 'target_changed', phase: 'not_started' },
+          receipt: issueReceipt('NEVER_INVOKED', false),
+        };
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        failure: this.parseConsoleTransportFailure(error, 'not_started', 'not_started'),
+        receipt: issueReceipt('NEVER_INVOKED', false),
+      };
+    }
+
+    if (options.assertStartAllowed !== undefined) {
+      try {
+        options.assertStartAllowed();
+      } catch (error) {
+        const reason: ConsoleFailureReason =
+          error instanceof ConsoleStartGateError
+            ? error.reason === 'session_expired'
+              ? 'session_expired'
+              : error.reason === 'stale_authorization'
+                ? 'authorization_stale'
+                : 'authorization_unavailable'
+            : 'authorization_unavailable';
+        return {
+          ok: false,
+          failure: { reason, phase: 'not_started' },
+          receipt: issueReceipt('NEVER_INVOKED', false),
+        };
+      }
     }
 
     let stream: Readable;

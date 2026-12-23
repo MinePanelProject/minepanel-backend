@@ -21,7 +21,7 @@ Every HTTP request passes through guards in this order:
 
 ```
 CsrfOriginGuard  → validates Origin on mutating requests
-JwtAuthGuard     → validates access token, sets req.user = { id, username, role }
+JwtAuthGuard     → validates access token, sets req.user = { id, username, role }; carries verified token expiry separately on the request for foreground brokers (console/future lane)
 RolesGuard       → checks @Roles(): ADMIN bypasses, USER gets 403 on admin routes
 PermissionsGuard → for MOD: checks mod_permissions table against @RequiresPermission()
 ThrottlerGuard   → rate limiting

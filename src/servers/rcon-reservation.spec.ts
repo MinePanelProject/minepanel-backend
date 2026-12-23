@@ -10,9 +10,12 @@ import {
   RCON_ADMISSION_LOCK_TIMEOUT_MS,
   RCON_ADMISSION_STATEMENT_TIMEOUT_MS,
   RCON_BOOT_BARRIER_MS,
+  RCON_START_POLICY_MAX_AGE_MS,
   type RconAdmissionOptions,
   RconAdmissionService,
   type RconReservation,
+  RconStartConfirmationError,
+  RconStartDeniedError,
   RconStateUnavailableError,
   RconTargetBusyError,
 } from './rcon-admission.service';
@@ -78,7 +81,7 @@ interface FakeDbOptions {
 const makeFakeDb = (options: FakeDbOptions = {}) => {
   const queries: string[] = [];
   const dialect = new PgDialect();
-  const execute = jest.fn(async (statement: SQL | string) => {
+  const execute = jest.fn(async (statement: SQL | string): Promise<Array<{ present: number }>> => {
     if (typeof statement === 'string') {
       queries.push(statement);
     } else {
@@ -574,6 +577,113 @@ describe('RconAdmissionService ordered reservation', () => {
     );
     expect(fake.transaction).not.toHaveBeenCalled();
     expect(fake.execute).not.toHaveBeenCalled();
+  });
+
+  it('orders pre-start confirmation locks/policy/intent after ACK and enforces the 250 ms start window and expiry', async () => {
+    const row = makeRow(SERVER_A, CONTAINER_A);
+    const fake = makeFakeDb({ row: () => row });
+    let now = 1_000_000;
+    const admission = new RconAdmissionService(
+      undefined,
+      { now: () => now, bootStartedAt: 0 },
+      fake.db,
+    );
+    const lease = admission.reserveSlot(SERVER_A, 'console');
+    const order: string[] = [];
+    const policy = jest.fn(async (_tx: unknown, locked: unknown) => {
+      order.push('policy');
+      expect(locked).toEqual(row);
+    });
+    const intent = jest.fn(async () => {
+      order.push('intent');
+    });
+
+    expect(() => admission.assertStartAllowed(lease, Date.now() + 60_000)).toThrow(
+      RconStartDeniedError,
+    );
+    await admission.confirmBeforeStart(lease, policy, intent);
+    expect(order).toEqual(['policy', 'intent']);
+    expect(policy).toHaveBeenCalledTimes(1);
+    expect(intent).toHaveBeenCalledTimes(1);
+    expect(() => admission.assertStartAllowed(lease, Date.now() + 60_000)).toThrow(
+      RconStartDeniedError,
+    );
+
+    admission.handoff(lease);
+    now += RCON_START_POLICY_MAX_AGE_MS;
+    expect(() => admission.assertStartAllowed(lease, Date.now() + 60_000)).not.toThrow();
+    expect(() => admission.assertStartAllowed(lease, Date.now() - 1)).toThrow(
+      expect.objectContaining({ reason: 'session_expired' }),
+    );
+    now += 1;
+    expect(() => admission.assertStartAllowed(lease, Date.now() + 60_000)).toThrow(
+      expect.objectContaining({ reason: 'stale_authorization' }),
+    );
+    lease.cancelUnused();
+  });
+
+  it('keeps no start authorization when the confirmation commit is not yet acknowledged', async () => {
+    const row = makeRow(SERVER_A, CONTAINER_A);
+    const commitGate = deferred();
+    const fake = makeFakeDb({ row: () => row, commitGate: commitGate.promise });
+    let now = 1_000_000;
+    const admission = new RconAdmissionService(
+      undefined,
+      { now: () => now, bootStartedAt: 0, wallDeadlineMs: 25 },
+      fake.db,
+    );
+    const lease = admission.reserveSlot(SERVER_A, 'console');
+
+    await expect(
+      admission.confirmBeforeStart(
+        lease,
+        async () => {
+          now += 1;
+        },
+        async () => undefined,
+      ),
+    ).rejects.toBeInstanceOf(RconStartConfirmationError);
+    commitGate.resolve();
+    admission.handoff(lease);
+    expect(() => admission.assertStartAllowed(lease, Date.now() + 60_000)).toThrow(
+      RconStartDeniedError,
+    );
+    lease.cancelUnused();
+  });
+
+  it('denies confirmation under a durable fence and rethrows policy rejections', async () => {
+    const row = makeRow(SERVER_A, CONTAINER_A);
+    const fenced = makeFakeDb({ row: () => row });
+    fenced.execute.mockResolvedValue([{ present: 1 }]);
+    const admissionFenced = new RconAdmissionService(
+      undefined,
+      { now: () => 1_000_000, bootStartedAt: 0 },
+      fenced.db,
+    );
+    const fencedLease = admissionFenced.reserveSlot(SERVER_A, 'console');
+    await expect(
+      admissionFenced.confirmBeforeStart(fencedLease, async () => undefined),
+    ).rejects.toBeInstanceOf(RconTargetBusyError);
+    fencedLease.cancelUnused();
+
+    const fake = makeFakeDb({ row: () => row });
+    const admission = new RconAdmissionService(
+      undefined,
+      { now: () => 1_000_000, bootStartedAt: 0 },
+      fake.db,
+    );
+    const lease = admission.reserveSlot(SERVER_A, 'console');
+    const denial = new Error('policy denied');
+    await expect(
+      admission.confirmBeforeStart(lease, async () => {
+        throw denial;
+      }),
+    ).rejects.toBe(denial);
+    admission.handoff(lease);
+    expect(() => admission.assertStartAllowed(lease, Date.now() + 60_000)).toThrow(
+      RconStartDeniedError,
+    );
+    lease.cancelUnused();
   });
 
   it('falls back to production lock/statement/wall budgets for invalid option overrides', () => {

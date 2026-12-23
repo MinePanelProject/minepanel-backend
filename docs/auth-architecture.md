@@ -37,6 +37,7 @@ browser →  sends request with cookies automatically
 server  →  JwtAuthGuard reads access_token cookie directly
 server  →  AccessTokenService.verify(token) — shared verifier for HTTP + WebSocket
 server  →  sets req.user = { id, username, role }
+server  →  keeps verified access-token exp epoch-ms on the request for foreground brokers (console/future lane), not in req.user/profile
 server  →  controller runs
 ```
 
@@ -83,6 +84,7 @@ JwtAuthGuard.canActivate()
   → if no: reads access_token cookie directly
       → AccessTokenService.verify(token) — shared verifier for HTTP + WebSocket
       → sets req.user = { id, username, role }
+      → carries verified access-token exp epoch-ms separately on the request (no new HTTP field)
 ↓
 controller receives request with req.user populated
 ```

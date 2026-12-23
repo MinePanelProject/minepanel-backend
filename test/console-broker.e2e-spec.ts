@@ -224,6 +224,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
         options: ConsoleTransportOptions,
       ): Promise<TransportResult> => {
         await options.beforeStart();
+        options.assertStartAllowed?.();
         return successTransportResult(options.ticket);
       },
     );
@@ -994,6 +995,156 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
     expect(retryAfter).toBeLessThanOrEqual(60);
     expect(transportExecute).not.toHaveBeenCalled();
     expect(await auditRows(requestId)).toHaveLength(0);
+  });
+
+  it('withholds reply output and records fixed failure audit when an ADMIN is revoked after reply', async () => {
+    const requestId = nextRequestId('withheld-after-reply');
+    const sentinelOutput = 'SENTINEL_WITHHELD_REPLY_OUTPUT';
+    let started = false;
+    transportExecute.mockImplementation(
+      async (
+        _target: ConsoleTarget,
+        _command: ConsoleCommand,
+        options: ConsoleTransportOptions,
+      ): Promise<TransportResult> => {
+        await options.beforeStart();
+        options.assertStartAllowed?.();
+        await db.update(schema.users).set({ role: 'USER' }).where(eq(schema.users.id, adminId));
+        started = true;
+        return successTransportResult(options.ticket, sentinelOutput, false);
+      },
+    );
+
+    try {
+      const response = await sendConsole(adminAgent, runningServerId, requestId, {
+        command: 'list',
+      }).expect(403);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.body).toMatchObject({ statusCode: 403, error: 'FORBIDDEN', requestId });
+      expect(JSON.stringify(response.body)).not.toContain(sentinelOutput);
+    } finally {
+      await db.update(schema.users).set({ role: 'ADMIN' }).where(eq(schema.users.id, adminId));
+    }
+
+    expect(started).toBe(true);
+    const audits = await auditRows(requestId);
+    expect(audits).toHaveLength(2);
+    expect(audits[0]?.action).toBe('server.console.dispatch');
+    expect(audits[1]).toMatchObject({
+      action: 'server.console.execute',
+      outcome: 'FAILURE',
+      metadata: { reason: 'result_withheld', phase: 'finished' },
+    });
+    expect(JSON.stringify(audits)).not.toContain(sentinelOutput);
+    expect(await eventRows(requestId)).toHaveLength(0);
+  });
+
+  it('denies revocation before the final start snapshot with no audit and zero start', async () => {
+    const requestId = nextRequestId('revoked-before-snapshot');
+    let started = false;
+    transportExecute.mockImplementation(
+      async (
+        _target: ConsoleTarget,
+        _command: ConsoleCommand,
+        options: ConsoleTransportOptions,
+      ): Promise<TransportResult> => {
+        await db.update(schema.users).set({ role: 'USER' }).where(eq(schema.users.id, adminId));
+        try {
+          await options.beforeStart();
+        } finally {
+          await db.update(schema.users).set({ role: 'ADMIN' }).where(eq(schema.users.id, adminId));
+        }
+        started = true;
+        return successTransportResult(options.ticket, 'should-not-return', false);
+      },
+    );
+
+    const response = await sendConsole(adminAgent, runningServerId, requestId, {
+      command: 'list',
+    }).expect(403);
+    expect(response.body).toMatchObject({ statusCode: 403, error: 'FORBIDDEN', requestId });
+    expect(started).toBe(false);
+    expect(await auditRows(requestId)).toHaveLength(0);
+    expect(await eventRows(requestId)).toHaveLength(0);
+  });
+
+  it('withholds reply output when the target becomes hidden or drifts after start', async () => {
+    const hiddenRequestId = nextRequestId('withheld-hidden');
+    transportExecute.mockImplementation(
+      async (
+        _target: ConsoleTarget,
+        _command: ConsoleCommand,
+        options: ConsoleTransportOptions,
+      ): Promise<TransportResult> => {
+        await options.beforeStart();
+        options.assertStartAllowed?.();
+        await db
+          .update(schema.servers)
+          .set({ status: 'CREATING' })
+          .where(eq(schema.servers.id, runningServerId));
+        return successTransportResult(options.ticket, 'SENTINEL_HIDDEN_OUTPUT', false);
+      },
+    );
+    try {
+      const response = await sendConsole(adminAgent, runningServerId, hiddenRequestId, {
+        command: 'list',
+      }).expect(404);
+      expect(response.body).toMatchObject({ statusCode: 404, error: 'NOT_FOUND' });
+      expect(JSON.stringify(response.body)).not.toContain('SENTINEL_HIDDEN_OUTPUT');
+    } finally {
+      await db
+        .update(schema.servers)
+        .set({ status: 'RUNNING' })
+        .where(eq(schema.servers.id, runningServerId));
+    }
+    const hiddenAudits = await auditRows(hiddenRequestId);
+    expect(hiddenAudits).toHaveLength(2);
+    expect(hiddenAudits[1]).toMatchObject({
+      action: 'server.console.execute',
+      outcome: 'FAILURE',
+      metadata: { reason: 'result_withheld', phase: 'finished' },
+    });
+    expect(await eventRows(hiddenRequestId)).toHaveLength(0);
+
+    const driftRequestId = nextRequestId('withheld-drift');
+    transportExecute.mockImplementation(
+      async (
+        _target: ConsoleTarget,
+        _command: ConsoleCommand,
+        options: ConsoleTransportOptions,
+      ): Promise<TransportResult> => {
+        await options.beforeStart();
+        options.assertStartAllowed?.();
+        await db
+          .update(schema.servers)
+          .set({ containerId: 'console-container-drifted' })
+          .where(eq(schema.servers.id, runningServerId));
+        return successTransportResult(options.ticket, 'SENTINEL_DRIFT_OUTPUT', false);
+      },
+    );
+    try {
+      const response = await sendConsole(adminAgent, runningServerId, driftRequestId, {
+        command: 'list',
+      }).expect(409);
+      expect(response.body).toMatchObject({
+        statusCode: 409,
+        error: 'ConsoleTargetUnavailable',
+      });
+      expect(JSON.stringify(response.body)).not.toContain('SENTINEL_DRIFT_OUTPUT');
+    } finally {
+      await db
+        .update(schema.servers)
+        .set({ containerId: 'console-container-1' })
+        .where(eq(schema.servers.id, runningServerId));
+    }
+    const driftAudits = await auditRows(driftRequestId);
+    expect(driftAudits).toHaveLength(2);
+    expect(driftAudits[1]).toMatchObject({
+      action: 'server.console.execute',
+      outcome: 'FAILURE',
+      metadata: { reason: 'result_withheld', phase: 'finished' },
+    });
+    expect(await eventRows(driftRequestId)).toHaveLength(0);
   });
 
   it('allows only one in-flight command per server and returns ConsoleBusy for concurrent attempts', async () => {

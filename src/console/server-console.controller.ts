@@ -32,6 +32,7 @@ import {
   ConsoleNotFoundError,
   ConsoleRateLimitError,
   ConsoleRconUnavailableError,
+  ConsoleSessionExpiredError,
   ConsoleStateUnavailableError,
   ConsoleTargetUnavailableError,
   ConsoleTimeoutError,
@@ -44,6 +45,7 @@ import { ConsoleEnabledGuard } from './console-enabled.guard';
 import { ConsoleServerParamDto } from './console-server-param.dto';
 
 type UserPayload = { id: string; username: string; role: string; temporaryAuth?: boolean };
+type ConsoleRequest = Request & { accessTokenExpiresAtMs?: number };
 
 const parseConsoleHttpError = (error: unknown): Error => {
   if (error instanceof ConsoleValidationError) {
@@ -51,6 +53,9 @@ const parseConsoleHttpError = (error: unknown): Error => {
   }
   if (error instanceof ConsoleForbiddenError) {
     return new ForbiddenException();
+  }
+  if (error instanceof ConsoleSessionExpiredError) {
+    return new UnauthorizedException();
   }
   if (error instanceof ConsoleNotFoundError) {
     return new NotFoundException();
@@ -140,8 +145,14 @@ export class ServerConsoleController {
     res.setHeader('Cache-Control', 'no-store');
 
     const user = this.extractUser(req);
+    // SAFETY: JwtAuthGuard sets accessTokenExpiresAtMs from the verified AccessTokenPrincipal.exp.
+    const accessExpiresAtEpochMs = (req as ConsoleRequest).accessTokenExpiresAtMs;
+    const principal =
+      accessExpiresAtEpochMs === undefined
+        ? { kind: 'USER' as const, userId: user.id }
+        : { kind: 'USER' as const, userId: user.id, accessExpiresAtEpochMs };
     try {
-      return await this.consoleBroker.execute({ kind: 'USER', userId: user.id }, param.id, body);
+      return await this.consoleBroker.execute(principal, param.id, body);
     } catch (error) {
       const mapped = parseConsoleHttpError(error);
       if (error instanceof ConsoleRateLimitError && !(error instanceof ConsoleCapacityError)) {

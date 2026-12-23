@@ -13,7 +13,18 @@ import {
 import { hasModPermission } from 'src/auth/mod-permission-policy';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { type Server, users } from 'src/db/schema';
-import { RconAdmissionService } from 'src/servers/rcon-admission.service';
+import {
+  type CallerPolicySnapshot,
+  isCallerCredentialExpired,
+  queryCallerPolicySnapshot,
+} from 'src/servers/caller-policy';
+import { type ExecutionTicket, verifyExecutionReceipt } from 'src/servers/execution-receipt';
+import {
+  RconAdmissionService,
+  RconStartConfirmationError,
+  RconStartDeniedError,
+  RconTargetBusyError,
+} from 'src/servers/rcon-admission.service';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { CONSOLE_STDOUT_LIMIT_BYTES, CONSOLE_TRANSPORT_BUDGET_MS } from './console.constants';
@@ -21,10 +32,13 @@ import {
   ConsoleAdmissionError,
   type ConsoleAdmissionReason,
   ConsoleAuditUnavailableError,
+  ConsoleBusyError,
   ConsoleDockerUnavailableError,
   ConsoleForbiddenError,
   ConsoleNotFoundError,
   ConsoleRconUnavailableError,
+  ConsoleSessionExpiredError,
+  ConsoleStartGateError,
   ConsoleStateUnavailableError,
   ConsoleTargetUnavailableError,
   ConsoleTimeoutError,
@@ -79,6 +93,10 @@ export class ConsoleBrokerService implements ConsoleBroker {
 
     const command = parseConsoleCommand(input.command);
 
+    if (isCallerCredentialExpired(principal.accessExpiresAtEpochMs)) {
+      throw new ConsoleSessionExpiredError();
+    }
+
     const freshState = await this.checkFreshPrincipal(principal.userId);
     if (freshState === 'forbidden') {
       throw new ConsoleForbiddenError();
@@ -129,73 +147,85 @@ export class ConsoleBrokerService implements ConsoleBroker {
     let dispatchRecorded = false;
 
     const beforeStart = async (): Promise<void> => {
-      let freshStateAtStart: FreshPrincipalState;
       try {
-        freshStateAtStart = await this.checkFreshPrincipal(principal.userId);
-      } catch (error) {
-        if (error instanceof ConsoleStateUnavailableError) {
-          throw new ConsoleAdmissionError('state_unavailable');
-        }
-        throw error;
-      }
-      if (freshStateAtStart === 'forbidden') {
-        throw new ConsoleAdmissionError('target_changed');
-      }
-
-      let visible: Server | null;
-      try {
-        visible = await this.serversService.findVisibleServerForConsole(serverId, {
-          id: principal.userId,
-          role: freshStateAtStart,
-        });
-      } catch {
-        throw new ConsoleAdmissionError('state_unavailable');
-      }
-      if (
-        visible === null ||
-        visible.status !== 'RUNNING' ||
-        visible.containerId !== target.localContainerId
-      ) {
-        throw new ConsoleAdmissionError('target_changed');
-      }
-
-      if (freshStateAtStart === 'MOD') {
-        let grantedAtStart: boolean;
-        try {
-          grantedAtStart = await hasModPermission(this.db, {
-            userId: principal.userId,
-            permission: 'SERVER_CONSOLE_EXECUTE',
-            serverId,
-          });
-        } catch {
-          throw new ConsoleAdmissionError('state_unavailable');
-        }
-        if (!grantedAtStart) {
-          throw new ConsoleAdmissionError('target_changed');
-        }
-      }
-
-      try {
-        await this.auditService.record({
-          actor: userActor(principal.userId),
-          action: AUDIT_ACTIONS.serverConsoleDispatch,
-          targetType: AUDIT_TARGET_TYPES.server,
-          targetId: serverId,
-          outcome: 'SUCCESS',
-          metadata: {
-            commandId,
-            verb: command.verb,
-            transport: 'docker_exec',
+        await this.admissionService.confirmBeforeStart(
+          lease,
+          async (tx, locked) => {
+            if (isCallerCredentialExpired(principal.accessExpiresAtEpochMs)) {
+              throw new ConsoleAdmissionError('session_expired');
+            }
+            let snapshot: CallerPolicySnapshot;
+            try {
+              snapshot = await queryCallerPolicySnapshot(tx, {
+                userId: principal.userId,
+                serverId,
+                modPermission: 'SERVER_CONSOLE_EXECUTE',
+              });
+            } catch {
+              throw new ConsoleAdmissionError('state_unavailable');
+            }
+            if (snapshot.kind === 'not_found') throw new ConsoleAdmissionError('not_found');
+            if (isCallerCredentialExpired(principal.accessExpiresAtEpochMs)) {
+              throw new ConsoleAdmissionError('session_expired');
+            }
+            if (snapshot.kind === 'forbidden') throw new ConsoleAdmissionError('forbidden');
+            if (
+              locked.status !== 'RUNNING' ||
+              locked.containerId !== target.localContainerId ||
+              snapshot.server.id !== serverId ||
+              snapshot.server.status !== 'RUNNING' ||
+              snapshot.server.containerId !== target.localContainerId
+            ) {
+              throw new ConsoleAdmissionError('target_changed');
+            }
           },
-        });
-      } catch {
-        throw new ConsoleAdmissionError('audit_unavailable');
+          async (tx) => {
+            try {
+              await this.auditService.record(
+                {
+                  actor: userActor(principal.userId),
+                  action: AUDIT_ACTIONS.serverConsoleDispatch,
+                  targetType: AUDIT_TARGET_TYPES.server,
+                  targetId: serverId,
+                  outcome: 'SUCCESS',
+                  metadata: {
+                    commandId,
+                    verb: command.verb,
+                    transport: 'docker_exec',
+                  },
+                },
+                tx,
+              );
+            } catch {
+              throw new ConsoleAdmissionError('audit_unavailable');
+            }
+          },
+        );
+      } catch (error) {
+        if (error instanceof ConsoleAdmissionError) throw error;
+        if (error instanceof RconStartConfirmationError) {
+          if (error.reason === 'target_missing') throw new ConsoleAdmissionError('not_found');
+          throw new ConsoleAdmissionError('state_unavailable');
+        }
+        if (error instanceof RconTargetBusyError) throw new ConsoleAdmissionError('busy');
+        throw new ConsoleAdmissionError('state_unavailable');
       }
       dispatchRecorded = true;
       try {
         this.admissionService.handoff(lease);
       } catch {
         throw new ConsoleAdmissionError('state_unavailable');
+      }
+    };
+
+    const assertStartAllowed = (): void => {
+      try {
+        this.admissionService.assertStartAllowed(lease, principal.accessExpiresAtEpochMs);
+      } catch (error) {
+        if (error instanceof RconStartDeniedError) {
+          throw new ConsoleStartGateError(error.reason);
+        }
+        throw new ConsoleStartGateError('unavailable');
       }
     };
 
@@ -218,6 +248,7 @@ export class ConsoleBrokerService implements ConsoleBroker {
         signal: abortController.signal,
         stdoutLimitBytes: CONSOLE_STDOUT_LIMIT_BYTES,
         beforeStart,
+        assertStartAllowed,
         ticket: lease,
       });
     } catch (error) {
@@ -234,6 +265,20 @@ export class ConsoleBrokerService implements ConsoleBroker {
     }
 
     try {
+      const postReplyDenial = await this.recheckCallerPolicyAfterReply(principal, serverId, target);
+      if (postReplyDenial !== null) {
+        await this.recordWithheldBestEffort(
+          principal,
+          command,
+          commandId,
+          serverId,
+          measureDurationMs(startedAt),
+          transportResult.receipt,
+          lease,
+        );
+        throw this.mapAdmissionError(postReplyDenial);
+      }
+
       if (transportResult.ok) {
         const durationMs = measureDurationMs(startedAt);
         await this.recordCompleted(
@@ -264,6 +309,76 @@ export class ConsoleBrokerService implements ConsoleBroker {
       throw this.mapFailure(transportResult.failure.reason);
     } finally {
       this.admissionService.finish(lease, transportResult.receipt);
+    }
+  }
+
+  private async recheckCallerPolicyAfterReply(
+    principal: AuthenticatedConsoleUser,
+    serverId: string,
+    target: ConsoleTarget,
+  ): Promise<ConsoleAdmissionError | null> {
+    let snapshot: CallerPolicySnapshot;
+    try {
+      snapshot = await queryCallerPolicySnapshot(this.db, {
+        userId: principal.userId,
+        serverId,
+        modPermission: 'SERVER_CONSOLE_EXECUTE',
+      });
+    } catch {
+      return new ConsoleAdmissionError('state_unavailable');
+    }
+    if (snapshot.kind === 'not_found') return new ConsoleAdmissionError('not_found');
+    if (isCallerCredentialExpired(principal.accessExpiresAtEpochMs)) {
+      return new ConsoleAdmissionError('session_expired');
+    }
+    if (snapshot.kind === 'forbidden') return new ConsoleAdmissionError('forbidden');
+    if (
+      snapshot.server.id !== serverId ||
+      snapshot.server.status !== 'RUNNING' ||
+      snapshot.server.containerId !== target.localContainerId
+    ) {
+      return new ConsoleAdmissionError('target_changed');
+    }
+    return null;
+  }
+
+  private async recordWithheldBestEffort(
+    principal: AuthenticatedConsoleUser,
+    command: ConsoleCommand,
+    commandId: string,
+    serverId: string,
+    durationMs: number,
+    receipt: TransportResult['receipt'],
+    lease: ExecutionTicket,
+  ): Promise<void> {
+    const view = verifyExecutionReceipt(receipt);
+    if (view === null || view.ticket !== lease || view.phase !== 'EXIT_CONFIRMED') return;
+    try {
+      await this.auditService.record({
+        actor: userActor(principal.userId),
+        action: AUDIT_ACTIONS.serverConsoleExecute,
+        targetType: AUDIT_TARGET_TYPES.server,
+        targetId: serverId,
+        outcome: 'FAILURE',
+        metadata: {
+          commandId,
+          verb: command.verb,
+          transport: 'docker_exec',
+          durationMs,
+          reason: 'result_withheld',
+          phase: 'finished',
+        },
+      });
+    } catch {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'console.withheld_audit_failed',
+          commandId,
+          serverId,
+          reason: 'result_withheld',
+          phase: 'finished',
+        }),
+      );
     }
   }
 
@@ -387,6 +502,14 @@ export class ConsoleBrokerService implements ConsoleBroker {
     switch (reason) {
       case 'target_changed':
         return new ConsoleTargetUnavailableError();
+      case 'not_found':
+        return new ConsoleNotFoundError();
+      case 'forbidden':
+        return new ConsoleForbiddenError();
+      case 'session_expired':
+        return new ConsoleSessionExpiredError();
+      case 'busy':
+        return new ConsoleBusyError();
       case 'state_unavailable':
         return new ConsoleStateUnavailableError();
       case 'audit_unavailable':
@@ -404,6 +527,11 @@ export class ConsoleBrokerService implements ConsoleBroker {
         return new ConsoleDockerUnavailableError();
       case 'timeout':
         return new ConsoleTimeoutError();
+      case 'session_expired':
+        return new ConsoleSessionExpiredError();
+      case 'authorization_stale':
+      case 'authorization_unavailable':
+        return new ConsoleStateUnavailableError();
       case 'rcon_failed':
       case 'invalid_stream':
         return new ConsoleRconUnavailableError();

@@ -77,7 +77,15 @@ On the console route (`ConsoleModule`) the global `PermissionsGuard` defers to t
 by `permissions-deferred-guardrail.spec.ts`). The route also runs `ConsoleEnabledGuard` (flag off →
 uniform 404) and the no-store middleware; the broker then enforces flag, fresh principal, visibility,
 MOD `SERVER_CONSOLE_EXECUTE` (same `hasModPermission` lookup the guard uses) and server state in that
-order, so hidden targets stay a uniform 404 and a visible target without a grant gets 403.
+order, so hidden targets stay a uniform 404 and a visible target without a grant gets 403. Before start
+it repeats the shared ordered target/fence locks and decides the final principal/visibility/grant/expiry
+policy as one fresh narrow SQL snapshot (`src/servers/caller-policy.ts`, reusable for the future
+foreground lane), commits that decision with the dispatch audit, records monotonic time immediately
+before the policy query, and enforces acknowledged commit, unexpired credential (`JwtAuthGuard` carries
+`AccessTokenPrincipal.exp` separately off `req.user`) and `<=250 ms` at the single `exec.start` edge
+including the final runtime check. After reply, with the ticket held, it reruns fresh caller policy
+before releasing console output and withholds output/names with a fixed `result_withheld` audit only
+when terminal exit is proven (never rolling back command effects).
 
 `requestIdMiddleware` runs `next()` inside `runWithRequestId` (`src/common/request-context.ts`,
 `AsyncLocalStorage` carrying only `requestId`); service-level audit/event writers read the active context
@@ -174,7 +182,9 @@ sequenceDiagram
   demoted, banned or stale token cannot outlive the database. It fails closed on database errors.
 * **`JwtAuthGuard`** reads the `access_token` cookie, honours `@Public()`, and is the only owner of
   the forced-recovery route exception: a `temporaryAuth` token is accepted only for
-  `PATCH /api/auth/password`.
+  `PATCH /api/auth/password`. It keeps `req.user` unchanged for profile compatibility and carries the
+  already verified access-token expiry epoch-ms separately on the request for foreground brokers
+  (console, future player-read lane).
 * **`RolesGuard`** implements `@Roles()`; ADMIN bypasses, routes with no metadata pass.
 * **`PermissionsGuard`** implements `@RequiresPermission()` against `mod_permissions`, resolving a
   scoped or global grant for the `:id` route parameter through the shared `hasModPermission` lookup
