@@ -1,6 +1,8 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { ConsoleBusyError, ConsoleRateLimitError } from 'src/console/console.errors';
 import { APPROVED_MINECRAFT_IMAGE, DockerService } from 'src/docker/docker.service';
 import { DockerLogFrameDecoder } from 'src/realtime/stream-output';
+import { RconAdmissionService, type RconSlotLease } from 'src/servers/rcon-admission.service';
 
 export type PlayerTelemetrySourceFailure =
   | 'target_changed'
@@ -8,7 +10,8 @@ export type PlayerTelemetrySourceFailure =
   | 'unavailable'
   | 'timeout'
   | 'malformed'
-  | 'unsupported';
+  | 'unsupported'
+  | 'admission_busy';
 
 export type PlayerTelemetryListResult =
   | Readonly<{ ok: true; count: number; observedAt: Date }>
@@ -91,14 +94,30 @@ export type PlayerTelemetryDockerSeam = Pick<
 
 @Injectable()
 export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
-  constructor(@Inject(DockerService) private readonly docker: PlayerTelemetryDockerSeam) {}
+  constructor(
+    @Inject(DockerService) private readonly docker: PlayerTelemetryDockerSeam,
+    @Inject(RconAdmissionService) private readonly admission: RconAdmissionService,
+  ) {}
 
   async sampleList(
     serverId: string,
     containerId: string,
     signal: AbortSignal,
   ): Promise<PlayerTelemetryListResult> {
-    return this.docker.samplePlayerList(serverId, containerId, signal);
+    let lease: RconSlotLease;
+    try {
+      lease = this.admission.reserveSlot(serverId, 'telemetry');
+    } catch (error) {
+      if (error instanceof ConsoleBusyError || error instanceof ConsoleRateLimitError) {
+        return { ok: false, reason: 'admission_busy' };
+      }
+      throw error;
+    }
+    try {
+      return await this.docker.samplePlayerList(serverId, containerId, signal);
+    } finally {
+      lease.release({ cooldown: false });
+    }
   }
 
   async inspectRun(

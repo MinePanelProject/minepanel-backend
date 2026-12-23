@@ -227,6 +227,10 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
     try {
       this.sampleStarts.push(now);
       const sample = await this.source.sampleList(serverId, containerId, controller.signal);
+      if (!sample.ok && sample.reason === 'admission_busy') {
+        if (this.sampleStarts[this.sampleStarts.length - 1] === now) this.sampleStarts.pop();
+        return;
+      }
       if (sample.ok) {
         this.retryAfter.delete(serverId);
         await this.writer.recordSample(

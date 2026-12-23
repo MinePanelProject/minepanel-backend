@@ -94,6 +94,40 @@ describe('RconAdmissionService', () => {
     for (const lease of others) lease.release({ cooldown: false });
   });
 
+  it('shares four foreground slots, limits playerRead/telemetry to one each and blocks same server across lanes including cooldown', () => {
+    const admission = new RconAdmissionService();
+    const firstRead = admission.reserveSlot('player-1', 'playerRead');
+    expect(() => admission.reserveSlot('player-2', 'playerRead')).toThrow(ConsoleRateLimitError);
+    expect(() => admission.reserveSlot('player-1', 'console')).toThrow(ConsoleBusyError);
+    expect(() => admission.reserveSlot('player-1', 'telemetry')).toThrow(ConsoleBusyError);
+    const telemetry = admission.reserveSlot('tele-1', 'telemetry');
+    expect(() => admission.reserveSlot('tele-2', 'telemetry')).toThrow(ConsoleRateLimitError);
+    const c2 = admission.reserveSlot('console-2', 'console');
+    const c3 = admission.reserveSlot('console-3', 'console');
+    expect(() => admission.reserveSlot('console-4', 'console')).toThrow(ConsoleRateLimitError);
+    telemetry.release({ cooldown: false });
+    const c4 = admission.reserveSlot('console-4', 'console');
+    expect(() => admission.reserveSlot('tele-1', 'telemetry')).toThrow(ConsoleRateLimitError);
+    firstRead.release({ cooldown: true });
+    expect(() => admission.reserveSlot('player-1', 'telemetry')).toThrow(ConsoleBusyError);
+    expect(() => admission.reserveSlot('player-2', 'playerRead')).toThrow(ConsoleRateLimitError);
+    c2.release({ cooldown: false });
+    c3.release({ cooldown: false });
+    c4.release({ cooldown: false });
+    jest.advanceTimersByTime(10_000);
+    expect(() => admission.reserveSlot('player-2', 'playerRead')).not.toThrow();
+  });
+
+  it('keeps cross-server lanes noninterfering and telemetry self-excluded from slot leaks', () => {
+    const admission = new RconAdmissionService();
+    const a = admission.reserveSlot('server-a', 'telemetry');
+    const b = admission.reserveSlot('server-b', 'console');
+    expect(() => admission.reserveSlot('server-c', 'playerRead')).not.toThrow();
+    a.release({ cooldown: false });
+    expect(() => admission.reserveSlot('server-a', 'telemetry')).not.toThrow();
+    b.release({ cooldown: false });
+  });
+
   it('clears cooldown timers on module destroy', () => {
     const admission = new RconAdmissionService();
     admission.reserveSlot('server-1').release({ cooldown: true });

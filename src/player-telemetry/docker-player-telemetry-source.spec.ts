@@ -1,4 +1,5 @@
 import { APPROVED_MINECRAFT_IMAGE } from 'src/docker/docker.service';
+import { RconAdmissionService } from 'src/servers/rcon-admission.service';
 import {
   DockerPlayerTelemetrySource,
   decodePlayerLogLines,
@@ -54,7 +55,7 @@ describe('DockerPlayerTelemetrySource profile fence', () => {
       samplePlayerList: async () => ({ ok: false, reason: 'unavailable' as const }),
       openManagedLogStream: async () => ({ ok: false, reason: 'source_unavailable' as const }),
     } satisfies PlayerTelemetryDockerSeam;
-    return new DockerPlayerTelemetrySource(docker);
+    return new DockerPlayerTelemetrySource(docker, new RconAdmissionService());
   };
 
   it('accepts only the approved pinned image and rejects paused targets', async () => {
@@ -71,5 +72,49 @@ describe('DockerPlayerTelemetrySource profile fence', () => {
         new AbortController().signal,
       ),
     ).resolves.toEqual({ ok: false, reason: 'target_changed' });
+  });
+});
+
+describe('DockerPlayerTelemetrySource telemetry admission', () => {
+  it('returns admission_busy without calling Docker when the target lane is occupied and releases after sampling', async () => {
+    const admission = new RconAdmissionService();
+    const consoleLease = admission.reserveSlot('server-1', 'console');
+    let dockerCalls = 0;
+    const docker = {
+      inspectContainer: async () => {
+        throw new Error('unused');
+      },
+      samplePlayerList: async () => {
+        dockerCalls += 1;
+        return { ok: true as const, count: 2, observedAt: new Date() };
+      },
+      openManagedLogStream: async () => ({
+        ok: false as const,
+        reason: 'source_unavailable' as const,
+      }),
+    } satisfies PlayerTelemetryDockerSeam;
+    const source = new DockerPlayerTelemetrySource(docker, admission);
+    await expect(source.sampleList('server-1', 'c', new AbortController().signal)).resolves.toEqual(
+      {
+        ok: false,
+        reason: 'admission_busy',
+      },
+    );
+    expect(dockerCalls).toBe(0);
+    consoleLease.release({ cooldown: true });
+    await expect(source.sampleList('server-1', 'c', new AbortController().signal)).resolves.toEqual(
+      {
+        ok: false,
+        reason: 'admission_busy',
+      },
+    );
+    await expect(
+      source.sampleList('server-2', 'c2', new AbortController().signal),
+    ).resolves.toMatchObject({
+      ok: true,
+      count: 2,
+    });
+    expect(dockerCalls).toBe(1);
+    admission.onModuleDestroy();
   });
 });

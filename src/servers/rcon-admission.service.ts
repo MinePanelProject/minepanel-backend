@@ -8,6 +8,8 @@ export const RCON_GLOBAL_RATE_LIMIT = 30;
 export const RCON_RATE_WINDOW_MS = 60_000;
 export const RCON_MAX_RATE_BUCKETS = 1024;
 export const RCON_MAX_SLOTS = 4;
+export const RCON_MAX_PLAYER_READ_SLOTS = 1;
+export const RCON_MAX_TELEMETRY_SLOTS = 1;
 
 export type RconAdmissionLane = 'console' | 'playerRead' | 'telemetry';
 
@@ -76,6 +78,19 @@ export class RconAdmissionService implements OnModuleDestroy {
       throw new ConsoleBusyError();
     }
     if (this.activeSlots.size >= RCON_MAX_SLOTS) {
+      throw new ConsoleRateLimitError();
+    }
+    const laneCount = (wanted: RconAdmissionLane): number => {
+      let count = 0;
+      for (const entry of this.activeSlots.values()) {
+        if (entry.lane === wanted) count += 1;
+      }
+      return count;
+    };
+    if (lane === 'playerRead' && laneCount('playerRead') >= RCON_MAX_PLAYER_READ_SLOTS) {
+      throw new ConsoleRateLimitError();
+    }
+    if (lane === 'telemetry' && laneCount('telemetry') >= RCON_MAX_TELEMETRY_SLOTS) {
       throw new ConsoleRateLimitError();
     }
 
