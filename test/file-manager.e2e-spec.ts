@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { ConfigService } from '@nestjs/config';
+import cors from 'cors';
 import { sql as drizzleSql, eq } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import express from 'express';
@@ -14,12 +15,15 @@ import postgres from 'postgres';
 import request from 'supertest';
 import { AuditService } from '../src/audit/audit.service';
 import type { RefreshSessionVerifier } from '../src/auth/refresh-session-verifier';
+import { buildCorsOptions } from '../src/common/cors-options';
 import * as schema from '../src/db/schema';
 import type { DockerService } from '../src/docker/docker.service';
 import {
+  FileBusyError,
   FileCreateService,
   FileForbiddenError,
   FileHelperUnavailableError,
+  FileIdempotencyConflictError,
   FileNotFoundError,
   FilePreconditionFailedError,
   FilePreconditionRequiredError,
@@ -47,6 +51,8 @@ describe('File manager API (PostgreSQL e2e)', () => {
   let helperCalls: string[];
   let helperDown = false;
   let lowQuota = false;
+  let staleDuringPayload = false;
+  let commitCalls = 0;
   let commitAmbiguous = false;
   let commitStale = false;
   let payloadSize = 0;
@@ -141,9 +147,17 @@ describe('File manager API (PostgreSQL e2e)', () => {
         const chunks: Buffer[] = [];
         req.on('data', (c: Buffer) => chunks.push(c));
         req.on('end', () => {
-          payloadSize = Buffer.concat(chunks).length;
-          const digest = crypto.createHash('sha256').update(Buffer.concat(chunks)).digest('hex');
-          send(200, { state: 'STAGED', etag: `"v1.${digest}"`, sizeBytes: payloadSize });
+          void (async () => {
+            if (staleDuringPayload) {
+              const id = req.url?.split('/')[4] ?? '';
+              await db.execute(
+                drizzleSql`UPDATE server_file_operations SET generation = generation + 5 WHERE id = ${id}`,
+              );
+            }
+            payloadSize = Buffer.concat(chunks).length;
+            const digest = crypto.createHash('sha256').update(Buffer.concat(chunks)).digest('hex');
+            send(200, { state: 'STAGED', etag: `"v1.${digest}"`, sizeBytes: payloadSize });
+          })();
         });
         return;
       }
@@ -167,6 +181,7 @@ describe('File manager API (PostgreSQL e2e)', () => {
         return;
       }
       if (req.method === 'POST' && req.url?.endsWith('/commit')) {
+        commitCalls += 1;
         const id = req.url.split('/')[4] ?? '';
         if (commitAmbiguous) {
           send(500, { error: 'IO' });
@@ -293,6 +308,8 @@ describe('File manager API (PostgreSQL e2e)', () => {
     helperCalls = [];
     helperDown = false;
     lowQuota = false;
+    staleDuringPayload = false;
+    commitCalls = 0;
     commitAmbiguous = false;
     commitStale = false;
     payloadSize = 0;
@@ -674,6 +691,114 @@ describe('File manager API (PostgreSQL e2e)', () => {
     const rows = await db.select().from(schema.serverFileOperations);
     expect(rows.some((row) => row.state === 'AMBIGUOUS')).toBe(true);
     expect(rows.some((row) => row.state === 'SUCCEEDED')).toBe(false);
+  });
+
+  it('create replays same idempotency intent and rejects a different intent with 409-equivalent', async () => {
+    const key = crypto.randomUUID();
+    const body = Buffer.from('hello');
+    const headers = {
+      'x-minepanel-file-name': 'notes.txt',
+      'idempotency-key': key,
+      'if-none-match': '*',
+      'content-type': 'application/octet-stream',
+      'content-length': String(body.length),
+    };
+    const first = await service.create(
+      adminId,
+      serverId,
+      headers,
+      {},
+      Readable.from([body]) as unknown as never,
+      'tok',
+    );
+    expect(first.kind).toBe('CREATE');
+    expect(first.status).toBe('SUCCEEDED');
+    const replay = await service.create(
+      adminId,
+      serverId,
+      headers,
+      {},
+      Readable.from([body]) as unknown as never,
+      'tok',
+    );
+    expect(replay.operationId).toBe(first.operationId);
+    const conflict = await service
+      .create(
+        adminId,
+        serverId,
+        { ...headers, 'x-minepanel-file-name': 'other.txt' },
+        {},
+        Readable.from([body]) as unknown as never,
+        'tok',
+      )
+      .catch((caught: unknown) => caught);
+    expect(conflict).toBeInstanceOf(FileIdempotencyConflictError);
+  });
+
+  it('refuses stale pre-commit CAS with 409-equivalent and never calls helper commit', async () => {
+    staleDuringPayload = true;
+    const body = Buffer.from('hello');
+    const error = await service
+      .create(
+        adminId,
+        serverId,
+        {
+          'x-minepanel-file-name': 'notes.txt',
+          'idempotency-key': crypto.randomUUID(),
+          'if-none-match': '*',
+          'content-type': 'application/octet-stream',
+          'content-length': String(body.length),
+        },
+        {},
+        Readable.from([body]) as unknown as never,
+        'tok',
+      )
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(FileBusyError);
+    expect(commitCalls).toBe(0);
+    const rows = await db.select().from(schema.serverFileOperations);
+    expect(rows.some((row) => row.state === 'SUCCEEDED')).toBe(false);
+  });
+
+  it('exposes manager headers with credentials for the allowed origin only and allows manager preflight', async () => {
+    const app = express();
+    app.use(cors(buildCorsOptions('https://app.example', true)));
+    app.get('/api/servers/abc/files/entries', (_req, res) => {
+      res.setHeader('ETag', '"v1.test"');
+      res.setHeader('Location', '/api/servers/abc/files/operations/op');
+      res.setHeader('Retry-After', '7');
+      res.setHeader('X-Request-Id', 'req-1');
+      res.json({ items: [] });
+    });
+    const allowed = await request(app)
+      .get('/api/servers/abc/files/entries')
+      .set('Origin', 'https://app.example');
+    expect(allowed.headers['access-control-allow-origin']).toBe('https://app.example');
+    expect(allowed.headers['access-control-allow-credentials']).toBe('true');
+    const exposed = String(allowed.headers['access-control-expose-headers']);
+    for (const header of ['ETag', 'Location', 'Retry-After', 'X-Request-Id']) {
+      expect(exposed).toContain(header);
+    }
+    const denied = await request(app)
+      .get('/api/servers/abc/files/entries')
+      .set('Origin', 'https://evil.example');
+    expect(denied.headers['access-control-allow-origin']).toBeUndefined();
+    const preflight = await request(app)
+      .options('/api/servers/abc/files/entry')
+      .set('Origin', 'https://app.example')
+      .set('Access-Control-Request-Method', 'DELETE')
+      .set('Access-Control-Request-Headers', 'if-match, idempotency-key, x-minepanel-file-name');
+    expect(preflight.status).toBe(204);
+    expect(String(preflight.headers['access-control-allow-headers']).toLowerCase()).toContain(
+      'if-match',
+    );
+    const managerOff = express();
+    managerOff.use(cors(buildCorsOptions('https://app.example', false)));
+    const deniedPreflight = await request(managerOff)
+      .options('/api/servers/abc/files/entry')
+      .set('Origin', 'https://app.example')
+      .set('Access-Control-Request-Method', 'DELETE');
+    expect(deniedPreflight.headers['access-control-allow-methods'] ?? '').not.toContain('DELETE');
   });
 
   it('ingress flag-off is uniform bodyless 404 including preflight aliases; manager-off keeps item7 only', async () => {
