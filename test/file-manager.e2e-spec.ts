@@ -5,6 +5,7 @@ import http from 'node:http';
 import { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { ConfigService } from '@nestjs/config';
 import { sql as drizzleSql, eq } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
@@ -18,8 +19,16 @@ import type { DockerService } from '../src/docker/docker.service';
 import {
   FileCreateService,
   FileForbiddenError,
+  FileHelperUnavailableError,
   FileNotFoundError,
+  FilePreconditionFailedError,
+  FilePreconditionRequiredError,
+  FileQuotaExceededError,
+  FileRangeNotSatisfiableError,
   FileRateLimitedError,
+  FileTooLargeError,
+  FileUnsupportedMediaError,
+  FileValidationError,
 } from '../src/filesystem/file-create.service';
 import { FileEnrollmentService } from '../src/filesystem/file-enrollment.service';
 import { fileWritesIngress } from '../src/filesystem/file-writes.ingress';
@@ -37,6 +46,11 @@ describe('File manager API (PostgreSQL e2e)', () => {
   let tokenDir: string;
   let helperCalls: string[];
   let helperDown = false;
+  let lowQuota = false;
+  let commitAmbiguous = false;
+  let commitStale = false;
+  let payloadSize = 0;
+  const intents = new Map<string, { name: string; kind: string; expectedEtag?: string }>();
   let serverId: string;
   let adminId: string;
   let modId: string;
@@ -82,7 +96,7 @@ describe('File manager API (PostgreSQL e2e)', () => {
         send(200, {
           version: 1,
           quotaBytes: 67108864,
-          usedBytes: 100,
+          usedBytes: lowQuota ? 67008864 : 100,
           quotaInodes: 256,
           usedInodes: 10,
           activeFiles: 1,
@@ -123,6 +137,16 @@ describe('File manager API (PostgreSQL e2e)', () => {
         res.end(Buffer.from('hello'));
         return;
       }
+      if (req.method === 'PUT' && req.url?.endsWith('/payload')) {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          payloadSize = Buffer.concat(chunks).length;
+          const digest = crypto.createHash('sha256').update(Buffer.concat(chunks)).digest('hex');
+          send(200, { state: 'STAGED', etag: `"v1.${digest}"`, sizeBytes: payloadSize });
+        });
+        return;
+      }
       if (req.method === 'POST' && req.url === '/v1/files/ops') {
         const chunks: Buffer[] = [];
         req.on('data', (c: Buffer) => chunks.push(c));
@@ -131,23 +155,42 @@ describe('File manager API (PostgreSQL e2e)', () => {
             operationId: string;
             kind: string;
             expectedEtag?: string;
+            name: string;
           };
-          if (body.kind === 'DELETE' && body.expectedEtag !== `"v1.${'a'.repeat(64)}"`) {
-            send(422, { error: 'INVALID_INTENT' });
-            return;
-          }
+          intents.set(body.operationId, {
+            name: body.name,
+            kind: body.kind,
+            expectedEtag: body.expectedEtag,
+          });
           send(201, { operationId: body.operationId, state: 'RESERVED' });
         });
         return;
       }
       if (req.method === 'POST' && req.url?.endsWith('/commit')) {
         const id = req.url.split('/')[4] ?? '';
+        if (commitAmbiguous) {
+          send(500, { error: 'IO' });
+          return;
+        }
+        if (commitStale) {
+          send(412, { error: 'TARGET_STALE' });
+          return;
+        }
+        const intent = intents.get(id);
+        const name = intent?.name ?? 'notes.txt';
+        const oldTag = `"v1.${'a'.repeat(64)}"`;
+        const newTag = `"v1.${(intent?.kind === 'REPLACE' ? 'c' : 'b').repeat(64)}"`;
         send(200, {
           state: 'COMMITTED',
-          entry: { name: 'notes.txt', sizeBytes: 5, etag: `"v1.${'b'.repeat(64)}"` },
+          entry: {
+            name,
+            sizeBytes: intent?.kind === 'DELETE' ? 5 : payloadSize,
+            etag: intent?.kind === 'DELETE' ? oldTag : newTag,
+          },
           evidence: {
-            entry: { name: 'notes.txt', sizeBytes: 5, etag: `"v1.${'a'.repeat(64)}"` },
-            disposition: 'trash',
+            entry: { name, sizeBytes: 5, etag: oldTag },
+            digest: 'a'.repeat(64),
+            disposition: intent?.kind === 'DELETE' ? 'trash' : 'payload',
           },
         });
         return;
@@ -249,6 +292,11 @@ describe('File manager API (PostgreSQL e2e)', () => {
     await db.execute(drizzleSql`DELETE FROM server_file_operations`);
     helperCalls = [];
     helperDown = false;
+    lowQuota = false;
+    commitAmbiguous = false;
+    commitStale = false;
+    payloadSize = 0;
+    intents.clear();
     verify = async () => ({ refreshRowId: 'row-1' });
   });
 
@@ -395,6 +443,237 @@ describe('File manager API (PostgreSQL e2e)', () => {
       .catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(Error);
     expect(JSON.stringify(error)).not.toContain('notes.txt');
+  });
+
+  it('maps 413/415/422/400/428 validation errors on create and replace preconditions', async () => {
+    const req = Readable.from([]) as unknown as never;
+    const validName = {
+      'x-minepanel-file-name': 'notes.txt',
+      'idempotency-key': crypto.randomUUID(),
+    };
+    await expect(
+      service.create(
+        adminId,
+        serverId,
+        {
+          ...validName,
+          'if-none-match': '*',
+          'content-type': 'application/octet-stream',
+          'content-length': '4194305',
+        },
+        {},
+        req,
+        'tok',
+      ),
+    ).rejects.toBeInstanceOf(FileTooLargeError);
+    await expect(
+      service.create(
+        adminId,
+        serverId,
+        { ...validName, 'if-none-match': '*', 'content-type': 'text/plain', 'content-length': '1' },
+        {},
+        req,
+        'tok',
+      ),
+    ).rejects.toBeInstanceOf(FileUnsupportedMediaError);
+    await expect(
+      service.create(
+        adminId,
+        serverId,
+        {
+          ...validName,
+          'if-none-match': '*',
+          'content-type': 'application/octet-stream',
+          'content-encoding': 'gzip',
+          'content-length': '1',
+        },
+        {},
+        req,
+        'tok',
+      ),
+    ).rejects.toBeInstanceOf(FileUnsupportedMediaError);
+    await expect(
+      service.create(
+        adminId,
+        serverId,
+        { ...validName, 'content-type': 'application/octet-stream', 'content-length': '1' },
+        {},
+        req,
+        'tok',
+      ),
+    ).rejects.toBeInstanceOf(FilePreconditionRequiredError);
+    await expect(
+      service.create(
+        adminId,
+        serverId,
+        {
+          ...validName,
+          'if-none-match': '*',
+          'if-match': `"v1.${'a'.repeat(64)}"`,
+          'content-type': 'application/octet-stream',
+          'content-length': '1',
+        },
+        {},
+        req,
+        'tok',
+      ),
+    ).rejects.toBeInstanceOf(FileValidationError);
+    await expect(
+      service.create(
+        adminId,
+        serverId,
+        {
+          ...validName,
+          'if-match': 'weak',
+          'content-type': 'application/octet-stream',
+          'content-length': '1',
+        },
+        {},
+        req,
+        'tok',
+      ),
+    ).rejects.toBeInstanceOf(FileValidationError);
+    lowQuota = true;
+    await expect(
+      service.create(
+        adminId,
+        serverId,
+        {
+          ...validName,
+          'if-none-match': '*',
+          'content-type': 'application/octet-stream',
+          'content-length': '1',
+        },
+        {},
+        req,
+        'tok',
+      ),
+    ).rejects.toBeInstanceOf(FileQuotaExceededError);
+  });
+
+  it('rejects 416 Range/If-Range and 415 Content-Encoding on download', async () => {
+    const res = {
+      status: () => undefined,
+      setHeader: () => undefined,
+      write: () => true,
+      end: () => undefined,
+      destroy: () => undefined,
+    };
+    for (const header of [
+      { range: 'bytes=0-1' },
+      { 'if-range': '"v1.x"' },
+      { range: 'bytes=0-' },
+    ]) {
+      await expect(
+        service.streamContent(
+          adminId,
+          serverId,
+          { 'x-minepanel-file-name': 'notes.txt', ...header },
+          { ip: '10.0.0.9' } as never,
+          res,
+          'tok',
+        ),
+      ).rejects.toBeInstanceOf(FileRangeNotSatisfiableError);
+    }
+    await expect(
+      service.streamContent(
+        adminId,
+        serverId,
+        { 'x-minepanel-file-name': 'notes.txt', 'content-encoding': 'gzip' },
+        { ip: '10.0.0.9' } as never,
+        res,
+        'tok',
+      ),
+    ).rejects.toBeInstanceOf(FileUnsupportedMediaError);
+  });
+
+  it('enforces 429 content budget and exposes Retry-After value', async () => {
+    const res = {
+      status: () => undefined,
+      setHeader: () => undefined,
+      write: () => true,
+      end: () => undefined,
+      destroy: () => undefined,
+    };
+    for (let i = 0; i < 6; i += 1) {
+      await service.streamContent(
+        adminId,
+        serverId,
+        { 'x-minepanel-file-name': 'notes.txt' },
+        { ip: '10.0.0.20' } as never,
+        res,
+        'tok',
+      );
+    }
+    const error = await service
+      .streamContent(
+        adminId,
+        serverId,
+        { 'x-minepanel-file-name': 'notes.txt' },
+        { ip: '10.0.0.20' } as never,
+        res,
+        'tok',
+      )
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(FileRateLimitedError);
+    expect((error as FileRateLimitedError).retryAfterSeconds).toBeGreaterThan(0);
+  });
+
+  it('completes replace via strong If-Match and returns new etag; stale/absent yields 412', async () => {
+    const etag = `"v1.${'a'.repeat(64)}"`;
+    const req = Readable.from([Buffer.from('new')]) as unknown as never;
+    const headers = {
+      'x-minepanel-file-name': 'notes.txt',
+      'if-match': etag,
+      'idempotency-key': crypto.randomUUID(),
+      'content-type': 'application/octet-stream',
+      'content-length': '3',
+    };
+    const result = await service.create(adminId, serverId, headers, {}, req, 'tok');
+    expect(result.kind).toBe('REPLACE');
+    expect(result.status).toBe('SUCCEEDED');
+    expect(result.entry?.etag).not.toBe(etag);
+    await db.execute(drizzleSql`DELETE FROM server_file_operations`);
+    commitStale = true;
+    const stale = await service
+      .create(
+        adminId,
+        serverId,
+        { ...headers, 'idempotency-key': crypto.randomUUID() },
+        {},
+        Readable.from([Buffer.from('new')]) as unknown as never,
+        'tok',
+      )
+      .catch((caught: unknown) => caught);
+    expect(stale).toBeInstanceOf(FilePreconditionFailedError);
+  });
+
+  it('delete stale maps 412 and helper ambiguous commit leaves AMBIGUOUS never success', async () => {
+    const headers = {
+      'x-minepanel-file-name': 'notes.txt',
+      'if-match': `"v1.${'a'.repeat(64)}"`,
+      'idempotency-key': crypto.randomUUID(),
+    };
+    commitStale = true;
+    const stale = await service
+      .deleteEntry(adminId, serverId, headers, { ip: '10.0.0.21' } as never, 'tok')
+      .catch((caught: unknown) => caught);
+    expect(stale).toBeInstanceOf(FilePreconditionFailedError);
+    commitStale = false;
+    commitAmbiguous = true;
+    const ambiguous = await service
+      .deleteEntry(
+        adminId,
+        serverId,
+        { ...headers, 'idempotency-key': crypto.randomUUID() },
+        { ip: '10.0.0.22' } as never,
+        'tok',
+      )
+      .catch((caught: unknown) => caught);
+    expect(ambiguous).toBeInstanceOf(FileHelperUnavailableError);
+    const rows = await db.select().from(schema.serverFileOperations);
+    expect(rows.some((row) => row.state === 'AMBIGUOUS')).toBe(true);
+    expect(rows.some((row) => row.state === 'SUCCEEDED')).toBe(false);
   });
 
   it('ingress flag-off is uniform bodyless 404 including preflight aliases; manager-off keeps item7 only', async () => {
