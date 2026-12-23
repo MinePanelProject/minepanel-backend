@@ -20,6 +20,7 @@ import { SocketIoAdapter } from './gateway/socket-io.adapter';
 import { SocketReservationService } from './gateway/socket-reservation.service';
 import { readNotificationsConfig } from './notifications/notification-config';
 import { notificationsIngress } from './notifications/notifications.ingress';
+import { warnOnInvalidPlayerManagementFlags } from './player-management/player-management.boot';
 import { playerTelemetryIngress } from './player-telemetry/player-telemetry-ingress';
 import { parseSchedulerFlag } from './scheduler/scheduler.config';
 import { schedulerIngress } from './scheduler/scheduler.ingress';
@@ -152,6 +153,7 @@ async function bootstrap() {
 
   app.enableShutdownHooks();
 
+  warnOnInvalidPlayerManagementFlags(configService);
   const canonicalOrigin = getCanonicalCorsOrigin(configService);
 
   app.enableCors(buildCorsOptions(canonicalOrigin, filesystemConfig.fileManagerEnabled));

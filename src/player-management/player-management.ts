@@ -39,6 +39,7 @@ export interface OperationMetadata {
   readonly operationClass: OperationClass;
   readonly persistence: OperationPersistence;
   readonly fixturePending: boolean;
+  readonly replyProvisional: boolean;
 }
 
 export const OPERATION_METADATA: Readonly<Record<OperationKind, OperationMetadata>> = {
@@ -46,49 +47,84 @@ export const OPERATION_METADATA: Readonly<Record<OperationKind, OperationMetadat
     kind: 'roster.list',
     operationClass: 'READ',
     persistence: 'NONE',
-    fixturePending: false,
+    fixturePending: true,
+    replyProvisional: false,
   },
   'whitelist.list': {
     kind: 'whitelist.list',
     operationClass: 'READ',
     persistence: 'NONE',
-    fixturePending: false,
+    fixturePending: true,
+    replyProvisional: false,
   },
   'whitelist.enable': {
     kind: 'whitelist.enable',
     operationClass: 'WRITE',
     persistence: 'PERSISTENT',
     fixturePending: true,
+    replyProvisional: true,
   },
   'whitelist.disable': {
     kind: 'whitelist.disable',
     operationClass: 'WRITE',
     persistence: 'PERSISTENT',
     fixturePending: true,
+    replyProvisional: true,
   },
   'whitelist.add': {
     kind: 'whitelist.add',
     operationClass: 'WRITE',
     persistence: 'PERSISTENT',
-    fixturePending: false,
+    fixturePending: true,
+    replyProvisional: false,
   },
   'whitelist.remove': {
     kind: 'whitelist.remove',
     operationClass: 'WRITE',
     persistence: 'PERSISTENT',
-    fixturePending: false,
+    fixturePending: true,
+    replyProvisional: false,
   },
-  op: { kind: 'op', operationClass: 'WRITE', persistence: 'PERSISTENT', fixturePending: false },
-  deop: { kind: 'deop', operationClass: 'WRITE', persistence: 'PERSISTENT', fixturePending: false },
-  ban: { kind: 'ban', operationClass: 'WRITE', persistence: 'PERSISTENT', fixturePending: false },
+  op: {
+    kind: 'op',
+    operationClass: 'WRITE',
+    persistence: 'PERSISTENT',
+    fixturePending: true,
+    replyProvisional: false,
+  },
+  deop: {
+    kind: 'deop',
+    operationClass: 'WRITE',
+    persistence: 'PERSISTENT',
+    fixturePending: true,
+    replyProvisional: false,
+  },
+  ban: {
+    kind: 'ban',
+    operationClass: 'WRITE',
+    persistence: 'PERSISTENT',
+    fixturePending: true,
+    replyProvisional: false,
+  },
   pardon: {
     kind: 'pardon',
     operationClass: 'WRITE',
     persistence: 'PERSISTENT',
-    fixturePending: false,
+    fixturePending: true,
+    replyProvisional: false,
   },
-  kick: { kind: 'kick', operationClass: 'WRITE', persistence: 'TRANSIENT', fixturePending: true },
+  kick: {
+    kind: 'kick',
+    operationClass: 'WRITE',
+    persistence: 'TRANSIENT',
+    fixturePending: true,
+    replyProvisional: true,
+  },
 };
+
+export const ALL_OPERATIONS_FIXTURE_PENDING: readonly OperationKind[] = Object.keys(
+  OPERATION_METADATA,
+) as OperationKind[];
 
 export const FIXTURE_PENDING_OPERATIONS: readonly OperationKind[] = [
   'whitelist.enable',
@@ -173,12 +209,8 @@ export const stripRconCliWrapper = (raw: Uint8Array): string => {
   } catch {
     throw new PlayerReplyError('INVALID_UTF8');
   }
-  let core = text;
-  if (core.endsWith('\x1b[0m\n')) {
-    core = core.slice(0, -5);
-  } else if (core.endsWith('\n')) {
-    core = core.slice(0, -1);
-  }
+  if (!text.endsWith('\x1b[0m\n')) throw new PlayerReplyError('MALFORMED');
+  const core = text.slice(0, -5);
   if (Buffer.byteLength(core, 'utf8') > PLAYER_REPLY_MAX_STDOUT_BYTES) {
     throw new PlayerReplyError('STDOUT_TOO_LARGE');
   }
@@ -346,7 +378,10 @@ export const parsePlayerReply = (
       );
     case 'kick':
       if (core === unresolved) return { type: 'rejected', reason: 'PLAYER_UNRESOLVED' };
-      if (core === `Kicked ${operation.name}`) return { type: 'changed' };
+      if (core.startsWith('Kicked ')) {
+        requireNamedReply(core.slice('Kicked '.length), operation.name);
+        return { type: 'changed' };
+      }
       throw new PlayerReplyError('UNKNOWN_REPLY');
     default: {
       const _exhaustive: never = operation;
@@ -367,13 +402,31 @@ export enum PlayerProvider {
 export enum CapabilityLevel {
   PILOT_VERIFIED = 'PILOT_VERIFIED',
   PROVIDER_VERIFIED = 'PROVIDER_VERIFIED',
+  PROVISIONAL_UNVERIFIED = 'PROVISIONAL_UNVERIFIED',
   UNSUPPORTED = 'UNSUPPORTED',
+}
+
+export interface ProviderRuntimeProof {
+  artifactIdentity: string;
+  runtimeIdentity: string;
+  configDigest: string;
+  mode: 'ONLINE' | 'OFFLINE';
+  provenance: 'MANAGED_CONTAINER' | 'UNBOUND';
+  modifiedOrOverridden: boolean;
+  evidenceVersion: 1;
 }
 
 export interface ProviderProfile {
   provider: PlayerProvider | string;
   version: string;
-  modifiedOrOverridden?: boolean;
+  proof: ProviderRuntimeProof;
+}
+
+export interface CapabilityEvidence {
+  source: 'SYNTHETIC_FIXTURE' | 'REAL_PRODUCER_FIXTURE';
+  realProducerProof: boolean;
+  reference: string;
+  fixtureVersion: number;
 }
 
 export interface CapabilityRecord {
@@ -381,42 +434,78 @@ export interface CapabilityRecord {
   version: string;
   level: CapabilityLevel;
   operations: readonly OperationKind[];
-  evidence: { fixturePending: boolean; reference: string };
+  evidence: CapabilityEvidence;
 }
 
-const REGISTRY: readonly CapabilityRecord[] = [
+export const CAPABILITY_REGISTRY: readonly CapabilityRecord[] = [
   {
     provider: PlayerProvider.VANILLA,
     version: '1.21.1',
-    level: CapabilityLevel.PILOT_VERIFIED,
+    level: CapabilityLevel.PROVISIONAL_UNVERIFIED,
     operations: ['roster.list', 'whitelist.list'],
     evidence: {
-      fixturePending: true,
+      source: 'SYNTHETIC_FIXTURE',
+      realProducerProof: false,
       reference: 'player-management-v1-fixtures-pending-real-vanilla',
+      fixtureVersion: 1,
     },
   },
 ];
 
-export const resolveCapability = (
+const profileProofValid = (profile: ProviderProfile): boolean => {
+  const proof = profile.proof;
+  if (proof === undefined || proof === null) return false;
+  return (
+    proof.evidenceVersion === 1 &&
+    typeof proof.artifactIdentity === 'string' &&
+    proof.artifactIdentity.length > 0 &&
+    typeof proof.runtimeIdentity === 'string' &&
+    proof.runtimeIdentity.length > 0 &&
+    typeof proof.configDigest === 'string' &&
+    /^[0-9a-f]{64}$/u.test(proof.configDigest) &&
+    (proof.mode === 'ONLINE' || proof.mode === 'OFFLINE') &&
+    proof.provenance === 'MANAGED_CONTAINER' &&
+    proof.modifiedOrOverridden === false
+  );
+};
+
+export const evaluateCapability = (
   profile: ProviderProfile,
   operation: OperationKind,
+  records: readonly CapabilityRecord[] = CAPABILITY_REGISTRY,
 ): CapabilityLevel => {
-  if (profile.modifiedOrOverridden === true) return CapabilityLevel.UNSUPPORTED;
+  if (!profileProofValid(profile)) return CapabilityLevel.UNSUPPORTED;
   const provider = Object.values(PlayerProvider).find((value) => value === profile.provider);
   if (provider === undefined || provider === PlayerProvider.UNKNOWN)
     return CapabilityLevel.UNSUPPORTED;
-  const record = REGISTRY.find(
+  const record = records.find(
     (entry) => entry.provider === provider && entry.version === profile.version,
   );
   if (record === undefined || !record.operations.includes(operation))
     return CapabilityLevel.UNSUPPORTED;
+  if (
+    ((record.level === CapabilityLevel.PILOT_VERIFIED ||
+      record.level === CapabilityLevel.PROVIDER_VERIFIED) &&
+      record.evidence.source !== 'REAL_PRODUCER_FIXTURE') ||
+    !record.evidence.realProducerProof
+  ) {
+    return CapabilityLevel.PROVISIONAL_UNVERIFIED;
+  }
   return record.level;
 };
+
+export const resolveCapability = (
+  profile: ProviderProfile,
+  operation: OperationKind,
+): CapabilityLevel => evaluateCapability(profile, operation);
 
 export const isOperationSupported = (
   profile: ProviderProfile,
   operation: PlayerOperation,
-): boolean => resolveCapability(profile, operation.kind) !== CapabilityLevel.UNSUPPORTED;
+): boolean => {
+  const level = resolveCapability(profile, operation.kind);
+  return level === CapabilityLevel.PILOT_VERIFIED || level === CapabilityLevel.PROVIDER_VERIFIED;
+};
 
 export const mayExecuteOperation = (
   profile: ProviderProfile,
@@ -426,7 +515,17 @@ export const mayExecuteOperation = (
   return resolveCapability(profile, operation.kind) === CapabilityLevel.PILOT_VERIFIED;
 };
 
-export const advertisedCapabilities = (provider: PlayerProvider): readonly OperationKind[] =>
-  REGISTRY.filter(
-    (entry) => entry.provider === provider && entry.level !== CapabilityLevel.UNSUPPORTED,
-  ).flatMap((entry) => entry.operations);
+export const advertisedCapabilities = (
+  provider: PlayerProvider,
+  records: readonly CapabilityRecord[] = CAPABILITY_REGISTRY,
+): readonly OperationKind[] =>
+  records
+    .filter(
+      (entry) =>
+        entry.provider === provider &&
+        (entry.level === CapabilityLevel.PILOT_VERIFIED ||
+          entry.level === CapabilityLevel.PROVIDER_VERIFIED) &&
+        entry.evidence.source === 'REAL_PRODUCER_FIXTURE' &&
+        entry.evidence.realProducerProof,
+    )
+    .flatMap((entry) => entry.operations);

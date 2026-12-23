@@ -4,8 +4,11 @@ import { resolve } from 'node:path';
 import { ConfigService } from '@nestjs/config';
 import { modPermissionEnum } from 'src/db/schema';
 import {
+  ALL_OPERATIONS_FIXTURE_PENDING,
   advertisedCapabilities,
+  CAPABILITY_REGISTRY,
   CapabilityLevel,
+  evaluateCapability,
   FIXTURE_PENDING_OPERATIONS,
   isOperationSupported,
   mayExecuteOperation,
@@ -18,6 +21,7 @@ import {
   serializePlayerOperation,
   validatePlayerName,
 } from './player-management';
+import { warnOnInvalidPlayerManagementFlags } from './player-management.boot';
 import { parsePlayerManagementFlag, readPlayerManagementConfig } from './player-management.config';
 
 interface FixtureCase {
@@ -89,10 +93,18 @@ describe('strict response grammar/parser fixture', () => {
     expect(fixture.version).toBe(1);
     expect(fixture.producerProof).toContain('fixture-pending');
     for (const item of fixture.cases) {
-      expect(parsePlayerReply(item.operation, bytes(item.stdout))).toEqual(item.result);
+      expect(() => parsePlayerReply(item.operation, bytes(item.stdout))).toThrow(PlayerReplyError);
       expect(
         parsePlayerReply(item.operation, bytes(`${item.stdout}${fixture.replyWrapperSuffix}`)),
       ).toEqual(item.result);
+      const metadata = OPERATION_METADATA[item.operation.kind];
+      expect(metadata.fixturePending).toBe(true);
+      expect(metadata.replyProvisional).toBe(item.provisional === true);
+    }
+    expect(ALL_OPERATIONS_FIXTURE_PENDING.length).toBe(11);
+    for (const [kind, metadata] of Object.entries(OPERATION_METADATA)) {
+      expect(metadata.fixturePending).toBe(true);
+      expect(metadata.replyProvisional).toBe(FIXTURE_PENDING_OPERATIONS.includes(kind as never));
     }
   });
 
@@ -117,6 +129,9 @@ describe('strict response grammar/parser fixture', () => {
     ];
     for (const [operation, stdout] of malformed) {
       expect(() => parsePlayerReply(operation, bytes(stdout))).toThrow(PlayerReplyError);
+      expect(() => parsePlayerReply(operation, bytes(`${stdout}\x1b[0m\n`))).toThrow(
+        PlayerReplyError,
+      );
     }
   });
 
@@ -135,14 +150,38 @@ describe('strict response grammar/parser fixture', () => {
 });
 
 describe('provider capability model', () => {
-  const vanilla = { provider: PlayerProvider.VANILLA, version: '1.21.1' };
-  it('marks only pilot read capabilities verified for Vanilla 1.21.1 and fails closed', () => {
-    expect(resolveCapability(vanilla, 'roster.list')).toBe(CapabilityLevel.PILOT_VERIFIED);
-    expect(resolveCapability(vanilla, 'whitelist.list')).toBe(CapabilityLevel.PILOT_VERIFIED);
+  const proof = {
+    artifactIdentity: 'sha256:approved-image',
+    runtimeIdentity: 'java21.0.1',
+    configDigest: 'a'.repeat(64),
+    mode: 'ONLINE' as const,
+    provenance: 'MANAGED_CONTAINER' as const,
+    modifiedOrOverridden: false,
+    evidenceVersion: 1 as const,
+  };
+  const vanilla = { provider: PlayerProvider.VANILLA, version: '1.21.1', proof };
+  it('never verifies, advertises or executes synthetic fixture capability', () => {
+    expect(resolveCapability(vanilla, 'roster.list')).toBe(CapabilityLevel.PROVISIONAL_UNVERIFIED);
     expect(resolveCapability(vanilla, 'whitelist.add')).toBe(CapabilityLevel.UNSUPPORTED);
-    expect(resolveCapability({ ...vanilla, modifiedOrOverridden: true }, 'roster.list')).toBe(
-      CapabilityLevel.UNSUPPORTED,
-    );
+    expect(advertisedCapabilities(PlayerProvider.VANILLA)).toEqual([]);
+    expect(isOperationSupported(vanilla, { kind: 'roster.list' })).toBe(false);
+    expect(mayExecuteOperation(vanilla, { kind: 'roster.list' })).toBe(false);
+  });
+  it('fails closed on missing/invalid/overridden profile proof', () => {
+    expect(
+      resolveCapability(
+        { provider: PlayerProvider.VANILLA, version: '1.21.1' } as never,
+        'roster.list',
+      ),
+    ).toBe(CapabilityLevel.UNSUPPORTED);
+    for (const bad of [
+      { ...vanilla, proof: { ...proof, configDigest: '' } },
+      { ...vanilla, proof: { ...proof, artifactIdentity: '' } },
+      { ...vanilla, proof: { ...proof, provenance: 'UNBOUND' as const } },
+      { ...vanilla, proof: { ...proof, modifiedOrOverridden: true } },
+    ]) {
+      expect(resolveCapability(bad, 'roster.list')).toBe(CapabilityLevel.UNSUPPORTED);
+    }
     for (const provider of [
       PlayerProvider.PAPER,
       PlayerProvider.PURPUR,
@@ -151,19 +190,39 @@ describe('provider capability model', () => {
       PlayerProvider.UNKNOWN,
       'OTHER',
     ]) {
-      expect(resolveCapability({ provider, version: '1.21.1' }, 'roster.list')).toBe(
+      expect(resolveCapability({ provider, version: '1.21.1', proof }, 'roster.list')).toBe(
         CapabilityLevel.UNSUPPORTED,
       );
       expect(advertisedCapabilities(provider as PlayerProvider)).toEqual([]);
     }
-    expect(advertisedCapabilities(PlayerProvider.VANILLA)).toEqual([
+  });
+  it('marks PILOT_VERIFIED only with structured real producer evidence', () => {
+    const realRecords = [
+      {
+        ...CAPABILITY_REGISTRY[0]!,
+        level: CapabilityLevel.PILOT_VERIFIED,
+        evidence: {
+          source: 'REAL_PRODUCER_FIXTURE' as const,
+          realProducerProof: true,
+          reference: 'real-vanilla-1.21.1-fixture',
+          fixtureVersion: 1,
+        },
+      },
+    ];
+    expect(evaluateCapability(vanilla, 'roster.list', realRecords)).toBe(
+      CapabilityLevel.PILOT_VERIFIED,
+    );
+    expect(advertisedCapabilities(PlayerProvider.VANILLA, realRecords)).toEqual([
       'roster.list',
       'whitelist.list',
     ]);
-    expect(isOperationSupported(vanilla, { kind: 'ban', name: 'Alice' })).toBe(false);
-    expect(mayExecuteOperation(vanilla, { kind: 'roster.list' })).toBe(true);
-    expect(mayExecuteOperation(vanilla, { kind: 'whitelist.add', name: 'Alice' })).toBe(false);
-    expect(mayExecuteOperation(vanilla, { kind: 'kick', name: 'Alice' })).toBe(false);
+    const fakeVerified = [
+      { ...realRecords[0]!, evidence: { ...realRecords[0]!.evidence, realProducerProof: false } },
+    ];
+    expect(evaluateCapability(vanilla, 'roster.list', fakeVerified)).toBe(
+      CapabilityLevel.PROVISIONAL_UNVERIFIED,
+    );
+    expect(advertisedCapabilities(PlayerProvider.VANILLA, fakeVerified)).toEqual([]);
   });
 });
 
@@ -210,6 +269,26 @@ describe('boot-only flags', () => {
     expect(invalid.writesEnabled).toBe(false);
     expect(invalid.warnings).toHaveLength(2);
     expect(parsePlayerManagementFlag('X', 'TRUE').warning).toContain('X is invalid');
+  });
+
+  it('emits static boot warnings for invalid flags', () => {
+    const warnings: string[] = [];
+    warnOnInvalidPlayerManagementFlags(
+      new ConfigService({ SERVER_PLAYER_MANAGEMENT_ENABLED: 'invalid' }),
+      {
+        warn: (message: string) => warnings.push(message),
+      },
+    );
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('SERVER_PLAYER_MANAGEMENT_ENABLED is invalid');
+    warnings.length = 0;
+    warnOnInvalidPlayerManagementFlags(
+      new ConfigService({ SERVER_PLAYER_MANAGEMENT_ENABLED: 'true' }),
+      {
+        warn: (message: string) => warnings.push(message),
+      },
+    );
+    expect(warnings).toEqual([]);
   });
 
   it('exposes the four new mod permissions without adding implicit grants', () => {
