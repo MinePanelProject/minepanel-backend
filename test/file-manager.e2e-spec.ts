@@ -61,6 +61,8 @@ describe('File manager API (PostgreSQL e2e)', () => {
   let staleDuringPayload = false;
   let slowContent = false;
   let badContentHeaders = false;
+  let slowRaceContent = false;
+  let content416 = false;
   let dockerFail = false;
   let reserveUncertain = false;
   let reserveRefused = false;
@@ -152,6 +154,23 @@ describe('File manager API (PostgreSQL e2e)', () => {
         return;
       }
       if (req.url === '/v1/files/content') {
+        if (content416) {
+          send(416, { error: 'RANGE_NOT_SATISFIABLE' });
+          return;
+        }
+        if (slowRaceContent) {
+          res.writeHead(200, {
+            'content-type': 'application/octet-stream',
+            'content-length': '5',
+            etag: `"v1.${'a'.repeat(64)}"`,
+          });
+          res.flushHeaders();
+          res.write(Buffer.from('he'));
+          setTimeout(() => {
+            res.end(Buffer.from('llo'));
+          }, 5000);
+          return;
+        }
         if (badContentHeaders) {
           res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': '5' });
           res.end(Buffer.from('hello'));
@@ -414,6 +433,8 @@ describe('File manager API (PostgreSQL e2e)', () => {
     staleDuringPayload = false;
     slowContent = false;
     badContentHeaders = false;
+    slowRaceContent = false;
+    content416 = false;
     dockerFail = false;
     reserveUncertain = false;
     reserveRefused = false;
@@ -1360,6 +1381,7 @@ describe('File manager API (PostgreSQL e2e)', () => {
       .set('Idempotency-Key', deleteKey);
     expect(replayDelete.status).toBe(200);
     expect(replayDelete.body.operationId).toBe(deleted.body.operationId);
+    expect(replayDelete.body.entry).toBeUndefined();
     await request(httpApp.getHttpServer() as never)
       .delete(`${base}/entry`)
       .set('x-test-user', adminId)
@@ -1382,6 +1404,170 @@ describe('File manager API (PostgreSQL e2e)', () => {
     expect(String(preflight.headers['access-control-allow-headers']).toLowerCase()).toContain(
       'if-match',
     );
+  });
+
+  it('handles delayed chunk racing poll without dropping bytes and aborts on permanent stall', async () => {
+    slowRaceContent = true;
+    const chunks: Buffer[] = [];
+    let ended = false;
+    let destroyed = false;
+    const res = {
+      status: () => undefined,
+      setHeader: () => undefined,
+      write: (chunk: Buffer) => {
+        chunks.push(chunk);
+        return true;
+      },
+      end: () => {
+        ended = true;
+      },
+      destroy: () => {
+        destroyed = true;
+      },
+    };
+    await service.streamContent(
+      adminId,
+      serverId,
+      { 'x-minepanel-file-name': 'notes.txt' },
+      { ip: '10.0.8.1' } as never,
+      res,
+      'tok',
+    );
+    expect(Buffer.concat(chunks).toString()).toBe('hello');
+    expect(ended).toBe(true);
+    expect(destroyed).toBe(false);
+    slowRaceContent = false;
+    slowContent = true;
+    let writes = 0;
+    let stallDestroyed = false;
+    const stallRes = {
+      status: () => undefined,
+      setHeader: () => undefined,
+      write: () => {
+        writes += 1;
+        dockerFail = true;
+        return true;
+      },
+      end: () => undefined,
+      destroy: () => {
+        stallDestroyed = true;
+      },
+    };
+    await service.streamContent(
+      adminId,
+      serverId,
+      { 'x-minepanel-file-name': 'notes.txt' },
+      { ip: '10.0.8.2' } as never,
+      stallRes,
+      'tok',
+    );
+    expect(writes).toBe(1);
+    expect(stallDestroyed).toBe(true);
+  }, 15_000);
+
+  it('aborts download when drain timeout expires instead of continuing', async () => {
+    let destroyed = false;
+    const res = {
+      status: () => undefined,
+      setHeader: () => undefined,
+      write: () => false,
+      end: () => undefined,
+      destroy: () => {
+        destroyed = true;
+      },
+      once: () => undefined,
+    };
+    await service.streamContent(
+      adminId,
+      serverId,
+      { 'x-minepanel-file-name': 'notes.txt' },
+      { ip: '10.0.8.3' } as never,
+      res,
+      'tok',
+    );
+    expect(destroyed).toBe(true);
+  }, 15_000);
+
+  it('aborts helper stream on 416 and revokes session before helper capability I/O', async () => {
+    content416 = true;
+    const res = {
+      status: () => undefined,
+      setHeader: () => undefined,
+      write: () => true,
+      end: () => undefined,
+      destroy: () => undefined,
+    };
+    await expect(
+      service.streamContent(
+        adminId,
+        serverId,
+        { 'x-minepanel-file-name': 'notes.txt' },
+        { ip: '10.0.8.4' } as never,
+        res,
+        'tok',
+      ),
+    ).rejects.toBeInstanceOf(FileRangeNotSatisfiableError);
+    helperCalls = [];
+    verify = async () => {
+      throw new Error('revoked');
+    };
+    await expect(
+      service.listEntries(adminId, serverId, { ip: '10.0.8.5' } as never, 'revoked'),
+    ).rejects.toBeInstanceOf(Error);
+    expect(helperCalls.length).toBe(0);
+  });
+
+  it('create returns uniform 404 for hidden pilot and 403 for visible pilot non-admin', async () => {
+    const headers = {
+      'x-minepanel-file-name': 'notes.txt',
+      'idempotency-key': crypto.randomUUID(),
+      'if-none-match': '*',
+      'content-type': 'application/octet-stream',
+      'content-length': '1',
+    };
+    const req = Readable.from([Buffer.from('x')]) as unknown as never;
+    await expect(
+      service.create(userId, secondServerId, headers, {}, req, 'tok'),
+    ).rejects.toBeInstanceOf(FileNotFoundError);
+    await expect(
+      service.create(
+        modId,
+        serverId,
+        { ...headers, 'idempotency-key': crypto.randomUUID() },
+        {},
+        Readable.from([Buffer.from('x')]) as unknown as never,
+        'tok',
+      ),
+    ).rejects.toBeInstanceOf(FileForbiddenError);
+  });
+
+  it('manager preflight transaction applies local lock and statement timeouts', async () => {
+    const executed: string[] = [];
+    const original = service['db'].transaction.bind(service['db']);
+    const spy = jest
+      .spyOn(service['db'], 'transaction')
+      .mockImplementation(async (callback: never) => {
+        const tx = {
+          execute: async (query: { queryChunks?: { value?: string[] }[] }) => {
+            const text =
+              query.queryChunks?.map((part) => part.value?.join('') ?? '').join('') ?? '';
+            executed.push(text);
+            return [];
+          },
+          select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }),
+        };
+        return (callback as unknown as (tx: unknown) => Promise<unknown>)(tx);
+      });
+    try {
+      await service
+        .listEntries(adminId, serverId, { ip: '10.0.8.6' } as never, 'tok')
+        .catch(() => undefined);
+      expect(executed.some((text) => text.includes('lock_timeout'))).toBe(true);
+      expect(executed.some((text) => text.includes('statement_timeout'))).toBe(true);
+    } finally {
+      spy.mockRestore();
+      void original;
+    }
   });
 
   it('ingress flag-off is uniform bodyless 404 including preflight aliases; manager-off keeps item7 only', async () => {
