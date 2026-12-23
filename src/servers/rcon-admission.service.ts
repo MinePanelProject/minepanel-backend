@@ -279,6 +279,7 @@ export class RconAdmissionService implements OnModuleDestroy {
   private readonly wallDeadlineMs: number;
   private readonly maxPendingAdmissions: number;
   private readonly allowLegacyUnorderedReserve: boolean;
+  private readonly shutdownController = new AbortController();
   private shuttingDown = false;
   private pendingAdmissions = 0;
   private generationCounter = 0;
@@ -326,6 +327,11 @@ export class RconAdmissionService implements OnModuleDestroy {
 
   get isShuttingDown(): boolean {
     return this.shuttingDown;
+  }
+
+  /** Aborts once on the first beginShutdown for in-flight lane consumers. */
+  get shutdownSignal(): AbortSignal {
+    return this.shutdownController.signal;
   }
 
   isBootHeld(serverId: string): boolean {
@@ -877,6 +883,9 @@ export class RconAdmissionService implements OnModuleDestroy {
   beginShutdown(): void {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
+    if (!this.shutdownController.signal.aborted) {
+      this.shutdownController.abort('shutdown');
+    }
     const now = this.monotonicNow();
     for (const [serverId, record] of this.activeSlots) {
       if (record.deadlineTimer !== undefined) {

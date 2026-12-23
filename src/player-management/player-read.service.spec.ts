@@ -5,6 +5,7 @@ import type { DrizzleDB } from 'src/db/db.module';
 import type { ExecutionReceipt } from 'src/servers/execution-receipt';
 import type { FenceTx } from 'src/servers/lifecycle-fence';
 import {
+  RCON_TRANSPORT_BUDGET_MS,
   type RconAdmissionService,
   RconStartConfirmationError,
   RconStartDeniedError,
@@ -180,12 +181,16 @@ interface Harness {
     assertStartAllowed: jest.Mock;
     cancelUnused: jest.Mock;
     finish: jest.Mock;
+    isShuttingDown: boolean;
+    shutdownSignal: AbortSignal;
   };
   admissionState: {
     reserveOutcome: { granted: true; reservation: unknown } | { granted: false; reason: string };
     confirmError: unknown;
     startDenied: unknown;
   };
+  leaseController: AbortController;
+  shutdown: () => void;
   proofSource: { inspect: jest.Mock };
   docker: { executePlayerRead: jest.Mock };
   dockerState: {
@@ -208,16 +213,33 @@ const makeHarness = (options?: {
     const next = rows.queue.shift();
     return next ?? [policyRow()];
   });
-  const db = { execute: dbExecute } as unknown as DrizzleDB;
   const tx = { execute: dbExecute } as unknown as FenceTx;
+  const db = {
+    execute: dbExecute,
+    transaction: jest.fn(async (callback: (transaction: FenceTx) => Promise<unknown>) => {
+      let budgetStatements = 0;
+      const policyTx = {
+        execute: jest.fn(async (_statement: unknown) => {
+          if (budgetStatements < 2) {
+            budgetStatements += 1;
+            return [];
+          }
+          return dbExecute();
+        }),
+      } as unknown as FenceTx;
+      return callback(policyTx);
+    }),
+  } as unknown as DrizzleDB;
 
+  const leaseController = new AbortController();
+  const shutdownController = new AbortController();
   const reservedLease = Object.freeze({
     serverId: SERVER_ID,
     lane: 'playerRead',
     generation: 1,
     ownerEpoch: null,
     deadline: 1_000_000,
-    signal: new AbortController().signal,
+    signal: leaseController.signal,
     cancelUnused: jest.fn(() => true),
     finish: jest.fn(),
   });
@@ -251,6 +273,8 @@ const makeHarness = (options?: {
     }),
     cancelUnused: jest.fn(() => true),
     finish: jest.fn(),
+    isShuttingDown: false,
+    shutdownSignal: shutdownController.signal,
   };
 
   const proofSource = {
@@ -297,6 +321,12 @@ const makeHarness = (options?: {
     service,
     admission,
     admissionState,
+    leaseController,
+    shutdown: (): void => {
+      admission.isShuttingDown = true;
+      if (!shutdownController.signal.aborted) shutdownController.abort('shutdown');
+      if (!leaseController.signal.aborted) leaseController.abort('shutdown');
+    },
     proofSource,
     docker,
     dockerState,
@@ -345,7 +375,7 @@ describe('PlayerReadService gating and policy', () => {
     expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
   });
 
-  it('rejects missing/expired credentials and hidden or forbidden callers', async () => {
+  it('rejects missing/expired credentials, non-canonical ids and hidden or forbidden callers', async () => {
     const h = makeHarness();
     await expectRejection(
       h.service.executePlayerRead({ userId: USER_ID }, SERVER_ID, roster),
@@ -370,6 +400,36 @@ describe('PlayerReadService gating and policy', () => {
       'target_unavailable',
     );
     expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-canonical serverId/userId before the initial policy query', async () => {
+    const h = makeHarness();
+    for (const badServerId of [
+      '',
+      'not-a-uuid',
+      'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA',
+      `${SERVER_ID} `,
+    ]) {
+      await expectRejection(h.service.executePlayerRead(caller, badServerId, roster), 'not_found');
+    }
+    for (const badUserId of [
+      '',
+      'not-a-uuid',
+      'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA',
+      ` ${USER_ID}`,
+    ]) {
+      await expectRejection(
+        h.service.executePlayerRead(
+          { userId: badUserId, accessExpiresAtEpochMs: FUTURE_EXPIRY },
+          SERVER_ID,
+          roster,
+        ),
+        'session_expired',
+      );
+    }
+    expect(h.dbExecute).not.toHaveBeenCalled();
+    expect(h.proofSource.inspect).not.toHaveBeenCalled();
+    expect(h.admission.reserve).not.toHaveBeenCalled();
   });
 
   it('fails closed when the admission boot/ownership gate rejects', async () => {
@@ -445,7 +505,7 @@ describe('PlayerReadService proof and evidence gates', () => {
     });
     await expectRejection(
       overridden.service.executePlayerRead(caller, SERVER_ID, roster),
-      'unsupported',
+      'target_changed',
     );
   });
 
@@ -470,6 +530,39 @@ describe('PlayerReadService proof and evidence gates', () => {
       {
         ...boundProof(),
         profile: { ...boundProof().profile, proof: { ...proofProfile, mode: 'OFFLINE' as const } },
+      },
+      {
+        ...boundProof(),
+        runtime: { ...boundProof().runtime, imageId: `sha256:${'f'.repeat(64)}` },
+      },
+      {
+        ...boundProof(),
+        runtime: { ...boundProof().runtime, effectiveConfigDigest: 'f'.repeat(64) },
+      },
+      {
+        ...boundProof(),
+        runtime: { ...boundProof().runtime, dataMountSource: '/arbitrary/mount' },
+      },
+      {
+        ...boundProof(),
+        runtime: {
+          ...boundProof().runtime,
+          extra: 'field',
+        } as unknown as BoundReadProof['runtime'],
+      },
+      {
+        ...boundProof(),
+        profile: {
+          ...boundProof().profile,
+          proof: { ...proofProfile, extra: true } as unknown as typeof proofProfile,
+        },
+      },
+      {
+        ...boundProof(),
+        profile: {
+          ...boundProof().profile,
+          proof: { ...proofProfile, artifactIdentity: `sha256:${'f'.repeat(64)}` },
+        },
       },
     ];
     for (const proof of cases) {
@@ -716,5 +809,115 @@ describe('PlayerReadService admission and transport', () => {
     })();
     expect(JSON.stringify(success)).not.toContain('\\u001b[0m');
     expect(success).not.toHaveProperty('stdout');
+  });
+
+  describe('bounded invocation budget', () => {
+    const flushMicrotasks = async (): Promise<void> => {
+      for (let index = 0; index < 100; index += 1) await Promise.resolve();
+    };
+    const waitForCalls = async (mock: jest.Mock, count: number): Promise<void> => {
+      for (let index = 0; index < 500 && mock.mock.calls.length < count; index += 1) {
+        await Promise.resolve();
+      }
+      expect(mock.mock.calls.length).toBe(count);
+    };
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('settles a stalled initial proof on the invocation deadline without reserving', async () => {
+      jest.useFakeTimers();
+      const h = makeHarness();
+      let proofSignal: AbortSignal | undefined;
+      h.proofSource.inspect.mockImplementation((_target, _kind, signal: AbortSignal) => {
+        proofSignal = signal;
+        return new Promise<PlayerReadProofResult>(() => undefined);
+      });
+      const pending = h.service.executePlayerRead(caller, SERVER_ID, roster);
+      const rejection = expectRejection(pending, 'unavailable');
+      await waitForCalls(h.proofSource.inspect, 1);
+      await jest.advanceTimersByTimeAsync(RCON_TRANSPORT_BUDGET_MS);
+      await rejection;
+      expect(proofSignal?.aborted).toBe(true);
+      expect(h.admission.reserve).not.toHaveBeenCalled();
+      expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('settles a stalled beforeStart proof on the deadline and releases with cancelUnused', async () => {
+      jest.useFakeTimers();
+      const h = makeHarness();
+      let beforeStartSignal: AbortSignal | undefined;
+      h.proofSource.inspect
+        .mockResolvedValueOnce({ ok: true, proof: boundProof() })
+        .mockImplementationOnce((_target, _kind, signal: AbortSignal) => {
+          beforeStartSignal = signal;
+          return new Promise<PlayerReadProofResult>(() => undefined);
+        });
+      const pending = h.service.executePlayerRead(caller, SERVER_ID, roster);
+      const rejection = expectRejection(pending, 'unavailable');
+      await waitForCalls(h.proofSource.inspect, 2);
+      await jest.advanceTimersByTimeAsync(RCON_TRANSPORT_BUDGET_MS);
+      await rejection;
+      expect(beforeStartSignal?.aborted).toBe(true);
+      expect(h.admission.handoff).not.toHaveBeenCalled();
+      expect(h.admission.cancelUnused).toHaveBeenCalledTimes(1);
+      expect(h.admission.finish).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('settles a stalled after-reply proof on the deadline and finishes the receipt', async () => {
+      jest.useFakeTimers();
+      const h = makeHarness();
+      h.proofSource.inspect
+        .mockResolvedValueOnce({ ok: true, proof: boundProof() })
+        .mockResolvedValueOnce({ ok: true, proof: boundProof() })
+        .mockImplementationOnce(() => new Promise<PlayerReadProofResult>(() => undefined));
+      const pending = h.service.executePlayerRead(caller, SERVER_ID, roster);
+      const rejection = expectRejection(pending, 'unavailable');
+      await waitForCalls(h.proofSource.inspect, 3);
+      await jest.advanceTimersByTimeAsync(RCON_TRANSPORT_BUDGET_MS);
+      await rejection;
+      expect(h.admission.finish).toHaveBeenCalledWith(expect.anything(), receipt);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('aborts a stalled initial proof on shutdown without touching admission', async () => {
+      const h = makeHarness();
+      let proofSignal: AbortSignal | undefined;
+      h.proofSource.inspect.mockImplementation((_target, _kind, signal: AbortSignal) => {
+        proofSignal = signal;
+        return new Promise<PlayerReadProofResult>(() => undefined);
+      });
+      const pending = h.service.executePlayerRead(caller, SERVER_ID, roster);
+      const rejection = expectRejection(pending, 'unavailable');
+      await waitForCalls(h.proofSource.inspect, 1);
+      h.shutdown();
+      await rejection;
+      expect(proofSignal?.aborted).toBe(true);
+      expect(h.admission.reserve).not.toHaveBeenCalled();
+      expect(h.admission.cancelUnused).not.toHaveBeenCalled();
+      await flushMicrotasks();
+    });
+
+    it('aborts a stalled beforeStart proof on shutdown and releases with cancelUnused', async () => {
+      const h = makeHarness();
+      let beforeStartSignal: AbortSignal | undefined;
+      h.proofSource.inspect
+        .mockResolvedValueOnce({ ok: true, proof: boundProof() })
+        .mockImplementationOnce((_target, _kind, signal: AbortSignal) => {
+          beforeStartSignal = signal;
+          return new Promise<PlayerReadProofResult>(() => undefined);
+        });
+      const pending = h.service.executePlayerRead(caller, SERVER_ID, roster);
+      const rejection = expectRejection(pending, 'unavailable');
+      await waitForCalls(h.proofSource.inspect, 2);
+      h.shutdown();
+      await rejection;
+      expect(beforeStartSignal?.aborted).toBe(true);
+      expect(h.admission.handoff).not.toHaveBeenCalled();
+      expect(h.admission.cancelUnused).toHaveBeenCalledTimes(1);
+    });
   });
 });

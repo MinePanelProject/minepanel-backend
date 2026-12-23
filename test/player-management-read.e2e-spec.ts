@@ -936,6 +936,280 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     }
   });
 
+  it('bounds stalled proofs and shutdown without stranding the slot or drain', async () => {
+    // Stalled initial proof with caller abort: settles and leaves no reservation.
+    const initialServer = await insertServer();
+    inspectImpl = defaultInspectFor(initialServer);
+    let execCalls = 0;
+    execImpl = (options) => {
+      execCalls += 1;
+      return execFor(rosterReply(['Alice']))(options);
+    };
+    const initialAdmission = admissionFor();
+    let initialSignal: AbortSignal | undefined;
+    const stalledInitial: PlayerReadProofSource = {
+      inspect: jest.fn((_target: ServerTargetTuple, _kind: PlayerReadKind, signal: AbortSignal) => {
+        initialSignal = signal;
+        return new Promise<PlayerReadProofResult>(() => undefined);
+      }),
+    };
+    const initialService = serviceFor({
+      admission: initialAdmission,
+      proofSource: stalledInitial,
+      approved: [approvedFor(true)],
+    });
+    const callerAbort = new AbortController();
+    const stalledPending = initialService.executePlayerRead(
+      caller(adminId),
+      initialServer.id,
+      roster,
+      { signal: callerAbort.signal },
+    );
+    const waitForInspect = async (mock: jest.Mock): Promise<void> => {
+      const deadline = Date.now() + 5_000;
+      while (mock.mock.calls.length === 0) {
+        if (Date.now() > deadline) throw new Error('expected proof inspection');
+        await tick();
+      }
+    };
+    await waitForInspect(stalledInitial.inspect as jest.Mock);
+    callerAbort.abort('caller');
+    expect((await rejection(stalledPending)).reason).toBe('unavailable');
+    expect(initialSignal?.aborted).toBe(true);
+    expect(execCalls).toBe(0);
+    const initialOkService = serviceFor({
+      admission: initialAdmission,
+      proofSource: fixtureProofSource(initialServer),
+      approved: [approvedFor(true)],
+    });
+    await expect(
+      initialOkService.executePlayerRead(caller(adminId), initialServer.id, roster),
+    ).resolves.toMatchObject({ type: 'roster', count: 1 });
+
+    // Shutdown during the initial proof aborts the inspection without reserving.
+    const shutdownServer = await insertServer();
+    inspectImpl = defaultInspectFor(shutdownServer);
+    const shutdownAdmission = admissionFor();
+    let shutdownInitialSignal: AbortSignal | undefined;
+    const shutdownInitial: PlayerReadProofSource = {
+      inspect: jest.fn((_target: ServerTargetTuple, _kind: PlayerReadKind, signal: AbortSignal) => {
+        shutdownInitialSignal = signal;
+        return new Promise<PlayerReadProofResult>(() => undefined);
+      }),
+    };
+    const shutdownInitialService = serviceFor({
+      admission: shutdownAdmission,
+      proofSource: shutdownInitial,
+      approved: [approvedFor(true)],
+    });
+    const shutdownInitialPending = shutdownInitialService.executePlayerRead(
+      caller(adminId),
+      shutdownServer.id,
+      roster,
+    );
+    await waitForInspect(shutdownInitial.inspect as jest.Mock);
+    shutdownAdmission.beginShutdown();
+    expect((await rejection(shutdownInitialPending)).reason).toBe('unavailable');
+    expect(shutdownInitialSignal?.aborted).toBe(true);
+    expect(execCalls).toBe(1);
+
+    // Shutdown during the beforeStart proof aborts it and releases with cancelUnused.
+    const beforeServer = await insertServer();
+    inspectImpl = defaultInspectFor(beforeServer);
+    let beforeStarts = 0;
+    execImpl = (options) =>
+      execFor(rosterReply([]), {
+        onStart: () => {
+          beforeStarts += 1;
+        },
+      })(options);
+    const beforeAdmission = admissionFor();
+    let beforeCalls = 0;
+    let beforeSignal: AbortSignal | undefined;
+    const beforeProof: PlayerReadProofSource = {
+      inspect: jest.fn(
+        async (target: ServerTargetTuple, kind: PlayerReadKind, signal: AbortSignal) => {
+          beforeCalls += 1;
+          if (beforeCalls === 2) {
+            beforeSignal = signal;
+            return new Promise<PlayerReadProofResult>(() => undefined);
+          }
+          return { ok: true as const, proof: proofFor(beforeServer, kind) };
+        },
+      ),
+    };
+    const beforeService = serviceFor({
+      admission: beforeAdmission,
+      proofSource: beforeProof,
+      approved: [approvedFor(true)],
+    });
+    const beforePending = beforeService.executePlayerRead(caller(adminId), beforeServer.id, roster);
+    const deadline = Date.now() + 5_000;
+    while (beforeCalls < 2) {
+      if (Date.now() > deadline) throw new Error('expected beforeStart proof');
+      await tick();
+    }
+    beforeAdmission.beginShutdown();
+    expect((await rejection(beforePending)).reason).toBe('unavailable');
+    expect(beforeSignal?.aborted).toBe(true);
+    expect(beforeStarts).toBe(0);
+    await expect(beforeAdmission.drainUntil(monotonicNow + 1_000)).resolves.toBe(true);
+  });
+
+  it('bounds policy reads on blocked auth/server rows without holding slot or drain', async () => {
+    const server = await insertServer();
+    inspectImpl = defaultInspectFor(server);
+    let execCalls = 0;
+    execImpl = (options) => {
+      execCalls += 1;
+      return execFor(rosterReply(['Alice']))(options);
+    };
+    const admission = admissionFor();
+    const service = serviceFor({
+      admission,
+      proofSource: fixtureProofSource(server),
+      approved: [approvedFor(true)],
+    });
+
+    // Initial policy query blocked on the auth table: lock_timeout maps to unavailable.
+    const blocker = await sql.reserve();
+    await blocker`BEGIN`;
+    await blocker`LOCK TABLE users IN ACCESS EXCLUSIVE MODE`;
+    const blockedStart = Date.now();
+    try {
+      const denied = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+      expect(denied.reason).toBe('unavailable');
+    } finally {
+      await blocker`ROLLBACK`;
+      await blocker.release();
+    }
+    expect(Date.now() - blockedStart).toBeLessThan(4_000);
+    expect(execCalls).toBe(0);
+    await expect(
+      service.executePlayerRead(caller(adminId), server.id, roster),
+    ).resolves.toMatchObject({ type: 'roster', count: 1 });
+    expect(execCalls).toBe(1);
+
+    // After-reply policy recheck blocked while the slot is held: timeout withholds
+    // the snapshot, releases the slot and leaves no drain hold.
+    const replyServer = await insertServer();
+    inspectImpl = defaultInspectFor(replyServer);
+    let locker: Awaited<ReturnType<typeof sql.reserve>> | undefined;
+    const replyAdmission = admissionFor();
+    execImpl = (options) =>
+      execFor(rosterReply(['Alice']), {
+        onTerminalInspect: async () => {
+          const reserved = await sql.reserve();
+          await reserved`BEGIN`;
+          await reserved`LOCK TABLE users IN ACCESS EXCLUSIVE MODE`;
+          locker = reserved;
+        },
+      })(options);
+    const replyService = serviceFor({
+      admission: replyAdmission,
+      proofSource: fixtureProofSource(replyServer),
+      approved: [approvedFor(true)],
+    });
+    try {
+      const withheld = await rejection(
+        replyService.executePlayerRead(caller(adminId), replyServer.id, roster),
+      );
+      expect(withheld.reason).toBe('unavailable');
+      expect(JSON.stringify(withheld)).not.toContain('Alice');
+    } finally {
+      if (locker !== undefined) {
+        await locker`ROLLBACK`;
+        await locker.release();
+      }
+    }
+    await expect(replyAdmission.drainUntil(monotonicNow + 1_000)).resolves.toBe(true);
+    execImpl = execFor(rosterReply(['Alice']));
+    await expect(
+      replyService.executePlayerRead(caller(adminId), replyServer.id, roster),
+    ).resolves.toMatchObject({ type: 'roster', count: 1 });
+  });
+
+  it('binds the closed runtime/proof identity exactly before reserve and after reply', async () => {
+    const mutations: Array<(proof: BoundReadProof) => BoundReadProof> = [
+      (proof) => ({
+        ...proof,
+        runtime: { ...proof.runtime, imageId: `sha256:${'f'.repeat(64)}` },
+      }),
+      (proof) => ({
+        ...proof,
+        runtime: { ...proof.runtime, effectiveConfigDigest: 'f'.repeat(64) },
+      }),
+      (proof) => ({
+        ...proof,
+        runtime: { ...proof.runtime, dataMountSource: '/arbitrary/mount' },
+      }),
+      (proof) => ({
+        ...proof,
+        runtime: { ...proof.runtime, extra: 'field' } as unknown as BoundReadProof['runtime'],
+      }),
+    ];
+    for (const mutate of mutations) {
+      const server = await insertServer();
+      inspectImpl = defaultInspectFor(server);
+      let execCalls = 0;
+      execImpl = (options) => {
+        execCalls += 1;
+        return execFor(rosterReply([]))(options);
+      };
+      const proofSource: PlayerReadProofSource = {
+        inspect: jest.fn(async (_target: ServerTargetTuple, kind: PlayerReadKind) => ({
+          ok: true as const,
+          proof: mutate(proofFor(server, kind)),
+        })),
+      };
+      const service = serviceFor({
+        admission: admissionFor(),
+        proofSource,
+        approved: [approvedFor(true)],
+      });
+      const error = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+      expect(error.reason).toBe('target_changed');
+      expect(execCalls).toBe(0);
+    }
+
+    // After-reply mismatch withholds the snapshot and still releases the slot.
+    const server = await insertServer();
+    inspectImpl = defaultInspectFor(server);
+    let proofCalls = 0;
+    const afterSource: PlayerReadProofSource = {
+      inspect: jest.fn(async (_target: ServerTargetTuple, kind: PlayerReadKind) => {
+        proofCalls += 1;
+        const base = proofFor(server, kind);
+        const proof =
+          proofCalls === 3
+            ? {
+                ...base,
+                runtime: { ...base.runtime, imageId: `sha256:${'f'.repeat(64)}` },
+              }
+            : base;
+        return { ok: true as const, proof };
+      }),
+    };
+    const admission = admissionFor();
+    execImpl = execFor(rosterReply(['Alice']));
+    const service = serviceFor({
+      admission,
+      proofSource: afterSource,
+      approved: [approvedFor(true)],
+    });
+    const withheld = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+    expect(withheld.reason).toBe('target_changed');
+    expect(JSON.stringify(withheld)).not.toContain('Alice');
+    await expect(admission.drainUntil(monotonicNow + 1_000)).resolves.toBe(true);
+
+    // Slot is free after the withheld proof rejection.
+    proofCalls = 10;
+    execImpl = execFor(rosterReply(['Alice']));
+    await expect(
+      service.executePlayerRead(caller(adminId), server.id, roster),
+    ).resolves.toMatchObject({ type: 'roster', count: 1 });
+  });
+
   it('keeps the production proof adapter unsupported with zero exec in shipped wiring', async () => {
     const server = await insertServer();
     inspectImpl = defaultInspectFor(server);
@@ -963,6 +1237,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       fixtureProofSource(server),
       dockerFor(),
       db as unknown as DrizzleDB,
+      [],
     );
     expect(
       (await rejection(shipped.executePlayerRead(caller(adminId), server.id, roster))).reason,

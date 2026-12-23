@@ -928,11 +928,14 @@ limitations of `plans/minepanel-phase3-player-management-design-20261221.md` whe
 
 B1 Phase 2 (internal read lane, branch `feat/player-management-b1p2` base `a013e21`) lands only with
 both flags off and no HTTP surface: an internal typed `PlayerReadService` on the shared `playerRead`
-admission lane with mandatory start-edge gate, bound proof/seam and exact approved-evidence
-matching, strict A1 parsing confined to the private Docker transport, DB-fresh visibility/permission
-checks before start and after reply (withheld snapshot on denial), and a pure boot/ingress off
-matcher for the dedicated `/api/servers/:id/player-management` subtree (uniform bodyless
-`Cache-Control: no-store` 404 before body parsers/guards/DB/Docker, neighbor routes unaffected). No
+admission lane with mandatory start-edge gate, one monotonic 10 s invocation budget covering
+policy/proof/reservation/confirmation/start/stream/exit and bounded settlement, exact closed
+runtime/proof binding (canonical image ID, config digest and trusted managed bind source) and
+approved-evidence matching, strict A1 parsing confined to the private Docker transport, DB-fresh
+visibility/permission checks before start and after reply (withheld snapshot on denial), and a pure
+boot/ingress off matcher for the dedicated `/api/servers/:id/player-management` subtree (uniform
+bodyless `Cache-Control: no-store` 404 before body parsers/guards/DB/Docker, neighbor routes
+unaffected). No
 public route/controller/handler, capability advertisement, `/api/info` field, Swagger surface,
 `playerManagementWrites` change, write path, journal or migration exists; the production proof
 adapter and empty approved-evidence registry keep every read unsupported until trusted real-producer

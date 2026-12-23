@@ -525,7 +525,113 @@ export interface ApprovedCapabilityRecord extends CapabilityRecord {
  * no trusted producer/effective-config attestation exists yet, so exact
  * matching below never admits a read and nothing is advertised.
  */
-export const APPROVED_CAPABILITY_EVIDENCE: readonly ApprovedCapabilityRecord[] = [];
+export const APPROVED_CAPABILITY_EVIDENCE: readonly ApprovedCapabilityRecord[] = Object.freeze(
+  [] as ApprovedCapabilityRecord[],
+);
+
+const PROVIDER_RUNTIME_PROOF_KEYS = [
+  'artifactIdentity',
+  'runtimeIdentity',
+  'configDigest',
+  'mode',
+  'provenance',
+  'modifiedOrOverridden',
+  'evidenceVersion',
+] as const;
+const APPROVED_CAPABILITY_RECORD_KEYS = [
+  'provider',
+  'version',
+  'level',
+  'operations',
+  'evidence',
+  'proof',
+] as const;
+const CAPABILITY_EVIDENCE_KEYS = [
+  'source',
+  'realProducerProof',
+  'reference',
+  'fixtureVersion',
+] as const;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const hasExactOwnKeys = (value: Record<string, unknown>, keys: readonly string[]): boolean => {
+  const actual = Object.keys(value);
+  if (actual.length !== keys.length) return false;
+  return keys.every((key) => Object.hasOwn(value, key));
+};
+
+/** Strict closed-shape validation for an approved capability evidence record. */
+export const isApprovedCapabilityRecord = (value: unknown): value is ApprovedCapabilityRecord => {
+  if (!isRecord(value) || !hasExactOwnKeys(value, APPROVED_CAPABILITY_RECORD_KEYS)) return false;
+  const provider = Object.values(PlayerProvider).find((entry) => entry === value.provider);
+  if (provider === undefined || provider === PlayerProvider.UNKNOWN) return false;
+  if (typeof value.version !== 'string' || value.version.length === 0) return false;
+  if (!Object.values(CapabilityLevel).some((level) => level === value.level)) return false;
+  if (!Array.isArray(value.operations) || value.operations.length === 0) return false;
+  for (const operation of value.operations) {
+    if (typeof operation !== 'string' || !Object.hasOwn(OPERATION_METADATA, operation)) {
+      return false;
+    }
+  }
+  const evidence = value.evidence;
+  if (!isRecord(evidence) || !hasExactOwnKeys(evidence, CAPABILITY_EVIDENCE_KEYS)) return false;
+  if (evidence.source !== 'SYNTHETIC_FIXTURE' && evidence.source !== 'REAL_PRODUCER_FIXTURE') {
+    return false;
+  }
+  if (typeof evidence.realProducerProof !== 'boolean') return false;
+  if (typeof evidence.reference !== 'string' || evidence.reference.length === 0) return false;
+  if (
+    typeof evidence.fixtureVersion !== 'number' ||
+    !Number.isSafeInteger(evidence.fixtureVersion) ||
+    evidence.fixtureVersion < 1
+  ) {
+    return false;
+  }
+  const proof = value.proof;
+  if (!isRecord(proof) || !hasExactOwnKeys(proof, PROVIDER_RUNTIME_PROOF_KEYS)) return false;
+  return (
+    proof.evidenceVersion === 1 &&
+    typeof proof.artifactIdentity === 'string' &&
+    proof.artifactIdentity.length > 0 &&
+    typeof proof.runtimeIdentity === 'string' &&
+    proof.runtimeIdentity.length > 0 &&
+    typeof proof.configDigest === 'string' &&
+    /^[0-9a-f]{64}$/u.test(proof.configDigest) &&
+    (proof.mode === 'ONLINE' || proof.mode === 'OFFLINE') &&
+    proof.provenance === 'MANAGED_CONTAINER' &&
+    proof.modifiedOrOverridden === false
+  );
+};
+
+export const freezeApprovedCapabilityRecord = (
+  record: ApprovedCapabilityRecord,
+): ApprovedCapabilityRecord =>
+  Object.freeze({
+    provider: record.provider,
+    version: record.version,
+    level: record.level,
+    operations: Object.freeze([...record.operations]),
+    evidence: Object.freeze({ ...record.evidence }),
+    proof: Object.freeze({ ...record.proof }),
+  });
+
+/**
+ * Validates, deep-freezes and drops any malformed approved-evidence input so
+ * an invalid record can never be admitted or mutated after construction.
+ */
+export const freezeApprovedCapabilityEvidence = (
+  records: readonly unknown[],
+): readonly ApprovedCapabilityRecord[] => {
+  if (!Array.isArray(records)) return Object.freeze([] as ApprovedCapabilityRecord[]);
+  const frozen: ApprovedCapabilityRecord[] = [];
+  for (const record of records) {
+    if (!isApprovedCapabilityRecord(record)) continue;
+    frozen.push(freezeApprovedCapabilityRecord(record));
+  }
+  return Object.freeze(frozen);
+};
 
 /** Exact field-by-field proof fingerprint comparison; no trimming or folding. */
 export const sameProviderRuntimeProof = (
@@ -569,6 +675,7 @@ export const matchApprovedEvidence = (
   }
   const record = records.find(
     (entry) =>
+      isApprovedCapabilityRecord(entry) &&
       entry.provider === provider &&
       entry.version === profile.version &&
       entry.operations.includes(operation),

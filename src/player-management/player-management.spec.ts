@@ -12,6 +12,8 @@ import {
   CapabilityLevel,
   evaluateCapability,
   FIXTURE_PENDING_OPERATIONS,
+  freezeApprovedCapabilityEvidence,
+  isApprovedCapabilityRecord,
   isOperationSupported,
   isVerifiedCapabilityLevel,
   matchApprovedEvidence,
@@ -256,9 +258,25 @@ describe('exact approved evidence matching (B1 Phase 2)', () => {
     proof,
   };
 
-  it('ships an empty approved registry so production never admits', () => {
+  it('ships an empty frozen approved registry so production never admits', () => {
     expect(APPROVED_CAPABILITY_EVIDENCE).toEqual([]);
+    expect(Object.isFrozen(APPROVED_CAPABILITY_EVIDENCE)).toBe(true);
+    expect(isApprovedCapabilityRecord(approved)).toBe(true);
+    expect(isApprovedCapabilityRecord({ ...approved, extra: true })).toBe(false);
+    expect(isApprovedCapabilityRecord({ ...approved, proof: { ...proof, extra: true } })).toBe(
+      false,
+    );
     expect(matchApprovedEvidence(vanilla, 'roster.list')).toBe(CapabilityLevel.UNSUPPORTED);
+    const frozen = freezeApprovedCapabilityEvidence([{ ...approved, extra: true }, approved]);
+    expect(frozen).toHaveLength(1);
+    expect(Object.isFrozen(frozen)).toBe(true);
+    expect(Object.isFrozen(frozen[0])).toBe(true);
+    expect(Object.isFrozen(frozen[0]?.operations)).toBe(true);
+    expect(Object.isFrozen(frozen[0]?.evidence)).toBe(true);
+    expect(Object.isFrozen(frozen[0]?.proof)).toBe(true);
+    expect(matchApprovedEvidence(vanilla, 'roster.list', frozen)).toBe(
+      CapabilityLevel.PILOT_VERIFIED,
+    );
   });
 
   it('admits only an exact provider/version/operation/fingerprint match', () => {

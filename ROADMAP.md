@@ -330,10 +330,13 @@ Open decisions and accepted engineering items that constrain this phase are list
   `feat/player-management-b1p2` from master `a013e21` — `src/player-management/player-read.service.ts`
   typed read-only internal lane on the shared `RconAdmissionService` `playerRead` lane (ordered
   `7332 → server → reservation`, single-use handoff, mandatory synchronous start-edge gate, receipt
-  driven finish and unknown/drain hold), narrow bound-proof seam (`PlayerReadProofSource`;
-  production `DockerPlayerReadProofSource` validates runtime identity and fails closed `unsupported`,
-  no exec), exact approved-evidence fingerprint matching in `player-management.ts` (empty approved
-  registry, synthetic/provisional never admits), DB-fresh visibility/permission/expiry before
+  driven finish and unknown/drain hold, one monotonic 10 s invocation deadline with bounded
+  settlement across policy/proof/confirmation/transport), narrow bound-proof seam
+  (`PlayerReadProofSource`; production `DockerPlayerReadProofSource` validates runtime identity and
+  fails closed `unsupported`, no exec), exact closed runtime/artifact/config-digest/trusted-bind
+  proof binding before reserve/start and after reply, exact approved-evidence fingerprint matching in
+  `player-management.ts` (frozen empty approved registry, required internal provider, validated and
+  frozen records, synthetic/provisional never admits), bounded DB-fresh visibility/permission/expiry before
   reserve, before start and after reply with withheld snapshot on denial (roster
   `SERVER_PLAYER_ROSTER_READ`, whitelist ADMIN-only), private Docker transport executing only the
   closed `roster.list`/`whitelist.list` union with the strict A1 parser inside the transport boundary
