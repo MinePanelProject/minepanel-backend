@@ -156,7 +156,10 @@ async function bootstrap() {
   app.enableCors({
     origin: canonicalOrigin,
     credentials: true,
-    exposedHeaders: [...EXPOSED_HEADERS],
+    exposedHeaders: [...EXPOSED_HEADERS, 'ETag'],
+    methods: filesystemConfig.fileManagerEnabled
+      ? ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
+      : ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'OPTIONS'],
   });
 
   app.useWebSocketAdapter(

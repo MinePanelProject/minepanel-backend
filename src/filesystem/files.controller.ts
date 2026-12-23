@@ -45,6 +45,7 @@ import {
   FileHelperUnavailableError,
   FileIdempotencyConflictError,
   FileNotFoundError,
+  FilePreconditionFailedError,
   FilePreconditionRequiredError,
   FileQuotaExceededError,
   FileRateLimitedError,
@@ -78,6 +79,9 @@ export const mapError = (error: Error): Error => {
   }
   if (error instanceof FileExistsConflictError) {
     return new PreconditionFailedException({ error: 'FileExists' });
+  }
+  if (error instanceof FilePreconditionFailedError) {
+    return new PreconditionFailedException({ error: 'PreconditionFailed' });
   }
   if (error instanceof FileForbiddenError) return new ForbiddenException();
   if (error instanceof FileNotFoundError) return new NotFoundException();
@@ -141,7 +145,7 @@ export class FilesController {
         cookies?.refresh_token,
       );
       if (result.status === 'SUCCEEDED') {
-        res.status(201);
+        res.status(result.kind === 'CREATE' ? 201 : 200);
       } else {
         res.status(202);
         res.setHeader(

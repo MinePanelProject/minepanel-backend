@@ -94,6 +94,8 @@ export class FileBusyError extends Error {}
 export class FileHelperUnavailableError extends Error {}
 export class FileIdempotencyConflictError extends Error {}
 export class FileExistsConflictError extends Error {}
+export class FilePreconditionFailedError extends Error {}
+export class FileRangeNotSatisfiableError extends Error {}
 export class FileTooLargeError extends Error {}
 export class FilePreconditionRequiredError extends Error {}
 export class FileUnsupportedMediaError extends Error {}
@@ -111,6 +113,7 @@ type OperationRow = typeof serverFileOperations.$inferSelect;
 type Principal = { id: string; role: string };
 type CreatedOperation = {
   operationId: string;
+  kind?: string;
   status: string;
   entry?: { name: string; sizeBytes: number; etag: string };
 };
@@ -377,9 +380,21 @@ export class FileCreateService implements OnModuleInit {
     if (Object.keys(query).length > 0) throw new FileValidationError();
     const rawIfNoneMatch = headers['if-none-match'];
     if (Array.isArray(rawIfNoneMatch)) throw new FileValidationError();
-    if (rawIfNoneMatch === undefined) throw new FilePreconditionRequiredError();
     const ifMatch = headers['if-match'];
-    if (rawIfNoneMatch !== '*' || ifMatch !== undefined) throw new FileValidationError();
+    if (Array.isArray(ifMatch)) throw new FileValidationError();
+    let kind: 'CREATE' | 'REPLACE';
+    let expectedEtag: string | null = null;
+    if (rawIfNoneMatch === '*' && ifMatch === undefined) {
+      kind = 'CREATE';
+    } else if (rawIfNoneMatch === undefined && ifMatch !== undefined) {
+      if (!/^"v1\.[0-9a-f]{64}"$/u.test(ifMatch)) throw new FileValidationError();
+      kind = 'REPLACE';
+      expectedEtag = ifMatch;
+    } else if (rawIfNoneMatch === undefined && ifMatch === undefined) {
+      throw new FilePreconditionRequiredError();
+    } else {
+      throw new FileValidationError();
+    }
     const encoding = headers['content-encoding'];
     if (encoding !== undefined && encoding !== '') throw new FileUnsupportedMediaError();
     if (headers['content-type'] !== 'application/octet-stream') {
@@ -392,7 +407,7 @@ export class FileCreateService implements OnModuleInit {
     const replayRow = await this.findReplay(serverId, operatorId, key ?? '');
     if (replayRow !== undefined) {
       this.enforceReadRate(operatorId);
-      return this.replayResponse(replayRow, name ?? '', serverId);
+      return this.replayResponse(replayRow, name ?? '', serverId, kind, expectedEtag);
     }
 
     const config = readFilesystemConfig(this.configService);
@@ -450,8 +465,9 @@ export class FileCreateService implements OnModuleInit {
         this.enforceReadRate(operatorId);
         if (
           raced.name !== name ||
-          raced.kind !== 'CREATE' ||
-          !raced.expectedAbsent ||
+          raced.kind !== kind ||
+          raced.expectedAbsent !== (kind === 'CREATE') ||
+          raced.expectedEtag !== expectedEtag ||
           raced.capturedServerId !== serverId
         ) {
           throw new FileIdempotencyConflictError();
@@ -494,8 +510,9 @@ export class FileCreateService implements OnModuleInit {
           actorId: operatorId,
           idempotencyKey: key ?? '',
           name: name ?? '',
-          kind: 'CREATE',
-          expectedAbsent: true,
+          kind,
+          expectedAbsent: kind === 'CREATE',
+          expectedEtag,
           capturedServerId: serverId,
           capturedContainerId: current.containerId,
           capturedRunId: admissionCheck.runId,
@@ -513,7 +530,7 @@ export class FileCreateService implements OnModuleInit {
           action: AUDIT_ACTIONS.serverFsDispatch,
           targetType: AUDIT_TARGET_TYPES.serverFileOperation,
           targetId: row.id,
-          metadata: { kind: 'CREATE', epoch: enrollment.epoch },
+          metadata: { kind, epoch: enrollment.epoch },
         },
         tx,
       );
@@ -523,14 +540,16 @@ export class FileCreateService implements OnModuleInit {
           targetType: AUDIT_TARGET_TYPES.serverFileOperation,
           targetId: row.id,
           actor: userActor(operatorId),
-          payload: { kind: 'CREATE', state: 'ADMITTED' },
+          payload: { kind, state: 'ADMITTED' },
         },
         tx,
       );
       return { replay: row, created: true };
     });
 
-    if (!admission.created) return this.replayResponse(admission.replay, name ?? '', serverId);
+    if (!admission.created) {
+      return this.replayResponse(admission.replay, name ?? '', serverId, kind, expectedEtag);
+    }
     const operation = admission.replay;
     let preReserveSession: boolean;
     try {
@@ -546,7 +565,13 @@ export class FileCreateService implements OnModuleInit {
       await this.failOperation(operation, 'SESSION_REVOKED');
       throw new ConsoleSessionInvalidError();
     }
-    const reserved = await helper.reserve(helperEpoch, operation.name, operation.id);
+    const reserved = await helper.reserve(
+      helperEpoch,
+      operation.name,
+      operation.id,
+      kind,
+      expectedEtag ?? undefined,
+    );
     if (reserved.kind === 'refused') {
       await this.failOperation(operation, `HELPER_${reserved.code}`.slice(0, 64));
       throw new FileHelperUnavailableError();
@@ -662,6 +687,17 @@ export class FileCreateService implements OnModuleInit {
           if (!confirmed) throw new FileHelperUnavailableError();
           throw new FileExistsConflictError();
         }
+        if (body?.error === 'TARGET_STALE' || body?.error === 'TARGET_ABSENT') {
+          await this.sealAndRecord(
+            helper,
+            helperOperationId,
+            helperEpoch,
+            operation,
+            String(body.error),
+          ).catch(() => false);
+          await this.casTerminal(operation, 'FAILED', String(body.error));
+          throw new FilePreconditionFailedError();
+        }
       }
       if (receipt.status === 409 || receipt.status === 400 || receipt.status === 403) {
         const body = await readHelperJson(receipt);
@@ -698,7 +734,13 @@ export class FileCreateService implements OnModuleInit {
         operation.actorId,
         operation.idempotencyKey,
       );
-      return this.replayResponse(succeeded ?? operation, operation.name, operation.serverId);
+      return this.replayResponse(
+        succeeded ?? operation,
+        operation.name,
+        operation.serverId,
+        kind,
+        expectedEtag,
+      );
     } catch (error) {
       if (error instanceof SessionCheckUnavailableError) {
         const confirmed = await this.sealAndRecord(
@@ -812,16 +854,23 @@ export class FileCreateService implements OnModuleInit {
     return row;
   }
 
-  private replayResponse(row: OperationRow, name: string, serverId: string): CreatedOperation {
+  private replayResponse(
+    row: OperationRow,
+    name: string,
+    serverId: string,
+    kind: 'CREATE' | 'REPLACE' = 'CREATE',
+    expectedEtag: string | null = null,
+  ): CreatedOperation {
     if (
       row.name !== name ||
-      row.kind !== 'CREATE' ||
-      !row.expectedAbsent ||
+      row.kind !== kind ||
+      row.expectedAbsent !== (kind === 'CREATE') ||
+      row.expectedEtag !== expectedEtag ||
       row.capturedServerId !== serverId
     ) {
       throw new FileIdempotencyConflictError();
     }
-    const base = { operationId: row.id, status: row.state };
+    const base = { operationId: row.id, kind: row.kind, status: row.state };
     if (row.state === 'SUCCEEDED' && row.stageDigest && row.stageCount !== null) {
       return {
         ...base,
@@ -1171,7 +1220,11 @@ export class FileCreateService implements OnModuleInit {
           actor: userActor(operation.actorId),
           action:
             state === 'SUCCEEDED'
-              ? AUDIT_ACTIONS.serverFsFileCreate
+              ? operation.kind === 'REPLACE'
+                ? AUDIT_ACTIONS.serverFsFileReplace
+                : operation.kind === 'DELETE'
+                  ? AUDIT_ACTIONS.serverFsFileTrash
+                  : AUDIT_ACTIONS.serverFsFileCreate
               : AUDIT_ACTIONS.serverFsFileReconcile,
           targetType: AUDIT_TARGET_TYPES.serverFileOperation,
           targetId: operation.id,
@@ -1413,15 +1466,22 @@ export class HelperApi {
     }
   }
 
-  async reserve(epoch: string, name: string, operationId: string): Promise<ReserveOutcome> {
+  async reserve(
+    epoch: string,
+    name: string,
+    operationId: string,
+    kind: 'CREATE' | 'REPLACE' | 'DELETE' = 'CREATE',
+    expectedEtag?: string,
+  ): Promise<ReserveOutcome> {
     try {
       const response = await fetch(`${this.baseUrl}/v1/files/ops`, {
         method: 'POST',
         headers: { ...this.headers(epoch), 'content-type': 'application/json' },
         body: JSON.stringify({
-          kind: 'CREATE',
+          kind,
           name,
-          expectedAbsent: true,
+          expectedAbsent: kind === 'CREATE',
+          ...(expectedEtag === undefined ? {} : { expectedEtag }),
           deadlineSeconds: 1800,
           operationId,
         }),
@@ -1601,6 +1661,68 @@ export class HelperApi {
       });
     } catch {
       return null;
+    }
+  }
+
+  async entries(epoch: string): Promise<Record<string, unknown> | null> {
+    try {
+      const response = await fetch(`${this.baseUrl}/v1/files/entries`, {
+        headers: this.headers(epoch),
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!response.ok) return null;
+      const body = await readBoundedFetchJson(response);
+      if (
+        body === null ||
+        body.version !== 1 ||
+        body.epoch !== epoch ||
+        !Array.isArray(body['items'])
+      )
+        return null;
+      return body;
+    } catch {
+      return null;
+    }
+  }
+
+  async entry(
+    epoch: string,
+    name: string,
+    ifMatch?: string,
+  ): Promise<Record<string, unknown> | null> {
+    try {
+      const extra: Record<string, string> = { 'x-minepanel-file-name': name };
+      if (ifMatch !== undefined) extra['if-match'] = ifMatch;
+      const response = await fetch(`${this.baseUrl}/v1/files/entry`, {
+        headers: { ...this.headers(epoch), ...extra },
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!response.ok) return null;
+      return await readBoundedFetchJson(response);
+    } catch {
+      return null;
+    }
+  }
+
+  async openContent(
+    epoch: string,
+    name: string,
+    ifMatch?: string,
+  ): Promise<{ response: Response; abort: () => void } | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    try {
+      const extra: Record<string, string> = { 'x-minepanel-file-name': name };
+      if (ifMatch !== undefined) extra['if-match'] = ifMatch;
+      const response = await fetch(`${this.baseUrl}/v1/files/content`, {
+        headers: { ...this.headers(epoch), ...extra },
+        signal: controller.signal,
+      });
+      return { response, abort: () => controller.abort() };
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

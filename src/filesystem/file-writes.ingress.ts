@@ -15,6 +15,9 @@ const isOperationRead = (path: string): boolean =>
   /^\/api\/servers\/[^/]+\/files\/operations\/[^/]+$/u.test(path);
 const isContentPath = (path: string): boolean =>
   /^\/api\/servers\/[^/]+\/files\/content$/u.test(path);
+const isEntriesPath = (path: string): boolean =>
+  /^\/api\/servers\/[^/]+\/files\/entries$/u.test(path);
+const isEntryPath = (path: string): boolean => /^\/api\/servers\/[^/]+\/files\/entry$/u.test(path);
 
 const notFound = (res: Parameters<RequestHandler>[1]): void => {
   res.status(404).setHeader('Cache-Control', 'no-store');
@@ -42,9 +45,16 @@ export const fileWritesIngress =
     const method = req.method.toUpperCase();
     if (method === 'OPTIONS') {
       const requested = String(req.headers['access-control-request-method'] ?? '').toUpperCase();
-      const allowed =
-        (requested === 'PUT' && isContentPath(path) && req.headers['if-match'] === undefined) ||
-        (requested === 'GET' && isOperationRead(path));
+      const allowed = options.fileManagerEnabled
+        ? (requested === 'GET' &&
+            (isEntriesPath(path) ||
+              isEntryPath(path) ||
+              isContentPath(path) ||
+              isOperationRead(path))) ||
+          (requested === 'PUT' && isContentPath(path)) ||
+          (requested === 'DELETE' && isEntryPath(path))
+        : (requested === 'PUT' && isContentPath(path) && req.headers['if-match'] === undefined) ||
+          (requested === 'GET' && isOperationRead(path));
       if (allowed) {
         next();
         return;
@@ -53,7 +63,19 @@ export const fileWritesIngress =
       return;
     }
     if (options.fileManagerEnabled) {
-      next();
+      const allowed =
+        (method === 'GET' &&
+          (isEntriesPath(path) ||
+            isEntryPath(path) ||
+            isContentPath(path) ||
+            isOperationRead(path))) ||
+        (method === 'PUT' && isContentPath(path)) ||
+        (method === 'DELETE' && isEntryPath(path));
+      if (allowed) {
+        next();
+        return;
+      }
+      notFound(res);
       return;
     }
     const operationCreate =
