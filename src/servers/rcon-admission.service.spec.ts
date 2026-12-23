@@ -8,8 +8,15 @@ import {
   ConsoleStateUnavailableError,
 } from 'src/console/console.errors';
 import { DRIZZLE } from 'src/db/db.module';
-import { type ExecutionReceipt, verifyExecutionReceipt } from './execution-receipt';
-import { mintExecutionReceipt } from './execution-receipt-registry';
+import {
+  type TrustedReceiptSpec,
+  trustedExecutionReceipt,
+} from '../../test/support/trusted-receipt-factory';
+import {
+  type ExecutionReceipt,
+  type ExecutionTicket,
+  verifyExecutionReceipt,
+} from './execution-receipt';
 import { PROCESS_OWNERSHIP, type ProcessOwnershipGuard } from './process-ownership';
 import {
   RCON_ADMISSION_OPTIONS,
@@ -22,19 +29,16 @@ import {
   type RconReservation,
 } from './rcon-admission.service';
 
-type ReceiptOverrides = Partial<Parameters<typeof mintExecutionReceipt>[0]>;
+type ReceiptOverrides = Partial<TrustedReceiptSpec>;
 
 const receiptFor = (
   reservation: RconReservation,
   overrides: ReceiptOverrides = {},
-): ExecutionReceipt =>
-  mintExecutionReceipt({
-    ticket: reservation,
+): Promise<ExecutionReceipt> =>
+  trustedExecutionReceipt(reservation, {
+    phase: 'OUTCOME_UNKNOWN',
     runIdentity: 'run-1',
     execId: 'exec-1',
-    inspectionSequence: 1,
-    phase: 'OUTCOME_UNKNOWN',
-    startInvoked: true,
     exitCode: null,
     ...overrides,
   });
@@ -145,11 +149,11 @@ describe('RconAdmissionService', () => {
     expect(() => admission.reserveSlot('server-1')).not.toThrow();
   });
 
-  it('holds server and slot beyond 10 s on unknown outcome until a newer terminal proof', () => {
+  it('holds server and slot beyond 10 s on unknown outcome until a newer terminal proof', async () => {
     const admission = makeAdmission();
     const first = admission.reserveSlot('server-1');
     admission.handoff(first);
-    admission.finish(first, receiptFor(first));
+    admission.finish(first, await receiptFor(first));
 
     expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
 
@@ -170,8 +174,7 @@ describe('RconAdmissionService', () => {
 
     admission.finish(
       first,
-      receiptFor(first, {
-        inspectionSequence: 2,
+      await receiptFor(first, {
         phase: 'EXIT_CONFIRMED',
         exitCode: 0,
       }),
@@ -180,18 +183,17 @@ describe('RconAdmissionService', () => {
     for (const lease of others) lease.cancelUnused();
   });
 
-  it('keeps a drain hold at 10 s when proof arrived before the minimum, then releases at the minimum', () => {
+  it('keeps a drain hold at 10 s when proof arrived before the minimum, then releases at the minimum', async () => {
     const admission = makeAdmission();
     const first = admission.reserveSlot('server-1');
     admission.handoff(first);
-    admission.finish(first, receiptFor(first));
+    admission.finish(first, await receiptFor(first));
 
     monotonicNow += CONSOLE_COOLDOWN_MS / 2;
     jest.advanceTimersByTime(CONSOLE_COOLDOWN_MS / 2);
     admission.finish(
       first,
-      receiptFor(first, {
-        inspectionSequence: 2,
+      await receiptFor(first, {
         phase: 'EXIT_CONFIRMED',
         exitCode: 0,
       }),
@@ -203,15 +205,14 @@ describe('RconAdmissionService', () => {
     expect(() => admission.reserveSlot('server-1')).not.toThrow();
   });
 
-  it('keeps a drain hold after proof before 10 s and releases on the minimum boundary', () => {
+  it('keeps a drain hold after proof before 10 s and releases on the minimum boundary', async () => {
     const admission = makeAdmission();
     const first = admission.reserveSlot('server-1');
     admission.handoff(first);
-    admission.finish(first, receiptFor(first));
+    admission.finish(first, await receiptFor(first));
     admission.finish(
       first,
-      receiptFor(first, {
-        inspectionSequence: 2,
+      await receiptFor(first, {
         phase: 'EXIT_CONFIRMED',
         exitCode: 0,
       }),
@@ -225,7 +226,7 @@ describe('RconAdmissionService', () => {
     expect(() => admission.reserveSlot('server-1')).not.toThrow();
   });
 
-  it('shares four foreground slots, limits playerRead/telemetry to one each and blocks same server across lanes including drain', () => {
+  it('shares four foreground slots, limits playerRead/telemetry to one each and blocks same server across lanes including drain', async () => {
     const admission = makeAdmission();
     const firstRead = admission.reserveSlot('player-1', 'playerRead');
     expect(() => admission.reserveSlot('player-2', 'playerRead')).toThrow(ConsoleRateLimitError);
@@ -240,7 +241,7 @@ describe('RconAdmissionService', () => {
     const c4 = admission.reserveSlot('console-4', 'console');
     expect(() => admission.reserveSlot('tele-1', 'telemetry')).toThrow(ConsoleRateLimitError);
     admission.handoff(firstRead);
-    admission.finish(firstRead, receiptFor(firstRead));
+    admission.finish(firstRead, await receiptFor(firstRead));
     expect(() => admission.reserveSlot('player-1', 'telemetry')).toThrow(ConsoleBusyError);
     expect(() => admission.reserveSlot('player-2', 'playerRead')).toThrow(ConsoleRateLimitError);
     c2.cancelUnused();
@@ -251,8 +252,7 @@ describe('RconAdmissionService', () => {
     expect(() => admission.reserveSlot('player-1', 'telemetry')).toThrow(ConsoleBusyError);
     admission.finish(
       firstRead,
-      receiptFor(firstRead, {
-        inspectionSequence: 2,
+      await receiptFor(firstRead, {
         phase: 'EXIT_CONFIRMED',
         exitCode: 0,
       }),
@@ -270,50 +270,152 @@ describe('RconAdmissionService', () => {
     b.cancelUnused();
   });
 
-  it('keeps reservations held for missing, forged, mismatched and stale receipts', () => {
+  it('never releases on forged, constructed, copied, cast or missing receipts', async () => {
+    const admission = makeAdmission();
+    const reservation = admission.reserveSlot('server-1');
+    admission.handoff(reservation);
+    const genuine = await receiptFor(reservation);
+    expect(verifyExecutionReceipt(genuine)).not.toBeNull();
+
+    const forgedInputs: unknown[] = [
+      Object.freeze({ phase: 'NEVER_INVOKED' }),
+      Object.freeze({ phase: 'EXIT_CONFIRMED', exitCode: 0, startInvoked: true }),
+      Object.freeze({ phase: 'finished' }),
+      { ...genuine },
+      Object.assign({}, genuine),
+      Object.create(genuine),
+      JSON.parse(JSON.stringify(genuine)),
+      null,
+      undefined,
+      'receipt',
+      true,
+      1,
+      [],
+      {},
+    ];
+    for (const forged of forgedInputs) {
+      admission.finish(reservation, forged as ExecutionReceipt);
+      expect(verifyExecutionReceipt(forged)).toBeNull();
+      expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    }
+    admission.finish(reservation);
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    admission.onModuleDestroy();
+  });
+
+  it('never releases on receipts bound to another ticket, server, generation, epoch, run or exec id', async () => {
     const admission = makeAdmission();
     const reservation = admission.reserveSlot('server-1');
     admission.handoff(reservation);
 
-    const forged = Object.freeze({ phase: 'NEVER_INVOKED' });
-    admission.finish(reservation, forged as unknown as ExecutionReceipt);
-    expect(verifyExecutionReceipt(forged)).toBeNull();
+    const otherReservation = admission.reserveSlot('server-2');
+    admission.handoff(otherReservation);
+    const otherTicketReceipt = await receiptFor(otherReservation);
+    expect(verifyExecutionReceipt(otherTicketReceipt)).not.toBeNull();
+    admission.finish(reservation, otherTicketReceipt);
     expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
 
-    const other = admission.reserveSlot('server-2');
-    admission.handoff(other);
-    const otherReceipt = receiptFor(other);
-    admission.finish(reservation, otherReceipt);
+    const ticketVariant = async (overrides: Partial<ExecutionTicket>) => {
+      const ticket: ExecutionTicket = Object.freeze({
+        serverId: reservation.serverId,
+        lane: reservation.lane,
+        generation: reservation.generation,
+        ownerEpoch: reservation.ownerEpoch,
+        deadline: reservation.deadline,
+        signal: new AbortController().signal,
+        ...overrides,
+      });
+      return trustedExecutionReceipt(ticket, {
+        phase: 'OUTCOME_UNKNOWN',
+        runIdentity: 'run-1',
+        execId: 'exec-1',
+      });
+    };
+    admission.finish(reservation, await ticketVariant({ generation: reservation.generation + 1 }));
     expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    admission.finish(reservation, await ticketVariant({ serverId: 'server-other' }));
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    admission.finish(
+      reservation,
+      await ticketVariant({ ownerEpoch: (reservation.ownerEpoch ?? 0) + 5 }),
+    );
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    otherReservation.cancelUnused();
 
-    const wrongSequence = receiptFor(reservation, { inspectionSequence: 2 });
-    admission.finish(reservation, otherReceipt);
-    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
-    admission.finish(reservation, wrongSequence);
-    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    const lease = admission.reserveSlot('server-3');
+    admission.handoff(lease);
+    admission.finish(
+      lease,
+      await receiptFor(lease, {
+        phase: 'OUTCOME_UNKNOWN',
+        runIdentity: 'run-1',
+        execId: 'exec-1',
+      }),
+    );
+    expect(() => admission.reserveSlot('server-3')).toThrow(ConsoleBusyError);
+    admission.finish(
+      lease,
+      await receiptFor(lease, {
+        phase: 'EXIT_CONFIRMED',
+        runIdentity: 'run-2',
+        execId: 'exec-1',
+        exitCode: 0,
+      }),
+    );
+    expect(() => admission.reserveSlot('server-3')).toThrow(ConsoleBusyError);
+    admission.finish(
+      lease,
+      await receiptFor(lease, {
+        phase: 'EXIT_CONFIRMED',
+        runIdentity: 'run-1',
+        execId: 'exec-2',
+        exitCode: 0,
+      }),
+    );
+    expect(() => admission.reserveSlot('server-3')).toThrow(ConsoleBusyError);
+    admission.finish(
+      lease,
+      await receiptFor(lease, {
+        phase: 'EXIT_CONFIRMED',
+        runIdentity: 'run-1',
+        execId: 'exec-1',
+        exitCode: 0,
+      }),
+    );
+    expect(() => admission.reserveSlot('server-3')).toThrow(ConsoleBusyError);
+    monotonicNow += CONSOLE_COOLDOWN_MS;
+    jest.advanceTimersByTime(CONSOLE_COOLDOWN_MS);
+    expect(() => admission.reserveSlot('server-3')).not.toThrow();
+    admission.onModuleDestroy();
+  });
 
-    admission.finish(reservation);
-    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
-
-    const stale = receiptFor(reservation, {
-      inspectionSequence: 1,
+  it('rejects duplicate, stale, replayed and out-of-order sequence receipts', async () => {
+    const admission = makeAdmission();
+    const lease = admission.reserveSlot('server-1');
+    admission.handoff(lease);
+    const unknown = await receiptFor(lease, { phase: 'OUTCOME_UNKNOWN' });
+    const terminal = await receiptFor(lease, {
       phase: 'EXIT_CONFIRMED',
       exitCode: 0,
     });
-    admission.finish(reservation, stale);
+    expect(verifyExecutionReceipt(unknown)?.inspectionSequence).toBe(1);
+    expect(verifyExecutionReceipt(terminal)?.inspectionSequence).toBe(2);
+
+    admission.finish(lease, unknown);
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    // Duplicate of the same sequence is ignored and cannot release.
+    admission.finish(lease, unknown);
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    // Newer terminal proof is recorded but the 10 s minimum still holds.
+    admission.finish(lease, terminal);
+    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
+    // Replaying the older receipt after the newer one is stale and cannot release.
+    admission.finish(lease, unknown);
     expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
 
-    const staleAfterUnknown = receiptFor(reservation, {
-      inspectionSequence: 2,
-      phase: 'EXIT_CONFIRMED',
-      exitCode: 0,
-    });
-    admission.finish(reservation, staleAfterUnknown);
-    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
-    admission.finish(reservation, otherReceipt);
-    expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
-
-    other.cancelUnused();
+    monotonicNow += CONSOLE_COOLDOWN_MS;
+    jest.advanceTimersByTime(CONSOLE_COOLDOWN_MS);
+    expect(() => admission.reserveSlot('server-1')).not.toThrow();
     admission.onModuleDestroy();
   });
 
@@ -332,15 +434,14 @@ describe('RconAdmissionService', () => {
     admission.onModuleDestroy();
   });
 
-  it('releases a valid NEVER_INVOKED or EXIT_CONFIRMED receipt immediately', () => {
+  it('releases a valid NEVER_INVOKED or EXIT_CONFIRMED receipt immediately', async () => {
     const admission = makeAdmission();
     const unused = admission.reserveSlot('server-1');
     admission.handoff(unused);
     admission.finish(
       unused,
-      receiptFor(unused, {
+      await receiptFor(unused, {
         phase: 'NEVER_INVOKED',
-        startInvoked: false,
         execId: null,
         runIdentity: 'run-1',
       }),
@@ -351,7 +452,7 @@ describe('RconAdmissionService', () => {
     admission.handoff(exited);
     admission.finish(
       exited,
-      receiptFor(exited, {
+      await receiptFor(exited, {
         phase: 'EXIT_CONFIRMED',
         exitCode: 1,
       }),
@@ -359,11 +460,11 @@ describe('RconAdmissionService', () => {
     expect(() => admission.reserveSlot('server-2')).not.toThrow();
   });
 
-  it('clears drain hold timers on module destroy', () => {
+  it('clears drain hold timers on module destroy', async () => {
     const admission = makeAdmission();
     const lease = admission.reserveSlot('server-1');
     admission.handoff(lease);
-    admission.finish(lease, receiptFor(lease));
+    admission.finish(lease, await receiptFor(lease));
     admission.onModuleDestroy();
     expect(admission.isShuttingDown).toBe(true);
   });
@@ -574,7 +675,7 @@ describe('RconAdmissionService', () => {
     const admission = makeAdmission(undefined, 1_000 - RCON_BOOT_BARRIER_MS);
     const lease = admission.reserveSlot('server-1', 'console');
     admission.handoff(lease);
-    admission.finish(lease, receiptFor(lease));
+    admission.finish(lease, await receiptFor(lease));
     monotonicNow += CONSOLE_COOLDOWN_MS;
     jest.advanceTimersByTime(CONSOLE_COOLDOWN_MS);
     expect(() => admission.reserveSlot('server-1', 'console')).toThrow(ConsoleBusyError);
@@ -583,8 +684,7 @@ describe('RconAdmissionService', () => {
 
     admission.finish(
       lease,
-      receiptFor(lease, {
-        inspectionSequence: 2,
+      await receiptFor(lease, {
         phase: 'EXIT_CONFIRMED',
         exitCode: 0,
       }),
@@ -597,13 +697,12 @@ describe('RconAdmissionService', () => {
     const admission = makeAdmission(undefined, 1_000 - RCON_BOOT_BARRIER_MS);
     const lease = admission.reserveSlot('server-1', 'console');
     admission.handoff(lease);
-    admission.finish(lease, receiptFor(lease));
+    admission.finish(lease, await receiptFor(lease));
     const drain = admission.drainUntil(monotonicNow + RCON_SHUTDOWN_DRAIN_MS);
     admission.beginShutdown();
     admission.finish(
       lease,
-      receiptFor(lease, {
-        inspectionSequence: 2,
+      await receiptFor(lease, {
         phase: 'EXIT_CONFIRMED',
         exitCode: 0,
       }),
@@ -633,10 +732,10 @@ describe('RconAdmissionService', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  it('ignores late finish and handoff calls after cancellation or generation replacement', () => {
+  it('ignores late finish and handoff calls after cancellation or generation replacement', async () => {
     const admission = makeAdmission();
     const lease = admission.reserveSlot('server-1');
-    const receipt = receiptFor(lease);
+    const receipt = await receiptFor(lease);
     expect(lease.cancelUnused()).toBe(true);
     expect(lease.cancelUnused()).toBe(false);
     admission.finish(lease, receipt);
@@ -647,12 +746,12 @@ describe('RconAdmissionService', () => {
     admission.finish(lease, receipt);
     expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
     expect(() => admission.handoff(replacement)).not.toThrow();
-    admission.finish(replacement, receiptFor(replacement, { inspectionSequence: 1 }));
+    admission.finish(replacement, await receiptFor(replacement));
     expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
     admission.onModuleDestroy();
   });
 
-  it('rejects finish for a stale ownership epoch and rejects handoff after deadline expiry', () => {
+  it('rejects finish for a stale ownership epoch and rejects handoff after deadline expiry', async () => {
     let epoch: number | null = 1;
     const admitting = true;
     const ownership: ProcessOwnershipGuard = {
@@ -665,7 +764,7 @@ describe('RconAdmissionService', () => {
     const lease = admission.reserveSlot('server-1');
     admission.handoff(lease);
     epoch = 2;
-    admission.finish(lease, receiptFor(lease, { phase: 'EXIT_CONFIRMED', exitCode: 0 }));
+    admission.finish(lease, await receiptFor(lease, { phase: 'EXIT_CONFIRMED', exitCode: 0 }));
     expect(() => admission.reserveSlot('server-1')).toThrow(ConsoleBusyError);
 
     epoch = 1;

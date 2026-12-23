@@ -24,7 +24,6 @@ import * as schema from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
 import { DockerPlayerTelemetrySource } from 'src/player-telemetry/docker-player-telemetry-source';
 import { PlayerCollectorLeaseService } from 'src/player-telemetry/player-collector-lease.service';
-import { mintExecutionReceipt } from 'src/servers/execution-receipt-registry';
 import { LIFECYCLE_LOCK_KEY } from 'src/servers/lifecycle-fence';
 import type { ProcessOwnershipGuard } from 'src/servers/process-ownership';
 import {
@@ -35,6 +34,7 @@ import {
 import { ServersService } from 'src/servers/servers.service';
 import { buildServerTargetTuple, type ServerTargetTuple } from 'src/servers/target-identity';
 import { SystemEventsService } from 'src/system-events/system-events.service';
+import { trustedExecutionReceipt } from './support/trusted-receipt-factory';
 import { assertSafeTestDatabase } from './test-database';
 
 jest.setTimeout(40_000);
@@ -313,13 +313,10 @@ describe('B1 Phase 1 service-level lane wiring (PostgreSQL e2e)', () => {
         return {
           ok: true,
           value: { output: 'ok\n', truncated: false },
-          receipt: mintExecutionReceipt({
-            ticket: options.ticket,
+          receipt: await trustedExecutionReceipt(options.ticket, {
             runIdentity: CONTAINER_STARTED_AT,
             execId: 'exec-1',
-            inspectionSequence: 1,
             phase: 'EXIT_CONFIRMED',
-            startInvoked: true,
             exitCode: 0,
           }),
         };

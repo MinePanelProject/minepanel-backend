@@ -1,13 +1,13 @@
-/* eslint-disable anti-slop/no-unknown-parameters */
-import { type ExecutionReceiptView, readExecutionReceipt } from './execution-receipt-registry';
+/**
+ * Read-only receipt facade for admission and result consumers. Minting stays
+ * module-private inside the trusted Docker transport boundary; there is no
+ * exported mint function, constructor or receipt map anywhere in production.
+ */
 
+export { verifyExecutionReceipt } from 'src/docker/docker.service';
 export type {
   ExecutionReceipt,
   ExecutionReceiptPhase,
   ExecutionReceiptView,
   ExecutionTicket,
-} from './execution-receipt-registry';
-
-/** Read-only receipt verification; minting stays inside the trusted transport boundary. */
-export const verifyExecutionReceipt = (receipt: unknown): ExecutionReceiptView | null =>
-  readExecutionReceipt(receipt);
+} from './execution-receipt.types';

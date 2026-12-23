@@ -3,8 +3,11 @@ import type { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { DrizzleDB } from 'src/db/db.module';
 import type { Server } from 'src/db/schema';
+import {
+  type TrustedReceiptSpec,
+  trustedExecutionReceipt,
+} from '../../test/support/trusted-receipt-factory';
 import { type ExecutionReceipt } from './execution-receipt';
-import { mintExecutionReceipt } from './execution-receipt-registry';
 import type { ProcessOwnershipGuard } from './process-ownership';
 import {
   RCON_ADMISSION_LOCK_TIMEOUT_MS,
@@ -144,14 +147,15 @@ const build = (
 ): RconAdmissionService =>
   new RconAdmissionService(ownership, { now: () => 1_000_000, bootStartedAt: 0, ...extra }, db);
 
-const receiptFor = (reservation: RconReservation): ExecutionReceipt =>
-  mintExecutionReceipt({
-    ticket: reservation,
+const receiptFor = (
+  reservation: RconReservation,
+  overrides: Partial<TrustedReceiptSpec> = {},
+): Promise<ExecutionReceipt> =>
+  trustedExecutionReceipt(reservation, {
+    phase: 'OUTCOME_UNKNOWN',
     runIdentity: 'run-1',
     execId: 'exec-1',
-    inspectionSequence: 1,
-    phase: 'OUTCOME_UNKNOWN',
-    startInvoked: true,
+    ...overrides,
   });
 
 describe('RconAdmissionService ordered reservation', () => {
@@ -559,7 +563,7 @@ describe('RconAdmissionService ordered reservation', () => {
     if (granted.granted) granted.reservation.cancelUnused();
   });
 
-  it('assertTargetIdleInTx sees drain holds and never waits or touches the database', () => {
+  it('assertTargetIdleInTx sees drain holds and never waits or touches the database', async () => {
     const fake = makeFakeDb();
     const admission = build(fake.db);
     const lease = admission.reserveSlot(SERVER_A, 'console');
@@ -567,7 +571,7 @@ describe('RconAdmissionService ordered reservation', () => {
       RconTargetBusyError,
     );
     admission.handoff(lease);
-    admission.finish(lease, receiptFor(lease));
+    admission.finish(lease, await receiptFor(lease));
     expect(() => admission.assertTargetIdleInTx({} as never, SERVER_A)).toThrow(
       RconTargetBusyError,
     );

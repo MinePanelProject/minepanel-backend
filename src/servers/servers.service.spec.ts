@@ -39,9 +39,9 @@ import {
   RconUnavailableError,
 } from 'src/docker/docker.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
+import { trustedExecutionReceipt } from '../../test/support/trusted-receipt-factory';
 import { CreateServerDto } from './dto/create-server.dto';
 import { ListServersQueryDto } from './dto/list-servers-query.dto';
-import { mintExecutionReceipt } from './execution-receipt-registry';
 import { PROCESS_OWNERSHIP } from './process-ownership';
 import { RconAdmissionService } from './rcon-admission.service';
 import { type ServerPrincipal } from './server-access';
@@ -1821,13 +1821,10 @@ describe('ServersService', () => {
       admission.handoff(lease);
       admission.finish(
         lease,
-        mintExecutionReceipt({
-          ticket: lease,
+        await trustedExecutionReceipt(lease, {
           runIdentity: 'run-1',
           execId: 'exec-1',
-          inspectionSequence: 1,
           phase: 'OUTCOME_UNKNOWN',
-          startInvoked: true,
         }),
       );
       selectResults.push([makeServer({ status: 'STOPPED' })]);

@@ -41,14 +41,17 @@ import { DOCKERODE } from '../src/docker/docker.constants';
 import { DockerModule } from '../src/docker/docker.module';
 import { DockerService } from '../src/docker/docker.service';
 import { GatewayModule } from '../src/gateway/gateway.module';
-import type { ExecutionTicket } from '../src/servers/execution-receipt';
-import { mintExecutionReceipt } from '../src/servers/execution-receipt-registry';
+import type { ExecutionReceipt, ExecutionTicket } from '../src/servers/execution-receipt';
 import { RconAdmissionService } from '../src/servers/rcon-admission.service';
 import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
 import { SystemEventsService } from '../src/system-events/system-events.service';
 import { UsersModule } from '../src/users/users.module';
 import { TestOwnershipModule } from './fixtures/process-ownership';
+import {
+  type TrustedReceiptSpec,
+  trustedExecutionReceipt,
+} from './support/trusted-receipt-factory';
 import { assertSafeTestDatabase } from './test-database';
 
 const E2E_SETUP_TOKEN = 'e2e-setup-token-9f27c4d1a6b34802';
@@ -67,47 +70,50 @@ type CaptureLogs = {
 
 const receiptFor = (
   ticket: ExecutionTicket,
-  overrides: Partial<Parameters<typeof mintExecutionReceipt>[0]> = {},
-) =>
-  mintExecutionReceipt({
-    ticket,
+  overrides: Partial<TrustedReceiptSpec> = {},
+): Promise<ExecutionReceipt> =>
+  trustedExecutionReceipt(ticket, {
+    phase: 'OUTCOME_UNKNOWN',
     runIdentity: 'run-e2e',
     execId: 'exec-e2e',
-    inspectionSequence: 1,
-    phase: 'OUTCOME_UNKNOWN',
-    startInvoked: true,
     exitCode: null,
     ...overrides,
   });
 
-const successTransportResult = (
+const successTransportResult = async (
   ticket: ExecutionTicket,
   output = 'ok\n',
   truncated = false,
-): TransportResult => ({
+): Promise<TransportResult> => ({
   ok: true,
   value: { output, truncated },
-  receipt: receiptFor(ticket, { phase: 'EXIT_CONFIRMED', exitCode: 0 }),
+  receipt: await receiptFor(ticket, { phase: 'EXIT_CONFIRMED', exitCode: 0 }),
 });
 
 const failureTransportResult = (
   ticket: ExecutionTicket,
   reason: 'target_changed' | 'daemon_unavailable' | 'rcon_failed' | 'timeout' | 'invalid_stream',
   phase: 'not_started' | 'unknown' | 'finished',
-): TransportResult => ({
-  ok: false,
-  failure: { reason, phase },
-  receipt:
-    phase === 'not_started'
-      ? receiptFor(ticket, {
-          phase: 'NEVER_INVOKED',
-          startInvoked: false,
-          execId: null,
-        })
-      : phase === 'finished'
-        ? receiptFor(ticket, { phase: 'EXIT_CONFIRMED', exitCode: 0 })
-        : receiptFor(ticket),
-});
+): Promise<TransportResult> => {
+  if (phase === 'not_started') {
+    return receiptFor(ticket, {
+      phase: 'NEVER_INVOKED',
+      execId: null,
+    }).then((receipt) => ({ ok: false as const, failure: { reason, phase }, receipt }));
+  }
+  if (phase === 'finished') {
+    return receiptFor(ticket, { phase: 'EXIT_CONFIRMED', exitCode: 0 }).then((receipt) => ({
+      ok: false as const,
+      failure: { reason, phase },
+      receipt,
+    }));
+  }
+  return receiptFor(ticket).then((receipt) => ({
+    ok: false as const,
+    failure: { reason, phase },
+    receipt,
+  }));
+};
 
 const makeDockerDouble = () => ({
   ping: jest.fn().mockResolvedValue(true),

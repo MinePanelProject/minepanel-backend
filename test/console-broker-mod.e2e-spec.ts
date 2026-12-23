@@ -37,12 +37,12 @@ import { DockerModule } from '../src/docker/docker.module';
 import { DockerService } from '../src/docker/docker.service';
 import { GatewayModule } from '../src/gateway/gateway.module';
 import type { ExecutionTicket } from '../src/servers/execution-receipt';
-import { mintExecutionReceipt } from '../src/servers/execution-receipt-registry';
 import { RconAdmissionService } from '../src/servers/rcon-admission.service';
 import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
 import { UsersModule } from '../src/users/users.module';
 import { TestOwnershipModule } from './fixtures/process-ownership';
+import { trustedExecutionReceipt } from './support/trusted-receipt-factory';
 import { assertSafeTestDatabase } from './test-database';
 
 const E2E_SETUP_TOKEN = 'e2e-mod-console-setup-token-9f27c4d1a6b34802';
@@ -58,16 +58,16 @@ type RegisteredUser = {
 };
 type ConsoleBody = { command?: string; extra?: string };
 
-const successTransportResult = (ticket: ExecutionTicket, output = 'ok\n'): TransportResult => ({
+const successTransportResult = async (
+  ticket: ExecutionTicket,
+  output = 'ok\n',
+): Promise<TransportResult> => ({
   ok: true,
   value: { output, truncated: false },
-  receipt: mintExecutionReceipt({
-    ticket,
+  receipt: await trustedExecutionReceipt(ticket, {
     runIdentity: 'run-e2e',
     execId: 'exec-e2e',
-    inspectionSequence: 1,
     phase: 'EXIT_CONFIRMED',
-    startInvoked: true,
     exitCode: 0,
   }),
 });

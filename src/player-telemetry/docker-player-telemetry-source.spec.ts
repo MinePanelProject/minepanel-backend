@@ -4,9 +4,12 @@ import type { DrizzleDB } from 'src/db/db.module';
 import type { Server } from 'src/db/schema';
 import { APPROVED_MINECRAFT_IMAGE } from 'src/docker/docker.service';
 import type { ExecutionReceipt, ExecutionTicket } from 'src/servers/execution-receipt';
-import { mintExecutionReceipt } from 'src/servers/execution-receipt-registry';
 import { RCON_BOOT_BARRIER_MS, RconAdmissionService } from 'src/servers/rcon-admission.service';
 import { buildServerTargetTuple, type ServerTargetTuple } from 'src/servers/target-identity';
+import {
+  type TrustedReceiptSpec,
+  trustedExecutionReceipt,
+} from '../../test/support/trusted-receipt-factory';
 import {
   DockerPlayerTelemetrySource,
   decodePlayerLogLines,
@@ -17,15 +20,12 @@ import type { CollectorLease, PlayerCollectorLeaseService } from './player-colle
 
 const receiptFor = (
   ticket: ExecutionTicket,
-  overrides: Partial<Parameters<typeof mintExecutionReceipt>[0]> = {},
-): ExecutionReceipt =>
-  mintExecutionReceipt({
-    ticket,
+  overrides: Partial<TrustedReceiptSpec> = {},
+): Promise<ExecutionReceipt> =>
+  trustedExecutionReceipt(ticket, {
+    phase: 'EXIT_CONFIRMED',
     runIdentity: 'run-1',
     execId: 'exec-1',
-    inspectionSequence: 1,
-    phase: 'EXIT_CONFIRMED',
-    startInvoked: true,
     exitCode: 0,
     ...overrides,
   });
@@ -192,11 +192,10 @@ describe('DockerPlayerTelemetrySource profile fence', () => {
       ) => ({
         ok: false as const,
         reason: 'unavailable' as const,
-        receipt: receiptFor(options.ticket, {
+        receipt: await receiptFor(options.ticket, {
           runIdentity: null,
           execId: null,
           phase: 'NEVER_INVOKED',
-          startInvoked: false,
           exitCode: null,
         }),
       }),
@@ -271,7 +270,7 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
           ok: true as const,
           count: 2,
           observedAt: new Date(),
-          receipt: receiptFor(options.ticket),
+          receipt: await receiptFor(options.ticket),
         };
       },
       openManagedLogStream: async () => ({
@@ -358,7 +357,7 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
           ok: true as const,
           count: 3,
           observedAt: new Date(),
-          receipt: receiptFor(options.ticket),
+          receipt: await receiptFor(options.ticket),
         };
       },
       openManagedLogStream: async () => ({
@@ -402,11 +401,10 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
           return {
             ok: false as const,
             reason: 'unavailable' as const,
-            receipt: receiptFor(options.ticket, {
+            receipt: await receiptFor(options.ticket, {
               runIdentity: null,
               execId: null,
               phase: 'NEVER_INVOKED' as const,
-              startInvoked: false,
               exitCode: null,
             }),
           };
@@ -416,7 +414,7 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
           ok: true as const,
           count: 1,
           observedAt: new Date(),
-          receipt: receiptFor(options.ticket),
+          receipt: await receiptFor(options.ticket),
         };
       },
     } satisfies PlayerTelemetryDockerSeam;
@@ -465,7 +463,7 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
           ok: true as const,
           count: 1,
           observedAt: new Date(),
-          receipt: receiptFor(options.ticket),
+          receipt: await receiptFor(options.ticket),
         };
       },
       openManagedLogStream: async () => ({
@@ -544,7 +542,7 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
         return {
           ok: false as const,
           reason: 'timeout' as const,
-          receipt: receiptFor(options.ticket, {
+          receipt: await receiptFor(options.ticket, {
             phase: 'OUTCOME_UNKNOWN',
             exitCode: null,
           }),

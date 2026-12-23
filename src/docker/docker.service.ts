@@ -35,11 +35,12 @@ import {
 } from 'src/console/console-output';
 import type { Server } from 'src/db/schema';
 import { parsePlayerListReply } from 'src/player-telemetry/player-list-parser';
-import type { ExecutionReceipt, ExecutionTicket } from 'src/servers/execution-receipt';
-import {
-  type ExecutionReceiptPhase,
-  mintExecutionReceipt,
-} from 'src/servers/execution-receipt-registry';
+import type {
+  ExecutionReceipt,
+  ExecutionReceiptPhase,
+  ExecutionReceiptView,
+  ExecutionTicket,
+} from 'src/servers/execution-receipt.types';
 import {
   DOCKERODE,
   MAX_STOP_TIMEOUT_SECONDS,
@@ -49,6 +50,155 @@ import {
   STOP_TIMEOUT_SECONDS,
 } from './docker.constants';
 import type { ManagedLogStreamHandle, ManagedLogStreamOpenResult } from './docker-log-stream.types';
+
+/* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion */
+
+/**
+ * Trusted terminal receipt registry (design §3.1). Minting, the private
+ * receipt constructor, the WeakMap of receipts and the strictly increasing
+ * per-ticket inspection sequence are module-private to this Docker transport
+ * boundary. Only `verifyExecutionReceipt` is exported (read-only), and
+ * admission is the only consumer.
+ */
+interface ReceiptRecord {
+  readonly ticket: ExecutionTicket;
+  readonly serverId: string;
+  readonly generation: number;
+  readonly ownerEpoch: number | null;
+  readonly runIdentity: string | null;
+  readonly execId: string | null;
+  readonly inspectionSequence: number;
+  readonly phase: ExecutionReceiptPhase;
+  readonly startInvoked: boolean;
+  readonly exitCode: number | null;
+}
+
+class OpaqueExecutionReceipt {
+  private constructor() {}
+  static create(): OpaqueExecutionReceipt {
+    return new OpaqueExecutionReceipt();
+  }
+}
+
+const executionReceiptRecords = new WeakMap<object, ReceiptRecord>();
+const executionReceiptSequences = new WeakMap<object, number>();
+
+const isReceiptNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value.length > 0;
+
+const isReceiptPositiveInteger = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+
+const isReceiptValidEpoch = (value: unknown): value is number | null =>
+  value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
+
+const isReceiptValidTicket = (value: unknown): value is ExecutionTicket => {
+  if (typeof value !== 'object' || value === null) return false;
+  const ticket = value as Record<string, unknown>;
+  return (
+    isReceiptNonEmptyString(ticket.serverId) &&
+    isReceiptNonEmptyString(ticket.lane) &&
+    isReceiptPositiveInteger(ticket.generation) &&
+    isReceiptValidEpoch(ticket.ownerEpoch) &&
+    typeof ticket.deadline === 'number' &&
+    Number.isFinite(ticket.deadline) &&
+    typeof ticket.signal === 'object' &&
+    ticket.signal !== null
+  );
+};
+
+const validateReceiptRecord = (record: ReceiptRecord): void => {
+  if (!isReceiptValidTicket(record.ticket)) throw new Error('invalid execution receipt ticket');
+  if (record.runIdentity !== null && !isReceiptNonEmptyString(record.runIdentity)) {
+    throw new Error('invalid execution receipt run identity');
+  }
+  if (record.execId !== null && !isReceiptNonEmptyString(record.execId)) {
+    throw new Error('invalid execution receipt exec id');
+  }
+  if (!isReceiptPositiveInteger(record.inspectionSequence)) {
+    throw new Error('invalid execution receipt inspection sequence');
+  }
+  if (record.phase === 'NEVER_INVOKED') {
+    if (record.startInvoked || record.exitCode !== null) {
+      throw new Error('invalid NEVER_INVOKED receipt');
+    }
+    return;
+  }
+  if (!record.startInvoked) throw new Error('started receipt requires startInvoked');
+  if (record.phase === 'EXIT_CONFIRMED') {
+    if (
+      record.exitCode === null ||
+      !Number.isSafeInteger(record.exitCode) ||
+      record.runIdentity === null ||
+      record.execId === null
+    ) {
+      throw new Error('invalid EXIT_CONFIRMED receipt');
+    }
+    return;
+  }
+  if (record.exitCode !== null || record.runIdentity === null || record.execId === null) {
+    throw new Error('invalid OUTCOME_UNKNOWN receipt');
+  }
+};
+
+/**
+ * Module-private mint. Callers cannot supply `inspectionSequence`: the
+ * registry owns the strictly increasing per-ticket counter and rejects a
+ * record that violates the phase/binding invariants before consuming a
+ * sequence slot. Not exported anywhere.
+ */
+const mintTrustedExecutionReceipt = (input: {
+  readonly ticket: ExecutionTicket;
+  readonly runIdentity: string | null;
+  readonly execId: string | null;
+  readonly phase: ExecutionReceiptPhase;
+  readonly startInvoked: boolean;
+  readonly exitCode?: number | null;
+}): ExecutionReceipt => {
+  if (!isReceiptValidTicket(input.ticket)) throw new Error('invalid execution receipt ticket');
+  const inspectionSequence = (executionReceiptSequences.get(input.ticket) ?? 0) + 1;
+  const record: ReceiptRecord = {
+    ticket: input.ticket,
+    serverId: input.ticket.serverId,
+    generation: input.ticket.generation,
+    ownerEpoch: input.ticket.ownerEpoch,
+    runIdentity: input.runIdentity,
+    execId: input.execId,
+    inspectionSequence,
+    phase: input.phase,
+    startInvoked: input.startInvoked,
+    exitCode: input.exitCode ?? null,
+  };
+  validateReceiptRecord(record);
+  executionReceiptSequences.set(input.ticket, inspectionSequence);
+  const receipt = Object.freeze(OpaqueExecutionReceipt.create());
+  // SAFETY: OpaqueExecutionReceipt is the runtime-authenticated receipt object
+  // stored in the module-private WeakMap; the branded type is compile-time only.
+  const branded = receipt as unknown as ExecutionReceipt;
+  executionReceiptRecords.set(branded, record);
+  return branded;
+};
+
+/** Read-only verifier for admission. Forged/cloned/cast values return null. */
+export const verifyExecutionReceipt = (receipt: unknown): ExecutionReceiptView | null => {
+  if (typeof receipt !== 'object' || receipt === null) return null;
+  const record = executionReceiptRecords.get(receipt);
+  if (record === undefined) return null;
+  return Object.freeze({
+    ticket: record.ticket,
+    serverId: record.serverId,
+    generation: record.generation,
+    ownerEpoch: record.ownerEpoch,
+    runIdentity: record.runIdentity,
+    execId: record.execId,
+    inspectionSequence: record.inspectionSequence,
+    phase: record.phase,
+    startInvoked: record.startInvoked,
+    exitCode: record.exitCode,
+  });
+};
+
+/* eslint-enable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion */
 
 export const APPROVED_MINECRAFT_IMAGE =
   'itzg/minecraft-server:2026.8.2@sha256:efa878ddb49cf5251b2e5f2ad71b08fd2f7236c1f7907433f6697258b31d2ce4';
@@ -221,8 +371,6 @@ const isSupportedLogDriver = (value: unknown): value is string =>
 
 @Injectable()
 export class DockerService {
-  private readonly receiptSequenceByTicket = new WeakMap<object, number>();
-
   constructor(
     @Inject(DOCKERODE) private docker: Dockerode,
     private configService: ConfigService,
@@ -450,20 +598,15 @@ export class DockerService {
       phase: ExecutionReceiptPhase,
       startInvoked: boolean,
       exitCode: number | null = null,
-    ): ExecutionReceipt => {
-      const prior = this.receiptSequenceByTicket.get(ticket) ?? 0;
-      const inspectionSequence = prior + 1;
-      this.receiptSequenceByTicket.set(ticket, inspectionSequence);
-      return mintExecutionReceipt({
+    ): ExecutionReceipt =>
+      mintTrustedExecutionReceipt({
         ticket,
         runIdentity,
         execId,
-        inspectionSequence,
         phase,
         startInvoked,
         exitCode,
       });
-    };
 
     if (
       !isBeforeStartCallback(options.beforeStart) ||

@@ -7,8 +7,7 @@ import { AuditService } from 'src/audit/audit.service';
 import { AUDIT_ACTIONS, SYSTEM_EVENT_TYPES } from 'src/audit/audit-actions';
 import { DRIZZLE } from 'src/db/db.module';
 import { modPermissions, users } from 'src/db/schema';
-import type { ExecutionTicket } from 'src/servers/execution-receipt';
-import { mintExecutionReceipt } from 'src/servers/execution-receipt-registry';
+import type { ExecutionReceipt, ExecutionTicket } from 'src/servers/execution-receipt';
 import { PROCESS_OWNERSHIP } from 'src/servers/process-ownership';
 import {
   RCON_ADMISSION_OPTIONS,
@@ -18,6 +17,10 @@ import {
 } from 'src/servers/rcon-admission.service';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
+import {
+  type TrustedReceiptSpec,
+  trustedExecutionReceipt,
+} from '../../test/support/trusted-receipt-factory';
 import {
   ConsoleAuditUnavailableError,
   ConsoleBusyError,
@@ -101,48 +104,47 @@ const asMod = () => ({
 
 const receiptFor = (
   ticket: ExecutionTicket,
-  overrides: Partial<Parameters<typeof mintExecutionReceipt>[0]> = {},
-) =>
-  mintExecutionReceipt({
-    ticket,
+  overrides: Partial<TrustedReceiptSpec> = {},
+): Promise<ExecutionReceipt> =>
+  trustedExecutionReceipt(ticket, {
+    phase: 'OUTCOME_UNKNOWN',
     runIdentity: 'run-1',
     execId: 'exec-1',
-    inspectionSequence: 1,
-    phase: 'OUTCOME_UNKNOWN',
-    startInvoked: true,
     exitCode: null,
     ...overrides,
   });
 
-const successResponse = (ticket: ExecutionTicket, output = 'ok\n'): TransportResult => ({
+const successResponse = async (
+  ticket: ExecutionTicket,
+  output = 'ok\n',
+): Promise<TransportResult> => ({
   ok: true,
   value: { output, truncated: false },
-  receipt: receiptFor(ticket, { phase: 'EXIT_CONFIRMED', exitCode: 0 }),
+  receipt: await receiptFor(ticket, { phase: 'EXIT_CONFIRMED', exitCode: 0 }),
 });
 
 const failureResponse = (
   ticket: ExecutionTicket,
   failure: TransportFailure,
-  sequence = 1,
-): TransportResult => ({
-  ok: false,
-  failure,
-  receipt:
-    failure.phase === 'not_started'
-      ? receiptFor(ticket, {
-          inspectionSequence: sequence,
-          phase: 'NEVER_INVOKED',
-          startInvoked: false,
-          execId: null,
-        })
-      : failure.phase === 'finished'
-        ? receiptFor(ticket, {
-            inspectionSequence: sequence,
-            phase: 'EXIT_CONFIRMED',
-            exitCode: 0,
-          })
-        : receiptFor(ticket, { inspectionSequence: sequence }),
-});
+): Promise<TransportResult> => {
+  if (failure.phase === 'not_started') {
+    return receiptFor(ticket, {
+      phase: 'NEVER_INVOKED',
+      execId: null,
+    }).then((receipt) => ({ ok: false as const, failure, receipt }));
+  }
+  if (failure.phase === 'finished') {
+    return receiptFor(ticket, {
+      phase: 'EXIT_CONFIRMED',
+      exitCode: 0,
+    }).then((receipt) => ({ ok: false as const, failure, receipt }));
+  }
+  return receiptFor(ticket, { phase: 'OUTCOME_UNKNOWN' }).then((receipt) => ({
+    ok: false as const,
+    failure,
+    receipt,
+  }));
+};
 
 const transportFailureCases: ReadonlyArray<readonly [ConsoleFailureReason, new () => Error]> = [
   ['daemon_unavailable', ConsoleDockerUnavailableError],
@@ -706,8 +708,7 @@ describe('ConsoleBrokerService', () => {
     const reservation = capturedTicket as RconReservation;
     admission.finish(
       reservation,
-      receiptFor(capturedTicket, {
-        inspectionSequence: 2,
+      await receiptFor(capturedTicket, {
         phase: 'EXIT_CONFIRMED',
         exitCode: 0,
       }),
@@ -741,8 +742,7 @@ describe('ConsoleBrokerService', () => {
     const reservation = capturedTicket as RconReservation;
     admission.finish(
       reservation,
-      receiptFor(capturedTicket, {
-        inspectionSequence: 2,
+      await receiptFor(capturedTicket, {
         phase: 'EXIT_CONFIRMED',
         exitCode: 0,
       }),
