@@ -1,7 +1,15 @@
 /* eslint-disable anti-slop/no-chained-type-assertions, anti-slop/no-known-value-widening, anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, anti-slop/require-safety-comment-for-type-assertion */
+
+import {
+  makeRuntimeContainerInspect,
+  RUNTIME_TEST_IMAGE_ID,
+  RUNTIME_TEST_STARTED_AT_CANONICAL,
+  type RuntimeInspectOptions,
+} from '../../../test/support/runtime-inspect-fixture';
 import {
   computeStartupEnvelopeDigestV1,
   PLAYER_READ_STARTUP_ENVELOPE_SCHEMA_V1,
+  projectStartupEnvelopeV1,
   type StartupEnvelopeDockerV1,
   type StartupEnvelopeRunContextV1,
 } from './startup-envelope';
@@ -164,5 +172,156 @@ describe('startup envelope commitment v1', () => {
         hmacKey: validKey(),
       }),
     ).toBeNull();
+  });
+});
+
+const liveEnv = [
+  'EULA=TRUE',
+  'ENABLE_RCON=TRUE',
+  'TYPE=VANILLA',
+  'VERSION=1.21.1',
+  'MEMORY=1024M',
+  'ONLINE_MODE=TRUE',
+  'MOTD=Welcome secret-looking-value',
+  'SEED=987654321',
+];
+
+const liveInspect = (overrides: Partial<RuntimeInspectOptions> = {}) =>
+  makeRuntimeContainerInspect({
+    serverId: SERVER_ID,
+    containerId: 'a'.repeat(64),
+    imageId: RUNTIME_TEST_IMAGE_ID,
+    startedAt: '2026-01-01T00:00:00.000Z',
+    env: liveEnv,
+    ...overrides,
+  });
+
+describe('startup envelope projection from live Docker inspect', () => {
+  const liveRunContext: StartupEnvelopeRunContextV1 = Object.freeze({
+    enrollmentId: 'fixture-enrollment-1',
+    enrollmentRevision: 'enrollment-rev-1',
+    serverId: SERVER_ID,
+    containerId: 'a'.repeat(64),
+    startedAt: RUNTIME_TEST_STARTED_AT_CANONICAL,
+    imageId: RUNTIME_TEST_IMAGE_ID,
+  });
+
+  it('projects the fixed envelope fields and is deterministic over env order', () => {
+    const raw = liveInspect({});
+    const projected = projectStartupEnvelopeV1(raw);
+    expect(projected).not.toBeNull();
+    if (projected === null) return;
+    expect(projected).toMatchObject({
+      entrypoint: ['/entrypoint.sh'],
+      cmd: null,
+      workingDir: '',
+      user: '',
+      tty: false,
+      openStdin: false,
+      labels: {
+        'minepanel.managed': 'true',
+        'minepanel.server-id': SERVER_ID,
+      },
+      binds: [`/mc-data/${SERVER_ID}:/data`],
+      networkMode: 'minepanel_network',
+      portBindings: [['25565/tcp', [['', '25565']]]],
+      memory: 1024 * 1024 * 1024,
+      nanoCpus: 2_000_000_000,
+      pidsLimit: 512,
+      privileged: false,
+      capAdd: [],
+      capDrop: [],
+      securityOpt: [],
+      restartPolicyName: 'unless-stopped',
+      logType: 'json-file',
+    });
+    const reversed = liveInspect({ env: [...liveEnv].reverse() });
+    const reversedProjected = projectStartupEnvelopeV1(reversed);
+    expect(reversedProjected).not.toBeNull();
+    if (reversedProjected === null) return;
+    expect(
+      computeStartupEnvelopeDigestV1({
+        runContext: liveRunContext,
+        envelope: projected,
+        hmacKey: validKey(),
+      }),
+    ).toBe(
+      computeStartupEnvelopeDigestV1({
+        runContext: liveRunContext,
+        envelope: reversedProjected,
+        hmacKey: validKey(),
+      }),
+    );
+  });
+
+  it('commits to every live field/secret/run change and rejects unexpected env, labels and shapes', () => {
+    const base = projectStartupEnvelopeV1(liveInspect({}));
+    expect(base).not.toBeNull();
+    if (base === null) return;
+    const baseDigest = computeStartupEnvelopeDigestV1({
+      runContext: liveRunContext,
+      envelope: base,
+      hmacKey: validKey(),
+    });
+    expect(baseDigest).toMatch(/^[0-9a-f]{64}$/u);
+    expect(
+      computeStartupEnvelopeDigestV1({
+        runContext: liveRunContext,
+        envelope: base,
+        hmacKey: validKey(9),
+      }),
+    ).not.toBe(baseDigest);
+    expect(
+      computeStartupEnvelopeDigestV1({
+        runContext: { ...liveRunContext, startedAt: '2026-02-02T00:00:00.000000000Z' },
+        envelope: base,
+        hmacKey: validKey(),
+      }),
+    ).not.toBe(baseDigest);
+
+    const changedSecret = projectStartupEnvelopeV1(
+      liveInspect({
+        env: liveEnv.map((entry) => (entry.startsWith('MOTD=') ? 'MOTD=other' : entry)),
+      }),
+    );
+    expect(changedSecret).not.toBeNull();
+    if (changedSecret !== null) {
+      expect(
+        computeStartupEnvelopeDigestV1({
+          runContext: liveRunContext,
+          envelope: changedSecret,
+          hmacKey: validKey(),
+        }),
+      ).not.toBe(baseDigest);
+    }
+    const changedField = projectStartupEnvelopeV1(
+      liveInspect({ entrypoint: ['/other-entrypoint.sh'] }),
+    );
+    expect(changedField).not.toBeNull();
+    if (changedField !== null) {
+      expect(
+        computeStartupEnvelopeDigestV1({
+          runContext: liveRunContext,
+          envelope: changedField,
+          hmacKey: validKey(),
+        }),
+      ).not.toBe(baseDigest);
+    }
+
+    expect(
+      projectStartupEnvelopeV1(liveInspect({ env: [...liveEnv, 'RCON_PASSWORD=secret'] })),
+    ).toBeNull();
+    expect(projectStartupEnvelopeV1(liveInspect({ env: [...liveEnv, 'EULA=FALSE'] }))).toBeNull();
+    expect(
+      projectStartupEnvelopeV1(
+        liveInspect({ env: liveEnv.filter((e) => !e.startsWith('ONLINE_MODE=')) }),
+      ),
+    ).toBeNull();
+    expect(
+      projectStartupEnvelopeV1(liveInspect({ extraLabels: { 'unexpected.label': 'credential' } })),
+    ).toBeNull();
+    expect(projectStartupEnvelopeV1(liveInspect({ privileged: true }))).not.toBeNull();
+    expect(projectStartupEnvelopeV1(null)).toBeNull();
+    expect(projectStartupEnvelopeV1({})).toBeNull();
   });
 });

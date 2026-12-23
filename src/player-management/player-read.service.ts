@@ -70,11 +70,12 @@ import {
   type PlayerReadProofFailureReason,
   type PlayerReadProofResult,
   type PlayerReadProofSource,
-  type PlayerReadResult,
+  type PlayerReadReleaseSink,
   type PlayerReadTarget,
   type PlayerReadTransportFailure,
   type PlayerReadTransportOptions,
   type PlayerReadTransportResult,
+  preparePlayerReadResponse,
   resolvePlayerReadOperation,
 } from './player-read.types';
 import {
@@ -97,6 +98,8 @@ export interface PlayerReadClock {
 
 export type PlayerReadExecutionOptions = Readonly<{
   signal?: AbortSignal;
+  /** Trusted synchronous sink invoked while the ticket is still held. */
+  release: PlayerReadReleaseSink;
 }>;
 
 const CANONICAL_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
@@ -199,8 +202,8 @@ export class PlayerReadService {
     principal: PlayerReadCaller,
     serverId: string,
     rawOperation: PlayerReadOperation,
-    options?: PlayerReadExecutionOptions,
-  ): Promise<PlayerReadResult> {
+    options: PlayerReadExecutionOptions,
+  ): Promise<void> {
     // Boot-snapshot main flag before any DB/Docker work; the internal lane is
     // not reachable while the feature flag is off.
     if (!readPlayerManagementConfig(this.configService).enabled) {
@@ -208,6 +211,8 @@ export class PlayerReadService {
     }
     const operation = resolvePlayerReadOperation(rawOperation);
     if (operation === null) throw new PlayerReadError('unsupported');
+    const release = options?.release;
+    if (typeof release !== 'function') throw new PlayerReadError('unavailable');
     const kind = operation.kind;
     const modPermission = this.modPermissionFor(kind);
     if (isCallerCredentialExpired(principal.accessExpiresAtEpochMs)) {
@@ -293,6 +298,7 @@ export class PlayerReadService {
       this.assertApprovedEvidence(proof, kind, enrollment);
       if (signal.aborted) throw new PlayerReadError('unavailable');
       const preReserveEnrollment = validateSealedEnrollmentCapture(
+        this.sealedRegistry,
         enrollment,
         this.wallNow(),
         this.monotonicNow(),
@@ -309,6 +315,7 @@ export class PlayerReadService {
               expectedTarget,
               signal,
               sealedEnrollment: enrollment,
+              sealedEnrollmentRegistry: this.sealedRegistry,
             },
             (tx, locked) =>
               this.checkPolicyInTx(tx, locked, principal, expectedTarget, modPermission),
@@ -340,6 +347,7 @@ export class PlayerReadService {
       // Expiry after reservation but before any ExecCreate/quantity of work:
       // release the unused ticket and deny typed with zero Docker work.
       const postReserveEnrollment = validateSealedEnrollmentCapture(
+        this.sealedRegistry,
         enrollment,
         this.wallNow(),
         this.monotonicNow(),
@@ -369,6 +377,7 @@ export class PlayerReadService {
         }
         if (signal.aborted) throw new PlayerReadError('unavailable');
         const confirmEnrollment = validateSealedEnrollmentCapture(
+          this.sealedRegistry,
           enrollment,
           this.wallNow(),
           this.monotonicNow(),
@@ -388,6 +397,7 @@ export class PlayerReadService {
           );
         }
         const freshEnrollment = validateSealedEnrollmentCapture(
+          this.sealedRegistry,
           enrollment,
           this.wallNow(),
           this.monotonicNow(),
@@ -404,6 +414,7 @@ export class PlayerReadService {
 
       const assertStartAllowed = (): void => {
         const localEnrollment = validateSealedEnrollmentCapture(
+          this.sealedRegistry,
           enrollment,
           this.wallNow(),
           this.monotonicNow(),
@@ -452,6 +463,9 @@ export class PlayerReadService {
       }
 
       try {
+        const prepared = transportResult.ok
+          ? preparePlayerReadResponse(transportResult.snapshot)
+          : null;
         const withheld = await this.recheckAfterReply(
           principal,
           expectedTarget,
@@ -464,16 +478,26 @@ export class PlayerReadService {
           expectedBindSource,
         );
         if (withheld !== null) throw new PlayerReadError(withheld);
-        // Synchronous final enrollment/clock check before releasing output; no
-        // await follows this gate before the snapshot is returned.
+        if (!transportResult.ok) {
+          throw new PlayerReadError(this.mapTransportFailure(transportResult.failure));
+        }
+        if (prepared === null) throw new PlayerReadError('malformed');
+        // Final same-capture enrollment expiry/revision and trusted-clock check
+        // in the same synchronous stack immediately before the release sink is
+        // invoked while the ticket is still held. No await separates the check
+        // from the synchronous sink call.
         const finalEnrollment = validateSealedEnrollmentCapture(
+          this.sealedRegistry,
           enrollment,
           this.wallNow(),
           this.monotonicNow(),
         );
         if (!finalEnrollment.ok) throw new PlayerReadError(finalEnrollment.reason);
-        if (transportResult.ok) return transportResult.snapshot;
-        throw new PlayerReadError(this.mapTransportFailure(transportResult.failure));
+        try {
+          release(prepared);
+        } catch {
+          throw new PlayerReadError('unavailable');
+        }
       } finally {
         this.admission.finish(activeLease, transportResult.receipt);
         leaseResolved = true;
@@ -680,6 +704,7 @@ export class PlayerReadService {
     expectedBindSource: string,
   ): Promise<PlayerReadErrorReason | null> {
     const enrollmentAtStart = validateSealedEnrollmentCapture(
+      this.sealedRegistry,
       enrollment,
       this.wallNow(),
       this.monotonicNow(),
@@ -707,6 +732,7 @@ export class PlayerReadService {
       return 'target_changed';
     }
     const enrollmentMid = validateSealedEnrollmentCapture(
+      this.sealedRegistry,
       enrollment,
       this.wallNow(),
       this.monotonicNow(),
@@ -735,6 +761,7 @@ export class PlayerReadService {
         : 'enrollment_mismatch';
     }
     const enrollmentAtEnd = validateSealedEnrollmentCapture(
+      this.sealedRegistry,
       enrollment,
       this.wallNow(),
       this.monotonicNow(),

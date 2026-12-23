@@ -64,6 +64,9 @@ jobs:
       - name: Build
         run: bun run build
 
+      - name: Sealed enrollment build gate (source + dist exact hashes, empty frozen exports/registry)
+        run: bun scripts/check-sealed-enrollment-build.mjs --require-dist
+
       - name: Anti-slop rule tests
         run: node --experimental-strip-types --test tools/oxlint/anti-slop/rules/*.test.ts
 

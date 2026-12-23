@@ -73,6 +73,21 @@ const fail = (message) => {
   process.exit(1);
 };
 
+// Standard CI semantics: explicit true or 1 (case-insensitive, trimmed).
+const isCiEnvironment = (value) => {
+  if (typeof value !== 'string') return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === 'true' || normalized === '1';
+};
+
+// True only when `target` is the same path or a descendant of `root`.
+const isPathContained = (root, target) => {
+  const relative = path.relative(root, target);
+  if (relative === '') return true;
+  if (path.isAbsolute(relative)) return false;
+  return relative !== '..' && !relative.startsWith(`..${path.sep}`);
+};
+
 const parseArgs = (argv) => {
   let input;
   for (let index = 0; index < argv.length; index += 1) {
@@ -233,13 +248,16 @@ const validateInput = (value) => {
   return value;
 };
 
-if (process.env.CI === 'true') fail('refusing to run the private canary overlay in CI');
+if (isCiEnvironment(process.env.CI)) fail('refusing to run the private canary overlay in CI');
 
 const { inputPath } = parseArgs(process.argv.slice(2));
 if (!existsSync(inputPath)) fail('input file not found');
 const realInput = realpathSync(inputPath);
-const relativeInput = path.relative(root, realInput);
-if (!relativeInput.startsWith('..') && !path.isAbsolute(relativeInput)) {
+const realRoot = realpathSync(root);
+if (
+  isPathContained(root, inputPath) ||
+  isPathContained(realRoot, realInput)
+) {
   fail('reviewed input must live outside the repository/context');
 }
 const rawInput = readFileSync(realInput, 'utf8');

@@ -248,6 +248,142 @@ const envValueCommitment = (
     )
     .digest('hex');
 
+const projectStringArrayOrNull = (value: unknown): string[] | undefined => {
+  if (value === null) return [];
+  return isStringArray(value) ? [...value] : undefined;
+};
+
+const projectPortBindings = (
+  value: unknown,
+): readonly (readonly [string, readonly (readonly [string, string])[]])[] | null => {
+  if (value === null) return [];
+  if (!isRecord(value)) return null;
+  const entries: Array<readonly [string, readonly (readonly [string, string])[]]> = [];
+  for (const port of Object.keys(value).sort()) {
+    const bindings = value[port];
+    if (!Array.isArray(bindings)) return null;
+    const canonical: Array<readonly [string, string]> = [];
+    for (const binding of bindings) {
+      if (!isRecord(binding)) return null;
+      const hostIp = binding.HostIp;
+      const hostPort = binding.HostPort;
+      if (typeof hostIp !== 'string' || typeof hostPort !== 'string') return null;
+      canonical.push([hostIp, hostPort]);
+    }
+    canonical.sort((left, right) => {
+      if (left[0] !== right[0]) return left[0] < right[0] ? -1 : 1;
+      if (left[1] !== right[1]) return left[1] < right[1] ? -1 : 1;
+      return 0;
+    });
+    entries.push([port, canonical]);
+  }
+  return entries;
+};
+
+/**
+ * Strictly projects a raw Docker inspect into the player-read startup
+ * envelope. Only the fixed envelope fields are read and unexpected label
+ * sets, mount shapes, port bindings or cap/security fields reject; raw env
+ * values stay in the returned projection only long enough for the in-memory
+ * HMAC computation and are never logged or returned by the commitment.
+ */
+export const projectStartupEnvelopeV1 = (rawInspect: unknown): StartupEnvelopeDockerV1 | null => {
+  if (!isRecord(rawInspect)) return null;
+  const config = rawInspect.Config;
+  const host = rawInspect.HostConfig;
+  const mountsRaw = rawInspect.Mounts;
+  if (!isRecord(config) || !isRecord(host)) return null;
+  if (!isStringArrayOrNull(config.Entrypoint) || !isStringArrayOrNull(config.Cmd)) return null;
+  if (typeof config.WorkingDir !== 'string' || typeof config.User !== 'string') return null;
+  if (typeof config.Tty !== 'boolean' || typeof config.OpenStdin !== 'boolean') return null;
+  const labels = config.Labels;
+  if (!isRecord(labels) || !hasExactKeys(labels, LABEL_KEYS)) return null;
+  const managed = labels['minepanel.managed'];
+  const serverId = labels['minepanel.server-id'];
+  if (typeof managed !== 'string' || typeof serverId !== 'string') return null;
+  if (!isStringArray(host.Binds)) return null;
+  if (!Array.isArray(mountsRaw)) return null;
+  const mounts: StartupEnvelopeMountV1[] = [];
+  for (const rawMount of mountsRaw) {
+    if (!isRecord(rawMount)) return null;
+    if (rawMount.Type !== 'bind') return null;
+    const source = rawMount.Source;
+    const destination = rawMount.Destination;
+    const mode = rawMount.Mode;
+    const rw = rawMount.RW;
+    if (
+      typeof source !== 'string' ||
+      typeof destination !== 'string' ||
+      typeof mode !== 'string' ||
+      typeof rw !== 'boolean'
+    ) {
+      return null;
+    }
+    mounts.push({ type: 'bind', source, destination, mode, rw });
+  }
+  const networkMode = host.NetworkMode;
+  if (typeof networkMode !== 'string' || networkMode.length === 0) return null;
+  const portBindings = projectPortBindings(host.PortBindings);
+  if (portBindings === null) return null;
+  const memory = host.Memory;
+  const nanoCpus = host.NanoCpus;
+  const pidsLimit = host.PidsLimit;
+  if (
+    !isNonNegativeInteger(memory) ||
+    !isNonNegativeInteger(nanoCpus) ||
+    !isNonNegativeInteger(pidsLimit)
+  ) {
+    return null;
+  }
+  const privileged = host.Privileged;
+  if (typeof privileged !== 'boolean') return null;
+  const capAdd = projectStringArrayOrNull(host.CapAdd);
+  const capDrop = projectStringArrayOrNull(host.CapDrop);
+  const securityOpt = projectStringArrayOrNull(host.SecurityOpt);
+  if (capAdd === undefined || capDrop === undefined || securityOpt === undefined) return null;
+  const restartPolicy = host.RestartPolicy;
+  if (
+    !isRecord(restartPolicy) ||
+    typeof restartPolicy.Name !== 'string' ||
+    restartPolicy.Name.length === 0
+  ) {
+    return null;
+  }
+  const logConfig = host.LogConfig;
+  if (!isRecord(logConfig) || typeof logConfig.Type !== 'string' || logConfig.Type.length === 0) {
+    return null;
+  }
+  const env = config.Env;
+  if (!isStringArray(env)) return null;
+  if (projectPortableEnvV2(env) === null) return null;
+  return {
+    entrypoint: config.Entrypoint === null ? null : [...config.Entrypoint],
+    cmd: config.Cmd === null ? null : [...config.Cmd],
+    workingDir: config.WorkingDir,
+    user: config.User,
+    tty: config.Tty,
+    openStdin: config.OpenStdin,
+    labels: {
+      'minepanel.managed': managed,
+      'minepanel.server-id': serverId,
+    },
+    binds: [...host.Binds],
+    mounts,
+    networkMode,
+    portBindings,
+    memory,
+    nanoCpus,
+    pidsLimit,
+    privileged,
+    capAdd,
+    capDrop,
+    securityOpt,
+    restartPolicyName: restartPolicy.Name,
+    logType: logConfig.Type,
+    env: [...env],
+  };
+};
+
 /**
  * Computes the immutable `minepanel.player-read-startup.v1` digest. Returns
  * null on any invalid field, env allowlist violation or wrong key length; raw

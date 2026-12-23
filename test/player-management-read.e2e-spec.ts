@@ -20,6 +20,11 @@ import * as schema from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
 import type { SealedEnrollmentRegistry } from 'src/player-management/evidence/sealed-enrollment';
 import {
+  computeStartupEnvelopeDigestV1,
+  projectStartupEnvelopeV1,
+} from 'src/player-management/evidence/startup-envelope';
+import { StdinStartupEnvelopeKeyProvider } from 'src/player-management/evidence/startup-envelope-key';
+import {
   type ApprovedCapabilityRecord,
   CapabilityLevel,
   PlayerProvider,
@@ -32,6 +37,7 @@ import {
   PlayerReadError,
   type PlayerReadKind,
   type PlayerReadOperation,
+  type PlayerReadPreparedResponse,
   type PlayerReadProofResult,
   type PlayerReadProofSource,
 } from 'src/player-management/player-read.types';
@@ -373,6 +379,40 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
   const roster: PlayerReadOperation = { kind: 'roster.list' };
   const whitelist: PlayerReadOperation = { kind: 'whitelist.list' };
 
+  type ReleasedRead = PlayerReadPreparedResponse & {
+    readonly type: 'roster' | 'whitelist';
+    readonly observedAt: Date;
+  };
+
+  const runRead = async (
+    service: PlayerReadService,
+    principal: { userId: string; accessExpiresAtEpochMs?: number },
+    serverId: string,
+    operation: PlayerReadOperation,
+    extraOptions?: { signal?: AbortSignal },
+  ): Promise<ReleasedRead> => {
+    const releases: PlayerReadPreparedResponse[] = [];
+    await service.executePlayerRead(principal, serverId, operation, {
+      ...extraOptions,
+      release: (prepared) => {
+        releases.push(prepared);
+      },
+    });
+    if (releases.length !== 1) throw new Error('expected exactly one release');
+    const released = releases[0];
+    if (released === undefined) throw new Error('expected release');
+    const parsed = JSON.parse(released.body) as {
+      observedAt?: unknown;
+      [key: string]: unknown;
+    };
+    return {
+      ...released,
+      ...parsed,
+      type: operation.kind === 'roster.list' ? 'roster' : 'whitelist',
+      observedAt: new Date(String(parsed.observedAt)),
+    };
+  };
+
   const rejection = async (promise: Promise<unknown>): Promise<PlayerReadError> => {
     const error = await promise.then(
       () => null,
@@ -456,7 +496,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       .select()
       .from(schema.auditLog)
       .where(eq(schema.auditLog.targetId, server.id));
-    const result = await service.executePlayerRead(caller(adminId), server.id, roster);
+    const result = await runRead(service, caller(adminId), server.id, roster);
     expect(result).toMatchObject({
       type: 'roster',
       count: 2,
@@ -473,9 +513,10 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       .where(eq(schema.auditLog.targetId, server.id));
     expect(auditAfter).toHaveLength(auditBefore.length);
     // Slot released by the terminal receipt: an immediate second read succeeds.
-    await expect(
-      service.executePlayerRead(caller(adminId), server.id, roster),
-    ).resolves.toMatchObject({ type: 'roster', count: 2 });
+    await expect(runRead(service, caller(adminId), server.id, roster)).resolves.toMatchObject({
+      type: 'roster',
+      count: 2,
+    });
   });
 
   it('applies ADMIN-only whitelist and MOD SERVER_PLAYER_ROSTER_READ ordering', async () => {
@@ -488,9 +529,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       approved: [approvedFor(true)],
     });
 
-    await expect(
-      service.executePlayerRead(caller(adminId), server.id, whitelist),
-    ).resolves.toMatchObject({
+    await expect(runRead(service, caller(adminId), server.id, whitelist)).resolves.toMatchObject({
       type: 'whitelist',
       players: [{ name: 'Alice' }],
     });
@@ -502,12 +541,12 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       execCalls += 1;
       return before(options, containerId);
     };
-    expect(
-      (await rejection(service.executePlayerRead(caller(modId), server.id, roster))).reason,
-    ).toBe('forbidden');
-    expect(
-      (await rejection(service.executePlayerRead(caller(modId), server.id, whitelist))).reason,
-    ).toBe('forbidden');
+    expect((await rejection(runRead(service, caller(modId), server.id, roster))).reason).toBe(
+      'forbidden',
+    );
+    expect((await rejection(runRead(service, caller(modId), server.id, whitelist))).reason).toBe(
+      'forbidden',
+    );
 
     // Roster grant admits MOD roster reads only; whitelist stays ADMIN-only.
     await db.insert(schema.modPermissions).values({
@@ -516,15 +555,13 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       serverId: server.id,
     });
     execImpl = execFor(rosterReply(['Alice']));
-    await expect(
-      service.executePlayerRead(caller(modId), server.id, roster),
-    ).resolves.toMatchObject({
+    await expect(runRead(service, caller(modId), server.id, roster)).resolves.toMatchObject({
       type: 'roster',
       count: 1,
     });
-    expect(
-      (await rejection(service.executePlayerRead(caller(modId), server.id, whitelist))).reason,
-    ).toBe('forbidden');
+    expect((await rejection(runRead(service, caller(modId), server.id, whitelist))).reason).toBe(
+      'forbidden',
+    );
     expect(execCalls).toBe(0);
 
     // WHITELIST_MANAGEMENT never implies the new read permission or ADMIN-only whitelist.
@@ -534,12 +571,12 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       permission: 'WHITELIST_MANAGEMENT',
       serverId: server.id,
     });
-    expect(
-      (await rejection(service.executePlayerRead(caller(modId), server.id, roster))).reason,
-    ).toBe('forbidden');
-    expect(
-      (await rejection(service.executePlayerRead(caller(modId), server.id, whitelist))).reason,
-    ).toBe('forbidden');
+    expect((await rejection(runRead(service, caller(modId), server.id, roster))).reason).toBe(
+      'forbidden',
+    );
+    expect((await rejection(runRead(service, caller(modId), server.id, whitelist))).reason).toBe(
+      'forbidden',
+    );
   });
 
   it('fails closed for hidden, stopped and expired callers without touching Docker', async () => {
@@ -555,9 +592,9 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource: fixtureProofSource(hidden),
       approved: [approvedFor(true)],
     });
-    expect(
-      (await rejection(hiddenService.executePlayerRead(caller(modId), hidden.id, roster))).reason,
-    ).toBe('not_found');
+    expect((await rejection(runRead(hiddenService, caller(modId), hidden.id, roster))).reason).toBe(
+      'not_found',
+    );
     const stopped = await insertServer({ status: 'STOPPED' });
     inspectImpl = defaultInspectFor(stopped);
     const stoppedService = serviceFor({
@@ -566,13 +603,12 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       approved: [approvedFor(true)],
     });
     expect(
-      (await rejection(stoppedService.executePlayerRead(caller(adminId), stopped.id, roster)))
-        .reason,
+      (await rejection(runRead(stoppedService, caller(adminId), stopped.id, roster))).reason,
     ).toBe('target_unavailable');
     expect(
       (
         await rejection(
-          stoppedService.executePlayerRead(caller(adminId, Date.now() - 1), stopped.id, roster),
+          runRead(stoppedService, caller(adminId, Date.now() - 1), stopped.id, roster),
         )
       ).reason,
     ).toBe('session_expired');
@@ -594,7 +630,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
         proofSource,
         approved: [approvedFor(true)],
       });
-      const denied = await rejection(tight.executePlayerRead(caller(adminId), server.id, roster));
+      const denied = await rejection(runRead(tight, caller(adminId), server.id, roster));
       expect(denied.reason).toBe('busy');
 
       const waiting = serviceFor({
@@ -602,7 +638,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
         proofSource,
         approved: [approvedFor(true)],
       });
-      const pending = waiting.executePlayerRead(caller(adminId), server.id, roster);
+      const pending = runRead(waiting, caller(adminId), server.id, roster);
       const waitForWaiter = async (): Promise<void> => {
         const deadline = Date.now() + 5_000;
         for (;;) {
@@ -662,9 +698,9 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource,
       approved: [approvedFor(true)],
     });
-    expect(
-      (await rejection(fenced.executePlayerRead(caller(adminId), server.id, roster))).reason,
-    ).toBe('busy');
+    expect((await rejection(runRead(fenced, caller(adminId), server.id, roster))).reason).toBe(
+      'busy',
+    );
     await db.delete(schema.serverBackups).where(eq(schema.serverBackups.id, backup[0]!.id));
 
     const bootHeld = new RconAdmissionService(
@@ -677,9 +713,9 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource,
       approved: [approvedFor(true)],
     });
-    expect(
-      (await rejection(bootService.executePlayerRead(caller(adminId), server.id, roster))).reason,
-    ).toBe('unavailable');
+    expect((await rejection(runRead(bootService, caller(adminId), server.id, roster))).reason).toBe(
+      'unavailable',
+    );
 
     const shuttingDown = admissionFor();
     const shutdownService = serviceFor({
@@ -689,8 +725,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     });
     shuttingDown.beginShutdown();
     expect(
-      (await rejection(shutdownService.executePlayerRead(caller(adminId), server.id, roster)))
-        .reason,
+      (await rejection(runRead(shutdownService, caller(adminId), server.id, roster))).reason,
     ).toBe('unavailable');
 
     const ownership = makeOwnership();
@@ -706,9 +741,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       if (inspections === 2) ownership.lose();
       return defaultInspectFor(server)();
     };
-    const denied = await rejection(
-      ownerService.executePlayerRead(caller(adminId), server.id, roster),
-    );
+    const denied = await rejection(runRead(ownerService, caller(adminId), server.id, roster));
     expect(denied.reason).toBe('unavailable');
     expect(started.count).toBe(0);
     expect(execCalls).toBe(1);
@@ -735,13 +768,11 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource: fixtureProofSource(server),
       approved: [approvedFor(true)],
     });
-    const first = service.executePlayerRead(caller(adminId), server.id, roster);
+    const first = runRead(service, caller(adminId), server.id, roster);
     await started.promise;
     // The first read is inside exec.start holding the sole playerRead slot.
     try {
-      const sameServer = await rejection(
-        service.executePlayerRead(caller(adminId), server.id, roster),
-      );
+      const sameServer = await rejection(runRead(service, caller(adminId), server.id, roster));
       expect(sameServer.reason).toBe('busy');
     } finally {
       held.write(rosterReply(['Alice']));
@@ -783,11 +814,10 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource: fixtureProofSource(otherServer),
       approved: [approvedFor(true)],
     });
-    const holding = firstService.executePlayerRead(caller(adminId), firstServer.id, roster);
+    const holding = runRead(firstService, caller(adminId), firstServer.id, roster);
     await firstStarted.promise;
     expect(
-      (await rejection(secondService.executePlayerRead(caller(adminId), otherServer.id, roster)))
-        .reason,
+      (await rejection(runRead(secondService, caller(adminId), otherServer.id, roster))).reason,
     ).toBe('capacity');
     hold2.write(rosterReply([]));
     hold2.end();
@@ -807,7 +837,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource: fixtureProofSource(server),
       approved: [approvedFor(true)],
     });
-    const pending = service.executePlayerRead(caller(adminId), server.id, roster);
+    const pending = runRead(service, caller(adminId), server.id, roster);
     await started.promise;
     let outcome: 'committed' | 'busy' = 'committed';
     try {
@@ -862,13 +892,11 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource: fixtureProofSource(server),
       approved: [approvedFor(true)],
     });
-    const failed = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+    const failed = await rejection(runRead(service, caller(adminId), server.id, roster));
     expect(failed.reason).toBe('unavailable');
     expect(starts).toBe(1);
     // The unknown-outcome hold keeps the slot charged: no second start or retry.
-    const contended = await rejection(
-      service.executePlayerRead(caller(adminId), server.id, roster),
-    );
+    const contended = await rejection(runRead(service, caller(adminId), server.id, roster));
     expect(contended.reason).toBe('busy');
     expect(starts).toBe(1);
     expect(execCalls).toBe(1);
@@ -890,9 +918,9 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       }),
       approved: [approvedFor(true)],
     });
-    expect(
-      (await rejection(drifting.executePlayerRead(caller(adminId), server.id, roster))).reason,
-    ).toBe('target_changed');
+    expect((await rejection(runRead(drifting, caller(adminId), server.id, roster))).reason).toBe(
+      'target_changed',
+    );
 
     const displayOnly = await insertServer();
     inspectImpl = defaultInspectFor(displayOnly);
@@ -909,9 +937,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       }),
       approved: [approvedFor(true)],
     });
-    await expect(
-      display.executePlayerRead(caller(adminId), displayOnly.id, roster),
-    ).resolves.toMatchObject({
+    await expect(runRead(display, caller(adminId), displayOnly.id, roster)).resolves.toMatchObject({
       type: 'roster',
       count: 1,
     });
@@ -935,7 +961,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource: fixtureProofSource(server),
       approved: [approvedFor(true)],
     });
-    const withheld = await rejection(service.executePlayerRead(caller(modId), server.id, roster));
+    const withheld = await rejection(runRead(service, caller(modId), server.id, roster));
     expect(withheld.reason).toBe('forbidden');
     expect(JSON.stringify(withheld)).not.toContain('Alice');
     expect(withheld.message).toBe('Player read rejected: forbidden');
@@ -965,7 +991,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
         approved: [approvedFor(true)],
       });
       const expired = await rejection(
-        expiringService.executePlayerRead(caller(adminId, epochNow + 1_000), expiring.id, roster),
+        runRead(expiringService, caller(adminId, epochNow + 1_000), expiring.id, roster),
       );
       expect(expired.reason).toBe('session_expired');
       expect(starts).toBe(0);
@@ -998,12 +1024,9 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       enrollment: enrollmentForServer(initialServer),
     });
     const callerAbort = new AbortController();
-    const stalledPending = initialService.executePlayerRead(
-      caller(adminId),
-      initialServer.id,
-      roster,
-      { signal: callerAbort.signal },
-    );
+    const stalledPending = runRead(initialService, caller(adminId), initialServer.id, roster, {
+      signal: callerAbort.signal,
+    });
     const waitForInspect = async (mock: jest.Mock): Promise<void> => {
       const deadline = Date.now() + 5_000;
       while (mock.mock.calls.length === 0) {
@@ -1022,7 +1045,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       approved: [approvedFor(true)],
     });
     await expect(
-      initialOkService.executePlayerRead(caller(adminId), initialServer.id, roster),
+      runRead(initialOkService, caller(adminId), initialServer.id, roster),
     ).resolves.toMatchObject({ type: 'roster', count: 1 });
 
     // Shutdown during the initial proof aborts the inspection without reserving.
@@ -1042,7 +1065,8 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       approved: [approvedFor(true)],
       enrollment: enrollmentForServer(shutdownServer),
     });
-    const shutdownInitialPending = shutdownInitialService.executePlayerRead(
+    const shutdownInitialPending = runRead(
+      shutdownInitialService,
       caller(adminId),
       shutdownServer.id,
       roster,
@@ -1085,7 +1109,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       approved: [approvedFor(true)],
       enrollment: beforeEnrollment,
     });
-    const beforePending = beforeService.executePlayerRead(caller(adminId), beforeServer.id, roster);
+    const beforePending = runRead(beforeService, caller(adminId), beforeServer.id, roster);
     const deadline = Date.now() + 5_000;
     while (beforeCalls < 2) {
       if (Date.now() > deadline) throw new Error('expected beforeStart proof');
@@ -1119,7 +1143,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     await blocker`LOCK TABLE users IN ACCESS EXCLUSIVE MODE`;
     const blockedStart = Date.now();
     try {
-      const denied = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+      const denied = await rejection(runRead(service, caller(adminId), server.id, roster));
       expect(denied.reason).toBe('unavailable');
     } finally {
       await blocker`ROLLBACK`;
@@ -1127,9 +1151,10 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     }
     expect(Date.now() - blockedStart).toBeLessThan(4_000);
     expect(execCalls).toBe(0);
-    await expect(
-      service.executePlayerRead(caller(adminId), server.id, roster),
-    ).resolves.toMatchObject({ type: 'roster', count: 1 });
+    await expect(runRead(service, caller(adminId), server.id, roster)).resolves.toMatchObject({
+      type: 'roster',
+      count: 1,
+    });
     expect(execCalls).toBe(1);
 
     // After-reply policy recheck blocked while the slot is held: timeout withholds
@@ -1154,7 +1179,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     });
     try {
       const withheld = await rejection(
-        replyService.executePlayerRead(caller(adminId), replyServer.id, roster),
+        runRead(replyService, caller(adminId), replyServer.id, roster),
       );
       expect(withheld.reason).toBe('unavailable');
       expect(JSON.stringify(withheld)).not.toContain('Alice');
@@ -1167,7 +1192,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     await expect(replyAdmission.drainUntil(monotonicNow + 1_000)).resolves.toBe(true);
     execImpl = execFor(rosterReply(['Alice']));
     await expect(
-      replyService.executePlayerRead(caller(adminId), replyServer.id, roster),
+      runRead(replyService, caller(adminId), replyServer.id, roster),
     ).resolves.toMatchObject({ type: 'roster', count: 1 });
   });
 
@@ -1211,7 +1236,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
         approved: [approvedFor(true)],
         enrollment,
       });
-      const error = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+      const error = await rejection(runRead(service, caller(adminId), server.id, roster));
       expect(error.reason).toBe('target_changed');
       expect(execCalls).toBe(0);
     }
@@ -1243,7 +1268,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       approved: [approvedFor(true)],
       enrollment,
     });
-    const withheld = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+    const withheld = await rejection(runRead(service, caller(adminId), server.id, roster));
     expect(withheld.reason).toBe('target_changed');
     expect(JSON.stringify(withheld)).not.toContain('Alice');
     await expect(admission.drainUntil(monotonicNow + 1_000)).resolves.toBe(true);
@@ -1251,9 +1276,10 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     // Slot is free after the withheld proof rejection.
     proofCalls = 10;
     execImpl = execFor(rosterReply(['Alice']));
-    await expect(
-      service.executePlayerRead(caller(adminId), server.id, roster),
-    ).resolves.toMatchObject({ type: 'roster', count: 1 });
+    await expect(runRead(service, caller(adminId), server.id, roster)).resolves.toMatchObject({
+      type: 'roster',
+      count: 1,
+    });
   });
 
   it('enforces sealed enrollment expiry at exact boundaries, gate, after reply and clock faults', async () => {
@@ -1271,7 +1297,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       approved: [approvedFor(true)],
     });
     await expect(
-      beforeService.executePlayerRead(caller(adminId), beforeCuts.id, roster),
+      runRead(beforeService, caller(adminId), beforeCuts.id, roster),
     ).resolves.toMatchObject({ type: 'roster', count: 0 });
 
     // Exact wall equality denies before proof/reserve with zero Docker work.
@@ -1293,8 +1319,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       enrollment: exactWallEnrollment,
     });
     expect(
-      (await rejection(exactWallService.executePlayerRead(caller(adminId), exactWall.id, roster)))
-        .reason,
+      (await rejection(runRead(exactWallService, caller(adminId), exactWall.id, roster))).reason,
     ).toBe('enrollment_expired');
     expect(exactExecCalls).toBe(0);
 
@@ -1325,8 +1350,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       enrollment: exactMonoEnrollment,
     });
     expect(
-      (await rejection(exactMonoService.executePlayerRead(caller(adminId), exactMono.id, roster)))
-        .reason,
+      (await rejection(runRead(exactMonoService, caller(adminId), exactMono.id, roster))).reason,
     ).toBe('enrollment_expired');
     expect(monoExecCalls).toBe(0);
 
@@ -1358,9 +1382,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       approved: [approvedFor(true)],
       enrollment: gatedEnrollment,
     });
-    const gatedError = await rejection(
-      gatedService.executePlayerRead(caller(adminId), gated.id, roster),
-    );
+    const gatedError = await rejection(runRead(gatedService, caller(adminId), gated.id, roster));
     expect(gatedError.reason).toBe('enrollment_expired');
     expect(starts).toBe(0);
     expect(JSON.stringify(gatedError)).not.toContain('Alice');
@@ -1394,9 +1416,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       approved: [approvedFor(true)],
       enrollment: replyEnrollment,
     });
-    const withheld = await rejection(
-      replyService.executePlayerRead(caller(adminId), afterReply.id, roster),
-    );
+    const withheld = await rejection(runRead(replyService, caller(adminId), afterReply.id, roster));
     expect(withheld.reason).toBe('enrollment_expired');
     expect(replyStarts).toBe(1);
     expect(JSON.stringify(withheld)).not.toContain('Alice');
@@ -1415,8 +1435,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       approved: [approvedFor(true)],
     });
     expect(
-      (await rejection(regressionService.executePlayerRead(caller(adminId), regression.id, roster)))
-        .reason,
+      (await rejection(runRead(regressionService, caller(adminId), regression.id, roster))).reason,
     ).toBe('enrollment_clock_untrusted');
 
     const invalidClock = await insertServer();
@@ -1429,9 +1448,219 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       approved: [approvedFor(true)],
     });
     expect(
-      (await rejection(invalidService.executePlayerRead(caller(adminId), invalidClock.id, roster)))
-        .reason,
+      (await rejection(runRead(invalidService, caller(adminId), invalidClock.id, roster))).reason,
     ).toBe('enrollment_clock_untrusted');
+  });
+
+  it('enforces the live startup-envelope projection and one-shot key at the production boundary', async () => {
+    wallNow = BASE_WALL;
+    monotonicNow = RCON_BOOT_BARRIER_MS;
+    const server = await insertServer();
+    const containerId = server.containerId ?? '';
+    const liveEnv = [
+      'EULA=TRUE',
+      'ENABLE_RCON=TRUE',
+      'TYPE=VANILLA',
+      'VERSION=1.21.1',
+      'MEMORY=1024M',
+      'ONLINE_MODE=TRUE',
+      'MOTD=Welcome secret-looking-value',
+      'SEED=987654321',
+    ];
+    const rawFor = (overrides: Partial<Parameters<typeof makeRuntimeContainerInspect>[0]> = {}) =>
+      makeRuntimeContainerInspect({
+        serverId: server.id,
+        containerId,
+        startedAt: RUNTIME_TEST_STARTED_AT,
+        env: liveEnv,
+        ...overrides,
+      });
+    const baseRaw = rawFor();
+    inspectImpl = async () => baseRaw;
+    const baseDocker = dockerFor();
+    const baseInspect = await baseDocker.inspectRuntimeTarget(server.id, containerId);
+    if (!baseInspect.ok) throw new Error('base runtime inspect failed');
+    const keyHex = '7'.repeat(64);
+    const keyBytes = Buffer.from(keyHex, 'hex');
+    const runContext = {
+      enrollmentId: 'fixture-enrollment-1',
+      enrollmentRevision: 'enrollment-rev-1',
+      serverId: server.id,
+      containerId,
+      startedAt: RUNTIME_TEST_STARTED_AT_CANONICAL,
+      imageId: RUNTIME_TEST_IMAGE_ID,
+    };
+    const baseEnvelope = projectStartupEnvelopeV1(baseRaw);
+    if (baseEnvelope === null) throw new Error('base envelope projection failed');
+    const startupDigest = computeStartupEnvelopeDigestV1({
+      runContext,
+      envelope: baseEnvelope,
+      hmacKey: keyBytes,
+    });
+    if (startupDigest === null) throw new Error('base startup digest failed');
+    const input = makeSealedEnrollmentInput({
+      serverId: server.id,
+      containerId,
+      startedAt: RUNTIME_TEST_STARTED_AT_CANONICAL,
+      imageId: RUNTIME_TEST_IMAGE_ID,
+      runtimeConfigDigest: baseInspect.tuple.effectiveConfigDigest,
+      startupEnvelopeDigest: startupDigest,
+      onlineMode: server.onlineMode === true,
+      artifactRuntimeIdentity: 'vanilla-1.21.1',
+    });
+
+    const runScenario = async (
+      inspectRaw: () => unknown,
+      keyInput: string | null,
+    ): Promise<{
+      error: PlayerReadError | null;
+      releases: PlayerReadPreparedResponse[];
+      execCalls: number;
+      inspectCalls: number;
+    }> => {
+      let inspectCalls = 0;
+      inspectImpl = async () => {
+        inspectCalls += 1;
+        return inspectRaw();
+      };
+      let execCalls = 0;
+      execImpl = (options) => {
+        execCalls += 1;
+        return execFor(rosterReply(['Alice']))(options);
+      };
+      const docker = dockerFor();
+      const { registry } = makeSealedRegistryFor(input);
+      const stream = new PassThrough();
+      if (keyInput !== null) stream.write(keyInput);
+      stream.end();
+      const keyProvider = new StdinStartupEnvelopeKeyProvider({ input: stream, isTty: false });
+      const proofSource = new DockerPlayerReadProofSource(docker, registry, keyProvider);
+      await proofSource.bootstrapStartupKey();
+      const service = new PlayerReadService(
+        new ConfigService({ SERVER_PLAYER_MANAGEMENT_ENABLED: 'true' }),
+        admissionFor(),
+        proofSource,
+        docker,
+        db as unknown as DrizzleDB,
+        [approvedFor(true)],
+        registry,
+        { wallNow: () => wallNow, monotonicNow: () => monotonicNow },
+      );
+      const releases: PlayerReadPreparedResponse[] = [];
+      const error = (await service
+        .executePlayerRead(caller(adminId), server.id, roster, {
+          release: (prepared) => {
+            releases.push(prepared);
+          },
+        })
+        .then(
+          () => null,
+          (caught: unknown) => caught,
+        )) as PlayerReadError | null;
+      return { error, releases, execCalls, inspectCalls };
+    };
+
+    const ok = await runScenario(() => baseRaw, `${keyHex}\n`);
+    expect(ok.error).toBeNull();
+    expect(ok.execCalls).toBe(1);
+    expect(ok.releases).toHaveLength(1);
+    expect(JSON.parse(ok.releases[0]?.body ?? '{}')).toMatchObject({
+      players: [{ name: 'Alice' }],
+    });
+    expect(JSON.stringify(ok)).not.toContain(keyHex);
+    expect(JSON.stringify(ok)).not.toContain('secret-looking-value');
+
+    const changedSecret = await runScenario(
+      () =>
+        rawFor({
+          env: liveEnv.map((entry) =>
+            entry.startsWith('MOTD=') ? 'MOTD=changed-secret-value' : entry,
+          ),
+        }),
+      `${keyHex}\n`,
+    );
+    expect(changedSecret.error?.reason).toBe('enrollment_mismatch');
+    expect(changedSecret.execCalls).toBe(0);
+    expect(changedSecret.releases).toHaveLength(0);
+
+    const unexpectedEnv = await runScenario(
+      () => rawFor({ env: [...liveEnv, 'RCON_PASSWORD=secret'] }),
+      `${keyHex}\n`,
+    );
+    expect(unexpectedEnv.error?.reason).toBe('unsupported');
+    expect(unexpectedEnv.execCalls).toBe(0);
+    expect(unexpectedEnv.releases).toHaveLength(0);
+
+    const changedField = await runScenario(
+      () => rawFor({ entrypoint: ['/changed-entrypoint.sh'] }),
+      `${keyHex}\n`,
+    );
+    expect(changedField.error?.reason).toBe('enrollment_mismatch');
+    expect(changedField.execCalls).toBe(0);
+
+    const wrongKey = await runScenario(() => baseRaw, `${'9'.repeat(64)}\n`);
+    expect(wrongKey.error?.reason).toBe('enrollment_mismatch');
+    expect(wrongKey.execCalls).toBe(0);
+    expect(wrongKey.releases).toHaveLength(0);
+
+    const missingKey = await runScenario(() => baseRaw, null);
+    expect(missingKey.error?.reason).toBe('unsupported');
+    expect(missingKey.execCalls).toBe(0);
+    expect(missingKey.inspectCalls).toBe(0);
+    expect(missingKey.releases).toHaveLength(0);
+
+    const runDrift = await runScenario(
+      () => rawFor({ startedAt: '2026-02-02T00:00:00.000Z' }),
+      `${keyHex}\n`,
+    );
+    expect(runDrift.error?.reason).toBe('target_changed');
+    expect(runDrift.execCalls).toBe(0);
+    expect(runDrift.releases).toHaveLength(0);
+  });
+
+  it('releases only through the synchronous sink and settles safely when the sink fails', async () => {
+    const server = await insertServer();
+    inspectImpl = defaultInspectFor(server);
+    execImpl = execFor(rosterReply(['Alice']));
+    const admission = admissionFor();
+    const service = serviceFor({
+      admission,
+      proofSource: fixtureProofSource(server),
+      approved: [approvedFor(true)],
+    });
+    const finishSpy = jest.spyOn(admission, 'finish');
+    const releases: PlayerReadPreparedResponse[] = [];
+    await service.executePlayerRead(caller(adminId), server.id, roster, {
+      release: (prepared) => {
+        expect(finishSpy).not.toHaveBeenCalled();
+        releases.push(prepared);
+      },
+    });
+    expect(releases).toHaveLength(1);
+    expect(finishSpy).toHaveBeenCalledTimes(1);
+    finishSpy.mockRestore();
+
+    const failingServer = await insertServer();
+    inspectImpl = defaultInspectFor(failingServer);
+    execImpl = execFor(rosterReply(['Bob']));
+    const failingAdmission = admissionFor();
+    const failingService = serviceFor({
+      admission: failingAdmission,
+      proofSource: fixtureProofSource(failingServer),
+      approved: [approvedFor(true)],
+    });
+    const failed = (await failingService
+      .executePlayerRead(caller(adminId), failingServer.id, roster, {
+        release: () => {
+          throw new Error('sink write failure');
+        },
+      })
+      .then(
+        () => null,
+        (caught: unknown) => caught,
+      )) as PlayerReadError | null;
+    expect(failed?.reason).toBe('unavailable');
+    await expect(failingAdmission.drainUntil(monotonicNow + 1_000)).resolves.toBe(true);
   });
 
   it('keeps the production proof adapter unsupported with zero exec in shipped wiring', async () => {
@@ -1451,7 +1680,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       db as unknown as DrizzleDB,
       [approvedFor(true)],
     );
-    const error = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+    const error = await rejection(runRead(service, caller(adminId), server.id, roster));
     expect(error.reason).toBe('unsupported');
     expect(execCalls).toBe(0);
 
@@ -1470,7 +1699,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
         [approvedFor(true)],
       );
       const overridden = await rejection(
-        overrideService.executePlayerRead(caller(adminId), server.id, roster),
+        runRead(overrideService, caller(adminId), server.id, roster),
       );
       expect(overridden.reason).toBe('unsupported');
       expect(overrideProofSource.inspect).not.toHaveBeenCalled();
@@ -1490,9 +1719,9 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       db as unknown as DrizzleDB,
       [],
     );
-    expect(
-      (await rejection(shipped.executePlayerRead(caller(adminId), server.id, roster))).reason,
-    ).toBe('unsupported');
+    expect((await rejection(runRead(shipped, caller(adminId), server.id, roster))).reason).toBe(
+      'unsupported',
+    );
     expect(execCalls).toBe(0);
     expect(PLAYER_READ_APPROVED_EVIDENCE).toBeDefined();
   });

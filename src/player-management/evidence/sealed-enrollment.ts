@@ -103,22 +103,24 @@ interface EnrollmentClockState {
   fault: 'enrollment_expired' | 'enrollment_clock_untrusted' | null;
 }
 
+interface CaptureBinding {
+  readonly record: SealedEnrollmentInputV1;
+  readonly operation: SealedEnrollmentOperationV1;
+  readonly handle: SealedEnrollmentHandle;
+  readonly wallCapturedAtMs: number;
+  readonly monoCapturedAtMs: number;
+  readonly monotonicExpiresAtMs: number;
+}
+
 interface RegistryState {
   readonly recordsByHandle: WeakMap<object, SealedEnrollmentInputV1>;
   readonly clockByHandle: WeakMap<object, EnrollmentClockState>;
+  readonly captures: WeakMap<object, CaptureBinding>;
   readonly handles: readonly SealedEnrollmentHandle[];
   readonly empty: boolean;
 }
 
 const registryStates = new WeakMap<object, RegistryState>();
-const handleBindings = new WeakMap<
-  object,
-  Readonly<{
-    record: SealedEnrollmentInputV1;
-    state: RegistryState;
-    handle: SealedEnrollmentHandle;
-  }>
->();
 
 const INPUT_KEYS = [
   'schema',
@@ -339,11 +341,13 @@ const sameEnrollmentIdentity = (left: ValidatedInput, right: ValidatedInput): bo
 /**
  * Builds a validated, frozen registry. Malformed records and duplicate run /
  * enrollment identities are dropped entirely so they can never shadow or
- * confer ambiguous authority.
+ * confer ambiguous authority. Handles and captures are bound only to this
+ * registry's private WeakMaps; there is no module-global handle lookup.
  */
-export const createSealedEnrollmentRegistry = (inputs: unknown): SealedEnrollmentRegistry => {
+const buildSealedEnrollmentRegistry = (inputs: unknown): SealedEnrollmentRegistry => {
   const recordsByHandle = new WeakMap<object, SealedEnrollmentInputV1>();
   const clockByHandle = new WeakMap<object, EnrollmentClockState>();
+  const captures = new WeakMap<object, CaptureBinding>();
   const handles: SealedEnrollmentHandle[] = [];
   const parsed: ValidatedInput[] = [];
   if (Array.isArray(inputs)) {
@@ -357,7 +361,7 @@ export const createSealedEnrollmentRegistry = (inputs: unknown): SealedEnrollmen
     const duplicateIdentity =
       parsed.filter((other) => sameEnrollmentIdentity(record, other)).length > 1;
     if (duplicateRun || duplicateIdentity) continue;
-    // SAFETY: handle token shape is opaque; membership is tracked only via WeakMaps below.
+    // SAFETY: handle token shape is opaque; membership is tracked only via this registry's WeakMaps.
     const handle = Object.freeze({ kind: 'sealed-enrollment-handle-v1' }) as SealedEnrollmentHandle;
     recordsByHandle.set(handle, record);
     clockByHandle.set(handle, { wallHighMs: null, monotonicHighMs: null, fault: null });
@@ -366,13 +370,10 @@ export const createSealedEnrollmentRegistry = (inputs: unknown): SealedEnrollmen
   const state: RegistryState = {
     recordsByHandle,
     clockByHandle,
+    captures,
     handles: Object.freeze(handles),
     empty: handles.length === 0,
   };
-  for (const handle of handles) {
-    const record = recordsByHandle.get(handle);
-    if (record !== undefined) handleBindings.set(handle, { record, state, handle });
-  }
   const registry = Object.freeze({
     kind: 'sealed-enrollment-registry-v1',
   }) as SealedEnrollmentRegistry;
@@ -381,7 +382,20 @@ export const createSealedEnrollmentRegistry = (inputs: unknown): SealedEnrollmen
 };
 
 export const SEALED_ENROLLMENT_REGISTRY: SealedEnrollmentRegistry =
-  createSealedEnrollmentRegistry(SEALED_ENROLLMENT_INPUTS);
+  buildSealedEnrollmentRegistry(SEALED_ENROLLMENT_INPUTS);
+
+/**
+ * Test-only registry factory. Production code must use the singleton loaded
+ * from the generated build input; there is no runtime/env/DB factory export.
+ */
+export const createSealedEnrollmentRegistryForTests = (
+  inputs: unknown,
+): SealedEnrollmentRegistry => {
+  if (process.env.NODE_ENV !== 'test') {
+    throw new Error('Sealed enrollment registry factory is test-only');
+  }
+  return buildSealedEnrollmentRegistry(inputs);
+};
 
 export const SEALED_ENROLLMENT_GENERATED_MODULE_SCHEMA = SEALED_ENROLLMENT_GENERATED_SCHEMA;
 
@@ -396,16 +410,20 @@ export const sealedEnrollmentHandleCount = (registry: SealedEnrollmentRegistry):
 };
 
 const resolveHandleRecord = (
+  registry: SealedEnrollmentRegistry,
   handle: unknown,
 ): Readonly<{
   record: SealedEnrollmentInputV1;
   state: RegistryState;
   handle: SealedEnrollmentHandle;
 }> | null => {
-  if (!isRecord(handle) || !Object.hasOwn(handle, 'kind')) return null;
-  if (handle.kind !== 'sealed-enrollment-handle-v1') return null;
-  const binding = handleBindings.get(handle);
-  return binding ?? null;
+  const state = registryStates.get(registry);
+  if (state === undefined) return null;
+  const typedHandle = state.handles.find((entry) => entry === handle);
+  if (typedHandle === undefined) return null;
+  const record = state.recordsByHandle.get(typedHandle);
+  if (record === undefined) return null;
+  return { record, state, handle: typedHandle };
 };
 
 /**
@@ -551,20 +569,17 @@ export const captureSealedEnrollment = (
   wallNowMs: unknown,
   monotonicNowMs: unknown,
 ): SealedEnrollmentCaptureResult => {
-  const state = registryStates.get(registry);
-  if (state === undefined || !isRecord(handle)) {
+  const resolved = resolveHandleRecord(registry, handle);
+  if (resolved === null) {
     return { ok: false, reason: 'enrollment_mismatch' };
   }
-  const record = state.recordsByHandle.get(handle);
-  const clockState = state.clockByHandle.get(handle);
-  const resolvedHandle = resolveHandleRecord(handle);
-  if (record === undefined || clockState === undefined || resolvedHandle === null) {
+  const { record, state, handle: typedHandle } = resolved;
+  const clockState = state.clockByHandle.get(typedHandle);
+  if (clockState === undefined) {
     return { ok: false, reason: 'enrollment_mismatch' };
   }
-  if (resolvedHandle.state !== state) return { ok: false, reason: 'enrollment_mismatch' };
   const operation = record.operations.find((entry) => entry.operation === operationName);
   if (operation === undefined) return { ok: false, reason: 'enrollment_mismatch' };
-  const typedHandle = resolvedHandle.handle;
   if (!finiteClock(wallNowMs) || !finiteClock(monotonicNowMs)) {
     latchFault(clockState, 'enrollment_clock_untrusted');
     return { ok: false, reason: 'enrollment_clock_untrusted' };
@@ -580,10 +595,62 @@ export const captureSealedEnrollment = (
     monotonicExpiresAtMs,
   });
   if (!checked.ok) return checked;
-  return {
-    ok: true,
-    capture: buildCapture(typedHandle, record, operation, wallNowMs, monotonicNowMs),
-  };
+  const capture = buildCapture(typedHandle, record, operation, wallNowMs, monotonicNowMs);
+  state.captures.set(capture, {
+    record,
+    operation,
+    handle: typedHandle,
+    wallCapturedAtMs: wallNowMs,
+    monoCapturedAtMs: monotonicNowMs,
+    monotonicExpiresAtMs,
+  });
+  return { ok: true, capture };
+};
+
+const captureMatchesBinding = (
+  capture: Record<string, unknown>,
+  binding: CaptureBinding,
+): boolean => {
+  if (capture.handle !== binding.handle) return false;
+  if (!captureMatchesRecord(capture, binding.record)) return false;
+  if (capture.operation !== binding.operation.operation) return false;
+  if (capture.evidenceRevision !== binding.operation.evidenceRevision) return false;
+  if (capture.wallCapturedAtMs !== binding.wallCapturedAtMs) return false;
+  if (capture.monoCapturedAtMs !== binding.monoCapturedAtMs) return false;
+  if (capture.monotonicExpiresAtMs !== binding.monotonicExpiresAtMs) return false;
+  return true;
+};
+
+/**
+ * Re-validates a captured enrollment synchronously against the application
+ * registry that minted it (exact opaque capture identity and handle membership)
+ * and both clocks. Any expiry (including exact equality), clock regression,
+ * invalid sample, copied/foreign/fabricated capture or prior observed fault
+ * fails closed and latches the enrollment so a rolled-back clock cannot revive it.
+ */
+export const validateSealedEnrollmentCapture = (
+  registry: SealedEnrollmentRegistry,
+  capture: unknown,
+  wallNowMs: unknown,
+  monotonicNowMs: unknown,
+): SealedEnrollmentClockResult => {
+  const state = registryStates.get(registry);
+  if (state === undefined) return { ok: false, reason: 'enrollment_mismatch' };
+  if (!isRecord(capture) || !hasExactKeys(capture, CAPTURE_KEYS)) {
+    return { ok: false, reason: 'enrollment_mismatch' };
+  }
+  const binding = state.captures.get(capture);
+  if (binding === undefined) return { ok: false, reason: 'enrollment_mismatch' };
+  if (!captureMatchesBinding(capture, binding)) {
+    return { ok: false, reason: 'enrollment_mismatch' };
+  }
+  const clockState = state.clockByHandle.get(binding.handle);
+  if (clockState === undefined) return { ok: false, reason: 'enrollment_mismatch' };
+  return checkClocks(clockState, binding.record, wallNowMs, monotonicNowMs, {
+    wall: binding.wallCapturedAtMs,
+    mono: binding.monoCapturedAtMs,
+    monotonicExpiresAtMs: binding.monotonicExpiresAtMs,
+  });
 };
 
 const captureMatchesRecord = (
@@ -620,38 +687,6 @@ const captureMatchesRecord = (
   }
   if (monotonicCut !== monoCaptured + (record.expiresAtEpochMs - wallCaptured)) return false;
   return wallCaptured >= record.approvedAtEpochMs && wallCaptured < record.expiresAtEpochMs;
-};
-
-/**
- * Re-validates a captured enrollment synchronously against its own registry
- * record and both clocks. Any expiry (including exact equality), clock
- * regression, invalid sample or prior observed fault fails closed and latches
- * the enrollment so a rolled-back clock cannot revive it.
- */
-export const validateSealedEnrollmentCapture = (
-  capture: unknown,
-  wallNowMs: unknown,
-  monotonicNowMs: unknown,
-): SealedEnrollmentClockResult => {
-  if (!isRecord(capture) || !hasExactKeys(capture, CAPTURE_KEYS)) {
-    return { ok: false, reason: 'enrollment_mismatch' };
-  }
-  const resolved = resolveHandleRecord(capture.handle);
-  if (resolved === null) return { ok: false, reason: 'enrollment_mismatch' };
-  if (!captureMatchesRecord(capture, resolved.record)) {
-    return { ok: false, reason: 'enrollment_mismatch' };
-  }
-  const handleKey = capture.handle;
-  if (!isRecord(handleKey)) return { ok: false, reason: 'enrollment_mismatch' };
-  const clockState = resolved.state.clockByHandle.get(handleKey);
-  if (clockState === undefined) return { ok: false, reason: 'enrollment_mismatch' };
-  const wallCaptured = capture.wallCapturedAtMs as number;
-  const monoCaptured = capture.monoCapturedAtMs as number;
-  return checkClocks(clockState, resolved.record, wallNowMs, monotonicNowMs, {
-    wall: wallCaptured,
-    mono: monoCaptured,
-    monotonicExpiresAtMs: capture.monotonicExpiresAtMs as number,
-  });
 };
 
 /** Exact immutable capture comparison (handle identity plus all bound fields). */

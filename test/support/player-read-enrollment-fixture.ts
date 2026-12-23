@@ -8,7 +8,7 @@
 import type { RuntimeTargetTuple } from 'src/docker/runtime-target-identity';
 import type { SealedEnrollmentHandle } from 'src/player-management/evidence/sealed-enrollment';
 import {
-  createSealedEnrollmentRegistry,
+  createSealedEnrollmentRegistryForTests,
   listSealedEnrollmentHandles,
   SEALED_ENROLLMENT_SCHEMA_V1,
   type SealedEnrollmentInputV1,
@@ -120,12 +120,47 @@ export const makeSealedRegistryFor = (
   readonly registry: SealedEnrollmentRegistry;
   readonly handle: SealedEnrollmentHandle;
 } => {
-  const registry = createSealedEnrollmentRegistry([input]);
+  const registry = createSealedEnrollmentRegistryForTests([input]);
   const handles = listSealedEnrollmentHandles(registry);
   if (handles.length !== 1) throw new Error('fixture enrollment registry did not validate');
   const handle = handles[0];
   if (handle === undefined) throw new Error('fixture enrollment handle missing');
   return { registry, handle };
+};
+
+export const makeSealedRegistryForMany = (
+  inputs: readonly SealedEnrollmentInputV1[],
+): {
+  readonly registry: SealedEnrollmentRegistry;
+  readonly handleFor: (enrollmentId: string) => SealedEnrollmentHandle;
+} => {
+  const registry = createSealedEnrollmentRegistryForTests(inputs);
+  const handles = listSealedEnrollmentHandles(registry);
+  if (handles.length !== inputs.length) {
+    throw new Error('fixture enrollment registry did not validate all inputs');
+  }
+  const byInput = new Map<SealedEnrollmentInputV1, SealedEnrollmentHandle>();
+  // Input order is preserved for valid unique records; handles are minted in the same order.
+  for (let index = 0; index < inputs.length; index += 1) {
+    const input = inputs[index];
+    const handle = handles[index];
+    if (input === undefined || handle === undefined) {
+      throw new Error('fixture enrollment handle mapping failed');
+    }
+    byInput.set(input, handle);
+  }
+  return {
+    registry,
+    handleFor: (enrollmentId: string): SealedEnrollmentHandle => {
+      for (const input of inputs) {
+        if (input.enrollmentId === enrollmentId) {
+          const handle = byInput.get(input);
+          if (handle !== undefined) return handle;
+        }
+      }
+      throw new Error('fixture enrollment handle not found');
+    },
+  };
 };
 
 export const makeFixtureRuntimeConfigDigest = (input: SealedEnrollmentInputV1): string =>

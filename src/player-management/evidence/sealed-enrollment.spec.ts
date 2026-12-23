@@ -5,9 +5,10 @@ import {
   makeSealedEnrollmentInput,
   makeSealedRegistryFor,
 } from '../../../test/support/player-read-enrollment-fixture';
+import * as sealedEnrollmentModule from './sealed-enrollment';
 import {
   captureSealedEnrollment,
-  createSealedEnrollmentRegistry,
+  createSealedEnrollmentRegistryForTests,
   isSealedEnrollmentRegistryEmpty,
   listSealedEnrollmentHandles,
   parseSealedEnrollmentInputV1,
@@ -48,14 +49,19 @@ const captureFor = (
   input: SealedEnrollmentInputV1,
   wall: number = APPROVED_AT + 1_000,
   mono: number = 5_000,
-): { capture: SealedEnrollmentCapture; validate: (wall: unknown, mono: unknown) => unknown } => {
+): {
+  capture: SealedEnrollmentCapture;
+  registry: ReturnType<typeof makeSealedRegistryFor>['registry'];
+  validate: (wall: unknown, mono: unknown) => unknown;
+} => {
   const { registry, handle } = makeSealedRegistryFor(input);
   const captured = captureSealedEnrollment(registry, handle, 'roster.list', wall, mono);
   if (!captured.ok) throw new Error(`capture failed: ${captured.reason}`);
   return {
     capture: captured.capture,
+    registry,
     validate: (nextWall: unknown, nextMono: unknown) =>
-      validateSealedEnrollmentCapture(captured.capture, nextWall, nextMono),
+      validateSealedEnrollmentCapture(registry, captured.capture, nextWall, nextMono),
   };
 };
 
@@ -81,7 +87,7 @@ describe('sealed enrollment build seam (normal build)', () => {
       expect(SEALED_ENROLLMENT_INPUTS).toEqual([]);
       expect(isSealedEnrollmentRegistryEmpty(SEALED_ENROLLMENT_REGISTRY)).toBe(true);
       for (const bad of [undefined, null, {}, 'input', fixtureInput()]) {
-        const registry = createSealedEnrollmentRegistry(bad);
+        const registry = createSealedEnrollmentRegistryForTests(bad);
         expect(isSealedEnrollmentRegistryEmpty(registry)).toBe(true);
         expect(sealedEnrollmentHandleCount(registry)).toBe(0);
       }
@@ -163,14 +169,17 @@ describe('sealed enrollment validation and registry', () => {
 
   it('drops invalid records and ambiguous duplicate run or enrollment identities', () => {
     const first = fixtureInput();
-    const invalidPlusValid = createSealedEnrollmentRegistry([{ ...first, extra: true }, first]);
+    const invalidPlusValid = createSealedEnrollmentRegistryForTests([
+      { ...first, extra: true },
+      first,
+    ]);
     expect(sealedEnrollmentHandleCount(invalidPlusValid)).toBe(1);
-    const duplicateRun = createSealedEnrollmentRegistry([
+    const duplicateRun = createSealedEnrollmentRegistryForTests([
       first,
       fixtureInput({ enrollmentId: 'fixture-enrollment-2', enrollmentRevision: 'rev-2' }),
     ]);
     expect(sealedEnrollmentHandleCount(duplicateRun)).toBe(0);
-    const duplicateIdentity = createSealedEnrollmentRegistry([
+    const duplicateIdentity = createSealedEnrollmentRegistryForTests([
       first,
       fixtureInput({
         serverId: '22222222-2222-4222-8222-222222222222',
@@ -178,7 +187,7 @@ describe('sealed enrollment validation and registry', () => {
       }),
     ]);
     expect(sealedEnrollmentHandleCount(duplicateIdentity)).toBe(0);
-    const twoRuns = createSealedEnrollmentRegistry([
+    const twoRuns = createSealedEnrollmentRegistryForTests([
       first,
       fixtureInput({
         serverId: '22222222-2222-4222-8222-222222222222',
@@ -187,6 +196,20 @@ describe('sealed enrollment validation and registry', () => {
       }),
     ]);
     expect(sealedEnrollmentHandleCount(twoRuns)).toBe(2);
+  });
+
+  it('keeps the registry factory test-only and unexported under its production name', () => {
+    expect(Object.hasOwn(sealedEnrollmentModule, 'createSealedEnrollmentRegistry')).toBe(false);
+    const original = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      expect(() => createSealedEnrollmentRegistryForTests([])).toThrow(
+        'Sealed enrollment registry factory is test-only',
+      );
+    } finally {
+      if (original === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = original;
+    }
   });
 });
 
@@ -321,11 +344,68 @@ describe('sealed enrollment trusted clock and capture binding', () => {
     ];
     for (const swap of swaps) {
       const forged = { ...base.capture, ...swap };
-      expect(validateSealedEnrollmentCapture(forged, APPROVED_AT + 1_000, 5_000)).toEqual({
+      expect(
+        validateSealedEnrollmentCapture(base.registry, forged, APPROVED_AT + 1_000, 5_000),
+      ).toEqual({
         ok: false,
         reason: 'enrollment_mismatch',
       });
     }
+  });
+
+  it('rejects foreign-registry captures, copied captures and fabricated handles', () => {
+    const input = fixtureInput();
+    const first = makeSealedRegistryFor(input);
+    const second = makeSealedRegistryFor(input);
+    expect(first.registry).not.toBe(second.registry);
+    const captured = captureSealedEnrollment(
+      first.registry,
+      first.handle,
+      ops,
+      APPROVED_AT + 1_000,
+      5_000,
+    );
+    expect(captured.ok).toBe(true);
+    if (!captured.ok) return;
+    expect(
+      validateSealedEnrollmentCapture(first.registry, captured.capture, APPROVED_AT + 1_001, 5_001),
+    ).toEqual({ ok: true });
+    expect(
+      validateSealedEnrollmentCapture(
+        second.registry,
+        captured.capture,
+        APPROVED_AT + 1_001,
+        5_001,
+      ),
+    ).toEqual({ ok: false, reason: 'enrollment_mismatch' });
+    expect(
+      validateSealedEnrollmentCapture(
+        first.registry,
+        { ...captured.capture },
+        APPROVED_AT + 1_001,
+        5_001,
+      ),
+    ).toEqual({ ok: false, reason: 'enrollment_mismatch' });
+    expect(
+      captureSealedEnrollment(second.registry, first.handle, ops, APPROVED_AT + 1_001, 5_001),
+    ).toEqual({ ok: false, reason: 'enrollment_mismatch' });
+    expect(
+      captureSealedEnrollment(
+        first.registry,
+        { kind: 'sealed-enrollment-handle-v1' },
+        ops,
+        APPROVED_AT + 1_001,
+        5_001,
+      ),
+    ).toEqual({ ok: false, reason: 'enrollment_mismatch' });
+    expect(
+      validateSealedEnrollmentCapture(
+        first.registry,
+        { ...captured.capture, handle: { kind: 'sealed-enrollment-handle-v1' } },
+        APPROVED_AT + 1_001,
+        5_001,
+      ),
+    ).toEqual({ ok: false, reason: 'enrollment_mismatch' });
   });
 });
 

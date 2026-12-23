@@ -46,6 +46,10 @@ export interface RuntimeInspectOptions {
   readonly restartPolicyName?: string;
   readonly portBindings?: Record<string, unknown> | null;
   readonly logType?: string;
+  readonly env?: string[];
+  readonly capAdd?: string[] | null;
+  readonly capDrop?: string[] | null;
+  readonly securityOpt?: string[] | null;
   readonly extraLabels?: Record<string, string>;
   readonly name?: string;
   readonly hostname?: string;
@@ -80,7 +84,7 @@ export const makeRuntimeContainerInspect = (
       WorkingDir: options.workingDir ?? '',
       Entrypoint: options.entrypoint === undefined ? ['/entrypoint.sh'] : options.entrypoint,
       Cmd: options.cmd === undefined ? null : options.cmd,
-      Env: ['EULA=TRUE', 'SECRET_SHOULD_NOT_LEAK=1'],
+      Env: options.env ?? ['EULA=TRUE', 'SECRET_SHOULD_NOT_LEAK=1'],
     },
     State: {
       Status: 'running',
@@ -105,6 +109,9 @@ export const makeRuntimeContainerInspect = (
         '25565/tcp': [{ HostIp: '', HostPort: '25565' }],
       },
       LogConfig: { Type: options.logType ?? 'json-file' },
+      CapAdd: options.capAdd === undefined ? null : options.capAdd,
+      CapDrop: options.capDrop === undefined ? null : options.capDrop,
+      SecurityOpt: options.securityOpt === undefined ? null : options.securityOpt,
     },
     Mounts: options.mounts ?? [
       {

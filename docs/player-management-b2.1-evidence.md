@@ -1,10 +1,14 @@
 # Player Management Item 11 B2.1 — producer evidence seam and sealed enrollment
 
-Status: `IMPLEMENTED` (flag-off internal seam; no public route/controller, no capability,
-no Swagger/`/api/info` field, no write/journal/migration). Default flags remain
-`SERVER_PLAYER_MANAGEMENT_ENABLED=false` and `SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED=false`.
-`APPROVED_CAPABILITY_EVIDENCE` remains empty and the normal build embeds an empty frozen
-sealed-enrollment input, so production reads remain unsupported with zero exec.
+Status: `INCOMPLETE` (review-fixed code scaffolding; flag-off internal seam; no public
+route/controller, no capability, no Swagger/`/api/info` field, no write/journal/migration).
+B2.1 is **not acceptance-complete** and must not be advanced to B2.2 or claimed merged:
+it remains incomplete pending the licensed real Vanilla 1.21.1 producer capture and an
+independent rerun/review, with no evidence promoted and no acceptance claim. Default flags
+remain `SERVER_PLAYER_MANAGEMENT_ENABLED=false` and
+`SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED=false`. `APPROVED_CAPABILITY_EVIDENCE` remains
+empty and the normal build embeds an empty frozen sealed-enrollment input, so production
+reads remain unsupported with zero inspect/exec.
 
 ## Trust model and cross-checks
 
@@ -47,36 +51,59 @@ All existing B1 run/artifact/config/mode/revision/bind-source/DB/receipt/slot ru
 
 - Tracked normal module: `src/player-management/evidence/sealed-enrollment.generated.ts`
   exports the fixed schema tag and `Object.freeze([])`. Normal builds must keep it empty and
-  frozen; `bun run check:sealed-enrollment` verifies the source module and, after a build,
-  the compiled `dist/src/player-management/evidence/sealed-enrollment.generated.js` (hashes
-  printed, no canary markers). Observed normal artifact hashes: source
+  frozen. `bun run check:sealed-enrollment` is now exact and wired into `bun run build`
+  (with `--require-dist`), `bun run lint:ci`, `bun run test:ci` and the GitHub CI workflow:
+  it compares the source and dist files against the recorded SHA-256 values below (no
+  substring/regex gate), dynamically loads both modules and asserts exactly the two
+  expected exports with an empty frozen array, loads the application registry and asserts
+  it is empty/frozen with no handles and no production factory export, and rejects a
+  working-tree modified/untracked generated source or untracked `sealed-enrollment*`
+  canary/stale file. Recorded normal artifact hashes: source
   `c16300ce9d9e1e01b7f9ecf0a4fe28953fac8255f681a371023db338155e96ed`, dist
-  `8b20b493c6d9736dfa6cbcf05331c864e62502478fe7b4d01f37756fcaedf67c`.
+  `8b20b493c6d9736dfa6cbcf05331c864e62502478fe7b4d01f37756fcaedf67c`. Contamination tests
+  cover altered stub, nonempty export, extra export, stale/missing/nonempty dist,
+  untracked canary source, untracked/modified working-tree source, production factory
+  export and nonempty loaded registry.
 - The registry loader (`src/player-management/evidence/sealed-enrollment.ts`) validates and
-  deep-freezes only this generated module's records, binds opaque handles in module-private
-  WeakMaps, resolves handles only by identity, drops invalid/ambiguous duplicates, and keeps
-  per-enrollment clock high-water/fault latching in memory. Environment, database, Docker
-  labels, mounts, workspace files and request input never populate or widen it.
+  deep-freezes only this generated module's records, mints opaque handles and capture
+  tokens bound to private WeakMaps owned by that single registry instance (no module-global
+  handle lookup), resolves handles/captures only by exact object identity in the same
+  registry, drops invalid/ambiguous duplicates, and keeps per-enrollment clock
+  high-water/fault latching in memory. Capture validation and admission are bound to the
+  application registry that minted the capture; copied captures, foreign-registry
+  captures and fabricated handles fail closed. The registry factory is test-only
+  (`createSealedEnrollmentRegistryForTests`, guarded by `NODE_ENV=test`) and production
+  keeps no `createSealedEnrollmentRegistry` export. Environment, database, Docker labels,
+  mounts, workspace files and request input never populate or widen the registry.
 - Reviewed canary overlay procedure (second clean export only, never normal CI):
   1. Review and sanitize one `sealed-enrollment.v1` JSON input containing only the closed
      non-secret fields (including `portableProfile` and precomputed
      `startupEnvelopeDigest`); never include RCON passwords, raw env, tokens or paths.
      Store it outside the repository/context.
   2. Run `bun scripts/generate-sealed-enrollment.mjs --input /abs/path/input.json`. The
-     generator refuses CI (`CI=true`), refuses inputs inside the repo/context, validates
-     the exact schema/window/profile digest/operations/secret-key exclusions, writes only
-     the single tracked module in this clean export, and prints `inputSha256`,
-     `moduleSha256` and the expected dist module path. Review both hashes and the emitted
-     module; record them with reviewer/operator, source SHA, schema/generator version,
-     run/enrollment/profile/evidence revisions and final immutable image digest in the
-     restricted release record.
+     generator refuses CI (`CI` normalized true/1, case-insensitive), refuses inputs inside
+     the repository/context using lexical + realpath parent/segment containment (including
+     in-repo names starting with `..` and symlinks), validates the exact schema/window/
+     profile digest/operations/secret-key exclusions, writes only the single tracked module
+     in this clean export, and prints `inputSha256`, `moduleSha256` and the expected dist
+     module path. Review both hashes and the emitted module; record them with
+     reviewer/operator, source SHA, schema/generator version, run/enrollment/profile/evidence
+     revisions and final immutable image digest in the restricted release record.
   3. Build that private export and record the final image digest; operators compare the
      embedded module/image hashes before boot. Do not upload canary intermediates to normal
      CI/cache/registry.
-- Normal releases/builds run `bun run check:sealed-enrollment` and must show the empty
-  frozen source/dist hashes; contamination tests (untracked/stale generated source, dist,
-  workspace files, altered stub, env-looking variables) prove nothing enters a normal
-  export and flag-on requests remain `unsupported` with zero exec.
+- Normal releases/builds run `bun run check:sealed-enrollment` (build hook uses
+  `--require-dist`) and must show the recorded empty frozen source/dist hashes and empty
+  loaded registry; contamination tests (untracked/stale generated source, dist, workspace
+  files, altered stub, nonempty/extra export, env-looking variables) prove nothing enters
+  a normal export and flag-on requests remain `unsupported` with zero inspect/exec.
+- Review record: restricted release evidence records reviewer/operator, git source SHA,
+  schema/generator version, the recorded normal source/dist SHA-256 values and gate output
+  proving the loaded exports are exactly the two expected empty/frozen exports and the
+  loaded registry is empty, plus the final immutable image digest. A private canary record
+  additionally records the reviewed input hash, generated module hash,
+  run/enrollment/profile/evidence revisions and window, and image digest; operators compare
+  the embedded module/image hashes before boot.
 
 ## Startup-envelope commitment
 
@@ -89,10 +116,22 @@ secret-bearing field) is represented only by HMAC-SHA-256 under a dedicated rand
 per-run key over the canonical JSON array of schema tag, domain, run context, field/key and
 exact raw value; the projection is hashed with SHA-256. Wrong/missing key, unexpected
 fields or allowlist violations return null. Raw env values/RCON secrets are never returned,
-stored in enrollment/evidence, logged or emitted in artifacts; the normal empty build never
-reads the key. The canary supervisor supplies the key once via bounded non-TTY stdin at
-bootstrap with no echo or mount (outside this increment's runtime wiring; no key path is
-enabled in normal builds).
+stored in enrollment/evidence, logged or emitted in artifacts.
+
+The commitment is live in the production boundary: `DockerPlayerReadProofSource` requires
+the bootstrapped key and calls `DockerService.inspectPlayerReadRuntime`, which inspects the
+managed container once, evaluates the B1 runtime tuple, strictly projects the player-only
+startup envelope from the same raw inspect in memory (`projectStartupEnvelopeV1`),
+recomputes the keyed HMAC/SHA-256 commitment and compares it to the sealed enrollment
+digest. Changed env secret, changed envelope field, wrong key or run/context drift fails
+closed before any ExecCreate/ExecStart; missing key or invalid projection fails unsupported.
+The private canary supervisor supplies the key once via bounded non-TTY stdin at bootstrap
+(`StdinStartupEnvelopeKeyProvider`, 64-hex key, size/time bounded, one-shot, discarded on
+teardown/reject) with no echo/tracing/mount/env/DB/runtime override. Normal empty builds
+never read the key input and never inspect Docker for proof (unsupported with zero
+inspect/exec). A canary runtime bootstrap hook (`onApplicationBootstrap`) loads the key only
+when a sealed enrollment is present; this is internal scaffolding pending B2.2 module wiring
+and the real capture.
 
 ## Clock rule at synchronous edges
 
@@ -103,19 +142,37 @@ finite and strictly before their respective expiry cuts (`[approvedAt, expiresAt
 equality denies. Observed expiry, clock regression, invalid samples or prior faults latch in
 memory so rollback/re-capture cannot revive the enrollment. The same capture is validated at
 initial proof, reservation/confirmation, immediately before `exec.start` via
-`assertStartAllowed(reservation, credentialExpiry, sealedEnrollment)` and before release;
-`assertStartAllowed` compares the exact stored capture identity and validates clock/expiry
-synchronously with no await path. Errors carry typed reasons and never enroll via caller,
-env or DB.
+`assertStartAllowed(reservation, credentialExpiry, sealedEnrollment)` and at the synchronous
+release boundary; `assertStartAllowed` compares the exact stored capture identity and
+validates registry membership plus clock/expiry synchronously with no await path. Errors
+carry typed reasons and never enroll via caller, env or DB.
+
+Release no longer returns a snapshot across an awaited service boundary:
+`executePlayerRead` requires a trusted synchronous `release` sink (and refuses missing/invalid
+sinks before work). Inside the held ticket it prepares and size-checks the exact allowlisted
+JSON response body (≤4096 UTF-8 bytes, no internal `type`), performs the post-reply policy
+and proof recheck, then in one synchronous stack immediately before invoking the sink
+re-validates the same registry-bound capture (expiry/revision) against both trusted clocks.
+Any expiry/clock fault at that boundary denies typed with zero sink output. The sink receives
+only the frozen prepared response while the ticket is still held; B1 receipt settlement still
+runs on success, sink failure, unknown hold and all denials. There is no public route or
+controller in B2.1.
 
 ## Verification
 
 Unit and PostgreSQL e2e tests cover golden v2 digest/drift/exclusions/default-vs-explicit/env
-allowlist, mixed/ambiguous/swapped/forged enrollment records, expiry boundary cases (a)-(d)
-including zero ExecCreate/ExecStart before start and withheld snapshot after start/reply,
-clock regression/invalid samples/latching, startup-envelope commitment determinism and
-secret non-leakage, normal-build empty/override/flag-on unsupported/no-exec, and existing B1
-Phase 1/2 admission/lifecycle/ownership true-boundary suites on PG16 and PG17.
+allowlist, mixed/ambiguous/swapped/forged/foreign-registry/copied captures and fabricated
+handles, expiry boundary cases (a)-(d) including zero ExecCreate/ExecStart before start,
+withheld snapshot after start/reply and expiry exactly between the post-reply check and the
+synchronous release sink, clock regression/invalid samples/latching, synchronous release
+ordering and sink-failure/unknown-hold settlement, startup-envelope projection from real
+Docker inspect and HMAC commitment determinism/secret/non-leakage, one-shot bootstrap key
+provider (empty build no read, TTY/missing/malformed/oversized/timeout rejection), the real
+production boundary (DockerService + proof adapter + key provider) for correct/wrong/missing
+key and changed secret/field/run with zero exec, normal-build empty/override/flag-on
+unsupported/no-inspect/no-exec, exact seal-gate hash/loaded-value/working-tree contamination
+tests, generator CI/containment tests, and existing B1 Phase 1/2 admission/lifecycle/
+ownership true-boundary suites on PG16 and PG17.
 
 ## Real Vanilla 1.21.1 fixture blocker (2026-12-23)
 
@@ -126,6 +183,8 @@ for authenticated online-mode join/leave cases; neither the client nor account c
 are available to this session (and credentials must never be automated or shared). Per the
 adopted design, the affected online/offline profile rows remain pending rather than
 substituted synthetically: `APPROVED_CAPABILITY_EVIDENCE` stays empty, the normal sealed
-enrollment module stays empty/frozen, and no public route/capability is exposed. A later
-reviewed capture with a scheduled trusted operator/account can populate evidence and emit a
-private canary overlay using the procedure above.
+enrollment module stays empty/frozen, and no public route/capability is exposed. B2.1
+therefore remains incomplete with no acceptance claim until a later reviewed capture with a
+scheduled trusted operator/account populates evidence and emits a private canary overlay
+using the procedure above; no public route, controller, capability, Swagger/`/api/info`
+field, write/journal, migration or flag enable is included in this branch.

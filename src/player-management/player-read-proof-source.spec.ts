@@ -5,11 +5,13 @@ import {
   makeSealedEnrollmentInput,
   makeSealedRegistryFor,
 } from '../../test/support/player-read-enrollment-fixture';
-import { createSealedEnrollmentRegistry } from './evidence/sealed-enrollment';
+import { createSealedEnrollmentRegistryForTests } from './evidence/sealed-enrollment';
+import type { StartupEnvelopeKeyProvider } from './evidence/startup-envelope-key';
 import { DockerPlayerReadProofSource } from './player-read-proof-source';
 
 const SERVER_ID = '22222222-2222-4222-8222-222222222222';
 const CONTAINER_ID = 'a'.repeat(64);
+const KEY = Buffer.alloc(32, 7);
 
 const expectedTarget: ServerTargetTuple = Object.freeze({
   id: SERVER_ID,
@@ -33,49 +35,102 @@ const expectedTarget: ServerTargetTuple = Object.freeze({
 
 const signal = new AbortController().signal;
 
+const staticKeyProvider = (
+  key: Uint8Array | null = KEY,
+): StartupEnvelopeKeyProvider & {
+  bootstrap: jest.Mock;
+  dispose: jest.Mock;
+} => ({
+  bootstrap: jest.fn(async () => undefined),
+  currentKey: jest.fn(() => (key === null ? null : Buffer.from(key))),
+  dispose: jest.fn(),
+});
+
 describe('DockerPlayerReadProofSource (production adapter)', () => {
-  it('fails closed as unsupported once the runtime tuple is valid, without creating any exec', async () => {
-    const inspectRuntimeTarget = jest.fn().mockResolvedValue({
-      ok: true,
-      tuple: {
-        containerId: CONTAINER_ID,
-        managedLabel: 'true',
-        serverLabel: SERVER_ID,
-        running: true,
-        paused: false,
-        restarting: false,
-        imageId: `sha256:${'a'.repeat(64)}`,
-        effectiveConfigDigest: 'b'.repeat(64),
-        dataMountKind: 'bind',
-        dataMountDestination: '/data',
-        dataMountSource: `/mc-data/${SERVER_ID}`,
-        dataMountMode: 'rw',
-        startedAt: '2026-01-01T00:00:00.000000000Z',
-      },
-    });
-    const source = new DockerPlayerReadProofSource({ inspectRuntimeTarget });
+  it('fails closed as unsupported before any Docker inspect on the normal empty build', async () => {
+    const inspectRuntimeTarget = jest.fn();
+    const inspectPlayerReadRuntime = jest.fn();
+    const source = new DockerPlayerReadProofSource({
+      inspectRuntimeTarget,
+      inspectPlayerReadRuntime,
+    } as unknown as ConstructorParameters<typeof DockerPlayerReadProofSource>[0]);
     const result = await source.inspect(expectedTarget, 'roster.list', signal);
     expect(result).toEqual({ ok: false, reason: 'unsupported' });
-    expect(inspectRuntimeTarget).toHaveBeenCalledWith(SERVER_ID, CONTAINER_ID, signal);
+    expect(inspectRuntimeTarget).not.toHaveBeenCalled();
+    expect(inspectPlayerReadRuntime).not.toHaveBeenCalled();
   });
 
-  it('propagates target_changed, unsupported and unavailable from the runtime seam', async () => {
-    for (const reason of ['target_changed', 'unsupported', 'unavailable'] as const) {
-      const source = new DockerPlayerReadProofSource({
-        inspectRuntimeTarget: jest.fn().mockResolvedValue({ ok: false, reason }),
-      });
+  it('propagates target_changed, unsupported, enrollment_mismatch and unavailable from the runtime seam', async () => {
+    const startedAt = '2026-01-01T00:00:00.000000000Z';
+    const imageId = `sha256:${'a'.repeat(64)}`;
+    const input = makeSealedEnrollmentInput({
+      serverId: SERVER_ID,
+      containerId: CONTAINER_ID,
+      startedAt,
+      imageId,
+      runtimeConfigDigest: 'b'.repeat(64),
+    });
+    const { registry } = makeSealedRegistryFor(input);
+    for (const reason of [
+      'target_changed',
+      'unsupported',
+      'unavailable',
+      'enrollment_mismatch',
+    ] as const) {
+      const inspectPlayerReadRuntime = jest.fn().mockResolvedValue({ ok: false, reason });
+      const source = new DockerPlayerReadProofSource(
+        {
+          inspectRuntimeTarget: jest.fn(),
+          inspectPlayerReadRuntime,
+        } as unknown as ConstructorParameters<typeof DockerPlayerReadProofSource>[0],
+        registry,
+        staticKeyProvider(),
+      );
       await expect(source.inspect(expectedTarget, 'whitelist.list', signal)).resolves.toEqual({
         ok: false,
         reason,
       });
+      expect(inspectPlayerReadRuntime).toHaveBeenCalledTimes(1);
     }
-    const throwing = new DockerPlayerReadProofSource({
-      inspectRuntimeTarget: jest.fn().mockRejectedValue(new Error('daemon')),
-    });
+    const throwing = new DockerPlayerReadProofSource(
+      {
+        inspectRuntimeTarget: jest.fn(),
+        inspectPlayerReadRuntime: jest.fn().mockRejectedValue(new Error('daemon')),
+      } as unknown as ConstructorParameters<typeof DockerPlayerReadProofSource>[0],
+      registry,
+      staticKeyProvider(),
+    );
     await expect(throwing.inspect(expectedTarget, 'roster.list', signal)).resolves.toEqual({
       ok: false,
       reason: 'unavailable',
     });
+  });
+
+  it('requires the bootstrapped key before inspecting Docker', async () => {
+    const startedAt = '2026-01-01T00:00:00.000000000Z';
+    const imageId = `sha256:${'a'.repeat(64)}`;
+    const input = makeSealedEnrollmentInput({
+      serverId: SERVER_ID,
+      containerId: CONTAINER_ID,
+      startedAt,
+      imageId,
+      runtimeConfigDigest: 'b'.repeat(64),
+    });
+    const { registry } = makeSealedRegistryFor(input);
+    const inspectPlayerReadRuntime = jest.fn();
+    const source = new DockerPlayerReadProofSource(
+      {
+        inspectRuntimeTarget: jest.fn(),
+        inspectPlayerReadRuntime,
+      } as unknown as ConstructorParameters<typeof DockerPlayerReadProofSource>[0],
+      registry,
+      staticKeyProvider(null),
+    );
+    await expect(source.inspect(expectedTarget, 'roster.list', signal)).resolves.toEqual({
+      ok: false,
+      reason: 'unsupported',
+    });
+    expect(inspectPlayerReadRuntime).not.toHaveBeenCalled();
   });
 
   it('projects a bound v2 proof only from one matching sealed enrollment and exact runtime tuple', async () => {
@@ -96,10 +151,36 @@ describe('DockerPlayerReadProofSource (production adapter)', () => {
       kind: 'roster.list',
       bindSource: `/mc-data/${SERVER_ID}`,
     }).runtime;
-    const inspectRuntimeTarget = jest.fn().mockResolvedValue({ ok: true, tuple });
-    const source = new DockerPlayerReadProofSource({ inspectRuntimeTarget }, registry);
+    const inspectPlayerReadRuntime = jest.fn().mockResolvedValue({ ok: true, tuple });
+    const source = new DockerPlayerReadProofSource(
+      {
+        inspectRuntimeTarget: jest.fn(),
+        inspectPlayerReadRuntime,
+      } as unknown as ConstructorParameters<typeof DockerPlayerReadProofSource>[0],
+      registry,
+      staticKeyProvider(),
+    );
     const result = await source.inspect(expectedTarget, 'roster.list', signal);
     expect(result.ok).toBe(true);
+    expect(inspectPlayerReadRuntime).toHaveBeenCalledWith(
+      {
+        serverId: SERVER_ID,
+        containerId: CONTAINER_ID,
+        runContext: {
+          enrollmentId: input.enrollmentId,
+          enrollmentRevision: input.enrollmentRevision,
+          serverId: SERVER_ID,
+          containerId: CONTAINER_ID,
+          startedAt,
+          imageId,
+        },
+        startupEnvelopeDigest: input.startupEnvelopeDigest,
+        hmacKey: expect.any(Uint8Array),
+      },
+      signal,
+    );
+    const call = inspectPlayerReadRuntime.mock.calls[0]?.[0];
+    expect(call?.hmacKey).toHaveLength(32);
     if (result.ok) {
       expect(result.proof).toMatchObject({
         serverId: SERVER_ID,
@@ -126,15 +207,18 @@ describe('DockerPlayerReadProofSource (production adapter)', () => {
           },
         },
       });
+      expect(JSON.stringify(result)).not.toContain(KEY.toString('hex'));
     }
     const drifted = await new DockerPlayerReadProofSource(
       {
-        inspectRuntimeTarget: jest.fn().mockResolvedValue({
+        inspectRuntimeTarget: jest.fn(),
+        inspectPlayerReadRuntime: jest.fn().mockResolvedValue({
           ok: true,
           tuple: { ...tuple, imageId: `sha256:${'f'.repeat(64)}` },
         }),
-      },
+      } as unknown as ConstructorParameters<typeof DockerPlayerReadProofSource>[0],
       registry,
+      staticKeyProvider(),
     ).inspect(expectedTarget, 'roster.list', signal);
     expect(drifted).toEqual({ ok: false, reason: 'target_changed' });
 
@@ -147,12 +231,49 @@ describe('DockerPlayerReadProofSource (production adapter)', () => {
       enrollmentId: 'fixture-enrollment-2',
       enrollmentRevision: 'enrollment-rev-2',
     });
-    const ambiguousRegistry = createSealedEnrollmentRegistry([input, ambiguousInput]);
+    const ambiguousRegistry = createSealedEnrollmentRegistryForTests([input, ambiguousInput]);
     expect(
       await new DockerPlayerReadProofSource(
-        { inspectRuntimeTarget: jest.fn().mockResolvedValue({ ok: true, tuple }) },
+        {
+          inspectRuntimeTarget: jest.fn(),
+          inspectPlayerReadRuntime: jest.fn(),
+        } as unknown as ConstructorParameters<typeof DockerPlayerReadProofSource>[0],
         ambiguousRegistry,
+        staticKeyProvider(),
       ).inspect(expectedTarget, 'roster.list', signal),
     ).toEqual({ ok: false, reason: 'unsupported' });
+  });
+
+  it('bootstraps the key only for a nonempty sealed registry and disposes it', async () => {
+    const emptyProvider = staticKeyProvider();
+    const emptySource = new DockerPlayerReadProofSource(
+      { inspectRuntimeTarget: jest.fn() } as unknown as ConstructorParameters<
+        typeof DockerPlayerReadProofSource
+      >[0],
+      createSealedEnrollmentRegistryForTests([]),
+      emptyProvider,
+    );
+    await emptySource.bootstrapStartupKey();
+    expect(emptyProvider.bootstrap).toHaveBeenCalledWith(false);
+    emptySource.onModuleDestroy();
+    expect(emptyProvider.dispose).toHaveBeenCalledTimes(1);
+
+    const input = makeSealedEnrollmentInput({
+      serverId: SERVER_ID,
+      containerId: CONTAINER_ID,
+      startedAt: '2026-01-01T00:00:00.000000000Z',
+      imageId: `sha256:${'a'.repeat(64)}`,
+    });
+    const { registry } = makeSealedRegistryFor(input);
+    const sealedProvider = staticKeyProvider();
+    const sealedSource = new DockerPlayerReadProofSource(
+      { inspectRuntimeTarget: jest.fn() } as unknown as ConstructorParameters<
+        typeof DockerPlayerReadProofSource
+      >[0],
+      registry,
+      sealedProvider,
+    );
+    await sealedSource.bootstrapStartupKey();
+    expect(sealedProvider.bootstrap).toHaveBeenCalledWith(true);
   });
 });

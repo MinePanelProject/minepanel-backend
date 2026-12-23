@@ -157,7 +157,7 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
     const { registry, handle } = makeSealedRegistryFor(input);
     const captured = captureSealedEnrollment(registry, handle, 'roster.list', nowWall, nowMono);
     if (!captured.ok) throw new Error(`enrollment capture failed: ${captured.reason}`);
-    return captured.capture;
+    return { capture: captured.capture, registry };
   };
 
   const admissionFor = (
@@ -622,7 +622,8 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
       lane: 'playerRead',
       serverId: server.id,
       expectedTarget: tupleOf(server),
-      sealedEnrollment: enrollment,
+      sealedEnrollment: enrollment.capture,
+      sealedEnrollmentRegistry: enrollment.registry,
     });
     expect(blocked).toEqual({ granted: false, reason: 'busy' });
 
@@ -634,7 +635,8 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
       lane: 'playerRead',
       serverId: server.id,
       expectedTarget: tupleOf(server),
-      sealedEnrollment: enrollment,
+      sealedEnrollment: enrollment.capture,
+      sealedEnrollmentRegistry: enrollment.registry,
     });
     expect(granted.granted).toBe(true);
     if (granted.granted) granted.reservation.cancelUnused();

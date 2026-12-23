@@ -170,7 +170,7 @@ const readEnrollmentFor = (row: Server) => {
   const { registry, handle } = makeSealedRegistryFor(input);
   const captured = captureSealedEnrollment(registry, handle, 'roster.list', wallNow, 1_000_000);
   if (!captured.ok) throw new Error(`enrollment capture failed: ${captured.reason}`);
-  return captured.capture;
+  return { capture: captured.capture, registry };
 };
 
 const receiptFor = (
@@ -436,12 +436,14 @@ describe('RconAdmissionService ordered reservation', () => {
     const ownership = makeOwnership(1);
     const fake = makeFakeDb({ row: () => row, rowGate: gate.promise });
     const admission = build(fake.db, {}, ownership.guard);
+    const enrollment = readEnrollmentFor(row);
 
     const pending = admission.reserve({
       lane: 'playerRead',
       serverId: SERVER_A,
       expectedTarget: tupleFor(row),
-      sealedEnrollment: readEnrollmentFor(row),
+      sealedEnrollment: enrollment.capture,
+      sealedEnrollmentRegistry: enrollment.registry,
     });
     await tick();
     ownership.setEpoch(2);
@@ -684,7 +686,7 @@ describe('RconAdmissionService ordered reservation', () => {
       const { registry, handle } = makeSealedRegistryFor(input);
       const captured = captureSealedEnrollment(registry, handle, 'roster.list', wallAtCapture, now);
       if (!captured.ok) throw new Error(`capture failed: ${captured.reason}`);
-      return captured.capture;
+      return { capture: captured.capture, registry };
     };
     const capture = makeCapture(
       '2026-01-01T00:00:00.000000000Z',
@@ -700,7 +702,8 @@ describe('RconAdmissionService ordered reservation', () => {
       lane: 'playerRead',
       serverId: SERVER_A,
       expectedTarget: tupleFor(row),
-      sealedEnrollment: capture,
+      sealedEnrollment: capture.capture,
+      sealedEnrollmentRegistry: capture.registry,
     });
     expect(outcome.granted).toBe(true);
     if (!outcome.granted) return;
@@ -708,12 +711,14 @@ describe('RconAdmissionService ordered reservation', () => {
     await admission.confirmBeforeStart(lease, async () => undefined);
     admission.handoff(lease);
     wall = wallAtCapture + 1;
-    expect(() => admission.assertStartAllowed(lease, Date.now() + 60_000, capture)).not.toThrow();
-    expect(() => admission.assertStartAllowed(lease, Date.now() + 60_000, swapped)).toThrow(
+    expect(() =>
+      admission.assertStartAllowed(lease, Date.now() + 60_000, capture.capture),
+    ).not.toThrow();
+    expect(() => admission.assertStartAllowed(lease, Date.now() + 60_000, swapped.capture)).toThrow(
       expect.objectContaining({ reason: 'enrollment_mismatch' }),
     );
     wall = wallAtCapture + 10_000;
-    expect(() => admission.assertStartAllowed(lease, Date.now() + 60_000, capture)).toThrow(
+    expect(() => admission.assertStartAllowed(lease, Date.now() + 60_000, capture.capture)).toThrow(
       expect.objectContaining({ reason: 'enrollment_expired' }),
     );
     lease.cancelUnused();

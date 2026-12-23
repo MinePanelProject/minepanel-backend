@@ -103,6 +103,91 @@ export type PlayerReadSnapshot =
 
 export type PlayerReadResult = PlayerReadSnapshot;
 
+/**
+ * Size-checked response prepared inside the held read ticket. The body is the
+ * exact serialized JSON object without the internal snapshot discriminant; the
+ * synchronous release sink declared by the trusted controller receives only
+ * this prepared, bounded response while the ticket is still held.
+ */
+export interface PlayerReadPreparedResponse {
+  readonly kind: PlayerReadKind;
+  readonly body: string;
+  readonly byteLength: number;
+}
+
+/** Trusted synchronous controller/harness sink; must not await or defer. */
+export type PlayerReadReleaseSink = (response: PlayerReadPreparedResponse) => void;
+
+const RESPONSE_NAME_PATTERN = /^[A-Za-z0-9_]{1,16}$/u;
+
+const validResponseNames = (
+  players: readonly { readonly name: string }[],
+  cap: number,
+): boolean => {
+  if (!Array.isArray(players) || players.length > cap) return false;
+  const seen = new Set<string>();
+  for (const player of players) {
+    if (typeof player?.name !== 'string' || !RESPONSE_NAME_PATTERN.test(player.name)) {
+      return false;
+    }
+    const folded = player.name.toLowerCase();
+    if (seen.has(folded)) return false;
+    seen.add(folded);
+  }
+  return true;
+};
+
+/**
+ * Prepares and size-checks the exact public response body under the held
+ * ticket. Allowlists fields explicitly (omits internal `type`), serializes
+ * once and rejects >4096 UTF-8 bytes or any malformed snapshot/observedAt.
+ */
+export const preparePlayerReadResponse = (
+  snapshot: PlayerReadSnapshot | null | undefined,
+): PlayerReadPreparedResponse | null => {
+  if (snapshot === null || snapshot === undefined || typeof snapshot !== 'object') return null;
+  const observedAt = snapshot.observedAt;
+  if (!(observedAt instanceof Date) || !Number.isFinite(observedAt.getTime())) return null;
+  const observedAtIso = observedAt.toISOString();
+  if (typeof observedAtIso !== 'string') return null;
+  if (Array.isArray(snapshot.players) === false) return null;
+  if (snapshot.type === 'roster') {
+    const { count, maxPlayers } = snapshot;
+    if (
+      !Number.isSafeInteger(count) ||
+      !Number.isSafeInteger(maxPlayers) ||
+      count < 0 ||
+      maxPlayers < 1 ||
+      maxPlayers > 128 ||
+      count !== snapshot.players.length ||
+      count > maxPlayers
+    ) {
+      return null;
+    }
+    if (!validResponseNames(snapshot.players, 128)) return null;
+    const body = JSON.stringify({
+      count,
+      maxPlayers,
+      players: snapshot.players.map((player) => ({ name: player.name })),
+      observedAt: observedAtIso,
+    });
+    const byteLength = Buffer.byteLength(body, 'utf8');
+    if (byteLength > PLAYER_READ_MAX_ENVELOPE_BYTES) return null;
+    return Object.freeze({ kind: 'roster.list' as const, body, byteLength });
+  }
+  if (snapshot.type === 'whitelist') {
+    if (!validResponseNames(snapshot.players, 128)) return null;
+    const body = JSON.stringify({
+      players: snapshot.players.map((player) => ({ name: player.name })),
+      observedAt: observedAtIso,
+    });
+    const byteLength = Buffer.byteLength(body, 'utf8');
+    if (byteLength > PLAYER_READ_MAX_ENVELOPE_BYTES) return null;
+    return Object.freeze({ kind: 'whitelist.list' as const, body, byteLength });
+  }
+  return null;
+};
+
 export type PlayerReadFailureReason =
   | 'target_changed'
   | 'daemon_unavailable'
