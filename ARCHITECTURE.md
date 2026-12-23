@@ -478,3 +478,35 @@ Structural facts worth knowing here:
 * The PWA runs `typecheck`, `lint`, `test` and `build` on PRs and `master` pushes; the site's only
   automated gate is the Cloudflare Pages build from `main` (`bun run check` and `bun run parity` are
   local-only).
+
+---
+
+## 14. Long-term product architecture constraints (owner decision 2026-12-23)
+
+Normative requirements live in `SPEC.md` §17.2.8 and §21; roadmap placement and sequencing live in
+`ROADMAP.md` §7.4. This repository does **not** implement the long-term capabilities now; they are
+compatibility constraints for consequential decisions:
+
+* MinePanel is a lightweight self-hosted extensible platform for administrators, moderators and
+  players across multiple native clients (PWA, mobile, Minecraft client mod). Clients consume the same
+  backend capabilities and client-independent declarative UI schemas; no client-specific plugin
+  implementations and no backend contract coupled to a frontend framework.
+* Future server templates reuse server creation, resource admission, filesystem, authorization and
+  plugin-installation boundaries; templates are versioned community/private data, not a provisioning
+  authority.
+* Future plugin/mod marketplace and declarative plugin integrations (community and private manifests,
+  visual builder using the same format) are untrusted declarative data. The backend remains
+  authoritative for validation, authorization, execution, filesystem access and audit; manifests may
+  only resolve to explicitly supported validated operations, never arbitrary code/shell/D-8 bypass/
+  arbitrary paths/credentials/permission grants/network expansion/security bypass.
+* Player-facing capabilities preserve the separation between MinePanel identities, Minecraft
+  identities, server access, MinePanel permissions, native Minecraft privileges and plugin permissions;
+  a plugin capability available to administrators is never implicitly available to players.
+* No speculative universal manifest engine, marketplace, template system, builder or client renderer.
+  Build concrete secure domain capabilities first; coordinate with the owning agents when reaching
+  those roadmap items. Backend-first sequence: NestJS backend completion → independent audit → verified
+  baseline → Elysia 2 (stable) → parity/security/reliability/performance verification → PWA → mobile →
+  client mod → launch. No PWA, mobile or mod implementation during the backend phase; the final 1.0
+  scope is explicitly owner-confirmed.
+* Delivery status follows `ROADMAP.md` §1.2 (`SPECIFIED → IMPLEMENTED → VERIFIED → OPERATIONAL →
+  CLOSED`); code merged or green CI is not closure when an operational enable gate is open.

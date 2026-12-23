@@ -864,6 +864,66 @@ and 23 h admission. Authority detector, PENDING seal, drain/health gauge/runbook
 and real-Docker/Pi gates remain pending: keep it off. See
 `docs/scheduled-tasks.md`.
 
+### 17.2.8 Player management — owner decisions 2026-12-23 `[SPECIFIED; Slice A/B flag-off]`
+
+`SERVER_PLAYER_MANAGEMENT_ENABLED=false` and `SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED=false` gate item 11.
+The owner adopted the following product and security direction; it supersedes Vanilla-only pilot
+limitations of `plans/minepanel-phase3-player-management-design-20261221.md` where they differ:
+
+- **Provider compatibility.** Vanilla 1.21.1 with an isolated real-account fixture is the initial
+  controlled verification environment, not the product scope. For 1.0 Player Management targets common
+  vanilla-native functionality across Vanilla, Paper, Purpur, Fabric and Forge and additional providers
+  entering the approved provider inventory. Prefer one shared native-command implementation with
+  evidence-based compatibility checks; add separate provider implementations or abstractions only
+  where demonstrated incompatibility requires it. Distinguish pilot-verified, provider-verified and
+  unsupported capabilities; unsupported, modified or overridden native behaviour fails safely and
+  never fabricates success or state. Never advertise unverified compatibility.
+- **Online and offline mode.** Do not require online-mode=true permanently. Support both
+  online-mode=true and online-mode=false consistent with the server configuration model, keeping
+  online-mode=true as the secure default. Offline-mode names/identifiers are unauthenticated,
+  server-local identities and MUST NOT imply verified Microsoft identity, cross-server ownership or
+  impersonation protection. Microsoft account linking and offline UUID linking remain separate roadmap
+  items.
+- **Whitelist.** Support reading whether the whitelist is enabled, enabling/disabling it, listing
+  entries, adding and removing entries, and preserving entries while disabled, across all four
+  online-mode/whitelist-enabled combinations and native operator exceptions/provider behaviour. Do not
+  confuse whitelist membership with admission enforcement, authenticated identity or MinePanel server
+  access. Reviewing existing Player Telemetry online-mode restrictions must keep their safeguards
+  unless a separately designed and verified change is approved.
+- **Game-native operations, recovery and kick.** Approve typed, validated semantic operations through
+  the existing Docker-exec/RCON transport under D-8: intent → dispatch → result audit, no raw console
+  surface expansion, never blind replay of uncertain operations, safe live reconciliation when
+  authoritative evidence exists and stop-only recovery/downtime only as a justified last resort. Kick
+  is included in the intended 1.0 scope as a transient operation with distinct replay/uncertainty
+  semantics (not equivalent to persistent whitelist/ban/op state); deferral requires a concrete
+  technical or security blocker. Preserve lifecycle, target identity, concurrency, authorization and
+  filesystem invariants.
+- **Authorization.** Approve `SERVER_PLAYER_ROSTER_READ` and the existing global/per-server grant
+  architecture. Inventory existing `WHITELIST_MANAGEMENT` grants before activating their authority; do
+  not silently expand privileges; if grants cannot be safely reconciled introduce an explicitly scoped
+  permission through the established grant/revoke mechanism. Keep op/deop ADMIN-only. Add dedicated
+  granular permissions for ban, pardon and kick assignable to moderators by administrators, without
+  auto-granting them to existing MOD users. Preserve DB-fresh authorization, visibility-before-
+  permission ordering, revocation and target validation; MinePanel roles and Minecraft operator
+  privileges remain separate authority domains.
+- **Authoritative reads and evidence.** No per-read audit for routine roster queries. Include
+  authoritative whitelist, ban and operator state reads in the 1.0 scope; investigate native read
+  commands and safe bounded read-only access to authoritative Minecraft state through the existing
+  filesystem security architecture. Never infer current state solely from historical audit events; if
+  reliable state cannot be obtained expose explicit unknown/unavailable semantics rather than a
+  fabricated value.
+- **Budgets.** Approve bounded replay protection (including the proposed 24 h window where
+  appropriate) and minimal durable quarantine subject to verification. The proposed Pi thresholds
+  (6 requests/min/principal, 12/min/host, 3 writes/min, 24 intents/day, 4 concurrent slots) are
+  provisional measured safety budgets, not permanent product limitations: justify scope, necessity and
+  operational impact, do not block legitimate administrative workloads (for example bulk whitelist
+  additions) with an arbitrary daily limit, and prefer bounded concurrency, freshness-explicit
+  caching, deduplication and measured resource limits compatible with lightweight self-hosted ARM64.
+- **Implementation and gates.** Slice A/B proceeds flag-off with a fresh-canary/read slice before
+  write cutover per the revised design. Default-off flags are independent of enablement; closure
+  requires verification at `VERIFIED` and the operational enable gates at `OPERATIONAL`/`CLOSED` per
+  `ROADMAP.md` §1.2.
+
 ### 17.3 Platform foundations — constraints
 
 The audit log MUST be append-only: application code never updates or deletes an entry. The system-event model MUST be framework-neutral — a service emits it without an HTTP request in flight, and it MUST NOT expose NestJS or HTTP types to consumers. API keys, webhooks and external integrations MUST NOT gate core Minecraft management.
@@ -969,6 +1029,99 @@ OAuth / identity:
 Password storage:
 
 - OWASP Password Storage Cheat Sheet (72-byte bcrypt limit; HMAC-SHA384 pepper pre-hash; Argon2id): https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html
+
+---
+
+## 21. Long-term product direction and architectural compatibility constraints `[OWNER DECISION 2026-12-23]`
+
+These are product objectives and compatibility constraints, not authorization to implement unrelated
+features now and not mandatory 1.0 release blockers. The final 1.0 scope is explicitly confirmed by
+the owner. Implementation follows `ROADMAP.md` §7.4 and the ordered sequence: complete the committed
+NestJS backend → independent comprehensive backend audit → resolve blockers and verified baseline →
+Elysia 2 port when a suitable stable release exists → behavioral parity/security/reliability/
+performance verification → PWA → mobile app → Minecraft client mod → coordinated public launch. No
+PWA, mobile or mod implementation is allocated during the current backend phase.
+
+### 21.1 Product identity and clients
+
+MinePanel is a lightweight, self-hosted, extensible Minecraft management platform serving
+administrators, moderators and players through multiple native clients (PWA, mobile, Minecraft
+client mod), not an admin-only panel. All clients consume the same backend capabilities and shared
+declarative UI schemas; each client renders them with its own native components. Manifests and
+backend contracts MUST NOT be coupled to React, HTML, CSS, mobile or Minecraft-specific rendering.
+Clients handle unsupported schema versions/capabilities safely, and hiding a button or field in a
+client is never an authorization mechanism.
+
+### 21.2 Server templates and automated provisioning
+
+Reusable, versioned server templates (community-maintained and private administrator-defined) may
+describe provider/Minecraft version, server configuration, resource allocation, plugins/mods, plugin
+config presets and supported environment/provisioning parameters. An administrator selects a template
+and supplies only instance-specific values (names, network settings, port assignments, required
+credentials); do not assume every deployment requires a manually supplied IP. Support import, export,
+validation, versioning and reproducible provisioning. Templates MUST reuse the existing server
+creation, resource admission, filesystem, authorization and plugin-installation boundaries, never a
+parallel provisioning authority.
+
+### 21.3 Plugin and mod marketplace
+
+Preserve the architectural path to an integrated marketplace: discovery/search, provider and
+Minecraft-version compatibility, dependency awareness, installation/removal, updates/versioning,
+configuration management, safe artifact/configuration handling and integration with existing backup
+and recovery where appropriate. Evaluate external marketplaces/repositories/distribution services
+when designing the capability; do not prematurely commit to a single one. Respect artifact integrity,
+licensing, redistribution restrictions and upstream API requirements.
+
+### 21.4 Declarative plugin integrations and configuration builder
+
+Preserve a versioned, client-independent declarative manifest format (YAML or JSON) for
+community-maintained and private plugin integrations. Manifests may describe plugin identity and
+supported versions, config file/field bindings, data types/validation/default/allowed values,
+sections/groups/labels/descriptions, forms/inputs/toggles/selectors/buttons, conditional visibility
+and dependencies, supported semantic operations, native plugin commands/integration mechanisms,
+permission requirements, confirmation/reload/restart requirements, error/unavailable/unsupported
+states and compatibility/schema versions. The same canonical format is emitted by any visual
+configuration builder; visually authored and hand-authored integrations share validation,
+authorization and security boundaries. Adding/updating a compatible integration should often not
+require backend or client code changes, but not every plugin is integrable without a separately
+reviewed adapter (unsupported execution/communication mechanisms may require one).
+
+### 21.5 Security authority of declarative data
+
+All imported templates and integration manifests are untrusted declarative data. They MUST NEVER
+execute arbitrary application code, run unrestricted shell commands, bypass D-8, access arbitrary
+host/server filesystem paths, expose credentials/secrets, grant themselves permissions, bypass server
+visibility/user authorization, introduce unrestricted network access or disable established security
+or audit mechanisms. The backend remains authoritative for validation, authorization, execution,
+auditing, filesystem access and capability availability. Manifest-defined actions MUST resolve to
+explicitly supported, validated operations. Configuration writes reuse the established filesystem
+authority and its integrity, concurrency and recovery guarantees; a manifest is never a second
+privileged runtime. Community contributions require schema validation, compatibility checks, security
+review and versioning before admission.
+
+### 21.6 Player-facing experience and identity separation
+
+The player-facing experience is fundamental: server discovery/visibility, access requests and
+revocation, Microsoft account linking, offline-mode linking with explicit trust semantics, personal
+profiles, player statistics/activity, notifications, authorized interactions with server
+functionality and future player-facing plugin integrations remain part of the product direction.
+Maintain strict separation between MinePanel user identities, Minecraft identities, server access
+permissions, MinePanel administrative permissions, native Minecraft privileges and plugin-specific
+permissions/capabilities. Future declarative integrations may expose appropriately authorized
+functionality to ADMIN, MOD and USER audiences (for example personal statistics or an economy
+balance), but an operation available to an administrator is never assumed available to a player.
+
+### 21.7 Architecture discipline
+
+Do not introduce a universal manifest engine, marketplace, template system, visual builder or
+client renderer speculatively. Build concrete, secure, verified domain capabilities first and
+introduce shared abstractions only when demonstrated requirements justify them. When development
+reaches the relevant roadmap items, coordinate architectural design with the appropriate agents
+before implementation. Distinguish explicitly between existing implemented functionality, committed
+but incomplete functionality, newly recorded long-term direction, deferred functionality and
+unresolved owner-level decisions. Do not silently convert these objectives into mandatory 1.0 release
+blockers, silently remove or downgrade committed functionality, or obstruct the approved direction
+without escalation.
 
 ---
 

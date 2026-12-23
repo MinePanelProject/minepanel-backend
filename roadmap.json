@@ -191,8 +191,8 @@
       "name": "Core Operations",
       "status": "wip",
       "description": "Core Minecraft operations, built in dependency order on the stable backend and Phase 2A foundations.",
-      "progress": 67,
-      "progressLabel": "10/15 features complete",
+      "progress": 40,
+      "progressLabel": "6/15 features closed (4 verified, gates open)",
       "items": [
         {
           "text": "Console command broker",
@@ -220,19 +220,19 @@
         },
         {
           "text": "Controlled filesystem writes",
-          "done": true
+          "done": false
         },
         {
           "text": "Scheduler foundation",
-          "done": true
+          "done": false
         },
         {
           "text": "Scheduled tasks",
-          "done": true
+          "done": false
         },
         {
           "text": "File manager",
-          "done": true
+          "done": false
         },
         {
           "text": "Player management",
