@@ -24,7 +24,8 @@
     "name": "notes.txt",
     "expectedAbsent": true,
     "deadlineSeconds": 300,
-    "operationId": "11111111-1111-4111-8111-111111111111"
+    "operationId": "11111111-1111-4111-8111-111111111111",
+    "expectedEtag": null
   },
   "commitReceipt": {
     "state": "COMMITTED",
@@ -45,6 +46,67 @@
     "sizeBytes": 12,
     "digest": "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d12ee8a0b4f4c7c9f8f6f6f6f",
     "etag": "\"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
-    "generationId": "11111111-1111-4111-8111-111111111111"
+    "generationId": "11111111-1111-4111-8111-111111111111",
+    "kind": "CREATE"
+  },
+  "replaceIntent": {
+    "kind": "REPLACE",
+    "name": "notes.txt",
+    "expectedAbsent": false,
+    "expectedEtag": "\"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+    "deadlineSeconds": 300,
+    "operationId": "22222222-2222-4222-8222-222222222222"
+  },
+  "deleteIntent": {
+    "kind": "DELETE",
+    "name": "notes.txt",
+    "expectedAbsent": false,
+    "expectedEtag": "\"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+    "deadlineSeconds": 300,
+    "operationId": "33333333-3333-4333-8333-333333333333"
+  },
+  "entriesResponse": {
+    "version": 1,
+    "epoch": "epoch-1",
+    "items": [
+      {
+        "name": "notes.txt",
+        "sizeBytes": 12
+      }
+    ]
+  },
+  "replaceReceipt": {
+    "state": "COMMITTED",
+    "entry": {
+      "name": "notes.txt",
+      "sizeBytes": 12,
+      "etag": "\"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
+    },
+    "evidence": {
+      "entry": {
+        "name": "notes.txt",
+        "sizeBytes": 12,
+        "etag": "\"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
+      },
+      "digest": "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d12ee8a0b4f4c7c9f8f6f6f6f",
+      "disposition": "payload"
+    }
+  },
+  "deleteReceipt": {
+    "state": "COMMITTED",
+    "entry": {
+      "name": "notes.txt",
+      "sizeBytes": 12,
+      "etag": "\"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
+    },
+    "evidence": {
+      "entry": {
+        "name": "notes.txt",
+        "sizeBytes": 12,
+        "etag": "\"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
+      },
+      "digest": "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d12ee8a0b4f4c7c9f8f6f6f6f",
+      "disposition": "trash"
+    }
   }
 }

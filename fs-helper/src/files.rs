@@ -485,6 +485,8 @@ pub struct Journal {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<EvidenceReceipt>,
 }
 
 fn default_kind() -> String {
@@ -498,7 +500,7 @@ struct Operation {
     payload_in_flight: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntryReceipt {
     pub name: String,
     #[serde(rename = "sizeBytes")]
@@ -506,10 +508,20 @@ pub struct EntryReceipt {
     pub etag: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvidenceReceipt {
+    pub entry: EntryReceipt,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    pub disposition: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitReceipt {
     pub state: OperationState,
     pub entry: EntryReceipt,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<EvidenceReceipt>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -539,6 +551,8 @@ pub struct OperationView {
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry: Option<EntryReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<EvidenceReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -633,7 +647,10 @@ fn digest_file(file: &File, size: u64) -> Result<String, FilesError> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn open_live_entry(config: &FilesConfig, name: &str) -> Result<(File, EntryReceipt), FilesError> {
+fn open_live_entry(
+    config: &FilesConfig,
+    name: &str,
+) -> Result<(File, EntryReceipt, String), FilesError> {
     validate_name(name)?;
     verify_workspace_identity(config)?;
     let probe = open_beneath(
@@ -685,6 +702,7 @@ fn open_live_entry(config: &FilesConfig, name: &str) -> Result<(File, EntryRecei
             size_bytes: meta.len(),
             etag,
         },
+        digest,
     ))
 }
 
@@ -870,6 +888,7 @@ impl FilesState {
             generation_id: String::new(),
             kind: intent.kind.clone(),
             expected_etag: intent.expected_etag.clone(),
+            evidence: None,
         };
         create_op_with_journal(&self.config, &journal)?;
         inner.ops.insert(
@@ -984,7 +1003,7 @@ impl FilesState {
                 .clone()
                 .ok_or(FilesError::Conflict)?;
             let live = match open_live_entry(&self.config, &name) {
-                Ok((file, entry)) => {
+                Ok((file, entry, digest)) => {
                     if entry.etag != expected {
                         let mut next = op.journal.clone();
                         next.state = OperationState::Failed;
@@ -997,7 +1016,7 @@ impl FilesState {
                         }
                         return Err(FilesError::TargetStale);
                     }
-                    (file, entry)
+                    (file, entry, digest)
                 }
                 Err(FilesError::NotFound) => {
                     let mut next = op.journal.clone();
@@ -1026,6 +1045,11 @@ impl FilesState {
             let op_dir = File::from(op_dir);
             let mut intent = op.journal.clone();
             intent.state = OperationState::PublishIntent;
+            intent.evidence = Some(EvidenceReceipt {
+                entry: live.1.clone(),
+                digest: Some(live.2.clone()),
+                disposition: "trash".into(),
+            });
             write_journal(&self.config, &intent)?;
             let old_name = CString::new(name.clone()).map_err(|_| FilesError::InvalidName)?;
             let trash = CString::new("trash").map_err(|_| FilesError::Io)?;
@@ -1074,6 +1098,11 @@ impl FilesState {
             committed.state = OperationState::Committed;
             committed.size_bytes = Some(live.1.size_bytes);
             committed.etag = Some(live.1.etag.clone());
+            committed.evidence = Some(EvidenceReceipt {
+                entry: live.1.clone(),
+                digest: Some(live.2.clone()),
+                disposition: "trash".into(),
+            });
             if write_journal(&self.config, &committed).is_err() {
                 let mut next = op.journal.clone();
                 next.state = OperationState::Ambiguous;
@@ -1089,7 +1118,12 @@ impl FilesState {
             inner.active = None;
             return Ok(CommitReceipt {
                 state: OperationState::Committed,
-                entry: live.1,
+                entry: live.1.clone(),
+                evidence: Some(EvidenceReceipt {
+                    entry: live.1,
+                    digest: Some(live.2),
+                    disposition: "trash".into(),
+                }),
             });
         }
         if op.journal.state != OperationState::Staged {
@@ -1163,6 +1197,7 @@ impl FilesState {
         payload_file.sync_all().map_err(|_| FilesError::Io)?;
 
         let is_replace = op.journal.kind == "REPLACE";
+        let mut replaced_evidence: Option<EvidenceReceipt> = None;
         if is_replace {
             let expected = op
                 .journal
@@ -1170,7 +1205,7 @@ impl FilesState {
                 .clone()
                 .ok_or(FilesError::Conflict)?;
             match open_live_entry(&self.config, &op.journal.name) {
-                Ok((_, entry)) => {
+                Ok((_, entry, _digest)) => {
                     if entry.etag != expected {
                         let mut next = op.journal.clone();
                         next.state = OperationState::Failed;
@@ -1199,8 +1234,17 @@ impl FilesState {
                 Err(error) => return Err(error),
             }
         }
+        if is_replace {
+            let (_, old_entry, old_digest) = open_live_entry(&self.config, &op.journal.name)?;
+            replaced_evidence = Some(EvidenceReceipt {
+                entry: old_entry,
+                digest: Some(old_digest),
+                disposition: "payload".into(),
+            });
+        }
         let mut intent = op.journal.clone();
         intent.state = OperationState::PublishIntent;
+        intent.evidence = replaced_evidence.clone();
         write_journal(&self.config, &intent)?;
         let name = CString::new(op.journal.name.clone()).map_err(|_| FilesError::InvalidName)?;
         let rc = unsafe {
@@ -1258,6 +1302,7 @@ impl FilesState {
             &digest,
         ));
         committed.state = OperationState::Committed;
+        committed.evidence = replaced_evidence;
         if write_journal(&self.config, &committed).is_err() {
             let mut next = op.journal.clone();
             next.state = OperationState::Ambiguous;
@@ -1279,6 +1324,7 @@ impl FilesState {
                 size_bytes: size,
                 etag,
             },
+            evidence: committed.evidence.clone(),
         })
     }
 
@@ -1360,7 +1406,7 @@ impl FilesState {
         if inner.active.is_some() {
             return Err(FilesError::ReadBlocked);
         }
-        let (_, entry) = open_live_entry(&self.config, name)?;
+        let (_, entry, _) = open_live_entry(&self.config, name)?;
         if let Some(expected) = expected {
             if expected != entry.etag {
                 return Err(FilesError::TargetStale);
@@ -1382,7 +1428,7 @@ impl FilesState {
         if inner.active.is_some() {
             return Err(FilesError::ReadBlocked);
         }
-        let (mut file, entry) = open_live_entry(&self.config, name)?;
+        let (mut file, entry, _) = open_live_entry(&self.config, name)?;
         if let Some(expected) = expected {
             if expected != entry.etag {
                 return Err(FilesError::TargetStale);
@@ -1456,6 +1502,7 @@ fn view(journal: &Journal) -> OperationView {
         digest: journal.digest.clone(),
         etag: journal.etag.clone(),
         kind: (journal.kind != "CREATE").then(|| journal.kind.clone()),
+        evidence: journal.evidence.clone(),
         entry: if journal.kind != "CREATE" && journal.state == OperationState::Committed {
             journal
                 .size_bytes
@@ -2292,6 +2339,35 @@ mod tests {
         }
     }
 
+    fn kind_intent(kind: &str, name: &str, expected_etag: Option<String>) -> CreateIntent {
+        let mut value = intent(name);
+        value.kind = kind.into();
+        value.expected_absent = kind == "CREATE";
+        value.expected_etag = expected_etag;
+        value
+    }
+
+    async fn publish(state: &FilesState, value: CreateIntent, bytes: &[u8]) -> CommitReceipt {
+        let op = state.reserve(value, "epoch-1").await.expect("reserve");
+        if op.kind.as_deref() != Some("DELETE") {
+            let (file, _) = state.begin_payload(&op.operation_id).await.expect("begin");
+            {
+                use std::io::Write;
+                let mut f = file.try_clone().unwrap();
+                f.write_all(bytes).unwrap();
+            }
+            let digest = format!("{:x}", Sha256::digest(bytes));
+            state
+                .finish_payload(&op.operation_id, file, digest, bytes.len() as u64)
+                .await
+                .expect("finish");
+        }
+        state
+            .commit(&op.operation_id, "epoch-1")
+            .await
+            .expect("commit")
+    }
+
     #[test]
     fn accepts_only_canonical_lowercase_txt_or_json_names() {
         assert!(validate_name("notes.txt").is_ok());
@@ -2883,6 +2959,19 @@ mod tests {
             value["capabilities"]["limits"]["maxFileBytes"],
             MAX_FILE_BYTES
         );
+        assert_eq!(journal.kind, "CREATE");
+        for key in ["replaceIntent", "deleteIntent"] {
+            let parsed: CreateIntent =
+                serde_json::from_value(value[key].clone()).expect("new intent");
+            assert!(parsed.expected_etag.is_some());
+            assert!(!parsed.expected_absent);
+        }
+        let delete_receipt: CommitReceipt =
+            serde_json::from_value(value["deleteReceipt"].clone()).expect("delete receipt");
+        assert_eq!(
+            delete_receipt.evidence.expect("evidence").disposition,
+            "trash"
+        );
     }
 
     #[test]
@@ -3128,5 +3217,228 @@ mod tests {
             "a".repeat(64),
             '"'
         )));
+    }
+    #[tokio::test]
+    async fn item10_list_entry_content_and_if_match() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let receipt = publish(&state, intent("notes.txt"), b"hello").await;
+        let list = state.list_entries("epoch-1").await.expect("list");
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list["items"][0]["name"], "notes.txt");
+        assert_eq!(list["items"][0]["sizeBytes"], 5);
+        let entry = state
+            .read_entry("notes.txt", "epoch-1", None)
+            .await
+            .expect("entry");
+        assert_eq!(entry.etag, receipt.entry.etag);
+        assert_eq!(
+            state
+                .read_entry("notes.txt", "epoch-1", Some("\"v1.bad\""))
+                .await
+                .unwrap_err(),
+            FilesError::TargetStale
+        );
+        assert!(state
+            .read_entry("notes.txt", "epoch-1", Some(&receipt.entry.etag))
+            .await
+            .is_ok());
+        let (bytes, _) = state
+            .read_content("notes.txt", "epoch-1", Some(&receipt.entry.etag))
+            .await
+            .expect("content");
+        assert_eq!(bytes, b"hello");
+        let active = state
+            .reserve(intent("other.txt"), "epoch-1")
+            .await
+            .expect("reserve");
+        assert_eq!(
+            state
+                .read_entry("notes.txt", "epoch-1", None)
+                .await
+                .unwrap_err(),
+            FilesError::ReadBlocked
+        );
+        state
+            .seal(&active.operation_id, "epoch-1")
+            .await
+            .expect("seal");
+    }
+
+    #[tokio::test]
+    async fn item10_replace_exchange_keeps_displaced_payload_and_new_generation() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let first = publish(&state, intent("notes.txt"), b"same").await;
+        let op = state
+            .reserve(
+                kind_intent("REPLACE", "notes.txt", Some(first.entry.etag.clone())),
+                "epoch-1",
+            )
+            .await
+            .expect("reserve replace");
+        let (file, _) = state.begin_payload(&op.operation_id).await.expect("begin");
+        {
+            use std::io::Write;
+            let mut f = file.try_clone().unwrap();
+            f.write_all(b"same").unwrap();
+        }
+        let digest = format!("{:x}", Sha256::digest(b"same"));
+        state
+            .finish_payload(&op.operation_id, file, digest, 4)
+            .await
+            .expect("finish");
+        let receipt = state
+            .commit(&op.operation_id, "epoch-1")
+            .await
+            .expect("commit");
+        assert_ne!(receipt.entry.etag, first.entry.etag);
+        assert_eq!(receipt.entry.etag.len(), 69);
+        let evidence = receipt.evidence.expect("evidence");
+        assert_eq!(evidence.disposition, "payload");
+        assert_eq!(evidence.entry.etag, first.entry.etag);
+        assert_eq!(
+            fs::read(fixture.workspace.join("notes.txt")).unwrap(),
+            b"same"
+        );
+        let displaced = fixture
+            .workspace
+            .join(TMP_DIR)
+            .join(&op.operation_id)
+            .join("payload");
+        assert_eq!(fs::read(displaced).unwrap(), b"same");
+        let status = state.status(&op.operation_id).await.expect("status");
+        assert_eq!(status.kind.as_deref(), Some("REPLACE"));
+        assert_eq!(
+            status.evidence.expect("status evidence").disposition,
+            "payload"
+        );
+    }
+
+    #[tokio::test]
+    async fn item10_replace_refuses_stale_and_absent_without_mutation() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let first = publish(&state, intent("notes.txt"), b"old").await;
+        let bogus = format!("\"v1.{}\"", "f".repeat(64));
+        let op = state
+            .reserve(kind_intent("REPLACE", "notes.txt", Some(bogus)), "epoch-1")
+            .await
+            .expect("reserve stale");
+        let (file, _) = state.begin_payload(&op.operation_id).await.expect("begin");
+        {
+            use std::io::Write;
+            let mut f = file.try_clone().unwrap();
+            f.write_all(b"new").unwrap();
+        }
+        let digest = format!("{:x}", Sha256::digest(b"new"));
+        state
+            .finish_payload(&op.operation_id, file, digest, 3)
+            .await
+            .expect("finish");
+        assert_eq!(
+            state.commit(&op.operation_id, "epoch-1").await.unwrap_err(),
+            FilesError::TargetStale
+        );
+        assert_eq!(
+            fs::read(fixture.workspace.join("notes.txt")).unwrap(),
+            b"old"
+        );
+        let absent = state
+            .reserve(
+                kind_intent("REPLACE", "missing.txt", Some(first.entry.etag.clone())),
+                "epoch-1",
+            )
+            .await
+            .expect("reserve absent");
+        let (file, _) = state
+            .begin_payload(&absent.operation_id)
+            .await
+            .expect("begin absent");
+        {
+            use std::io::Write;
+            let mut f = file.try_clone().unwrap();
+            f.write_all(b"x").unwrap();
+        }
+        let digest = format!("{:x}", Sha256::digest(b"x"));
+        state
+            .finish_payload(&absent.operation_id, file, digest, 1)
+            .await
+            .expect("finish absent");
+        assert_eq!(
+            state
+                .commit(&absent.operation_id, "epoch-1")
+                .await
+                .unwrap_err(),
+            FilesError::TargetAbsent
+        );
+    }
+
+    #[tokio::test]
+    async fn item10_delete_quarantines_to_trash_and_refuses_payload() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let first = publish(&state, intent("gone.txt"), b"trash me").await;
+        let op = state
+            .reserve(
+                kind_intent("DELETE", "gone.txt", Some(first.entry.etag.clone())),
+                "epoch-1",
+            )
+            .await
+            .expect("reserve delete");
+        assert_eq!(
+            state.begin_payload(&op.operation_id).await.unwrap_err(),
+            FilesError::InvalidIntent
+        );
+        let receipt = state
+            .commit(&op.operation_id, "epoch-1")
+            .await
+            .expect("delete");
+        assert_eq!(receipt.entry.etag, first.entry.etag);
+        assert_eq!(receipt.evidence.expect("evidence").disposition, "trash");
+        assert!(!fixture.workspace.join("gone.txt").exists());
+        let trash = fixture
+            .workspace
+            .join(TMP_DIR)
+            .join(&op.operation_id)
+            .join("trash");
+        assert_eq!(fs::read(trash).unwrap(), b"trash me");
+        let status = state.status(&op.operation_id).await.expect("status");
+        assert_eq!(status.kind.as_deref(), Some("DELETE"));
+        assert_eq!(status.evidence.expect("evidence").disposition, "trash");
+    }
+
+    #[tokio::test]
+    async fn item10_strict_intent_validation_and_list_unsafe_fails_closed() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        let mut unknown = intent("notes.txt");
+        unknown.kind = "MOVE".into();
+        assert_eq!(
+            state.reserve(unknown, "epoch-1").await.unwrap_err(),
+            FilesError::InvalidIntent
+        );
+        let weak = kind_intent("DELETE", "notes.txt", Some("W/\"v1.a\"".into()));
+        assert_eq!(
+            state.reserve(weak, "epoch-1").await.unwrap_err(),
+            FilesError::InvalidIntent
+        );
+        let create_with_tag = kind_intent(
+            "CREATE",
+            "notes.txt",
+            Some(format!("\"v1.{}\"", "a".repeat(64))),
+        );
+        assert_eq!(
+            state.reserve(create_with_tag, "epoch-1").await.unwrap_err(),
+            FilesError::InvalidIntent
+        );
+        fs::write(fixture.workspace.join("bad.sh"), b"x").unwrap();
+        assert_eq!(
+            state.list_entries("epoch-1").await.unwrap_err(),
+            FilesError::EntriesUnavailable
+        );
+        fs::remove_file(fixture.workspace.join("bad.sh")).unwrap();
+        let list = state.list_entries("epoch-1").await.expect("clean list");
+        assert_eq!(list["items"].as_array().unwrap().len(), 0);
     }
 }
