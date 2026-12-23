@@ -449,10 +449,16 @@ Stable-v1 gap, and is advertised as unsupported by `GET /api/info` (SPEC §8.5).
 
 ### 7.4 Long-term product direction — owner decision 2026-12-23 (not current implementation scope)
 
-The owner confirmed MinePanel's long-term identity as a lightweight, self-hosted, extensible
-Minecraft management platform for administrators, moderators and players across multiple native
-clients. The binding architectural compatibility constraints and security rules are normative in
-`SPEC.md` §21; this section records their roadmap placement and boundary:
+The owner confirmed MinePanel's product positioning and long-term identity:
+**self-hosted Minecraft server management for admins and players — one panel, two perspectives**.
+Administrators manage their servers and infrastructure; players access their server-specific
+statistics, activity and future features. MinePanel remains self-hosted, open source, multi-backend
+and independent of any required cloud service. This is a lightweight, extensible Minecraft management
+platform for administrators, moderators and players across multiple native clients; always distinguish
+implemented backend capabilities from currently available client features. The main website redesign is
+owned and handled separately by ChatGPT and does not alter backend priorities or this sequence. The
+binding architectural compatibility constraints and security rules are normative in `SPEC.md` §21; this
+section records their roadmap placement and boundary:
 
 * **Sequence:** complete the committed NestJS backend → independent comprehensive backend audit →
   resolve blockers and establish a verified baseline → port to Elysia 2 when a suitable stable release

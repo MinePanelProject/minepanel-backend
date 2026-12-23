@@ -53,7 +53,7 @@ Normative language, defined once and used consistently:
 
 ## 3. Product scope and supported clients
 
-MinePanel is a self-hosted Minecraft server management panel. A single `docker compose up` on the operator's own host brings up the backend, PostgreSQL, Caddy (HTTPS) and the Minecraft container runtime. The backend manages PostgreSQL for state, controls Minecraft server containers through the Docker socket, and exposes a REST + WebSocket API.
+MinePanel is self-hosted Minecraft server management for admins and players — one panel, two perspectives. A single `docker compose up` on the operator's own host brings up the backend, PostgreSQL, Caddy (HTTPS) and the Minecraft container runtime. The backend manages PostgreSQL for state, controls Minecraft server containers through the Docker socket, and exposes a REST + WebSocket API. Administrators manage their servers and infrastructure; players access their server-specific statistics, activity and future features. MinePanel remains self-hosted, open source, multi-backend and independent of any required cloud service. Documentation and clients MUST distinguish implemented backend capabilities from currently available client features.
 
 **Clients — implemented vs planned:**
 
@@ -1059,6 +1059,19 @@ NestJS backend → independent comprehensive backend audit → resolve blockers 
 Elysia 2 port when a suitable stable release exists → behavioral parity/security/reliability/
 performance verification → PWA → mobile app → Minecraft client mod → coordinated public launch. No
 PWA, mobile or mod implementation is allocated during the current backend phase.
+
+### 21.0 Product positioning — owner alignment 2026-12-23
+
+MinePanel is **self-hosted Minecraft server management for admins and players — one panel, two
+perspectives**. Administrators manage their servers and infrastructure; players access their
+server-specific statistics, activity and future features. MinePanel remains self-hosted, open source,
+multi-backend and independent of any required cloud service.
+
+This positioning applies across backend architecture, documentation, READMEs and future client
+development. Always distinguish implemented backend capabilities from currently available client
+features: a capability behind a flag, an internal service, or a planned protocol surface is not a
+currently available client feature. The main website redesign is owned and handled separately by
+ChatGPT and does not change backend priorities or the backend-first sequence.
 
 ### 21.1 Product identity and clients
 

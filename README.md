@@ -6,7 +6,7 @@
 
 <div align="center">
 
-**Self-hosted Minecraft server management panel - one `docker compose up` away.**
+**Self-hosted Minecraft server management for admins and players. One panel. Two perspectives.**
 
 [minepanel.xyz](https://minepanel.xyz) · [Deployment Guide](./docs/deployment.md)
 
@@ -14,10 +14,17 @@
 
 ---
 
-MinePanel is a self-hosted Minecraft server management panel. It runs entirely on your own hardware via
-Docker - no cloud lock-in, no external services. This repository is the backend: a **NestJS REST +
-WebSocket API** that manages authentication, spawns Minecraft server containers through the Docker
-socket, and serves the hosted protocol-1 dashboard ([`minepanel-pwa`](https://github.com/MinePanelProject/minepanel-pwa)).
+MinePanel is self-hosted Minecraft server management for admins and players — one panel, two
+perspectives. It runs entirely on your own hardware via Docker — no cloud lock-in, no external
+services. Administrators manage their servers and infrastructure; players access their server-specific
+statistics, activity and future features. This repository is the backend: a **NestJS REST + WebSocket
+API** that manages authentication, spawns Minecraft server containers through the Docker socket, and
+serves the hosted protocol-1 dashboard
+([`minepanel-pwa`](https://github.com/MinePanelProject/minepanel-pwa)).
+
+Implemented backend capabilities in this repository are documented separately from currently
+available client features; a backend capability does not imply that every client exposes it yet. The
+main website redesign is handled separately (ChatGPT).
 
 > **Status: v1.0 release candidate — first stable release planned at phase 3 closure.** Authentication (JWT HttpOnly
 > cookies, TOTP, admin approval, Google sign-in), the transactional first-admin bootstrap, protocol-1

@@ -30,7 +30,14 @@ versioning and capability discovery (§8), not through a shared workspace.
 
 **Ownership boundaries.** The backend owns backend behaviour and deployment. The PWA owns dashboard
 behaviour. The site owns public presentation content and owns no implementation progress: it renders
-`roadmap.json` published by the implementation repositories at request time (§9.3).
+`roadmap.json` published by the implementation repositories at request time (§9.3). The main website
+redesign is handled separately by ChatGPT and is not part of backend delivery priorities.
+
+**Product positioning.** MinePanel is self-hosted Minecraft server management for admins and players —
+one panel, two perspectives. Administrators manage their servers and infrastructure; players access
+their server-specific statistics, activity and future features. It remains self-hosted, open source,
+multi-backend and independent of any required cloud service. Implemented backend capabilities and
+currently available client features are distinct and must be documented as such.
 
 No `minepanel-mobile` repository exists. A mobile client and player portal are exploratory
 (`ROADMAP.md` §7.3).
