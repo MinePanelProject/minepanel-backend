@@ -1,5 +1,5 @@
 import { APPROVED_MINECRAFT_IMAGE } from 'src/docker/docker.service';
-import { RconAdmissionService } from 'src/servers/rcon-admission.service';
+import { RCON_BOOT_BARRIER_MS, RconAdmissionService } from 'src/servers/rcon-admission.service';
 import {
   DockerPlayerTelemetrySource,
   decodePlayerLogLines,
@@ -37,6 +37,12 @@ describe('decodePlayerLogLines', () => {
   });
 });
 
+const openAdmission = (): RconAdmissionService =>
+  new RconAdmissionService(undefined, {
+    now: () => RCON_BOOT_BARRIER_MS,
+    bootStartedAt: 0,
+  });
+
 describe('DockerPlayerTelemetrySource profile fence', () => {
   const sourceFor = (image: string, status = 'running') => {
     const docker = {
@@ -55,7 +61,7 @@ describe('DockerPlayerTelemetrySource profile fence', () => {
       samplePlayerList: async () => ({ ok: false, reason: 'unavailable' as const }),
       openManagedLogStream: async () => ({ ok: false, reason: 'source_unavailable' as const }),
     } satisfies PlayerTelemetryDockerSeam;
-    return new DockerPlayerTelemetrySource(docker, new RconAdmissionService());
+    return new DockerPlayerTelemetrySource(docker, openAdmission());
   };
 
   it('accepts only the approved pinned image and rejects paused targets', async () => {
@@ -77,7 +83,7 @@ describe('DockerPlayerTelemetrySource profile fence', () => {
 
 describe('DockerPlayerTelemetrySource telemetry admission', () => {
   it('returns admission_busy without calling Docker when the target lane is occupied and releases after sampling', async () => {
-    const admission = new RconAdmissionService();
+    const admission = openAdmission();
     const consoleLease = admission.reserveSlot('server-1', 'console');
     let dockerCalls = 0;
     const docker = {
@@ -115,6 +121,51 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
       count: 2,
     });
     expect(dockerCalls).toBe(1);
+    admission.onModuleDestroy();
+  });
+
+  it('skips boot-held pre-existing targets without Docker, exempts new provisioning and opens at the shared boundary', async () => {
+    let now = 1_000;
+    const admission = new RconAdmissionService(undefined, {
+      now: () => now,
+      bootStartedAt: 1_000,
+    });
+    let dockerCalls = 0;
+    const docker = {
+      inspectContainer: async () => {
+        throw new Error('unused');
+      },
+      samplePlayerList: async () => {
+        dockerCalls += 1;
+        return { ok: true as const, count: 1, observedAt: new Date() };
+      },
+      openManagedLogStream: async () => ({
+        ok: false as const,
+        reason: 'source_unavailable' as const,
+      }),
+    } satisfies PlayerTelemetryDockerSeam;
+    const source = new DockerPlayerTelemetrySource(docker, admission);
+
+    await expect(
+      source.sampleList('old-server', 'c-old', new AbortController().signal),
+    ).resolves.toEqual({ ok: false, reason: 'admission_busy' });
+    expect(dockerCalls).toBe(0);
+
+    admission.markProvisionedAfterBoot('new-server');
+    await expect(
+      source.sampleList('new-server', 'c-new', new AbortController().signal),
+    ).resolves.toMatchObject({ ok: true, count: 1 });
+    expect(dockerCalls).toBe(1);
+
+    await expect(
+      source.sampleList('old-server', 'c-old', new AbortController().signal),
+    ).resolves.toEqual({ ok: false, reason: 'admission_busy' });
+
+    now = 1_000 + RCON_BOOT_BARRIER_MS;
+    await expect(
+      source.sampleList('old-server', 'c-old', new AbortController().signal),
+    ).resolves.toMatchObject({ ok: true, count: 1 });
+    expect(dockerCalls).toBe(2);
     admission.onModuleDestroy();
   });
 });

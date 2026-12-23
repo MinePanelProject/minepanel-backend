@@ -1,16 +1,36 @@
 import { Test } from '@nestjs/testing';
+import { CONSOLE_COOLDOWN_MS, CONSOLE_TRANSPORT_BUDGET_MS } from 'src/console/console.constants';
 import {
   ConsoleBusyError,
   ConsoleRateLimitError,
   ConsoleStateUnavailableError,
 } from 'src/console/console.errors';
 import { PROCESS_OWNERSHIP, type ProcessOwnershipGuard } from './process-ownership';
-import { RconAdmissionService } from './rcon-admission.service';
+import {
+  RCON_ADMISSION_OPTIONS,
+  RCON_BOOT_BARRIER_MIN_MS,
+  RCON_BOOT_BARRIER_MS,
+  type RconAdmissionOptions,
+  RconAdmissionService,
+} from './rcon-admission.service';
 
 describe('RconAdmissionService', () => {
+  let monotonicNow: number;
+  const makeAdmission = (
+    ownership?: ProcessOwnershipGuard,
+    bootStartedAt = 0,
+    extra?: Partial<RconAdmissionOptions>,
+  ): RconAdmissionService =>
+    new RconAdmissionService(ownership, {
+      now: () => monotonicNow,
+      bootStartedAt,
+      ...extra,
+    });
+
   beforeEach(() => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+    monotonicNow = RCON_BOOT_BARRIER_MS;
   });
 
   afterEach(() => {
@@ -18,7 +38,7 @@ describe('RconAdmissionService', () => {
   });
 
   it('allows 6 commands per user per 60 seconds and resets the window', () => {
-    const admission = new RconAdmissionService();
+    const admission = makeAdmission();
     for (let attempt = 0; attempt < 6; attempt += 1) {
       expect(() => admission.consumeRate('user-a')).not.toThrow();
     }
@@ -30,7 +50,7 @@ describe('RconAdmissionService', () => {
   });
 
   it('allows 30 commands globally per 60 seconds across users', () => {
-    const admission = new RconAdmissionService();
+    const admission = makeAdmission();
     for (let user = 0; user < 5; user += 1) {
       for (let attempt = 0; attempt < 6; attempt += 1) {
         admission.consumeRate(`user-${user}`);
@@ -42,7 +62,7 @@ describe('RconAdmissionService', () => {
   });
 
   it('caps active user buckets at 1024 without evicting active buckets', () => {
-    const admission = new RconAdmissionService();
+    const admission = makeAdmission();
     type BucketMap = Map<string, { windowStartedAt: number; count: number }>;
     const descriptor = Object.getOwnPropertyDescriptor(admission, 'userBuckets');
     if (descriptor === undefined) throw new Error('missing userBuckets test fixture');
@@ -69,7 +89,7 @@ describe('RconAdmissionService', () => {
   });
 
   it('enforces one slot per server and four global slots', () => {
-    const admission = new RconAdmissionService();
+    const admission = makeAdmission();
     const leases = ['server-1', 'server-2', 'server-3', 'server-4'].map((id) =>
       admission.reserveSlot(id),
     );
@@ -85,7 +105,7 @@ describe('RconAdmissionService', () => {
   });
 
   it('holds server and global slots through the 10 second cooldown', () => {
-    const admission = new RconAdmissionService();
+    const admission = makeAdmission();
     const first = admission.reserveSlot('server-1');
     first.release({ cooldown: true });
     first.release({ cooldown: false });
@@ -101,7 +121,7 @@ describe('RconAdmissionService', () => {
   });
 
   it('shares four foreground slots, limits playerRead/telemetry to one each and blocks same server across lanes including cooldown', () => {
-    const admission = new RconAdmissionService();
+    const admission = makeAdmission();
     const firstRead = admission.reserveSlot('player-1', 'playerRead');
     expect(() => admission.reserveSlot('player-2', 'playerRead')).toThrow(ConsoleRateLimitError);
     expect(() => admission.reserveSlot('player-1', 'console')).toThrow(ConsoleBusyError);
@@ -125,7 +145,7 @@ describe('RconAdmissionService', () => {
   });
 
   it('keeps cross-server lanes noninterfering and telemetry self-excluded from slot leaks', () => {
-    const admission = new RconAdmissionService();
+    const admission = makeAdmission();
     const a = admission.reserveSlot('server-a', 'telemetry');
     const b = admission.reserveSlot('server-b', 'console');
     expect(() => admission.reserveSlot('server-c', 'playerRead')).not.toThrow();
@@ -135,7 +155,7 @@ describe('RconAdmissionService', () => {
   });
 
   it('clears cooldown timers on module destroy', () => {
-    const admission = new RconAdmissionService();
+    const admission = makeAdmission();
     admission.reserveSlot('server-1').release({ cooldown: true });
     expect(jest.getTimerCount()).toBe(1);
     admission.onModuleDestroy();
@@ -144,7 +164,7 @@ describe('RconAdmissionService', () => {
 
   it('denies admission while process ownership is unavailable', () => {
     const unowned: ProcessOwnershipGuard = { canAdmit: () => false, ownerEpoch: null };
-    const admission = new RconAdmissionService(unowned);
+    const admission = makeAdmission(unowned);
 
     expect(() => admission.consumeRate('user-a')).toThrow(ConsoleStateUnavailableError);
     expect(() => admission.reserveSlot('server-1', 'console')).toThrow(
@@ -158,11 +178,126 @@ describe('RconAdmissionService', () => {
   it('injects the registered process ownership value and denies until it is owned', async () => {
     const unowned: ProcessOwnershipGuard = { canAdmit: () => false, ownerEpoch: null };
     const moduleRef = await Test.createTestingModule({
-      providers: [RconAdmissionService, { provide: PROCESS_OWNERSHIP, useValue: unowned }],
+      providers: [
+        RconAdmissionService,
+        { provide: PROCESS_OWNERSHIP, useValue: unowned },
+        {
+          provide: RCON_ADMISSION_OPTIONS,
+          useValue: { now: () => monotonicNow, bootStartedAt: 0 },
+        },
+      ],
     }).compile();
     const admission = moduleRef.get(RconAdmissionService);
 
     expect(() => admission.reserveSlot('server-1', 'telemetry')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+  });
+
+  it('arms a shared boot barrier at least max(transport+cooldown, tested drain bound)', () => {
+    monotonicNow = 1_000;
+    const admission = makeAdmission(undefined, 1_000);
+    const minimum = Math.max(CONSOLE_TRANSPORT_BUDGET_MS + CONSOLE_COOLDOWN_MS, 20_000);
+    expect(RCON_BOOT_BARRIER_MIN_MS).toBe(CONSOLE_TRANSPORT_BUDGET_MS + CONSOLE_COOLDOWN_MS);
+    expect(RCON_BOOT_BARRIER_MS).toBeGreaterThanOrEqual(minimum);
+    expect(admission.bootNotBefore).toBe(1_000 + RCON_BOOT_BARRIER_MS);
+
+    const largerDrain = makeAdmission(undefined, 1_000, { testedDrainBoundMs: 25_000 });
+    expect(largerDrain.bootNotBefore).toBe(1_000 + 25_000);
+
+    const lowerDrain = makeAdmission(undefined, 1_000, { testedDrainBoundMs: 1 });
+    expect(lowerDrain.bootNotBefore).toBe(1_000 + Math.max(minimum, 20_000));
+  });
+
+  it('holds every pre-existing target across all lanes until the exact shared monotonic boundary', () => {
+    monotonicNow = 1_000;
+    const admission = makeAdmission(undefined, 1_000);
+    const deadline = admission.bootNotBefore;
+
+    for (const lane of ['console', 'playerRead', 'telemetry'] as const) {
+      expect(() => admission.reserveSlot('old-1', lane)).toThrow(ConsoleStateUnavailableError);
+      expect(() => admission.reserveSlot('old-2', lane)).toThrow(ConsoleStateUnavailableError);
+    }
+    expect(admission.isBootHeld('old-1')).toBe(true);
+    expect(admission.isBootHeld('old-2')).toBe(true);
+
+    monotonicNow = deadline - 1;
+    expect(admission.isBootHeld('old-1')).toBe(true);
+    expect(() => admission.reserveSlot('old-1', 'console')).toThrow(ConsoleStateUnavailableError);
+
+    monotonicNow = deadline;
+    expect(admission.isBootHeld('old-1')).toBe(false);
+    for (const lane of ['console', 'playerRead', 'telemetry'] as const) {
+      const lease = admission.reserveSlot('old-1', lane);
+      lease.release({ cooldown: false });
+    }
+    expect(() => admission.reserveSlot('old-2', 'console')).not.toThrow();
+  });
+
+  it('exempts brand-new provisioning marked after boot while other old targets stay held', () => {
+    monotonicNow = 1_000;
+    const admission = makeAdmission(undefined, 1_000);
+    admission.markProvisionedAfterBoot('new-1');
+
+    expect(admission.isBootHeld('new-1')).toBe(false);
+    expect(admission.isBootHeld('old-1')).toBe(true);
+    const lease = admission.reserveSlot('new-1', 'console');
+    lease.release({ cooldown: false });
+    expect(() => admission.reserveSlot('old-1', 'console')).toThrow(ConsoleStateUnavailableError);
+    expect(() => admission.reserveSlot('old-2', 'telemetry')).toThrow(ConsoleStateUnavailableError);
+  });
+
+  it('keeps the shared boot deadline monotonic across retries and does not charge slots', () => {
+    monotonicNow = 1_000;
+    const admission = makeAdmission(undefined, 1_000);
+    const deadline = admission.bootNotBefore;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      expect(() => admission.assertTargetEligible('old-1')).toThrow(ConsoleStateUnavailableError);
+      expect(() => admission.reserveSlot('old-1', 'telemetry')).toThrow(
+        ConsoleStateUnavailableError,
+      );
+    }
+    expect(admission.bootNotBefore).toBe(deadline);
+
+    const activeSlots = Object.getOwnPropertyDescriptor(admission, 'activeSlots');
+    expect(activeSlots?.value.size).toBe(0);
+    // Monotonic time moving backwards relative to wall clock does not reopen the hold.
+    monotonicNow = deadline - 1;
+    expect(admission.isBootHeld('old-1')).toBe(true);
+    monotonicNow = deadline;
+    expect(admission.isBootHeld('old-1')).toBe(false);
+  });
+
+  it('arms a fresh barrier on restart at the new monotonic boot start', () => {
+    monotonicNow = 1_000;
+    const first = makeAdmission(undefined, 1_000);
+    monotonicNow = first.bootNotBefore;
+    expect(first.isBootHeld('old-1')).toBe(false);
+
+    const restarted = makeAdmission(undefined, monotonicNow);
+    expect(restarted.bootNotBefore).toBe(monotonicNow + RCON_BOOT_BARRIER_MS);
+    expect(restarted.isBootHeld('old-1')).toBe(true);
+    expect(() => restarted.reserveSlot('old-1', 'console')).toThrow(ConsoleStateUnavailableError);
+    monotonicNow = restarted.bootNotBefore;
+    expect(restarted.isBootHeld('old-1')).toBe(false);
+    restarted.reserveSlot('old-1', 'console').release({ cooldown: false });
+  });
+
+  it('injects the boot start timestamp from the shared runtime options', async () => {
+    monotonicNow = 1_000;
+    const moduleRef = await Test.createTestingModule({
+      providers: [
+        RconAdmissionService,
+        {
+          provide: RCON_ADMISSION_OPTIONS,
+          useValue: { now: () => monotonicNow, bootStartedAt: 1_000 },
+        },
+      ],
+    }).compile();
+    const admission = moduleRef.get(RconAdmissionService);
+
+    expect(admission.bootNotBefore).toBe(1_000 + RCON_BOOT_BARRIER_MS);
+    expect(() => admission.reserveSlot('server-1', 'console')).toThrow(
       ConsoleStateUnavailableError,
     );
   });

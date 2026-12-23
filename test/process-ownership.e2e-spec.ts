@@ -6,7 +6,7 @@ import {
   ProcessOwnership,
   type ProcessOwnershipLogger,
 } from 'src/servers/process-ownership';
-import { RconAdmissionService } from 'src/servers/rcon-admission.service';
+import { RCON_BOOT_BARRIER_MS, RconAdmissionService } from 'src/servers/rcon-admission.service';
 import { assertSafeTestDatabase } from './test-database';
 
 jest.setTimeout(20_000);
@@ -19,6 +19,12 @@ const silentLogger: ProcessOwnershipLogger = {
 
 const makeOwnership = (databaseUrl: string): ProcessOwnership =>
   new ProcessOwnership({ databaseUrl, logger: silentLogger, connectTimeoutSeconds: 5 });
+
+const openAdmission = (ownership: ProcessOwnership): RconAdmissionService =>
+  new RconAdmissionService(ownership, {
+    now: () => RCON_BOOT_BARRIER_MS,
+    bootStartedAt: 0,
+  });
 
 const holdingLockCount = async (sql: postgres.Sql): Promise<number> => {
   const rows = await sql<{ count: number }[]>`
@@ -140,8 +146,8 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     expect(second.canAdmit()).toBe(false);
     expect(second.ownerEpoch).toBeNull();
 
-    const firstAdmission = new RconAdmissionService(first);
-    const secondAdmission = new RconAdmissionService(second);
+    const firstAdmission = openAdmission(first);
+    const secondAdmission = openAdmission(second);
     expect(() => secondAdmission.consumeRate('user-a')).toThrow(ConsoleStateUnavailableError);
     expect(() => secondAdmission.reserveSlot('server-1', 'console')).toThrow(
       ConsoleStateUnavailableError,
@@ -172,7 +178,7 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     const first = track(makeOwnership(testDatabaseUrl));
     const second = track(makeOwnership(testDatabaseUrl));
     await expect(first.startup()).resolves.toEqual({ ok: true });
-    const admission = new RconAdmissionService(first);
+    const admission = openAdmission(first);
 
     const drainEntered = deferred();
     const drainGate = deferred();
@@ -222,7 +228,7 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     const first = track(makeOwnership(testDatabaseUrl));
     const second = track(makeOwnership(testDatabaseUrl));
     await expect(first.startup()).resolves.toEqual({ ok: true });
-    const admission = new RconAdmissionService(first);
+    const admission = openAdmission(first);
 
     const lost = new Promise<void>((resolve) => {
       first.onOwnershipLost(resolve);
@@ -244,5 +250,26 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     await expect(second.startup()).resolves.toEqual({ ok: true });
     await expect(first.teardown()).resolves.toEqual({ drained: true });
     expect(first.state).toBe('released');
+  });
+
+  it('holds boot barrier across real ownership and opens at the monotonic boundary while exempting new provisioning', async () => {
+    let now = 1_000;
+    const first = track(makeOwnership(testDatabaseUrl));
+    await expect(first.startup()).resolves.toEqual({ ok: true });
+    const admission = new RconAdmissionService(first, {
+      now: () => now,
+      bootStartedAt: 1_000,
+    });
+
+    expect(admission.isBootHeld('pre-existing-server')).toBe(true);
+    expect(() => admission.reserveSlot('pre-existing-server', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    admission.markProvisionedAfterBoot('brand-new-server');
+    admission.reserveSlot('brand-new-server', 'console').release({ cooldown: false });
+
+    now = admission.bootNotBefore;
+    admission.reserveSlot('pre-existing-server', 'console').release({ cooldown: false });
+    await expect(first.teardown()).resolves.toEqual({ drained: true });
   });
 });

@@ -22,6 +22,7 @@ import { RealtimeModule } from './realtime/realtime.module';
 import { SchedulerModule } from './scheduler/scheduler.module';
 import { SchedulerBackupModule } from './scheduler/scheduler-backup.module';
 import { PROCESS_OWNERSHIP, type ProcessOwnershipGuard } from './servers/process-ownership';
+import { RCON_ADMISSION_OPTIONS } from './servers/rcon-admission.service';
 import { ServersModule } from './servers/servers.module';
 import { SetupModule } from './setup/setup.module';
 import { SystemEventsModule } from './system-events/system-events.module';
@@ -85,12 +86,15 @@ import { UsersModule } from './users/users.module';
   ],
 })
 export class AppModule {
-  static forRoot(processOwnership: ProcessOwnershipGuard): DynamicModule {
+  static forRoot(processOwnership: ProcessOwnershipGuard, bootStartedAt?: number): DynamicModule {
     return {
       module: AppModule,
       global: true,
-      providers: [{ provide: PROCESS_OWNERSHIP, useValue: processOwnership }],
-      exports: [PROCESS_OWNERSHIP],
+      providers: [
+        { provide: PROCESS_OWNERSHIP, useValue: processOwnership },
+        { provide: RCON_ADMISSION_OPTIONS, useValue: { bootStartedAt } },
+      ],
+      exports: [PROCESS_OWNERSHIP, RCON_ADMISSION_OPTIONS],
     };
   }
 }

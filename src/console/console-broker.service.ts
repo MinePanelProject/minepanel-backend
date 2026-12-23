@@ -120,6 +120,7 @@ export class ConsoleBrokerService implements ConsoleBroker {
       localContainerId: server.containerId,
     });
 
+    this.admissionService.assertTargetEligible(server.id);
     this.admissionService.consumeRate(principal.userId);
     const lease = this.admissionService.reserveSlot(server.id);
 

@@ -45,6 +45,7 @@ import {
   lockLifecycle,
 } from './lifecycle-fence';
 import { type PublicServer, toPublicServer } from './public-server';
+import { RconAdmissionService } from './rcon-admission.service';
 import { type RequestableServerProjection, type ServerPrincipal } from './server-access';
 
 type Tx = Parameters<Parameters<DrizzleDB['transaction']>[0]>[0];
@@ -85,6 +86,7 @@ export class ServersService implements OnModuleInit {
     private readonly configService: ConfigService,
     private readonly audit: AuditService,
     private readonly systemEvents: SystemEventsService,
+    private readonly admission: RconAdmissionService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -551,6 +553,9 @@ export class ServersService implements OnModuleInit {
     if (!running) {
       throw new InternalServerErrorException('Failed to finalize running server state');
     }
+    // Brand-new provisioning is not a pre-existing startup target and is not
+    // held by the boot barrier after its managed start reaches RUNNING.
+    this.admission.markProvisionedAfterBoot(running.id);
 
     await this.audit.record({
       actor: userActor(principal.id),

@@ -157,6 +157,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
       accessType: 'OPEN',
     });
     trackedServerIds.add(id);
+    app.get(RconAdmissionService).markProvisionedAfterBoot(id);
     return id;
   };
 
@@ -337,7 +338,9 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
   });
 
   afterEach(() => {
-    app.get(RconAdmissionService).onModuleDestroy();
+    const admission = app.get(RconAdmissionService);
+    admission.onModuleDestroy();
+    for (const id of trackedServerIds) admission.markProvisionedAfterBoot(id);
     transportExecute.mockReset();
     setupDefaultTransport();
     jest.restoreAllMocks();

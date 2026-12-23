@@ -41,6 +41,7 @@ import {
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { CreateServerDto } from './dto/create-server.dto';
 import { ListServersQueryDto } from './dto/list-servers-query.dto';
+import { RconAdmissionService } from './rcon-admission.service';
 import { type ServerPrincipal } from './server-access';
 import { ServersService } from './servers.service';
 
@@ -132,6 +133,7 @@ const resourceResponse = (error: HttpException | undefined) => error?.getRespons
 
 describe('ServersService', () => {
   let service: ServersService;
+  let admission: RconAdmissionService;
   let db: TestDb;
   let docker: Pick<
     DockerService,
@@ -255,6 +257,7 @@ describe('ServersService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         ServersService,
+        RconAdmissionService,
         { provide: DRIZZLE, useValue: db },
         { provide: DockerService, useValue: docker },
         { provide: ConfigService, useValue: config },
@@ -264,6 +267,7 @@ describe('ServersService', () => {
     }).compile();
 
     service = module.get<ServersService>(ServersService);
+    admission = module.get<RconAdmissionService>(RconAdmissionService);
   });
 
   describe('visibility and requester propagation', () => {
@@ -628,6 +632,8 @@ describe('ServersService', () => {
 
       expect(result).toEqual(expect.objectContaining({ id: 'server-1', status: 'RUNNING' }));
       expect(result).not.toHaveProperty('containerId');
+      expect(admission.isBootHeld('server-1')).toBe(false);
+      expect(admission.isBootHeld('pre-existing-server')).toBe(true);
       expect(insertedValues[0]).toEqual(
         expect.objectContaining({
           status: 'CREATING',

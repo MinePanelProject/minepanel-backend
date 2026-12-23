@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import { Inject, Injectable, type OnModuleDestroy, Optional } from '@nestjs/common';
 import {
   ConsoleBusyError,
@@ -15,6 +16,19 @@ export const RCON_MAX_RATE_BUCKETS = 1024;
 export const RCON_MAX_SLOTS = 4;
 export const RCON_MAX_PLAYER_READ_SLOTS = 1;
 export const RCON_MAX_TELEMETRY_SLOTS = 1;
+
+export const RCON_BOOT_BARRIER_MIN_MS = RCON_TRANSPORT_BUDGET_MS + RCON_COOLDOWN_MS;
+// No larger tested drain bound exists yet; future shutdown/drain evidence may raise this floor.
+export const RCON_TESTED_DRAIN_BOUND_MS = 0;
+export const RCON_BOOT_BARRIER_MS = Math.max(RCON_BOOT_BARRIER_MIN_MS, RCON_TESTED_DRAIN_BOUND_MS);
+
+export const RCON_ADMISSION_OPTIONS = Symbol('RCON_ADMISSION_OPTIONS');
+
+export interface RconAdmissionOptions {
+  readonly now?: () => number;
+  readonly bootStartedAt?: number;
+  readonly testedDrainBoundMs?: number;
+}
 
 export type RconAdmissionLane = 'console' | 'playerRead' | 'telemetry';
 
@@ -50,12 +64,39 @@ export class RconAdmissionService implements OnModuleDestroy {
   private readonly userBuckets = new Map<string, RateBucket>();
   private globalBucket: RateBucket | undefined;
   private readonly activeSlots = new Map<string, SlotRecord>();
+  private readonly monotonicNow: () => number;
+  private readonly provisionedAfterBoot = new Set<string>();
+  readonly bootNotBefore: number;
 
   constructor(
     @Optional()
     @Inject(PROCESS_OWNERSHIP)
     private readonly ownership?: ProcessOwnershipGuard,
-  ) {}
+    @Optional()
+    @Inject(RCON_ADMISSION_OPTIONS)
+    options?: RconAdmissionOptions,
+  ) {
+    this.monotonicNow = options?.now ?? (() => performance.now());
+    const bootStartedAt = options?.bootStartedAt ?? this.monotonicNow();
+    const barrierMs = Math.max(
+      RCON_BOOT_BARRIER_MIN_MS,
+      options?.testedDrainBoundMs ?? RCON_TESTED_DRAIN_BOUND_MS,
+    );
+    this.bootNotBefore = bootStartedAt + barrierMs;
+  }
+
+  isBootHeld(serverId: string): boolean {
+    return this.monotonicNow() < this.bootNotBefore && !this.provisionedAfterBoot.has(serverId);
+  }
+
+  markProvisionedAfterBoot(serverId: string): void {
+    this.provisionedAfterBoot.add(serverId);
+  }
+
+  assertTargetEligible(serverId: string): void {
+    this.assertProcessOwned();
+    this.assertBootAllowed(serverId);
+  }
 
   consumeRate(userId: string): void {
     this.assertProcessOwned();
@@ -87,6 +128,7 @@ export class RconAdmissionService implements OnModuleDestroy {
 
   reserveSlot(serverId: string, lane: RconAdmissionLane = 'console'): RconSlotLease {
     this.assertProcessOwned();
+    this.assertBootAllowed(serverId);
     if (this.activeSlots.has(serverId)) {
       throw new ConsoleBusyError();
     }
@@ -140,10 +182,17 @@ export class RconAdmissionService implements OnModuleDestroy {
     this.activeSlots.clear();
     this.userBuckets.clear();
     this.globalBucket = undefined;
+    this.provisionedAfterBoot.clear();
   }
 
   private assertProcessOwned(): void {
     if (this.ownership !== undefined && !this.ownership.canAdmit()) {
+      throw new ConsoleStateUnavailableError();
+    }
+  }
+
+  private assertBootAllowed(serverId: string): void {
+    if (this.isBootHeld(serverId)) {
       throw new ConsoleStateUnavailableError();
     }
   }

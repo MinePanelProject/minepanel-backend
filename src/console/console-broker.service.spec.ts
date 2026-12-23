@@ -4,7 +4,11 @@ import { AuditService } from 'src/audit/audit.service';
 import { AUDIT_ACTIONS, SYSTEM_EVENT_TYPES } from 'src/audit/audit-actions';
 import { DRIZZLE } from 'src/db/db.module';
 import { modPermissions, users } from 'src/db/schema';
-import { RconAdmissionService } from 'src/servers/rcon-admission.service';
+import {
+  RCON_ADMISSION_OPTIONS,
+  RCON_BOOT_BARRIER_MS,
+  RconAdmissionService,
+} from 'src/servers/rcon-admission.service';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import {
@@ -68,6 +72,7 @@ describe('ConsoleBrokerService', () => {
   let dbLimit: jest.Mock;
   let permissionLimit: jest.Mock;
   let dbTransaction: jest.Mock;
+  let monotonicNow: number;
 
   const setupTransport = (
     implementation?: (
@@ -87,6 +92,7 @@ describe('ConsoleBrokerService', () => {
 
   beforeEach(async () => {
     jest.useRealTimers();
+    monotonicNow = RCON_BOOT_BARRIER_MS;
     configGet = jest.fn((key: string) => (key === 'SERVER_CONSOLE_ENABLED' ? 'true' : undefined));
     findVisible = jest.fn().mockResolvedValue(serverRow);
     transportExecute = jest.fn();
@@ -136,6 +142,10 @@ describe('ConsoleBrokerService', () => {
       providers: [
         ConsoleBrokerService,
         RconAdmissionService,
+        {
+          provide: RCON_ADMISSION_OPTIONS,
+          useValue: { now: () => monotonicNow, bootStartedAt: 0 },
+        },
         { provide: ConfigService, useValue: { get: configGet } },
         { provide: ServersService, useValue: { findVisibleServerForConsole: findVisible } },
         { provide: CONSOLE_TRANSPORT, useValue: { execute: transportExecute } },
@@ -596,5 +606,29 @@ describe('ConsoleBrokerService', () => {
     ).rejects.toBeInstanceOf(ConsoleRateLimitError);
     expect(transportExecute).not.toHaveBeenCalled();
     expect(auditRecord).toHaveBeenCalledTimes(12);
+  });
+
+  it('fails closed with ConsoleStateUnavailable during boot hold without rate, audit, transaction or transport', async () => {
+    monotonicNow = 0;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      await expect(
+        broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
+      ).rejects.toBeInstanceOf(ConsoleStateUnavailableError);
+    }
+    expect(transportExecute).not.toHaveBeenCalled();
+    expect(auditRecord).not.toHaveBeenCalled();
+    expect(dbTransaction).not.toHaveBeenCalled();
+
+    monotonicNow = RCON_BOOT_BARRIER_MS;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      await expect(
+        broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
+      ).resolves.toMatchObject({ output: 'ok\n' });
+    }
+    transportExecute.mockClear();
+    await expect(
+      broker.execute({ kind: 'USER', userId: adminId }, serverId, { command: 'list' }),
+    ).rejects.toBeInstanceOf(ConsoleRateLimitError);
+    expect(transportExecute).not.toHaveBeenCalled();
   });
 });

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
@@ -61,6 +62,7 @@ async function bootstrap() {
     );
     throw new Error('process ownership unavailable');
   }
+  const bootStartedAt = performance.now();
 
   const consoleFlag = parseConsoleFlag(configService.get<string>('SERVER_CONSOLE_ENABLED'));
   if (consoleFlag.invalid) {
@@ -135,7 +137,9 @@ async function bootstrap() {
     }
   }
 
-  const app = await NestFactory.create(AppModule.forRoot(ownership), { logger });
+  const app = await NestFactory.create(AppModule.forRoot(ownership, bootStartedAt), {
+    logger,
+  });
 
   // the only inbound path is the Caddy reverse proxy on the app network:
   // honor X-Forwarded-* from it so protocol/host detection (CSRF same-origin

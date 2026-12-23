@@ -173,6 +173,7 @@ describe('Console broker MOD authorization (PostgreSQL e2e, mocked Docker transp
       accessType: values.accessType,
     });
     trackedServerIds.add(id);
+    app.get(RconAdmissionService).markProvisionedAfterBoot(id);
     return id;
   };
 
@@ -391,7 +392,9 @@ describe('Console broker MOD authorization (PostgreSQL e2e, mocked Docker transp
   });
 
   afterEach(() => {
-    app.get(RconAdmissionService).onModuleDestroy();
+    const admission = app.get(RconAdmissionService);
+    admission.onModuleDestroy();
+    for (const id of trackedServerIds) admission.markProvisionedAfterBoot(id);
     transportExecute.mockReset();
     setupDefaultTransport();
     jest.restoreAllMocks();

@@ -1,5 +1,9 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { ConsoleBusyError, ConsoleRateLimitError } from 'src/console/console.errors';
+import {
+  ConsoleBusyError,
+  ConsoleRateLimitError,
+  ConsoleStateUnavailableError,
+} from 'src/console/console.errors';
 import { APPROVED_MINECRAFT_IMAGE, DockerService } from 'src/docker/docker.service';
 import { DockerLogFrameDecoder } from 'src/realtime/stream-output';
 import { RconAdmissionService, type RconSlotLease } from 'src/servers/rcon-admission.service';
@@ -108,7 +112,11 @@ export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
     try {
       lease = this.admission.reserveSlot(serverId, 'telemetry');
     } catch (error) {
-      if (error instanceof ConsoleBusyError || error instanceof ConsoleRateLimitError) {
+      if (
+        error instanceof ConsoleBusyError ||
+        error instanceof ConsoleRateLimitError ||
+        error instanceof ConsoleStateUnavailableError
+      ) {
         return { ok: false, reason: 'admission_busy' };
       }
       throw error;
