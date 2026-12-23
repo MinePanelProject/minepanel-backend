@@ -1,4 +1,10 @@
-import { ConsoleBusyError, ConsoleRateLimitError } from 'src/console/console.errors';
+import { Test } from '@nestjs/testing';
+import {
+  ConsoleBusyError,
+  ConsoleRateLimitError,
+  ConsoleStateUnavailableError,
+} from 'src/console/console.errors';
+import { PROCESS_OWNERSHIP, type ProcessOwnershipGuard } from './process-ownership';
 import { RconAdmissionService } from './rcon-admission.service';
 
 describe('RconAdmissionService', () => {
@@ -134,5 +140,30 @@ describe('RconAdmissionService', () => {
     expect(jest.getTimerCount()).toBe(1);
     admission.onModuleDestroy();
     expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('denies admission while process ownership is unavailable', () => {
+    const unowned: ProcessOwnershipGuard = { canAdmit: () => false, ownerEpoch: null };
+    const admission = new RconAdmissionService(unowned);
+
+    expect(() => admission.consumeRate('user-a')).toThrow(ConsoleStateUnavailableError);
+    expect(() => admission.reserveSlot('server-1', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    const slots = Object.getOwnPropertyDescriptor(admission, 'activeSlots');
+    expect(slots?.value.size).toBe(0);
+    expect(() => admission.consumeRate('user-a')).toThrow(ConsoleStateUnavailableError);
+  });
+
+  it('injects the registered process ownership value and denies until it is owned', async () => {
+    const unowned: ProcessOwnershipGuard = { canAdmit: () => false, ownerEpoch: null };
+    const moduleRef = await Test.createTestingModule({
+      providers: [RconAdmissionService, { provide: PROCESS_OWNERSHIP, useValue: unowned }],
+    }).compile();
+    const admission = moduleRef.get(RconAdmissionService);
+
+    expect(() => admission.reserveSlot('server-1', 'telemetry')).toThrow(
+      ConsoleStateUnavailableError,
+    );
   });
 });

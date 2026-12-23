@@ -24,6 +24,7 @@ import { warnOnInvalidPlayerManagementFlags } from './player-management/player-m
 import { playerTelemetryIngress } from './player-telemetry/player-telemetry-ingress';
 import { parseSchedulerFlag } from './scheduler/scheduler.config';
 import { schedulerIngress } from './scheduler/scheduler.ingress';
+import { ProcessOwnership } from './servers/process-ownership';
 import { setupSwagger } from './swagger';
 
 const isTrimmedNonEmptyString = (value: string | undefined): value is string =>
@@ -40,6 +41,26 @@ function runProductionPreflight(configService: ConfigService): void {
 async function bootstrap() {
   const logger = new CustomLogger();
   const configService = new ConfigService();
+
+  // Single-process ownership must be proven before any startup hook, listener
+  // or RCON admission can run. Contention or unknown state fails closed.
+  const databaseUrl = configService.get<string>('DATABASE_URL');
+  if (!isTrimmedNonEmptyString(databaseUrl)) {
+    Logger.error(
+      'Process ownership unavailable: DATABASE_URL is not configured; refusing to start',
+      'Bootstrap',
+    );
+    throw new Error('process ownership unavailable');
+  }
+  const ownership = new ProcessOwnership({ databaseUrl });
+  const ownershipStartup = await ownership.startup();
+  if (!ownershipStartup.ok) {
+    Logger.error(
+      `Process ownership unavailable (${ownershipStartup.reason}); refusing to start HTTP listener and RCON admission`,
+      'Bootstrap',
+    );
+    throw new Error('process ownership unavailable');
+  }
 
   const consoleFlag = parseConsoleFlag(configService.get<string>('SERVER_CONSOLE_ENABLED'));
   if (consoleFlag.invalid) {
@@ -114,7 +135,7 @@ async function bootstrap() {
     }
   }
 
-  const app = await NestFactory.create(AppModule, { logger });
+  const app = await NestFactory.create(AppModule.forRoot(ownership), { logger });
 
   // the only inbound path is the Caddy reverse proxy on the app network:
   // honor X-Forwarded-* from it so protocol/host detection (CSRF same-origin
@@ -151,7 +172,33 @@ async function bootstrap() {
 
   app.useGlobalFilters(new DbExceptionFilter());
 
-  app.enableShutdownHooks();
+  const shutdown = async (reason: 'signal' | 'ownership_lost'): Promise<void> => {
+    let exitCode = reason === 'ownership_lost' ? 1 : 0;
+    const result = await ownership.teardown(async () => {
+      await app.close();
+    });
+    if (!result.drained) {
+      Logger.error('Shutdown drain did not complete cleanly', 'Bootstrap');
+      exitCode = 1;
+    }
+    process.exit(exitCode);
+  };
+  let shutdownStarted = false;
+  const startShutdown = (reason: 'signal' | 'ownership_lost'): void => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    void shutdown(reason);
+  };
+  ownership.onOwnershipLost(() => {
+    Logger.error('Process ownership lost; barring admission and shutting down', 'Bootstrap');
+    startShutdown('ownership_lost');
+  });
+  process.once('SIGTERM', () => {
+    startShutdown('signal');
+  });
+  process.once('SIGINT', () => {
+    startShutdown('signal');
+  });
 
   warnOnInvalidPlayerManagementFlags(configService);
   const canonicalOrigin = getCanonicalCorsOrigin(configService);

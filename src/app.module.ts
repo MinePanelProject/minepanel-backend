@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { type DynamicModule, Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
@@ -21,6 +21,7 @@ import { PlayerTelemetryModule } from './player-telemetry/player-telemetry.modul
 import { RealtimeModule } from './realtime/realtime.module';
 import { SchedulerModule } from './scheduler/scheduler.module';
 import { SchedulerBackupModule } from './scheduler/scheduler-backup.module';
+import { PROCESS_OWNERSHIP, type ProcessOwnershipGuard } from './servers/process-ownership';
 import { ServersModule } from './servers/servers.module';
 import { SetupModule } from './setup/setup.module';
 import { SystemEventsModule } from './system-events/system-events.module';
@@ -83,4 +84,13 @@ import { UsersModule } from './users/users.module';
     },
   ],
 })
-export class AppModule {}
+export class AppModule {
+  static forRoot(processOwnership: ProcessOwnershipGuard): DynamicModule {
+    return {
+      module: AppModule,
+      global: true,
+      providers: [{ provide: PROCESS_OWNERSHIP, useValue: processOwnership }],
+      exports: [PROCESS_OWNERSHIP],
+    };
+  }
+}

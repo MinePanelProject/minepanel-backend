@@ -1,5 +1,10 @@
-import { Injectable, type OnModuleDestroy } from '@nestjs/common';
-import { ConsoleBusyError, ConsoleRateLimitError } from 'src/console/console.errors';
+import { Inject, Injectable, type OnModuleDestroy, Optional } from '@nestjs/common';
+import {
+  ConsoleBusyError,
+  ConsoleRateLimitError,
+  ConsoleStateUnavailableError,
+} from 'src/console/console.errors';
+import { PROCESS_OWNERSHIP, type ProcessOwnershipGuard } from './process-ownership';
 
 export const RCON_TRANSPORT_BUDGET_MS = 10_000;
 export const RCON_COOLDOWN_MS = 10_000;
@@ -46,7 +51,14 @@ export class RconAdmissionService implements OnModuleDestroy {
   private globalBucket: RateBucket | undefined;
   private readonly activeSlots = new Map<string, SlotRecord>();
 
+  constructor(
+    @Optional()
+    @Inject(PROCESS_OWNERSHIP)
+    private readonly ownership?: ProcessOwnershipGuard,
+  ) {}
+
   consumeRate(userId: string): void {
+    this.assertProcessOwned();
     const now = Date.now();
     this.pruneExpiredBuckets(now);
 
@@ -74,6 +86,7 @@ export class RconAdmissionService implements OnModuleDestroy {
   }
 
   reserveSlot(serverId: string, lane: RconAdmissionLane = 'console'): RconSlotLease {
+    this.assertProcessOwned();
     if (this.activeSlots.has(serverId)) {
       throw new ConsoleBusyError();
     }
@@ -127,6 +140,12 @@ export class RconAdmissionService implements OnModuleDestroy {
     this.activeSlots.clear();
     this.userBuckets.clear();
     this.globalBucket = undefined;
+  }
+
+  private assertProcessOwned(): void {
+    if (this.ownership !== undefined && !this.ownership.canAdmit()) {
+      throw new ConsoleStateUnavailableError();
+    }
   }
 
   private pruneExpiredBuckets(now: number): void {

@@ -1,0 +1,248 @@
+import { spawnSync } from 'node:child_process';
+import postgres from 'postgres';
+import { ConsoleStateUnavailableError } from 'src/console/console.errors';
+import {
+  PROCESS_OWNERSHIP_LOCK_KEY,
+  ProcessOwnership,
+  type ProcessOwnershipLogger,
+} from 'src/servers/process-ownership';
+import { RconAdmissionService } from 'src/servers/rcon-admission.service';
+import { assertSafeTestDatabase } from './test-database';
+
+jest.setTimeout(20_000);
+
+const silentLogger: ProcessOwnershipLogger = {
+  log: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
+const makeOwnership = (databaseUrl: string): ProcessOwnership =>
+  new ProcessOwnership({ databaseUrl, logger: silentLogger, connectTimeoutSeconds: 5 });
+
+const holdingLockCount = async (sql: postgres.Sql): Promise<number> => {
+  const rows = await sql<{ count: number }[]>`
+    SELECT count(*)::int AS count
+      FROM pg_locks
+     WHERE locktype = 'advisory'
+       AND granted
+       AND classid::bigint = ${Math.floor(PROCESS_OWNERSHIP_LOCK_KEY / 4_294_967_296)}
+       AND objid::bigint = ${PROCESS_OWNERSHIP_LOCK_KEY % 4_294_967_296}
+  `;
+  return rows[0]?.count ?? 0;
+};
+
+const lockHolderPid = async (sql: postgres.Sql): Promise<number | undefined> => {
+  const rows = await sql<{ pid: number }[]>`
+    SELECT pid
+      FROM pg_locks
+     WHERE locktype = 'advisory'
+       AND granted
+       AND classid::bigint = ${Math.floor(PROCESS_OWNERSHIP_LOCK_KEY / 4_294_967_296)}
+       AND objid::bigint = ${PROCESS_OWNERSHIP_LOCK_KEY % 4_294_967_296}
+     LIMIT 1
+  `;
+  return rows[0]?.pid;
+};
+
+const deferred = () => {
+  let resolve: () => void = () => {};
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+};
+
+const parseProbeOutput = (stdout: string): boolean => {
+  const parsed: unknown = JSON.parse(stdout);
+  if (typeof parsed !== 'object' || parsed === null || !('acquired' in parsed)) {
+    throw new Error('unexpected advisory lock probe output');
+  }
+  return parsed.acquired === true;
+};
+
+/**
+ * Literal second OS process: fresh session attempts pg_try_advisory_lock(7334)
+ * and immediately releases it when granted.
+ */
+const probeAdvisoryLockInSecondProcess = (databaseUrl: string): boolean => {
+  const script = [
+    "import postgres from 'postgres';",
+    'const sql = postgres(process.env.TEST_DATABASE_URL, { max: 1, onnotice: () => {} });',
+    'try {',
+    '  const key = Number(process.env.PROBE_OWNERSHIP_LOCK_KEY);',
+    "  const rows = await sql.unsafe('SELECT pg_try_advisory_lock($1::bigint) AS acquired', [key]);",
+    '  const acquired = rows[0]?.acquired === true;',
+    "  if (acquired) await sql.unsafe('SELECT pg_advisory_unlock($1::bigint)', [key]);",
+    '  process.stdout.write(JSON.stringify({ acquired }));',
+    '} finally {',
+    '  await sql.end({ timeout: 2 });',
+    '}',
+  ].join('\n');
+
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      TEST_DATABASE_URL: databaseUrl,
+      PROBE_OWNERSHIP_LOCK_KEY: String(PROCESS_OWNERSHIP_LOCK_KEY),
+    },
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  if (result.error !== undefined) {
+    throw new Error(`advisory lock probe process failed: ${result.error.message}`);
+  }
+  if (result.status !== 0) {
+    throw new Error(`advisory lock probe process exited with status ${result.status}`);
+  }
+  return parseProbeOutput(result.stdout);
+};
+
+describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
+  let sql: postgres.Sql;
+  let testDatabaseUrl: string;
+  const created: ProcessOwnership[] = [];
+
+  const track = (ownership: ProcessOwnership): ProcessOwnership => {
+    created.push(ownership);
+    return ownership;
+  };
+
+  beforeAll(async () => {
+    testDatabaseUrl = assertSafeTestDatabase();
+    sql = postgres(testDatabaseUrl, { max: 1, onnotice: () => {} });
+    await sql`SELECT 1`;
+  });
+
+  afterEach(async () => {
+    for (const ownership of created.splice(0)) {
+      await ownership.teardown();
+    }
+  });
+
+  afterAll(async () => {
+    await sql.end({ timeout: 2 });
+  });
+
+  it('refuses an overlapping second owner and admission until the first tears down, then admits', async () => {
+    const first = track(makeOwnership(testDatabaseUrl));
+    const second = track(makeOwnership(testDatabaseUrl));
+
+    await expect(first.startup()).resolves.toEqual({ ok: true });
+    expect(first.state).toBe('owned');
+    expect(first.canAdmit()).toBe(true);
+    expect(first.ownerEpoch).toBe(1);
+    expect(await holdingLockCount(sql)).toBe(1);
+
+    await expect(second.startup()).resolves.toEqual({ ok: false, reason: 'contention' });
+    expect(second.state).toBe('idle');
+    expect(second.canAdmit()).toBe(false);
+    expect(second.ownerEpoch).toBeNull();
+
+    const firstAdmission = new RconAdmissionService(first);
+    const secondAdmission = new RconAdmissionService(second);
+    expect(() => secondAdmission.consumeRate('user-a')).toThrow(ConsoleStateUnavailableError);
+    expect(() => secondAdmission.reserveSlot('server-1', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    const firstLease = firstAdmission.reserveSlot('server-1', 'console');
+    firstLease.release({ cooldown: false });
+
+    expect(probeAdvisoryLockInSecondProcess(testDatabaseUrl)).toBe(false);
+
+    await expect(first.teardown()).resolves.toEqual({ drained: true });
+    expect(first.state).toBe('released');
+    expect(first.canAdmit()).toBe(false);
+    expect(await holdingLockCount(sql)).toBe(0);
+    expect(probeAdvisoryLockInSecondProcess(testDatabaseUrl)).toBe(true);
+
+    await expect(second.startup()).resolves.toEqual({ ok: true });
+    expect(second.canAdmit()).toBe(true);
+    expect(second.ownerEpoch).toBe(1);
+    expect(await holdingLockCount(sql)).toBe(1);
+    const secondLease = secondAdmission.reserveSlot('server-1', 'console');
+    secondLease.release({ cooldown: false });
+
+    await expect(second.teardown()).resolves.toEqual({ drained: true });
+    expect(await holdingLockCount(sql)).toBe(0);
+  });
+
+  it('bars admission and keeps the lock through drain, releasing only after drain resolves', async () => {
+    const first = track(makeOwnership(testDatabaseUrl));
+    const second = track(makeOwnership(testDatabaseUrl));
+    await expect(first.startup()).resolves.toEqual({ ok: true });
+    const admission = new RconAdmissionService(first);
+
+    const drainEntered = deferred();
+    const drainGate = deferred();
+    const teardownPromise = first.teardown(async () => {
+      drainEntered.resolve();
+      await drainGate.promise;
+    });
+    await drainEntered.promise;
+
+    expect(first.state).toBe('shutting-down');
+    expect(first.canAdmit()).toBe(false);
+    expect(first.ownerEpoch).toBeNull();
+    expect(() => admission.reserveSlot('server-1', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    await expect(second.startup()).resolves.toEqual({ ok: false, reason: 'contention' });
+    expect(probeAdvisoryLockInSecondProcess(testDatabaseUrl)).toBe(false);
+    expect(await holdingLockCount(sql)).toBe(1);
+
+    drainGate.resolve();
+    await expect(teardownPromise).resolves.toEqual({ drained: true });
+    expect(first.state).toBe('released');
+    expect(await holdingLockCount(sql)).toBe(0);
+
+    await expect(second.startup()).resolves.toEqual({ ok: true });
+    expect(second.canAdmit()).toBe(true);
+    await expect(second.teardown()).resolves.toEqual({ drained: true });
+  });
+
+  it('closes the pinned connection even when the drain hook fails', async () => {
+    const first = track(makeOwnership(testDatabaseUrl));
+    const second = track(makeOwnership(testDatabaseUrl));
+    await expect(first.startup()).resolves.toEqual({ ok: true });
+
+    await expect(
+      first.teardown(async () => {
+        throw new Error('drain failed');
+      }),
+    ).resolves.toEqual({ drained: false });
+    expect(first.state).toBe('released');
+    expect(await holdingLockCount(sql)).toBe(0);
+
+    await expect(second.startup()).resolves.toEqual({ ok: true });
+  });
+
+  it('invalidates ownership immediately when the pinned connection is lost', async () => {
+    const first = track(makeOwnership(testDatabaseUrl));
+    const second = track(makeOwnership(testDatabaseUrl));
+    await expect(first.startup()).resolves.toEqual({ ok: true });
+    const admission = new RconAdmissionService(first);
+
+    const lost = new Promise<void>((resolve) => {
+      first.onOwnershipLost(resolve);
+    });
+    const pid = await lockHolderPid(sql);
+    if (pid === undefined) throw new Error('advisory lock holder session missing');
+    await sql`SELECT pg_terminate_backend(${pid})`;
+    await lost;
+
+    expect(first.state).toBe('lost');
+    expect(first.canAdmit()).toBe(false);
+    expect(first.ownerEpoch).toBeNull();
+    expect(() => admission.reserveSlot('server-1', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    expect(await holdingLockCount(sql)).toBe(0);
+    expect(probeAdvisoryLockInSecondProcess(testDatabaseUrl)).toBe(true);
+
+    await expect(second.startup()).resolves.toEqual({ ok: true });
+    await expect(first.teardown()).resolves.toEqual({ drained: true });
+    expect(first.state).toBe('released');
+  });
+});
