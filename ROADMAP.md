@@ -126,9 +126,9 @@ and is not a current backend blocker.
 | Hosted dashboard — operations surface | Committed — deferred until backend completion | `minepanel-pwa/roadmap.json` phase `3`; not a current backend blocker |
 | Mobile client / player portal | Exploratory — not active before backend completion | no repository and no `roadmap.json` phase exist |
 
-Phase `3` is `wip`: items 1–9 are `CLOSED` behind documented flags with automated and trusted-smoke
-evidence; items 10–15 remain in the states recorded in §5. `roadmap.json` reports `completed` for
-`1`, `next`, `1.5` and `2a`, `wip` for `3` (9/15), and `planned`/`future` for the rest.
+Phase `3` is `wip`: items 1–10 are `CLOSED` behind documented flags with automated and trusted-smoke
+evidence; items 11–15 remain in the states recorded in §5. `roadmap.json` reports `completed` for
+`1`, `next`, `1.5` and `2a`, `wip` for `3` (10/15), and `planned`/`future` for the rest.
 
 ---
 
@@ -190,10 +190,12 @@ Item order is the published order in `roadmap.json`; it expresses dependency ord
 closure of this phase — all 15 items `CLOSED` with their gates and documented activation restrictions.
 Phase `2b` integrations and the §6 tracks (Elysia 2, MCP) are post-v1.0; the release tag stays unset
 and `edge` remains the current channel until then.
-Nine features are closed flag-gated behind their default-off flags: console command broker, read-only
+Ten features are closed flag-gated behind their default-off flags: console command broker, read-only
 console log streaming, player telemetry, stopped-server backups, verified download, stopped-server
-restore, controlled filesystem writes (create-only increment B), the scheduler foundation and
-scheduled tasks (backup-only v1). Restore passed the final real-Docker chain on `f940adb` / helper `ed644854…` (happy path,
+restore, controlled filesystem writes (create-only increment B), the scheduler foundation, scheduled
+tasks (backup-only v1) and the file manager (item-10 increment C backend). Item-10 backend passed
+independent review PASS (recheck3 on `3c0a1a8`, cleanup `e716e48`) behind
+`SERVER_FILE_MANAGER_ENABLED=false` (requires effective `SERVER_FILESYSTEM_WRITES_ENABLED`). Restore passed the final real-Docker chain on `f940adb` / helper `ed644854…` (happy path,
 EXTRACTING/post-exchange/EXCHANGE_INTENT restarts, failed-proof rollback, flag-off and idempotency);
 `SERVER_FILESYSTEM_RESTORE_ENABLED=false` and activation restrictions remain documented.
 `SERVER_FILESYSTEM_WRITES_ENABLED=false` and create-only scope restrictions remain documented for
@@ -213,10 +215,10 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 4 | Stopped-server backups | `CLOSED` — flag-gated | Unit/e2e and trusted stopped-server backup smoke; `SERVER_FILE_MANAGER_ENABLED=false` |
 | 5 | Verified backup download | `CLOSED` — flag-gated | Unit/e2e and real-Docker download smoke |
 | 6 | Stopped-server restore | `CLOSED` — flag-gated | Final real-Docker chain on `f940adb`/helper `ed644854…` passed: happy path `SUCCEEDED`, EXTRACTING/post-exchange/EXCHANGE_INTENT restarts, failed-proof `NEEDS_ROLLBACK→ROLLED_BACK`, flag-off 404 and idempotency; independent final review PASS. Restrictions: single-backend pilot (multi-instance requires owner sign-off), 422 proof/quota coarse, `0644` unsigned proof trust; `SERVER_FILESYSTEM_RESTORE_ENABLED=false` |
-| 7 | Controlled filesystem writes | `CLOSED` — flag-gated | Increments A+B1+B2 (create-only) merged at `333a0b2`: PG boundary/schema/fences, migration 0028 approved helper proof, separate `files-v1` helper (staging, seal, opaque versioned ETag, quota), create-only NestJS routes with stopped-target/mount/enrollment/run-identity pre-commit rechecks, bounded helper reads, read/IP budgets and crash reconcile. Rust 110 tests, NestJS 1,121 unit + 34 PG e2e, independent review PASS (recheck3 on `6daee33`, cleanup `333a0b2`); `SERVER_FILESYSTEM_WRITES_ENABLED=false`. Remaining enable gates: real kernel project-quota enforcement, increments C (item-10 routes) and D (real-Docker arm64/Pi pilot, runbooks) |
+| 7 | Controlled filesystem writes | `CLOSED` — flag-gated | Increments A+B1+B2 (create-only) merged at `333a0b2`: PG boundary/schema/fences, migration 0028 approved helper proof, separate `files-v1` helper (staging, seal, opaque versioned ETag, quota), create-only NestJS routes with stopped-target/mount/enrollment/run-identity pre-commit rechecks, bounded helper reads, read/IP budgets and crash reconcile. Rust 110 tests, NestJS 1,121 unit + 34 PG e2e, independent review PASS (recheck3 on `6daee33`, cleanup `333a0b2`); `SERVER_FILESYSTEM_WRITES_ENABLED=false`. Remaining enable gates: real kernel project-quota enforcement and increment D (real-Docker arm64/Pi pilot, runbooks) |
 | 8 | Scheduler foundation | `CLOSED` — flag-gated | Merged at `e7c6b27`: fixed-interval scheduling engine (2 s tick, moving/idle 2/5 s backoff + 30 s DB-failure jitter), planner lease/epoch, claim/lease/retry/reap state machine (3 attempts, 15/60 s retry waits, 10 s attempt deadline), DB-clock anchoring/quotas, persisted fairness cursor, control-row and final-revalidation row locks (`definition FOR SHARE` → `users FOR SHARE` → `run FOR UPDATE`), locked authority detector with deleted-server retirement, missed-range/overlap evidence, retention/tombstones/cleanup, bounded lock/statement timeouts, wall/monotonic/DB >5 s divergence guard, flag-off uniform 404/Swagger/omitted capability and additive migration `0031`. Argus final PASS on `7be2a79` + P2 closure verify on `e7c6b27`; 40 scheduler e2e, 18 app/backup e2e, 1,123 unit. `SERVER_SCHEDULER_ENABLED=false`. Remaining enable gates: real Pi multi-process real-clock, SIGKILL/SIGTERM drain, DB outage, 24 h resource/audit metrics, and item-9 task types |
 | 9 | Scheduled tasks | `CLOSED` — flag-gated (backup-only v1) | Merged at `eef0b10`: `SERVER_BACKUP` v1 scheduled dispatch over the D-8 backup domain (`{}` input, `INTERVAL` 1,440–10,080 min, 1 per panel/23 h cooldown, shared backup/restore singleton, no priority over interactive work), handler pre-intent bounded retries (3 claims, 15/60 s + jitter, `startBy` gate, no second domain execute), atomic permit cut-off with fresh requester+creator authority/target/fences and ordered locks (`control → definition → run → 7332 → backup`), reaper/backup expiry serialization (`BACKUP_NOT_DISPATCHED` retry vs synchronous FAILED run+backup with audit/events), post-admission recovery/reconcile with exact receipt only, `scheduler.backup.ambiguous` log + `scheduler_backup_ambiguous_unresolved` gauge (change/non-zero only), planner-wiring/7332-barrier/attempt-1-2-3 tests, flag-off zero SQL/helper/Docker and uniform 404/Swagger omission. Argus closure PASS on `eef0b10`; 68 PG e2e (scheduler+backup+app) + migration/roles, 1,123 unit. `SERVER_SCHEDULER_ENABLED=false` / `SERVER_SCHEDULER_BACKUP_ENABLED=false`. Remaining enable gates: real Docker/Pi scheduled backup chain (quiescence, helper write, archive verification), SIGTERM/SIGKILL drain, flag toggling with pre-existing RUNNING/PENDING rows, 24 h resource/audit measurements, design §7 owner decisions; restart/start/stop/commands deferred separately |
-| 10 | File manager | `SPECIFIED` / `IMPLEMENTED` A | Boundary behind flags; routes/UI/runtime pending |
+| 10 | File manager | `CLOSED` — flag-gated (increment C backend) | Increment C merged at `e716e48`: files-v1 helper extended with bounded list/entry/content reads (dirfd `openat2`, `.minepanel-tmp` skipped, fail-closed unknown entries, streaming pinned fd, versioned ETag) and `REPLACE`/`DELETE` ops (strong expected ETag, `RENAME_EXCHANGE` displaced payload kept as trash, `RENAME_NOREPLACE` delete→quarantine, crash/journal/ambiguous evidence, quota charges trash); NestJS `GET entries`, `GET entry`, `GET content` (attachment headers, ETag/If-Match, no range/304, download-start audit, steady-stream session/target polling every ≥4.5 s), `PUT content` replace with exactly one strong `If-Match` (create unchanged), `DELETE entry` bodyless + Idempotency-Key + If-Match; ADMIN-only visibility ordering, fence/target preflight, `SERVER_FILE_MANAGER_ENABLED` gating (uniform bodyless 404 ingress), guard, Swagger filtering, CORS expose/preflight, consolidated rate budgets, audit/events replace/trash/download. Review chain: FAIL → fixes (P1s) → FAIL → fixes → recheck3 PASS (0 P0/0 P1/3 P2), flaky fd test + poll-interval parsing closed in `e716e48`. Gates: Rust 123+6, Nest 1,131 unit + 38 PG e2e (file-manager + file-writes + app), migration/roles, lint 0 warnings, build. `SERVER_FILE_MANAGER_ENABLED=false`; no enable gate claimed. Remaining enable gates: Nest↔compiled real-helper integration, real kernel project quota, real Docker/Pi mount/fence + slow/revoked download, C2 crash/reconcile through helper, load/backpressure/audit measurements, owner trash/retention decisions, PWA (separate repo) |
 | 11 | Player management | `SPECIFIED` | Design adopted; no implementation |
 | 12 | Microsoft Minecraft account linking | `SPECIFIED` (scope only) | No design, code or enable gate |
 | 13 | Offline player UUID linking | `SPECIFIED` (scope only) | No design, code or enable gate |
@@ -263,7 +265,15 @@ Open decisions and accepted engineering items that constrain this phase are list
   scheduled backup chain, drain, flag toggle with pending rows, 24 h measurements and design §7 owner
   decisions. Restart/start/stop/commands remain deferred (not v1). `roadmap.json` records item 9
   complete.
-- **Item 10 file manager:** boundary only; routes, UI and runtime validation remain.
+- **Item 10 file manager:** `CLOSED` flag-gated for increment C backend after independent recheck3
+  PASS on `3c0a1a8` (cleanup `e716e48`): helper `files-v1` read/list + `REPLACE`/`DELETE` with strong
+  ETag, exchange/trash and quarantine evidence; NestJS manager routes with ADMIN ordering,
+  fence/target preflight and streaming polls, flag/gate/ingress/CORS/Swagger surfaces, audit/events
+  and tests (see `docs/filesystem-writes.md`). Remaining enable gates: Nest↔compiled real-helper
+  integration, real kernel project quota, real Docker/Pi mount/fence and slow/revoked download
+  evidence, crash/reconcile through the helper, load/backpressure/audit measurements, owner trash and
+  retention decisions, and the item-10 PWA in its separate repo. `roadmap.json` records item 10
+  complete; flags stay off.
 - **Items 11–14:** player management design adopted but no code; Microsoft/offline linking and
   plugin/mod management have scope only, no design.
 - **Item 15 notifications:** in-app A only; SMTP, webhook and delivery worker remain.
