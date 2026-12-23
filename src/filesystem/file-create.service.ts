@@ -162,9 +162,16 @@ const ADMISSION_IP_RATE_LIMIT = 6;
 const RATE_WINDOW_MS = 60_000;
 const MAX_RATE_KEYS = 1000;
 
+export const parseStreamPollMs = (raw: string | undefined): number => {
+  if (raw === undefined || raw.trim() === '') return 4500;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 4500;
+  return Math.min(5000, Math.max(50, Math.floor(parsed)));
+};
+
 @Injectable()
 export class FileCreateService implements OnModuleInit {
-  private readonly streamPollMs = Number(process.env.FILE_MANAGER_STREAM_POLL_MS ?? '4500');
+  private readonly streamPollMs = parseStreamPollMs(process.env.FILE_MANAGER_STREAM_POLL_MS);
   private async managerContext(operatorId: string, serverId: string) {
     const principal = await this.loadPrincipal(operatorId);
     if (!principal) throw new FileNotFoundError();

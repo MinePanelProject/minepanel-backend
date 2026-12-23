@@ -3904,9 +3904,16 @@ mod tests {
         let fixture = Fixture::new();
         let state = FilesState::new(fixture.config.clone()).expect("state");
         std::fs::write(fixture.workspace.join("bad.sh"), b"x").unwrap();
+        let root = fixture.root.clone();
         let count_fds = || {
             std::fs::read_dir("/proc/self/fd")
-                .map(|it| it.count())
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| entry.ok())
+                        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+                        .filter(|target| target.starts_with(&root))
+                        .count()
+                })
                 .unwrap_or(0)
         };
         let before = count_fds();
