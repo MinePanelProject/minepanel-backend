@@ -268,6 +268,7 @@ describe('ServersService', () => {
 
     service = module.get<ServersService>(ServersService);
     admission = module.get<RconAdmissionService>(RconAdmissionService);
+    admission.markProvisionedAfterBoot('server-1');
   });
 
   describe('visibility and requester propagation', () => {
@@ -1774,6 +1775,66 @@ describe('ServersService', () => {
       expect(db.select).toHaveBeenCalledTimes(4);
     });
   });
+  describe('ordered reservation conflicts', () => {
+    it('rejects lifecycle claims with 409 ServerBusy while a local reservation exists', async () => {
+      const startLease = admission.reserveSlot('server-1', 'console');
+      selectResults.push([makeServer({ status: 'STOPPED' })]);
+      await expect(service.startServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ServerBusy' }),
+      });
+      expect(docker.startContainer).not.toHaveBeenCalled();
+      startLease.release({ cooldown: false });
+
+      const stopLease = admission.reserveSlot('server-1', 'telemetry');
+      selectResults.push([makeServer({ status: 'RUNNING' })]);
+      await expect(service.stopServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ServerBusy' }),
+      });
+      expect(docker.stopContainer).not.toHaveBeenCalled();
+      stopLease.release({ cooldown: false });
+
+      const restartLease = admission.reserveSlot('server-1', 'playerRead');
+      selectResults.push([makeServer({ status: 'RUNNING' })]);
+      await expect(service.restartServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ServerBusy' }),
+      });
+      restartLease.release({ cooldown: false });
+
+      const deleteLease = admission.reserveSlot('server-1', 'console');
+      selectResults.push([makeServer({ status: 'STOPPED' })]);
+      await expect(service.deleteServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ServerBusy' }),
+      });
+      expect(docker.removeContainer).not.toHaveBeenCalled();
+      deleteLease.release({ cooldown: false });
+    });
+
+    it('fails closed with 503 ServerStateUnavailable for a boot-held target', async () => {
+      selectResults.push([makeServer({ id: 'pre-existing', status: 'STOPPED' })]);
+      await expect(service.startServer('pre-existing', adminPrincipal)).rejects.toMatchObject({
+        status: 503,
+        response: expect.objectContaining({ error: 'ServerStateUnavailable' }),
+      });
+      expect(docker.startContainer).not.toHaveBeenCalled();
+    });
+
+    it('skips a busy target during startup reconciliation', async () => {
+      const row = makeServer({ status: 'STARTING', containerId: 'container-1' });
+      selectResults.push([row]);
+      docker.inspectContainer = jest
+        .fn()
+        .mockResolvedValue(makeInspect({ id: 'container-1', running: false }));
+      const lease = admission.reserveSlot('server-1', 'console');
+      await service.onModuleInit();
+      expect(updatedValues).toHaveLength(0);
+      lease.release({ cooldown: false });
+    });
+  });
+
   describe('concurrency claims', () => {
     it('allows only one same-server start claimant and one Docker start', async () => {
       selectResults.push([makeServer()], [makeServer()]);

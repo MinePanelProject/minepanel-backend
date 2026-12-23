@@ -41,11 +41,16 @@ import {
   assertNoActiveRestore,
   assertNoFileEnrollment,
   hasActiveLifecycle,
-  LIFECYCLE_LOCK_KEY,
   lockLifecycle,
+  lockServerRowForUpdate,
+  setClaimLockBudget,
 } from './lifecycle-fence';
 import { type PublicServer, toPublicServer } from './public-server';
-import { RconAdmissionService } from './rcon-admission.service';
+import {
+  RconAdmissionService,
+  RconStateUnavailableError,
+  RconTargetBusyError,
+} from './rcon-admission.service';
 import { type RequestableServerProjection, type ServerPrincipal } from './server-access';
 
 type Tx = Parameters<Parameters<DrizzleDB['transaction']>[0]>[0];
@@ -117,6 +122,14 @@ export class ServersService implements OnModuleInit {
 
         await this.db.transaction(async (tx) => {
           await lockLifecycle(tx);
+          await lockServerRowForUpdate(tx, row.id);
+          // Reconciliation repairs from a Docker observation taken outside SQL; it
+          // never dispatches, so the boot barrier does not gate the repair CAS.
+          try {
+            this.admission.assertTargetIdleInTx(tx, row.id, { skipBootBarrier: true });
+          } catch {
+            return;
+          }
           if (await hasActiveLifecycle(tx, row.id)) return;
           const [updated] = await tx
             .update(servers)
@@ -235,14 +248,17 @@ export class ServersService implements OnModuleInit {
     await this.assertRestoreOwnedTarget(serverId, restoreId, expectedPhase, expectedContainerId);
   }
 
-  private async assertRestoreOwnedTarget(
+  private assertRestoreOwnedTarget(
     serverId: string,
     restoreId: string,
     expectedPhase: string,
     expectedContainerId: string,
   ): Promise<void> {
-    await this.db.transaction(async (tx) => {
+    return this.db.transaction(async (tx) => {
+      await setClaimLockBudget(tx);
       await lockLifecycle(tx);
+      await lockServerRowForUpdate(tx, serverId);
+      this.assertTargetIdle(tx, serverId);
       const [row] = await tx
         .select({
           serverId: serverRestores.serverId,
@@ -288,7 +304,10 @@ export class ServersService implements OnModuleInit {
       'Insufficient disk space to start restore',
     );
     const prepared = await this.db.transaction(async (tx) => {
+      await setClaimLockBudget(tx);
       await lockLifecycle(tx);
+      await lockServerRowForUpdate(tx, serverId);
+      this.assertTargetIdle(tx, serverId);
       const [restore] = await tx
         .select()
         .from(serverRestores)
@@ -409,7 +428,10 @@ export class ServersService implements OnModuleInit {
     attempt: number,
   ): Promise<PublicServer> {
     const prepared = await this.db.transaction(async (tx) => {
+      await setClaimLockBudget(tx);
       await lockLifecycle(tx);
+      await lockServerRowForUpdate(tx, serverId);
+      this.assertTargetIdle(tx, serverId);
       const [restore] = await tx
         .select()
         .from(serverRestores)
@@ -479,7 +501,9 @@ export class ServersService implements OnModuleInit {
     this.checkDisk(diskInfo, config.minFreeDiskMb, 'Insufficient disk space to create server');
 
     const created = await this.db.transaction(async (tx) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(${LIFECYCLE_LOCK_KEY})`);
+      await setClaimLockBudget(tx);
+      await lockLifecycle(tx);
+      this.assertProvisioningAllowed();
 
       const currentAllocationMb = await this.getCurrentAllocationMb(tx);
       const requestedMb = dto.memoryLimitMb ?? 2048;
@@ -669,7 +693,10 @@ export class ServersService implements OnModuleInit {
     this.checkDisk(diskInfo, config.minFreeDiskMb, 'Insufficient disk space to start server');
 
     const started = await this.db.transaction(async (tx) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(${LIFECYCLE_LOCK_KEY})`);
+      await setClaimLockBudget(tx);
+      await lockLifecycle(tx);
+      await lockServerRowForUpdate(tx, id);
+      this.assertTargetIdle(tx, id);
       await assertNoActiveLifecycle(tx, id);
 
       const currentAllocationMb = await this.getCurrentAllocationMb(tx, {
@@ -751,7 +778,10 @@ export class ServersService implements OnModuleInit {
     const warnSeconds = this.parseStopWarnSeconds();
 
     const stopping = await this.db.transaction(async (tx) => {
+      await setClaimLockBudget(tx);
       await lockLifecycle(tx);
+      await lockServerRowForUpdate(tx, id);
+      this.assertTargetIdle(tx, id);
       await assertNoActiveRestore(tx, id);
       return this.transitionInTx(
         tx,
@@ -825,7 +855,10 @@ export class ServersService implements OnModuleInit {
     const warnSeconds = this.parseStopWarnSeconds();
 
     const stopping = await this.db.transaction(async (tx) => {
+      await setClaimLockBudget(tx);
       await lockLifecycle(tx);
+      await lockServerRowForUpdate(tx, id);
+      this.assertTargetIdle(tx, id);
       await assertNoActiveLifecycle(tx, id);
       return this.transitionInTx(
         tx,
@@ -866,7 +899,10 @@ export class ServersService implements OnModuleInit {
       this.checkDisk(diskInfo, config.minFreeDiskMb, 'Insufficient disk space to restart server');
 
       const starting = await this.db.transaction(async (tx) => {
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(${LIFECYCLE_LOCK_KEY})`);
+        await setClaimLockBudget(tx);
+        await lockLifecycle(tx);
+        await lockServerRowForUpdate(tx, id);
+        this.assertTargetIdle(tx, id);
 
         const currentAllocationMb = await this.getCurrentAllocationMb(tx, {
           excludeServerId: id,
@@ -949,7 +985,10 @@ export class ServersService implements OnModuleInit {
     }
 
     const deleting = await this.db.transaction(async (tx) => {
+      await setClaimLockBudget(tx);
       await lockLifecycle(tx);
+      await lockServerRowForUpdate(tx, id);
+      this.assertTargetIdle(tx, id);
       await assertNoActiveLifecycle(tx, id);
       await assertNoFileEnrollment(tx, id);
       return this.transitionInTx(
@@ -983,7 +1022,10 @@ export class ServersService implements OnModuleInit {
     }
 
     await this.db.transaction(async (tx) => {
+      await setClaimLockBudget(tx);
       await lockLifecycle(tx);
+      await lockServerRowForUpdate(tx, id);
+      this.assertTargetIdle(tx, id);
       await assertNoActiveLifecycle(tx, id);
       await assertNoFileEnrollment(tx, id);
       const [deleted] = await tx
@@ -1014,6 +1056,40 @@ export class ServersService implements OnModuleInit {
         tx,
       );
     });
+  }
+
+  private assertTargetIdle(tx: Tx, serverId: string): void {
+    try {
+      this.admission.assertTargetIdleInTx(tx, serverId);
+    } catch (error) {
+      if (error instanceof RconTargetBusyError) {
+        throw new ConflictException({
+          error: 'ServerBusy',
+          message: 'A conflicting operation is in progress for this server',
+        });
+      }
+      if (error instanceof RconStateUnavailableError) {
+        throw new ServiceUnavailableException({
+          error: 'ServerStateUnavailable',
+          message: 'Server state unavailable',
+        });
+      }
+      throw error;
+    }
+  }
+
+  private assertProvisioningAllowed(): void {
+    try {
+      this.admission.assertProcessAvailable();
+    } catch (error) {
+      if (error instanceof RconStateUnavailableError) {
+        throw new ServiceUnavailableException({
+          error: 'ServerStateUnavailable',
+          message: 'Server state unavailable',
+        });
+      }
+      throw error;
+    }
   }
 
   private parseStopWarnSeconds(): number {

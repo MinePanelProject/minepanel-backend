@@ -4,6 +4,8 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { and, eq, inArray } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
@@ -20,7 +22,14 @@ import {
   hasActiveBackup,
   hasActiveRestore,
   lockLifecycle,
+  lockServerRowForUpdate,
+  setClaimLockBudget,
 } from 'src/servers/lifecycle-fence';
+import {
+  RconAdmissionService,
+  RconStateUnavailableError,
+  RconTargetBusyError,
+} from 'src/servers/rcon-admission.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { isCanonicalUuidV4 } from './filesystem-config';
 
@@ -43,6 +52,7 @@ export class FileEnrollmentService {
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly audit: AuditService,
     private readonly events: SystemEventsService,
+    @Optional() private readonly admission?: RconAdmissionService,
   ) {}
 
   async enroll(
@@ -58,8 +68,26 @@ export class FileEnrollmentService {
       throw new ConflictException({ error: 'FileEnrollmentProofInvalid' });
     }
     return this.db.transaction(async (tx) => {
+      await setClaimLockBudget(tx);
       await lockLifecycle(tx);
       await this.requireOperator(tx, operatorId);
+      await lockServerRowForUpdate(tx, serverId);
+      if (this.admission !== undefined) {
+        try {
+          this.admission.assertTargetIdleInTx(tx, serverId);
+        } catch (error) {
+          if (error instanceof RconTargetBusyError) {
+            throw new ConflictException({ error: 'FileEnrollmentBusy' });
+          }
+          if (error instanceof RconStateUnavailableError) {
+            throw new ServiceUnavailableException({
+              error: 'FileEnrollmentStateUnavailable',
+              message: 'File enrollment state unavailable',
+            });
+          }
+          throw error;
+        }
+      }
       const [server] = await tx
         .select({ id: servers.id, status: servers.status })
         .from(servers)

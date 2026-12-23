@@ -4,7 +4,13 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
-import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
+import {
+  Inject,
+  Injectable,
+  OnModuleInit,
+  Optional,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, sql as drizzleSql, eq, gte, inArray, ne } from 'drizzle-orm';
 import type { Request } from 'express';
@@ -31,6 +37,7 @@ import {
 } from 'src/realtime/realtime.errors';
 import {
   ACTIVE_FILE_OPERATION_STATES,
+  type FenceTx,
   hasActiveBackup,
   hasActiveFileLease,
   hasActiveFileOperation,
@@ -40,7 +47,14 @@ import {
   hasAnyActiveFileOperation,
   hasAnyActiveRestore,
   lockLifecycle,
+  lockServerRowForUpdate,
+  setClaimLockBudget,
 } from 'src/servers/lifecycle-fence';
+import {
+  RconAdmissionService,
+  RconStateUnavailableError,
+  RconTargetBusyError,
+} from 'src/servers/rcon-admission.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { type FilesystemConfig, readFilesystemConfig } from './filesystem-config';
 
@@ -246,6 +260,8 @@ export class FileCreateService implements OnModuleInit {
       await tx.execute(drizzleSql.raw("SET LOCAL lock_timeout = '250ms'"));
       await tx.execute(drizzleSql.raw("SET LOCAL statement_timeout = '2s'"));
       await lockLifecycle(tx);
+      await lockServerRowForUpdate(tx, serverId);
+      this.assertTargetIdle(tx, serverId);
       return (
         (await hasActiveBackup(tx, serverId)) ||
         (await hasActiveRestore(tx, serverId)) ||
@@ -370,7 +386,24 @@ export class FileCreateService implements OnModuleInit {
     private readonly events: SystemEventsService,
     private readonly refreshVerifier: RefreshSessionVerifier,
     private readonly docker: DockerService,
+    @Optional() private readonly admission?: RconAdmissionService,
   ) {}
+
+  private assertTargetIdle(tx: FenceTx, serverId: string): void {
+    if (this.admission === undefined) return;
+    try {
+      this.admission.assertTargetIdleInTx(tx, serverId);
+    } catch (error) {
+      if (error instanceof RconTargetBusyError) throw new FileBusyError();
+      if (error instanceof RconStateUnavailableError) {
+        throw new ServiceUnavailableException({
+          error: 'FileOperationUnavailable',
+          message: 'File operation unavailable',
+        });
+      }
+      throw error;
+    }
+  }
 
   async onModuleInit(): Promise<void> {
     const rows = await this.db
@@ -615,6 +648,7 @@ export class FileCreateService implements OnModuleInit {
     const helperEpoch = caps.epoch;
 
     const admission = await this.db.transaction(async (tx) => {
+      await setClaimLockBudget(tx);
       await lockLifecycle(tx);
       const [raced] = await tx
         .select()
@@ -652,6 +686,8 @@ export class FileCreateService implements OnModuleInit {
         )
         .limit(1);
       if (enrollment === undefined) throw new FileNotFoundError();
+      await lockServerRowForUpdate(tx, serverId);
+      this.assertTargetIdle(tx, serverId);
       const [current] = await tx.select().from(servers).where(eq(servers.id, serverId)).limit(1);
       if (current === undefined) throw new FileNotFoundError();
       if (current.status !== 'STOPPED' || !current.containerId) throw new FileBusyError();
@@ -991,6 +1027,7 @@ export class FileCreateService implements OnModuleInit {
     );
     if (!mount.ok) throw new FileTargetDriftError();
     const admission = await this.db.transaction(async (tx) => {
+      await setClaimLockBudget(tx);
       await lockLifecycle(tx);
       const [raced] = await tx
         .select()
@@ -1004,6 +1041,8 @@ export class FileCreateService implements OnModuleInit {
         )
         .limit(1);
       if (raced !== undefined) return { replay: raced, created: false };
+      await lockServerRowForUpdate(tx, serverId);
+      this.assertTargetIdle(tx, serverId);
       const [current] = await tx.select().from(servers).where(eq(servers.id, serverId)).limit(1);
       if (current === undefined) throw new FileNotFoundError();
       if (current.status !== 'STOPPED' || !current.containerId) throw new FileBusyError();
@@ -1518,6 +1557,16 @@ export class FileCreateService implements OnModuleInit {
   private async commitFencesValid(operation: OperationRow): Promise<string | null> {
     return this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
+      await lockServerRowForUpdate(tx, operation.serverId);
+      try {
+        if (this.admission !== undefined) {
+          this.admission.assertTargetIdleInTx(tx, operation.serverId);
+        }
+      } catch (error) {
+        if (error instanceof RconTargetBusyError) return 'FENCE_BUSY';
+        if (error instanceof RconStateUnavailableError) return 'TARGET_DRIFT';
+        throw error;
+      }
       const [current] = await tx
         .select({ status: servers.status, containerId: servers.containerId })
         .from(servers)

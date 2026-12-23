@@ -27,6 +27,7 @@ import {
   DockerService,
   RconUnavailableError,
 } from '../src/docker/docker.service';
+import { RconAdmissionService } from '../src/servers/rcon-admission.service';
 import { ServersModule } from '../src/servers/servers.module';
 
 import { assertSafeTestDatabase } from './test-database';
@@ -233,6 +234,7 @@ describe('Servers lifecycle (PostgreSQL e2e)', () => {
       })
       .returning();
     trackedServerIds.add(server.id);
+    app.get(RconAdmissionService).markProvisionedAfterBoot(server.id);
     return server;
   };
 

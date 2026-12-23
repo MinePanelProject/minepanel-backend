@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import { ConflictException, Inject, Injectable, Logger, type OnModuleInit } from '@nestjs/common';
+import {
+  ConflictException,
+  Inject,
+  Injectable,
+  Logger,
+  type OnModuleInit,
+  Optional,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, count, desc, eq, inArray, sql } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
@@ -20,11 +27,19 @@ import {
   hasAnyActiveRestore,
   hasFileEnrollment,
   lockLifecycle,
+  lockServerRowForUpdate,
+  setClaimLockBudget,
 } from 'src/servers/lifecycle-fence';
+import {
+  RconAdmissionService,
+  RconStateUnavailableError,
+  RconTargetBusyError,
+} from 'src/servers/rcon-admission.service';
 import type { ServerPrincipal } from 'src/servers/server-access';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import {
+  BackupBusyError,
   BackupDockerUnavailableError,
   BackupForbiddenError,
   BackupHelperUnavailableError,
@@ -102,7 +117,19 @@ export class BackupsService implements OnModuleInit {
     private readonly helperClient: HelperClient,
     private readonly audit: AuditService,
     private readonly systemEvents: SystemEventsService,
+    @Optional() private readonly admission?: RconAdmissionService,
   ) {}
+
+  private assertTargetIdle(tx: FenceTx, serverId: string): void {
+    if (this.admission === undefined) return;
+    try {
+      this.admission.assertTargetIdleInTx(tx, serverId);
+    } catch (error) {
+      if (error instanceof RconTargetBusyError) throw new BackupBusyError();
+      if (error instanceof RconStateUnavailableError) throw new BackupStateUnavailableError();
+      throw error;
+    }
+  }
 
   async onModuleInit(): Promise<void> {
     const config = readFilesystemConfig(this.configService);
@@ -304,7 +331,10 @@ export class BackupsService implements OnModuleInit {
     const backupId = crypto.randomUUID();
 
     const admitted = await this.db.transaction(async (tx) => {
+      await setClaimLockBudget(tx);
       await lockLifecycle(tx);
+      await lockServerRowForUpdate(tx, serverId);
+      this.assertTargetIdle(tx, serverId);
       await assertNoActiveFileOperation(tx, serverId);
       if (await hasFileEnrollment(tx, serverId)) {
         await this.audit.record(

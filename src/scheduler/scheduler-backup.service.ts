@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, eq, gt, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
@@ -34,7 +34,14 @@ import {
   hasAnyActiveRestore,
   hasFileEnrollment,
   lockLifecycle,
+  lockServerRowForUpdate,
+  setClaimLockBudget,
 } from 'src/servers/lifecycle-fence';
+import {
+  RconAdmissionService,
+  RconStateUnavailableError,
+  RconTargetBusyError,
+} from 'src/servers/rcon-admission.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { backupAdmissionEnabled } from './scheduler-task-registry';
 
@@ -53,7 +60,24 @@ export class SchedulerBackupService {
     private readonly helper: HelperClient,
     private readonly audit: AuditService,
     private readonly events: SystemEventsService,
+    @Optional() private readonly admission?: RconAdmissionService,
   ) {}
+
+  /** Scheduler permit gate: same 7332/server-lock/idle order as backup admission. */
+  private conflictReason(
+    tx: Parameters<Parameters<DrizzleDB['transaction']>[0]>[0],
+    serverId: string,
+  ): string | null {
+    if (this.admission === undefined) return null;
+    try {
+      this.admission.assertTargetIdleInTx(tx, serverId);
+      return null;
+    } catch (error) {
+      if (error instanceof RconTargetBusyError) return 'BACKUP_BUSY';
+      if (error instanceof RconStateUnavailableError) return 'BACKUP_STATE_UNAVAILABLE';
+      throw error;
+    }
+  }
 
   admissionEnabled(): boolean {
     return backupAdmissionEnabled(this.configService);
@@ -189,6 +213,7 @@ export class SchedulerBackupService {
     preflight: { budget: number },
   ): Promise<{ ok: true; backupId: string } | { ok: false; reason: string }> {
     return this.db.transaction(async (tx) => {
+      await setClaimLockBudget(tx);
       if (!this.admissionEnabled()) return { ok: false, reason: 'BACKUP_DISABLED' };
       await tx
         .select({ id: schedulerControl.id })
@@ -207,6 +232,9 @@ export class SchedulerBackupService {
         .for('update');
       if (!this.admissionEnabled()) return { ok: false, reason: 'BACKUP_DISABLED' };
       await lockLifecycle(tx);
+      await lockServerRowForUpdate(tx, run.serverId);
+      const conflict = this.conflictReason(tx, run.serverId);
+      if (conflict !== null) return { ok: false, reason: conflict };
       const [clock] = await tx.execute<{ now: string }>(sql`SELECT clock_timestamp()::text AS now`);
       const dbNow = new Date(clock?.now ?? 0);
       if (definition === undefined || current === undefined || current.state !== 'RUNNING') {
@@ -331,6 +359,7 @@ export class SchedulerBackupService {
     generation: number,
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
+      await setClaimLockBudget(tx);
       await tx
         .select({ id: schedulerControl.id })
         .from(schedulerControl)
@@ -353,6 +382,9 @@ export class SchedulerBackupService {
         .where(eq(schedulerRuns.id, runId))
         .for('update');
       await lockLifecycle(tx);
+      if (run === undefined) return false;
+      await lockServerRowForUpdate(tx, run.serverId);
+      if (this.conflictReason(tx, run.serverId) !== null) return false;
       const [backup] = await tx
         .select()
         .from(serverBackups)

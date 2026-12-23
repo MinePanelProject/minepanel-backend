@@ -28,8 +28,38 @@ export const RESTORE_LEASE_STATUSES = [
 
 export type FenceTx = Parameters<Parameters<DrizzleDB['transaction']>[0]>[0];
 
+export const CLAIM_LOCK_TIMEOUT_MS = 250;
+export const CLAIM_STATEMENT_TIMEOUT_MS = 1_000;
+
 export const lockLifecycle = async (tx: FenceTx): Promise<void> => {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(${LIFECYCLE_LOCK_KEY})`);
+};
+
+/**
+ * Bounds PostgreSQL lock/statement waits for ordered claims (design §2 item 1).
+ * Applied inside the transaction so SQL timeouts, not JS timers, bound waits.
+ */
+export const setClaimLockBudget = async (
+  tx: FenceTx,
+  lockTimeoutMs: number = CLAIM_LOCK_TIMEOUT_MS,
+  statementTimeoutMs: number = CLAIM_STATEMENT_TIMEOUT_MS,
+): Promise<void> => {
+  if (!Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs <= 0) {
+    throw new Error('invalid claim lock budget');
+  }
+  if (!Number.isSafeInteger(statementTimeoutMs) || statementTimeoutMs <= 0) {
+    throw new Error('invalid claim statement budget');
+  }
+  await tx.execute(sql.raw(`SET LOCAL lock_timeout = '${lockTimeoutMs}ms'`));
+  await tx.execute(sql.raw(`SET LOCAL statement_timeout = '${statementTimeoutMs}ms'`));
+};
+
+/**
+ * Acquires the server row FOR UPDATE after 7332, before local idle checks,
+ * durable fences and CAS. A missing row still yields no lock and no update.
+ */
+export const lockServerRowForUpdate = async (tx: FenceTx, serverId: string): Promise<void> => {
+  await tx.execute(sql`SELECT id FROM servers WHERE id = ${serverId} FOR UPDATE`);
 };
 
 export const hasActiveBackup = async (tx: FenceTx, serverId: string): Promise<boolean> => {

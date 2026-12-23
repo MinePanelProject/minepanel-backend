@@ -3,6 +3,7 @@ import { AuditModule } from 'src/audit/audit.module';
 import { DbModule } from 'src/db/db.module';
 import { DockerModule } from 'src/docker/docker.module';
 import { FilesystemModule } from 'src/filesystem/filesystem.module';
+import { ServersModule } from 'src/servers/servers.module';
 import { SystemEventsModule } from 'src/system-events/system-events.module';
 import { parseSchedulerFlag, SCHEDULER_ENABLED_ENV } from './scheduler.config';
 import { SchedulerBackupService } from './scheduler-backup.service';
@@ -19,7 +20,14 @@ export class SchedulerBackupModule {
     return {
       module: SchedulerBackupModule,
       global: true,
-      imports: [DbModule, DockerModule, FilesystemModule, AuditModule, SystemEventsModule],
+      imports: [
+        DbModule,
+        DockerModule,
+        FilesystemModule,
+        ServersModule,
+        AuditModule,
+        SystemEventsModule,
+      ],
       providers: [SchedulerBackupService],
       exports: [SchedulerBackupService],
     };

@@ -340,6 +340,13 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
   afterEach(() => {
     const admission = app.get(RconAdmissionService);
     admission.onModuleDestroy();
+    // Test-only reset: the shared singleton must stay usable in-process;
+    // production onModuleDestroy (app close) keeps barring admission.
+    Object.defineProperty(admission, 'shuttingDown', {
+      value: false,
+      writable: true,
+      configurable: true,
+    });
     for (const id of trackedServerIds) admission.markProvisionedAfterBoot(id);
     transportExecute.mockReset();
     setupDefaultTransport();

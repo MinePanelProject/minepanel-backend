@@ -1,4 +1,4 @@
-import { ConflictException, Inject, Injectable, Logger } from '@nestjs/common';
+import { ConflictException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, eq } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
@@ -19,7 +19,14 @@ import {
   hasAnyActiveRestore,
   hasFileEnrollment,
   lockLifecycle,
+  lockServerRowForUpdate,
+  setClaimLockBudget,
 } from 'src/servers/lifecycle-fence';
+import {
+  RconAdmissionService,
+  RconStateUnavailableError,
+  RconTargetBusyError,
+} from 'src/servers/rcon-admission.service';
 import type { ServerPrincipal } from 'src/servers/server-access';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
@@ -78,7 +85,19 @@ export class RestoresService {
     private readonly audit: AuditService,
     private readonly systemEvents: SystemEventsService,
     private readonly execution: RestoreExecutionService,
+    @Optional() private readonly admission?: RconAdmissionService,
   ) {}
+
+  private assertTargetIdle(tx: FenceTx, serverId: string): void {
+    if (this.admission === undefined) return;
+    try {
+      this.admission.assertTargetIdleInTx(tx, serverId);
+    } catch (error) {
+      if (error instanceof RconTargetBusyError) throw new RestoreInProgressError();
+      if (error instanceof RconStateUnavailableError) throw new RestoreStateUnavailableError();
+      throw error;
+    }
+  }
 
   async create(
     principal: ServerPrincipal,
@@ -134,7 +153,10 @@ export class RestoresService {
     const requestId = currentRequestId() ?? null;
 
     const created = await this.db.transaction(async (tx) => {
+      await setClaimLockBudget(tx);
       await lockLifecycle(tx);
+      await lockServerRowForUpdate(tx, serverId);
+      this.assertTargetIdle(tx, serverId);
       await assertNoActiveFileOperation(tx, serverId);
       if (await hasFileEnrollment(tx, serverId)) {
         await this.audit.record(

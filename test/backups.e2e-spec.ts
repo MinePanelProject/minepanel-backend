@@ -37,6 +37,7 @@ import { FileCreateService } from '../src/filesystem/file-create.service';
 import { FilesystemModule } from '../src/filesystem/filesystem.module';
 import { GatewayModule } from '../src/gateway/gateway.module';
 import { lockLifecycle } from '../src/servers/lifecycle-fence';
+import { RconAdmissionService } from '../src/servers/rcon-admission.service';
 import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
 import { UsersModule } from '../src/users/users.module';
@@ -442,6 +443,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       accessType: values.accessType ?? 'OPEN',
     });
     trackedServerIds.add(id);
+    app.get(RconAdmissionService).markProvisionedAfterBoot(id);
     return id;
   };
 
@@ -1223,6 +1225,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
       ownerId: adminId,
     });
     trackedServerIds.add(secondServerId);
+    app.get(RconAdmissionService).markProvisionedAfterBoot(secondServerId);
     const secondBackupId = crypto.randomUUID();
     await insertBackup(secondBackupId, secondServerId);
     const secondRestoreId = crypto.randomUUID();

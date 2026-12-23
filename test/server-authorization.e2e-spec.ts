@@ -22,6 +22,7 @@ import { DOCKERODE } from '../src/docker/docker.constants';
 import { DockerModule } from '../src/docker/docker.module';
 import { DockerService } from '../src/docker/docker.service';
 import { GatewayModule } from '../src/gateway/gateway.module';
+import { RconAdmissionService } from '../src/servers/rcon-admission.service';
 import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
 import { UsersModule } from '../src/users/users.module';
@@ -138,6 +139,7 @@ describe('Server authorization (PostgreSQL e2e)', () => {
       })
       .returning();
     trackedServerIds.add(s.id);
+    app.get(RconAdmissionService).markProvisionedAfterBoot(s.id);
     return s;
   };
 

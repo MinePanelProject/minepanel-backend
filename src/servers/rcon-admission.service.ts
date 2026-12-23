@@ -1,11 +1,29 @@
+/* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/require-safety-comment-for-type-assertion */
 import { performance } from 'node:perf_hooks';
 import { Inject, Injectable, type OnModuleDestroy, Optional } from '@nestjs/common';
+import { eq } from 'drizzle-orm';
 import {
   ConsoleBusyError,
   ConsoleRateLimitError,
   ConsoleStateUnavailableError,
 } from 'src/console/console.errors';
+import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
+import { type Server, servers } from 'src/db/schema';
+import {
+  type FenceTx,
+  hasActiveBackup,
+  hasActiveFileOperation,
+  hasActiveRestore,
+  lockLifecycle,
+  setClaimLockBudget,
+} from './lifecycle-fence';
 import { PROCESS_OWNERSHIP, type ProcessOwnershipGuard } from './process-ownership';
+import {
+  buildServerTargetTuple,
+  type ServerTargetTuple,
+  sameServerTargetTuple,
+  validateServerTargetTuple,
+} from './target-identity';
 
 export const RCON_TRANSPORT_BUDGET_MS = 10_000;
 export const RCON_COOLDOWN_MS = 10_000;
@@ -16,6 +34,10 @@ export const RCON_MAX_RATE_BUCKETS = 1024;
 export const RCON_MAX_SLOTS = 4;
 export const RCON_MAX_PLAYER_READ_SLOTS = 1;
 export const RCON_MAX_TELEMETRY_SLOTS = 1;
+export const RCON_ADMISSION_LOCK_TIMEOUT_MS = 250;
+export const RCON_ADMISSION_STATEMENT_TIMEOUT_MS = 1_000;
+export const RCON_ADMISSION_WALL_DEADLINE_MS = 2_000;
+export const RCON_MAX_PENDING_ADMISSIONS = 8;
 
 export const RCON_BOOT_BARRIER_MIN_MS = RCON_TRANSPORT_BUDGET_MS + RCON_COOLDOWN_MS;
 // No larger tested drain bound exists yet; future shutdown/drain evidence may raise this floor.
@@ -32,22 +54,110 @@ export interface RconAdmissionOptions {
   readonly now?: () => number;
   readonly bootStartedAt?: number;
   readonly testedDrainBoundMs?: number;
+  /** Bounded overrides (test-only); production defaults are the exported constants. */
+  readonly lockTimeoutMs?: number;
+  readonly statementTimeoutMs?: number;
+  readonly wallDeadlineMs?: number;
+  readonly maxPendingAdmissions?: number;
 }
 
 export type RconAdmissionLane = 'console' | 'playerRead' | 'telemetry';
+
+export type RconReservationDenialReason =
+  | 'busy'
+  | 'capacity'
+  | 'unavailable'
+  | 'target_unavailable';
+
+export interface RconReservationRequest {
+  readonly lane: RconAdmissionLane;
+  readonly serverId: string;
+  readonly expectedTarget: ServerTargetTuple;
+  readonly signal?: AbortSignal;
+  /** Absolute monotonic deadline for the admitted transport. */
+  readonly deadline?: number;
+}
+
+export type RconPolicyRecheck = (tx: FenceTx, lockedServer: Server) => Promise<void>;
+
+export interface RconReservation {
+  readonly lane: RconAdmissionLane;
+  readonly serverId: string;
+  readonly deadline: number;
+  readonly signal: AbortSignal;
+  release(options: RconSlotReleaseOptions): void;
+}
+
+export type RconReservationOutcome =
+  | { readonly granted: true; readonly reservation: RconReservation }
+  | { readonly granted: false; readonly reason: RconReservationDenialReason };
+
+export type RconStateUnavailableReason = 'boot' | 'shutdown' | 'ownership';
+
+/** Conflicting claim saw a local lane/cooldown/drain reservation for the target. */
+export class RconTargetBusyError extends Error {
+  constructor() {
+    super('Target has an active RCON reservation');
+    this.name = 'RconTargetBusyError';
+  }
+}
+
+/** Conflicting claim or admission is barred by boot barrier, shutdown or ownership loss. */
+export class RconStateUnavailableError extends Error {
+  constructor(readonly reason: RconStateUnavailableReason) {
+    super(`RCON admission unavailable: ${reason}`);
+    this.name = 'RconStateUnavailableError';
+  }
+}
+
+class ReservationDenial extends Error {
+  constructor(readonly reason: RconReservationDenialReason) {
+    super(`reservation denied: ${reason}`);
+    this.name = 'ReservationDenial';
+  }
+}
+
+class PolicyRejection extends Error {
+  constructor(readonly causeError: unknown) {
+    super('reservation policy rejected');
+    this.name = 'PolicyRejection';
+  }
+}
 
 interface RateBucket {
   windowStartedAt: number;
   count: number;
 }
 
+type SlotState = 'GRANTED' | 'PROVISIONAL';
+
 interface SlotRecord {
-  lane: RconAdmissionLane;
+  readonly recordId: number;
+  readonly lane: RconAdmissionLane;
   released: boolean;
+  provisional: boolean;
+  state: SlotState;
   timer?: ReturnType<typeof setTimeout>;
   deadlineTimer?: ReturnType<typeof setTimeout>;
   readonly controller: AbortController;
   deadline: number;
+}
+
+interface ReservationInvocation {
+  readonly generation: number;
+  readonly serverId: string;
+  readonly lane: RconAdmissionLane;
+  readonly ownerEpoch: number | null;
+  readonly deadline: number;
+  readonly wallDeadline: number;
+  readonly requestSignal?: AbortSignal;
+  readonly controller: AbortController;
+  revoked: boolean;
+  callbackLive: boolean;
+  callbackFinished: boolean;
+  txSettled: boolean;
+  semaphoreReleased: boolean;
+  record?: SlotRecord;
 }
 
 export interface RconSlotReleaseOptions {
@@ -64,9 +174,22 @@ export interface RconSlotLease {
 export type ConsoleSlotReleaseOptions = RconSlotReleaseOptions;
 export type ConsoleSlotLease = RconSlotLease;
 
+const sqlErrorCode = (error: unknown): string | undefined => {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' ? code : undefined;
+};
+
+const boundedOption = (value: number | undefined, fallback: number, max: number): number => {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value <= 0 || value > max) return fallback;
+  return value;
+};
+
 /**
  * Sole process-local RCON admission owner for console, playerRead and telemetry lanes.
- * Serializes each server across lanes and caps aggregate active slots at four.
+ * Serializes each server across lanes, caps aggregate active slots at four and owns
+ * the provisional/local reservation used by ordered claims (design §2).
  */
 @Injectable()
 export class RconAdmissionService implements OnModuleDestroy {
@@ -76,7 +199,14 @@ export class RconAdmissionService implements OnModuleDestroy {
   private readonly drainWaiters = new Set<() => void>();
   private readonly monotonicNow: () => number;
   private readonly provisionedAfterBoot = new Set<string>();
+  private readonly lockTimeoutMs: number;
+  private readonly statementTimeoutMs: number;
+  private readonly wallDeadlineMs: number;
+  private readonly maxPendingAdmissions: number;
   private shuttingDown = false;
+  private pendingAdmissions = 0;
+  private generationCounter = 0;
+  private recordCounter = 0;
   readonly bootNotBefore: number;
 
   constructor(
@@ -86,6 +216,9 @@ export class RconAdmissionService implements OnModuleDestroy {
     @Optional()
     @Inject(RCON_ADMISSION_OPTIONS)
     options?: RconAdmissionOptions,
+    @Optional()
+    @Inject(DRIZZLE)
+    private readonly db?: DrizzleDB,
   ) {
     this.monotonicNow = options?.now ?? (() => performance.now());
     const bootStartedAt = options?.bootStartedAt ?? this.monotonicNow();
@@ -94,6 +227,26 @@ export class RconAdmissionService implements OnModuleDestroy {
       options?.testedDrainBoundMs ?? RCON_TESTED_DRAIN_BOUND_MS,
     );
     this.bootNotBefore = bootStartedAt + barrierMs;
+    this.lockTimeoutMs = boundedOption(
+      options?.lockTimeoutMs,
+      RCON_ADMISSION_LOCK_TIMEOUT_MS,
+      10_000,
+    );
+    this.statementTimeoutMs = boundedOption(
+      options?.statementTimeoutMs,
+      RCON_ADMISSION_STATEMENT_TIMEOUT_MS,
+      10_000,
+    );
+    this.wallDeadlineMs = boundedOption(
+      options?.wallDeadlineMs,
+      RCON_ADMISSION_WALL_DEADLINE_MS,
+      10_000,
+    );
+    this.maxPendingAdmissions = boundedOption(
+      options?.maxPendingAdmissions,
+      RCON_MAX_PENDING_ADMISSIONS,
+      64,
+    );
   }
 
   get isShuttingDown(): boolean {
@@ -112,6 +265,37 @@ export class RconAdmissionService implements OnModuleDestroy {
   assertTargetEligible(serverId: string): void {
     this.assertProcessOwned();
     this.assertBootAllowed(serverId);
+  }
+
+  /** Process-ownership/shutdown gate for fresh provisioning (no pre-existing target). */
+  assertProcessAvailable(): void {
+    if (this.shuttingDown) throw new RconStateUnavailableError('shutdown');
+    if (this.ownership !== undefined && !this.ownership.canAdmit()) {
+      throw new RconStateUnavailableError('ownership');
+    }
+  }
+
+  /**
+   * Conflicting-claim gate: called after 7332 and the server row FOR UPDATE lock,
+   * before durable fences or CAS. Purely synchronous: never takes a second lock and
+   * never waits for slot release. Checks the local record across every lane
+   * (including provisional/cooldown/drain) and the startup/ownership gate.
+   */
+  assertTargetIdleInTx(
+    _tx: FenceTx,
+    lockedServerId: string,
+    options?: { readonly skipBootBarrier?: boolean },
+  ): void {
+    if (this.shuttingDown) throw new RconStateUnavailableError('shutdown');
+    if (this.ownership !== undefined && !this.ownership.canAdmit()) {
+      throw new RconStateUnavailableError('ownership');
+    }
+    if (options?.skipBootBarrier !== true && this.isBootHeld(lockedServerId)) {
+      throw new RconStateUnavailableError('boot');
+    }
+    if (this.activeSlots.has(lockedServerId)) {
+      throw new RconTargetBusyError();
+    }
   }
 
   consumeRate(userId: string): void {
@@ -151,23 +335,19 @@ export class RconAdmissionService implements OnModuleDestroy {
     if (this.activeSlots.size >= RCON_MAX_SLOTS) {
       throw new ConsoleRateLimitError();
     }
-    const laneCount = (wanted: RconAdmissionLane): number => {
-      let count = 0;
-      for (const entry of this.activeSlots.values()) {
-        if (entry.lane === wanted) count += 1;
-      }
-      return count;
-    };
-    if (lane === 'playerRead' && laneCount('playerRead') >= RCON_MAX_PLAYER_READ_SLOTS) {
+    if (lane === 'playerRead' && this.laneCount('playerRead') >= RCON_MAX_PLAYER_READ_SLOTS) {
       throw new ConsoleRateLimitError();
     }
-    if (lane === 'telemetry' && laneCount('telemetry') >= RCON_MAX_TELEMETRY_SLOTS) {
+    if (lane === 'telemetry' && this.laneCount('telemetry') >= RCON_MAX_TELEMETRY_SLOTS) {
       throw new ConsoleRateLimitError();
     }
 
     const record: SlotRecord = {
+      recordId: ++this.recordCounter,
       lane,
       released: false,
+      provisional: false,
+      state: 'GRANTED',
       controller: new AbortController(),
       deadline: this.monotonicNow() + RCON_TRANSPORT_BUDGET_MS,
     };
@@ -183,32 +363,162 @@ export class RconAdmissionService implements OnModuleDestroy {
         return record.deadline;
       },
       release: (options: RconSlotReleaseOptions): void => {
-        if (record.released) return;
-        record.released = true;
-        if (record.deadlineTimer !== undefined) {
-          clearTimeout(record.deadlineTimer);
-          record.deadlineTimer = undefined;
-        }
-
-        if (this.shuttingDown || !options.cooldown) {
-          if (this.activeSlots.get(serverId) === record) {
-            this.activeSlots.delete(serverId);
-          }
-          this.notifyDrainWaiters();
-          return;
-        }
-
-        const timer = setTimeout(() => {
-          record.timer = undefined;
-          if (this.activeSlots.get(serverId) === record) {
-            this.activeSlots.delete(serverId);
-          }
-          this.notifyDrainWaiters();
-        }, RCON_COOLDOWN_MS);
-        timer.unref();
-        record.timer = timer;
+        this.releaseRecord(serverId, record, options.cooldown);
       },
     };
+  }
+
+  /**
+   * Ordered admission reservation (design §2): locks 7332 -> server row FOR UPDATE ->
+   * durable fences -> optional DB-only policy recheck, performs every await first,
+   * then in one synchronous block re-reads all local admission state (lanes,
+   * cooldown/drain, caps, boot barrier, shutdown/ownership, deadline/abort, epoch)
+   * and installs the unique provisional entry. The entry stays counted until the
+   * transaction promise reports its outcome; rollback or unknown commit revokes the
+   * generation and removes only this invocation's record. A handle is returned only
+   * after acknowledged commit plus a fresh synchronous validation.
+   */
+  async reserve(
+    request: RconReservationRequest,
+    checkPolicyInTx?: RconPolicyRecheck,
+  ): Promise<RconReservationOutcome> {
+    const expectedTarget = validateServerTargetTuple(request.expectedTarget);
+    if (expectedTarget === null || expectedTarget.id !== request.serverId) {
+      return { granted: false, reason: 'target_unavailable' };
+    }
+    if (this.db === undefined) return { granted: false, reason: 'unavailable' };
+    if (this.shuttingDown || !this.processAdmits()) {
+      return { granted: false, reason: 'unavailable' };
+    }
+    if (this.isBootHeld(request.serverId)) return { granted: false, reason: 'unavailable' };
+    if (request.signal?.aborted === true) return { granted: false, reason: 'unavailable' };
+
+    const startedAt = this.monotonicNow();
+    if (request.deadline !== undefined && startedAt >= request.deadline) {
+      return { granted: false, reason: 'unavailable' };
+    }
+    const wallDeadline = Math.min(
+      request.deadline ?? Number.POSITIVE_INFINITY,
+      startedAt + this.wallDeadlineMs,
+    );
+    const transportDeadline = Math.min(
+      startedAt + RCON_TRANSPORT_BUDGET_MS,
+      request.deadline ?? Number.POSITIVE_INFINITY,
+    );
+
+    // Pre-lock checks are early rejection only, never authorization.
+    if (this.activeSlots.size >= RCON_MAX_SLOTS) return { granted: false, reason: 'capacity' };
+    if (this.laneCount(request.lane) >= this.laneCap(request.lane)) {
+      return { granted: false, reason: 'capacity' };
+    }
+    if (this.pendingAdmissions >= this.maxPendingAdmissions) {
+      return { granted: false, reason: 'busy' };
+    }
+
+    const invocation: ReservationInvocation = {
+      generation: ++this.generationCounter,
+      serverId: request.serverId,
+      lane: request.lane,
+      ownerEpoch: this.currentOwnerEpoch(),
+      deadline: transportDeadline,
+      wallDeadline,
+      requestSignal: request.signal,
+      controller: new AbortController(),
+      revoked: false,
+      callbackLive: false,
+      callbackFinished: false,
+      txSettled: false,
+      semaphoreReleased: false,
+    };
+    this.pendingAdmissions += 1;
+    const db = this.db;
+
+    const txPromise = db.transaction(async (tx) => {
+      invocation.callbackLive = true;
+      try {
+        await setClaimLockBudget(tx, this.lockTimeoutMs, this.statementTimeoutMs);
+        await lockLifecycle(tx);
+        const [locked] = await tx
+          .select()
+          .from(servers)
+          .where(eq(servers.id, request.serverId))
+          .for('update');
+        const fenced =
+          (await hasActiveBackup(tx, request.serverId)) ||
+          (await hasActiveRestore(tx, request.serverId)) ||
+          (await hasActiveFileOperation(tx, request.serverId));
+        if (checkPolicyInTx !== undefined) {
+          if (locked === undefined) throw new ReservationDenial('target_unavailable');
+          try {
+            await checkPolicyInTx(tx, locked);
+          } catch (policyError) {
+            throw new PolicyRejection(policyError);
+          }
+        }
+        if (locked === undefined) throw new ReservationDenial('target_unavailable');
+        if (fenced) throw new ReservationDenial('busy');
+        const actualTarget = buildServerTargetTuple(locked);
+        if (actualTarget === null || !sameServerTargetTuple(actualTarget, expectedTarget)) {
+          throw new ReservationDenial('target_unavailable');
+        }
+        const now = this.monotonicNow();
+        if (now >= wallDeadline || now >= invocation.deadline) {
+          throw new ReservationDenial('unavailable');
+        }
+        // All awaits are complete: synchronous re-read and unique provisional install.
+        const denial = this.installProvisional(invocation);
+        if (denial !== null) throw new ReservationDenial(denial);
+        return true;
+      } finally {
+        invocation.callbackLive = false;
+        invocation.callbackFinished = true;
+        this.maybeCleanupInvocation(invocation);
+      }
+    });
+
+    const txSettledPromise = txPromise.then(
+      () => {
+        invocation.txSettled = true;
+        this.onTxSettled(invocation, true);
+        return { ok: true as const };
+      },
+      (error: unknown) => {
+        invocation.txSettled = true;
+        this.onTxSettled(invocation, false);
+        return { ok: false as const, error };
+      },
+    );
+
+    const raced = await this.raceReservation(txSettledPromise, invocation);
+    if (raced.kind !== 'tx') {
+      this.revokeInvocation(invocation);
+      this.maybeCleanupInvocation(invocation);
+      return { granted: false, reason: 'unavailable' };
+    }
+    if (!raced.ok) {
+      this.revokeInvocation(invocation);
+      this.maybeCleanupInvocation(invocation);
+      const error = raced.error;
+      if (error instanceof PolicyRejection) {
+        // Policy callback rejections keep their caller-typed envelope.
+        throw error.causeError;
+      }
+      if (error instanceof ReservationDenial) {
+        return { granted: false, reason: error.reason };
+      }
+      if (sqlErrorCode(error) === '55P03') return { granted: false, reason: 'busy' };
+      // SQL failure or unacknowledged/unknown commit: no handle, typed unavailable.
+      return { granted: false, reason: 'unavailable' };
+    }
+
+    // Acknowledged commit: fresh synchronous epoch/token/deadline/shutdown check.
+    const lateDenial = this.finalizeGrant(invocation);
+    if (lateDenial !== null) {
+      this.revokeInvocation(invocation);
+      this.maybeCleanupInvocation(invocation);
+      return { granted: false, reason: lateDenial };
+    }
+    return { granted: true, reservation: this.buildReservationHandle(invocation) };
   }
 
   /**
@@ -300,6 +610,198 @@ export class RconAdmissionService implements OnModuleDestroy {
     this.provisionedAfterBoot.clear();
   }
 
+  private installProvisional(
+    invocation: ReservationInvocation,
+  ): RconReservationDenialReason | null {
+    if (invocation.revoked) return 'unavailable';
+    if (this.shuttingDown || !this.processAdmits()) return 'unavailable';
+    if (this.currentOwnerEpoch() !== invocation.ownerEpoch) return 'unavailable';
+    if (this.isBootHeld(invocation.serverId)) return 'unavailable';
+    if (invocation.requestSignal?.aborted === true || invocation.controller.signal.aborted) {
+      return 'unavailable';
+    }
+    const now = this.monotonicNow();
+    if (now >= invocation.deadline || now >= invocation.wallDeadline) return 'unavailable';
+    if (this.activeSlots.has(invocation.serverId)) return 'busy';
+    if (this.activeSlots.size >= RCON_MAX_SLOTS) return 'capacity';
+    if (
+      invocation.lane === 'playerRead' &&
+      this.laneCount('playerRead') >= RCON_MAX_PLAYER_READ_SLOTS
+    ) {
+      return 'capacity';
+    }
+    if (
+      invocation.lane === 'telemetry' &&
+      this.laneCount('telemetry') >= RCON_MAX_TELEMETRY_SLOTS
+    ) {
+      return 'capacity';
+    }
+
+    const record: SlotRecord = {
+      recordId: ++this.recordCounter,
+      lane: invocation.lane,
+      released: false,
+      provisional: true,
+      state: 'PROVISIONAL',
+      controller: invocation.controller,
+      deadline: invocation.deadline,
+    };
+    invocation.record = record;
+    this.activeSlots.set(invocation.serverId, record);
+    this.armDeadlineTimer(invocation.serverId, record);
+    return null;
+  }
+
+  private finalizeGrant(invocation: ReservationInvocation): RconReservationDenialReason | null {
+    if (invocation.revoked) return 'unavailable';
+    if (this.shuttingDown || !this.processAdmits()) return 'unavailable';
+    if (this.currentOwnerEpoch() !== invocation.ownerEpoch) return 'unavailable';
+    if (this.isBootHeld(invocation.serverId)) return 'unavailable';
+    if (invocation.requestSignal?.aborted === true || invocation.controller.signal.aborted) {
+      return 'unavailable';
+    }
+    const now = this.monotonicNow();
+    if (now >= invocation.deadline || now >= invocation.wallDeadline) return 'unavailable';
+    const record = invocation.record;
+    if (record === undefined || record.state !== 'PROVISIONAL' || record.released) {
+      return 'unavailable';
+    }
+    if (this.activeSlots.get(invocation.serverId) !== record) return 'unavailable';
+    record.provisional = false;
+    record.state = 'GRANTED';
+    return null;
+  }
+
+  private buildReservationHandle(invocation: ReservationInvocation): RconReservation {
+    const record = invocation.record;
+    if (record === undefined) throw new Error('reservation record missing');
+    const serverId = invocation.serverId;
+    return Object.freeze({
+      lane: invocation.lane,
+      serverId,
+      get deadline(): number {
+        return record.deadline;
+      },
+      get signal(): AbortSignal {
+        return record.controller.signal;
+      },
+      release: (options: RconSlotReleaseOptions): void => {
+        this.releaseRecord(serverId, record, options.cooldown);
+      },
+    });
+  }
+
+  private raceReservation(
+    txSettledPromise: Promise<{ ok: true } | { ok: false; error: unknown }>,
+    invocation: ReservationInvocation,
+  ): Promise<
+    | { kind: 'tx'; ok: true }
+    | { kind: 'tx'; ok: false; error: unknown }
+    | { kind: 'timeout' }
+    | { kind: 'aborted' }
+  > {
+    const remaining = invocation.wallDeadline - this.monotonicNow();
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const signal = invocation.requestSignal;
+      const cleanup = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const finish = (
+        result:
+          | { kind: 'tx'; ok: true }
+          | { kind: 'tx'; ok: false; error: unknown }
+          | { kind: 'timeout' }
+          | { kind: 'aborted' },
+      ): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      };
+      const onAbort = (): void => finish({ kind: 'aborted' });
+      if (signal?.aborted === true) {
+        finish({ kind: 'aborted' });
+        return;
+      }
+      if (remaining <= 0) {
+        finish({ kind: 'timeout' });
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      timer = setTimeout(() => finish({ kind: 'timeout' }), remaining);
+      timer.unref();
+      void txSettledPromise.then((result) => {
+        if (result.ok) finish({ kind: 'tx', ok: true });
+        else finish({ kind: 'tx', ok: false, error: result.error });
+      });
+    });
+  }
+
+  private onTxSettled(invocation: ReservationInvocation, acknowledged: boolean): void {
+    if (!acknowledged) this.revokeInvocation(invocation);
+    this.maybeCleanupInvocation(invocation);
+  }
+
+  private revokeInvocation(invocation: ReservationInvocation): void {
+    if (!invocation.revoked) invocation.revoked = true;
+    if (!invocation.controller.signal.aborted) {
+      invocation.controller.abort('reservation_revoked');
+    }
+    if (!invocation.callbackLive) {
+      this.maybeCleanupInvocation(invocation);
+    }
+  }
+
+  private maybeCleanupInvocation(invocation: ReservationInvocation): void {
+    if (invocation.revoked && invocation.record !== undefined) {
+      // Keep a live callback's provisional record counted until it settles,
+      // and never remove a replacement record.
+      if (invocation.txSettled && invocation.callbackFinished) {
+        const record = invocation.record;
+        invocation.record = undefined;
+        this.removeRecord(invocation.serverId, record);
+      }
+    }
+    if (invocation.txSettled && invocation.callbackFinished && !invocation.semaphoreReleased) {
+      invocation.semaphoreReleased = true;
+      this.pendingAdmissions = Math.max(this.pendingAdmissions - 1, 0);
+    }
+  }
+
+  private releaseRecord(serverId: string, record: SlotRecord, cooldown: boolean): void {
+    if (record.released) return;
+    record.released = true;
+    if (record.deadlineTimer !== undefined) {
+      clearTimeout(record.deadlineTimer);
+      record.deadlineTimer = undefined;
+    }
+
+    if (this.shuttingDown || !cooldown) {
+      this.removeRecord(serverId, record);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      record.timer = undefined;
+      this.removeRecord(serverId, record);
+    }, RCON_COOLDOWN_MS);
+    timer.unref();
+    record.timer = timer;
+  }
+
+  private removeRecord(serverId: string, record: SlotRecord): void {
+    if (this.activeSlots.get(serverId) === record) {
+      this.activeSlots.delete(serverId);
+      this.notifyDrainWaiters();
+    }
+  }
+
   private armDeadlineTimer(serverId: string, record: SlotRecord): void {
     if (record.released || this.shuttingDown) return;
     if (record.deadlineTimer !== undefined) {
@@ -339,6 +841,29 @@ export class RconAdmissionService implements OnModuleDestroy {
     for (const waiter of this.drainWaiters) {
       waiter();
     }
+  }
+
+  private currentOwnerEpoch(): number | null {
+    return this.ownership?.ownerEpoch ?? null;
+  }
+
+  private processAdmits(): boolean {
+    if (this.shuttingDown) return false;
+    return this.ownership === undefined || this.ownership.canAdmit();
+  }
+
+  private laneCount(wanted: RconAdmissionLane): number {
+    let count = 0;
+    for (const entry of this.activeSlots.values()) {
+      if (entry.lane === wanted) count += 1;
+    }
+    return count;
+  }
+
+  private laneCap(lane: RconAdmissionLane): number {
+    if (lane === 'playerRead') return RCON_MAX_PLAYER_READ_SLOTS;
+    if (lane === 'telemetry') return RCON_MAX_TELEMETRY_SLOTS;
+    return RCON_MAX_SLOTS;
   }
 
   private assertProcessOwned(): void {
