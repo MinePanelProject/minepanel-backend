@@ -105,7 +105,13 @@ export class ConsoleAdmissionError extends Error {
   }
 }
 
-export type ConsoleStartGateReason = 'stale_authorization' | 'session_expired' | 'unavailable';
+export type ConsoleStartGateReason =
+  | 'stale_authorization'
+  | 'session_expired'
+  | 'unavailable'
+  | 'enrollment_expired'
+  | 'enrollment_mismatch'
+  | 'enrollment_clock_untrusted';
 
 export class ConsoleStartGateError extends Error {
   constructor(readonly reason: ConsoleStartGateReason) {

@@ -349,6 +349,25 @@ describe('DockerService player-read transport', () => {
     expect(execStart).not.toHaveBeenCalled();
     const execCreationsAfterGate = execCreate.mock.calls.length;
 
+    const enrollmentGate = jest.fn(() => {
+      throw new ConsoleStartGateError('enrollment_expired');
+    });
+    const enrollmentDenied = await run(
+      { kind: 'roster.list' },
+      options({ assertStartAllowed: enrollmentGate }),
+    );
+    expect(enrollmentDenied.ok).toBe(false);
+    if (!enrollmentDenied.ok) {
+      expect(enrollmentDenied.failure).toEqual({
+        reason: 'enrollment_expired',
+        phase: 'not_started',
+      });
+      expect(verifyExecutionReceipt(enrollmentDenied.receipt)?.phase).toBe('NEVER_INVOKED');
+    }
+    expect(execStart).not.toHaveBeenCalled();
+    const execCreationsAfterEnrollmentGate = execCreate.mock.calls.length;
+    expect(execCreationsAfterEnrollmentGate).toBeGreaterThan(execCreationsAfterGate);
+
     containerInspections.mockResolvedValue(makeRuntimeInspect());
     setExec({
       start: jest
@@ -366,7 +385,7 @@ describe('DockerService player-read transport', () => {
     if (!mismatch.ok) {
       expect(mismatch.failure).toEqual({ reason: 'target_changed', phase: 'not_started' });
     }
-    expect(execCreate.mock.calls.length).toBe(execCreationsAfterGate);
+    expect(execCreate.mock.calls.length).toBe(execCreationsAfterEnrollmentGate);
 
     containerInspections
       .mockResolvedValueOnce(makeRuntimeInspect())

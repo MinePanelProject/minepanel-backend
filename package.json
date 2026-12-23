@@ -16,6 +16,7 @@
     "docker:lifecycle": "bun scripts/docker-lifecycle-smoke.mjs",
     "check:scripts": "bun scripts/check-package-scripts.mjs",
     "check:deployment": "bun scripts/check-deployment-contract.mjs",
+    "check:sealed-enrollment": "bun scripts/check-sealed-enrollment-build.mjs",
     "start": "nest start",
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",

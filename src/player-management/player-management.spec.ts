@@ -164,7 +164,8 @@ describe('provider capability model', () => {
     mode: 'ONLINE' as const,
     provenance: 'MANAGED_CONTAINER' as const,
     modifiedOrOverridden: false,
-    evidenceVersion: 1 as const,
+    evidenceVersion: 2 as const,
+    profileSchema: 'minepanel.player-read-profile.v2' as const,
   };
   const vanilla = { provider: PlayerProvider.VANILLA, version: '1.21.1', proof };
   it('never verifies, advertises or executes synthetic fixture capability', () => {
@@ -241,7 +242,8 @@ describe('exact approved evidence matching (B1 Phase 2)', () => {
     mode: 'ONLINE' as const,
     provenance: 'MANAGED_CONTAINER' as const,
     modifiedOrOverridden: false,
-    evidenceVersion: 1 as const,
+    evidenceVersion: 2 as const,
+    profileSchema: 'minepanel.player-read-profile.v2' as const,
   };
   const vanilla = { provider: PlayerProvider.VANILLA, version: '1.21.1', proof };
   const approved: ApprovedCapabilityRecord = {

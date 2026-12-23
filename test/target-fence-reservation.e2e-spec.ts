@@ -18,6 +18,7 @@ import type { DrizzleDB } from 'src/db/db.module';
 import * as schema from 'src/db/schema';
 import type { DockerService } from 'src/docker/docker.service';
 import { FileEnrollmentService } from 'src/filesystem/file-enrollment.service';
+import { captureSealedEnrollment } from 'src/player-management/evidence/sealed-enrollment';
 import { LIFECYCLE_LOCK_KEY } from 'src/servers/lifecycle-fence';
 import type { ProcessOwnershipGuard } from 'src/servers/process-ownership';
 import {
@@ -30,6 +31,10 @@ import { ServersService } from 'src/servers/servers.service';
 import type { ServerTargetTuple } from 'src/servers/target-identity';
 import { buildServerTargetTuple, SERVER_TARGET_TUPLE_FIELDS } from 'src/servers/target-identity';
 import { SystemEventsService } from 'src/system-events/system-events.service';
+import {
+  makeSealedEnrollmentInput,
+  makeSealedRegistryFor,
+} from './support/player-read-enrollment-fixture';
 import { assertSafeTestDatabase } from './test-database';
 
 jest.setTimeout(40_000);
@@ -135,6 +140,24 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
     const tuple = buildServerTargetTuple(row);
     if (tuple === null) throw new Error('invalid tuple fixture');
     return tuple;
+  };
+
+  const readEnrollmentFor = (row: schema.Server) => {
+    const nowWall = Date.now();
+    const nowMono = performance.now();
+    const input = makeSealedEnrollmentInput({
+      serverId: row.id,
+      containerId: row.containerId ?? '',
+      startedAt: '2026-01-01T00:00:00.000000000Z',
+      imageId: `sha256:${'a'.repeat(64)}`,
+      onlineMode: row.onlineMode === true,
+      approvedAtEpochMs: nowWall - 1_000,
+      expiresAtEpochMs: nowWall + 600_000,
+    });
+    const { registry, handle } = makeSealedRegistryFor(input);
+    const captured = captureSealedEnrollment(registry, handle, 'roster.list', nowWall, nowMono);
+    if (!captured.ok) throw new Error(`enrollment capture failed: ${captured.reason}`);
+    return captured.capture;
   };
 
   const admissionFor = (
@@ -594,10 +617,12 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
       status: 'AMBIGUOUS',
       deadlineAt: new Date(Date.now() + 60_000),
     });
+    const enrollment = readEnrollmentFor(server);
     const blocked = await admission.reserve({
       lane: 'playerRead',
       serverId: server.id,
       expectedTarget: tupleOf(server),
+      sealedEnrollment: enrollment,
     });
     expect(blocked).toEqual({ granted: false, reason: 'busy' });
 
@@ -609,6 +634,7 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
       lane: 'playerRead',
       serverId: server.id,
       expectedTarget: tupleOf(server),
+      sealedEnrollment: enrollment,
     });
     expect(granted.granted).toBe(true);
     if (granted.granted) granted.reservation.cancelUnused();

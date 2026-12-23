@@ -849,11 +849,13 @@ export class DockerService {
     } catch (error) {
       const reason: ConsoleFailureReason =
         error instanceof ConsoleStartGateError
-          ? error.reason === 'session_expired'
-            ? 'session_expired'
-            : error.reason === 'stale_authorization'
-              ? 'authorization_stale'
-              : 'authorization_unavailable'
+          ? error.reason === 'stale_authorization'
+            ? 'authorization_stale'
+            : error.reason === 'session_expired'
+              ? 'session_expired'
+              : error.reason === 'unavailable'
+                ? 'authorization_unavailable'
+                : error.reason
           : 'authorization_unavailable';
       return {
         ok: false,

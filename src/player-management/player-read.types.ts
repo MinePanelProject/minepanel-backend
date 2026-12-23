@@ -2,6 +2,7 @@
 import type { RuntimeTargetTuple } from 'src/docker/runtime-target-identity';
 import type { ExecutionReceipt, ExecutionTicket } from 'src/servers/execution-receipt';
 import type { ServerTargetTuple } from 'src/servers/target-identity';
+import type { SealedEnrollmentHandle } from './evidence/sealed-enrollment';
 import {
   PLAYER_REPLY_MAX_RAW_BYTES,
   PLAYER_REPLY_MAX_STDOUT_BYTES,
@@ -64,9 +65,21 @@ export interface BoundReadProof {
   readonly version: string;
   readonly profile: ProviderProfile;
   readonly evidenceRevision: string;
+  readonly profileRevision: string;
+  readonly startupEnvelopeDigest: string;
+  readonly enrollmentHandle: SealedEnrollmentHandle;
+  readonly enrollmentId: string;
+  readonly enrollmentRevision: string;
+  readonly enrollmentExpiresAtEpochMs: number;
 }
 
-export type PlayerReadProofFailureReason = 'target_changed' | 'unsupported' | 'unavailable';
+export type PlayerReadProofFailureReason =
+  | 'target_changed'
+  | 'unsupported'
+  | 'unavailable'
+  | 'enrollment_expired'
+  | 'enrollment_mismatch'
+  | 'enrollment_clock_untrusted';
 
 export type PlayerReadProofResult =
   | Readonly<{ ok: true; proof: BoundReadProof }>
@@ -100,7 +113,10 @@ export type PlayerReadFailureReason =
   | 'unsupported'
   | 'authorization_stale'
   | 'authorization_unavailable'
-  | 'session_expired';
+  | 'session_expired'
+  | 'enrollment_expired'
+  | 'enrollment_mismatch'
+  | 'enrollment_clock_untrusted';
 
 export type PlayerReadFailurePhase = 'not_started' | 'unknown' | 'finished';
 
@@ -144,7 +160,10 @@ export type PlayerReadErrorReason =
   | 'unsupported'
   | 'unavailable'
   | 'timeout'
-  | 'malformed';
+  | 'malformed'
+  | 'enrollment_expired'
+  | 'enrollment_mismatch'
+  | 'enrollment_clock_untrusted';
 
 /** Typed read rejection; the message carries only the reason code, never data. */
 export class PlayerReadError extends Error {

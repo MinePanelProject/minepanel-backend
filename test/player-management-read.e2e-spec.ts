@@ -18,6 +18,7 @@ import postgres from 'postgres';
 import type { DrizzleDB } from 'src/db/db.module';
 import * as schema from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
+import type { SealedEnrollmentRegistry } from 'src/player-management/evidence/sealed-enrollment';
 import {
   type ApprovedCapabilityRecord,
   CapabilityLevel,
@@ -34,6 +35,7 @@ import {
   type PlayerReadProofResult,
   type PlayerReadProofSource,
 } from 'src/player-management/player-read.types';
+import { computePortableProfileDigestV2 } from 'src/player-management/player-read-profile';
 import { DockerPlayerReadProofSource } from 'src/player-management/player-read-proof-source';
 import {
   type FenceTx,
@@ -50,6 +52,14 @@ import {
 } from 'src/servers/rcon-admission.service';
 import type { ServerTargetTuple } from 'src/servers/target-identity';
 import {
+  type EnrollmentFixtureOptions,
+  FIXTURE_APPROVED_AT_MS,
+  makeEnrollmentBoundProof,
+  makePortableProfileV2,
+  makeSealedEnrollmentInput,
+  makeSealedRegistryFor,
+} from './support/player-read-enrollment-fixture';
+import {
   makeRuntimeContainerInspect,
   RUNTIME_TEST_IMAGE_ID,
   RUNTIME_TEST_STARTED_AT,
@@ -61,6 +71,7 @@ import { assertSafeTestDatabase } from './test-database';
 jest.setTimeout(40_000);
 
 const CONFIG_DIGEST = 'c'.repeat(64);
+const BASE_WALL = FIXTURE_APPROVED_AT_MS + 1_000;
 const WRAPPER = '\x1b[0m\n';
 
 const frame = (type: number, payload: string): Buffer => {
@@ -92,14 +103,21 @@ const makeStream = (chunks: Buffer[], end = true): PassThrough => {
   return stream;
 };
 
+const portableDigestFor = (onlineMode: boolean): string => {
+  const digest = computePortableProfileDigestV2(makePortableProfileV2({ onlineMode }));
+  if (digest === null) throw new Error('e2e portable profile fixture invalid');
+  return digest;
+};
+
 const profileProof = (onlineMode: boolean): ProviderRuntimeProof => ({
   artifactIdentity: RUNTIME_TEST_IMAGE_ID,
   runtimeIdentity: 'vanilla-1.21.1',
-  configDigest: CONFIG_DIGEST,
+  configDigest: portableDigestFor(onlineMode),
   mode: onlineMode ? 'ONLINE' : 'OFFLINE',
   provenance: 'MANAGED_CONTAINER',
   modifiedOrOverridden: false,
-  evidenceVersion: 1,
+  evidenceVersion: 2,
+  profileSchema: 'minepanel.player-read-profile.v2',
 });
 
 const approvedFor = (onlineMode: boolean): ApprovedCapabilityRecord => ({
@@ -111,44 +129,48 @@ const approvedFor = (onlineMode: boolean): ApprovedCapabilityRecord => ({
     source: 'REAL_PRODUCER_FIXTURE',
     realProducerProof: true,
     reference: 'e2e-fixture-vanilla-1.21.1',
-    fixtureVersion: 1,
+    fixtureVersion: 2,
   },
   proof: profileProof(onlineMode),
 });
 
-const proofFor = (server: schema.Server, kind: PlayerReadKind): BoundReadProof => {
-  const containerId = server.containerId ?? '';
-  const onlineMode = server.onlineMode === true;
-  return {
+interface EnrollmentFixture {
+  readonly input: ReturnType<typeof makeSealedEnrollmentInput>;
+  readonly registry: SealedEnrollmentRegistry;
+  readonly handle: ReturnType<typeof makeSealedRegistryFor>['handle'];
+}
+
+const enrollmentForServer = (
+  server: schema.Server,
+  overrides?: Partial<EnrollmentFixtureOptions>,
+): EnrollmentFixture => {
+  const input = makeSealedEnrollmentInput({
     serverId: server.id,
-    containerId,
-    kind,
-    runIdentity: RUNTIME_TEST_STARTED_AT_CANONICAL,
-    runtime: {
-      containerId,
-      managedLabel: 'true',
-      serverLabel: server.id,
-      running: true,
-      paused: false,
-      restarting: false,
-      imageId: RUNTIME_TEST_IMAGE_ID,
-      effectiveConfigDigest: CONFIG_DIGEST,
-      dataMountKind: 'bind',
-      dataMountDestination: '/data',
-      dataMountSource: runtimeBindSource(server.id),
-      dataMountMode: 'rw',
-      startedAt: RUNTIME_TEST_STARTED_AT_CANONICAL,
-    },
-    provider: PlayerProvider.VANILLA,
-    version: '1.21.1',
-    profile: {
-      provider: PlayerProvider.VANILLA,
-      version: '1.21.1',
-      proof: profileProof(onlineMode),
-    },
-    evidenceRevision: 'e2e-fixture-revision-1',
-  };
+    containerId: server.containerId ?? '',
+    startedAt: RUNTIME_TEST_STARTED_AT_CANONICAL,
+    imageId: RUNTIME_TEST_IMAGE_ID,
+    onlineMode: server.onlineMode === true,
+    runtimeConfigDigest: CONFIG_DIGEST,
+    artifactRuntimeIdentity: 'vanilla-1.21.1',
+    approvedAtEpochMs: FIXTURE_APPROVED_AT_MS,
+    expiresAtEpochMs: FIXTURE_APPROVED_AT_MS + 600_000,
+    ...overrides,
+  });
+  const { registry, handle } = makeSealedRegistryFor(input);
+  return { input, registry, handle };
 };
+
+const proofFor = (
+  server: schema.Server,
+  kind: PlayerReadKind,
+  enrollment: EnrollmentFixture,
+): BoundReadProof =>
+  makeEnrollmentBoundProof({
+    input: enrollment.input,
+    handle: enrollment.handle,
+    kind,
+    bindSource: runtimeBindSource(server.id),
+  });
 
 const makeOwnership = () => {
   let epoch: number | null = 1;
@@ -177,6 +199,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
   let modId: string;
   let nextPort = 27_000;
   let monotonicNow = performance.now();
+  let wallNow = BASE_WALL;
   const trackedServers: string[] = [];
 
   let inspectImpl: (containerId: string) => Promise<unknown>;
@@ -226,6 +249,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       ownership,
       {
         now: () => monotonicNow,
+        wallNow: () => wallNow,
         bootStartedAt: 0,
         lockTimeoutMs: 3_000,
         statementTimeoutMs: 5_000,
@@ -302,16 +326,18 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       target: ServerTargetTuple,
       kind: PlayerReadKind,
     ) => Promise<void> | void,
-  ): PlayerReadProofSource & { inspect: jest.Mock } => {
+    enrollmentOverride?: EnrollmentFixture,
+  ): PlayerReadProofSource & { inspect: jest.Mock; enrollment: EnrollmentFixture } => {
+    const enrollment = enrollmentOverride ?? enrollmentForServer(server);
     let calls = 0;
     const inspect = jest.fn(
       async (target: ServerTargetTuple, kind: PlayerReadKind): Promise<PlayerReadProofResult> => {
         calls += 1;
         await onInspect?.(calls, target, kind);
-        return { ok: true, proof: proofFor(server, kind) };
+        return { ok: true, proof: proofFor(server, kind, enrollment) };
       },
     );
-    return { inspect };
+    return { inspect, enrollment };
   };
 
   const serviceFor = (input: {
@@ -319,15 +345,26 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     proofSource: PlayerReadProofSource;
     docker?: DockerService;
     approved?: readonly ApprovedCapabilityRecord[];
-  }): PlayerReadService =>
-    new PlayerReadService(
+    enrollment?: EnrollmentFixture;
+  }): PlayerReadService => {
+    const sourceEnrollment = (
+      input.proofSource as PlayerReadProofSource & { enrollment?: EnrollmentFixture }
+    ).enrollment;
+    const enrollment = input.enrollment ?? sourceEnrollment;
+    if (enrollment === undefined) {
+      throw new Error('e2e service requires a sealed enrollment fixture');
+    }
+    return new PlayerReadService(
       new ConfigService({ SERVER_PLAYER_MANAGEMENT_ENABLED: 'true' }),
       input.admission,
       input.proofSource,
       input.docker ?? dockerFor(),
       db as unknown as DrizzleDB,
       input.approved ?? [approvedFor(true), approvedFor(false)],
+      enrollment.registry,
+      { wallNow: () => wallNow, monotonicNow: () => monotonicNow },
     );
+  };
 
   const caller = (userId: string, expiresAt: number = Date.now() + 600_000) => ({
     userId,
@@ -374,6 +411,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
 
   beforeEach(() => {
     monotonicNow = RCON_BOOT_BARRIER_MS;
+    wallNow = BASE_WALL;
     inspectImpl = () => Promise.resolve({});
     execImpl = () => Promise.resolve({});
   });
@@ -957,6 +995,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       admission: initialAdmission,
       proofSource: stalledInitial,
       approved: [approvedFor(true)],
+      enrollment: enrollmentForServer(initialServer),
     });
     const callerAbort = new AbortController();
     const stalledPending = initialService.executePlayerRead(
@@ -1001,6 +1040,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       admission: shutdownAdmission,
       proofSource: shutdownInitial,
       approved: [approvedFor(true)],
+      enrollment: enrollmentForServer(shutdownServer),
     });
     const shutdownInitialPending = shutdownInitialService.executePlayerRead(
       caller(adminId),
@@ -1024,6 +1064,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
         },
       })(options);
     const beforeAdmission = admissionFor();
+    const beforeEnrollment = enrollmentForServer(beforeServer);
     let beforeCalls = 0;
     let beforeSignal: AbortSignal | undefined;
     const beforeProof: PlayerReadProofSource = {
@@ -1034,7 +1075,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
             beforeSignal = signal;
             return new Promise<PlayerReadProofResult>(() => undefined);
           }
-          return { ok: true as const, proof: proofFor(beforeServer, kind) };
+          return { ok: true as const, proof: proofFor(beforeServer, kind, beforeEnrollment) };
         },
       ),
     };
@@ -1042,6 +1083,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       admission: beforeAdmission,
       proofSource: beforeProof,
       approved: [approvedFor(true)],
+      enrollment: beforeEnrollment,
     });
     const beforePending = beforeService.executePlayerRead(caller(adminId), beforeServer.id, roster);
     const deadline = Date.now() + 5_000;
@@ -1150,6 +1192,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     ];
     for (const mutate of mutations) {
       const server = await insertServer();
+      const enrollment = enrollmentForServer(server);
       inspectImpl = defaultInspectFor(server);
       let execCalls = 0;
       execImpl = (options) => {
@@ -1159,13 +1202,14 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       const proofSource: PlayerReadProofSource = {
         inspect: jest.fn(async (_target: ServerTargetTuple, kind: PlayerReadKind) => ({
           ok: true as const,
-          proof: mutate(proofFor(server, kind)),
+          proof: mutate(proofFor(server, kind, enrollment)),
         })),
       };
       const service = serviceFor({
         admission: admissionFor(),
         proofSource,
         approved: [approvedFor(true)],
+        enrollment,
       });
       const error = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
       expect(error.reason).toBe('target_changed');
@@ -1174,12 +1218,13 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
 
     // After-reply mismatch withholds the snapshot and still releases the slot.
     const server = await insertServer();
+    const enrollment = enrollmentForServer(server);
     inspectImpl = defaultInspectFor(server);
     let proofCalls = 0;
     const afterSource: PlayerReadProofSource = {
       inspect: jest.fn(async (_target: ServerTargetTuple, kind: PlayerReadKind) => {
         proofCalls += 1;
-        const base = proofFor(server, kind);
+        const base = proofFor(server, kind, enrollment);
         const proof =
           proofCalls === 3
             ? {
@@ -1196,6 +1241,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       admission,
       proofSource: afterSource,
       approved: [approvedFor(true)],
+      enrollment,
     });
     const withheld = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
     expect(withheld.reason).toBe('target_changed');
@@ -1208,6 +1254,184 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     await expect(
       service.executePlayerRead(caller(adminId), server.id, roster),
     ).resolves.toMatchObject({ type: 'roster', count: 1 });
+  });
+
+  it('enforces sealed enrollment expiry at exact boundaries, gate, after reply and clock faults', async () => {
+    // Just before both wall and derived monotonic cuts succeeds.
+    const beforeCuts = await insertServer();
+    inspectImpl = defaultInspectFor(beforeCuts);
+    const beforeEnrollment = enrollmentForServer(beforeCuts, {
+      expiresAtEpochMs: FIXTURE_APPROVED_AT_MS + 600_000,
+    });
+    wallNow = beforeEnrollment.input.expiresAtEpochMs - 1;
+    execImpl = execFor(rosterReply([]));
+    const beforeService = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(beforeCuts, undefined, beforeEnrollment),
+      approved: [approvedFor(true)],
+    });
+    await expect(
+      beforeService.executePlayerRead(caller(adminId), beforeCuts.id, roster),
+    ).resolves.toMatchObject({ type: 'roster', count: 0 });
+
+    // Exact wall equality denies before proof/reserve with zero Docker work.
+    const exactWall = await insertServer();
+    inspectImpl = defaultInspectFor(exactWall);
+    const exactWallEnrollment = enrollmentForServer(exactWall, {
+      expiresAtEpochMs: BASE_WALL + 5_000,
+    });
+    wallNow = exactWallEnrollment.input.expiresAtEpochMs;
+    let exactExecCalls = 0;
+    execImpl = (options) => {
+      exactExecCalls += 1;
+      return execFor(rosterReply([]))(options);
+    };
+    const exactWallService = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(exactWall, undefined, exactWallEnrollment),
+      approved: [approvedFor(true)],
+      enrollment: exactWallEnrollment,
+    });
+    expect(
+      (await rejection(exactWallService.executePlayerRead(caller(adminId), exactWall.id, roster)))
+        .reason,
+    ).toBe('enrollment_expired');
+    expect(exactExecCalls).toBe(0);
+
+    // Exact monotonic cut equality denies before reserve with zero exec.
+    const exactMono = await insertServer();
+    inspectImpl = defaultInspectFor(exactMono);
+    const exactMonoEnrollment = enrollmentForServer(exactMono, {
+      expiresAtEpochMs: BASE_WALL + 50_000,
+    });
+    wallNow = exactMonoEnrollment.input.expiresAtEpochMs - 10_000;
+    monotonicNow = RCON_BOOT_BARRIER_MS;
+    const monoCut = monotonicNow + 10_000;
+    let monoExecCalls = 0;
+    execImpl = (options) => {
+      monoExecCalls += 1;
+      return execFor(rosterReply([]))(options);
+    };
+    const exactMonoService = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(
+        exactMono,
+        async (call) => {
+          if (call === 1) monotonicNow = monoCut;
+        },
+        exactMonoEnrollment,
+      ),
+      approved: [approvedFor(true)],
+      enrollment: exactMonoEnrollment,
+    });
+    expect(
+      (await rejection(exactMonoService.executePlayerRead(caller(adminId), exactMono.id, roster)))
+        .reason,
+    ).toBe('enrollment_expired');
+    expect(monoExecCalls).toBe(0);
+
+    // Exact immediate pre-exec.start gate (after valid pre-start proof and Docker inspect).
+    const gated = await insertServer();
+    inspectImpl = defaultInspectFor(gated);
+    wallNow = BASE_WALL;
+    monotonicNow = RCON_BOOT_BARRIER_MS;
+    const gatedEnrollment = enrollmentForServer(gated, {
+      expiresAtEpochMs: BASE_WALL + 5_000,
+    });
+    let starts = 0;
+    execImpl = (options) =>
+      execFor(rosterReply(['Alice']), {
+        onStart: () => {
+          starts += 1;
+        },
+      })(options);
+    const gatedAdmission = admissionFor();
+    const gatedService = serviceFor({
+      admission: gatedAdmission,
+      proofSource: fixtureProofSource(
+        gated,
+        async (call) => {
+          if (call === 2) wallNow = gatedEnrollment.input.expiresAtEpochMs;
+        },
+        gatedEnrollment,
+      ),
+      approved: [approvedFor(true)],
+      enrollment: gatedEnrollment,
+    });
+    const gatedError = await rejection(
+      gatedService.executePlayerRead(caller(adminId), gated.id, roster),
+    );
+    expect(gatedError.reason).toBe('enrollment_expired');
+    expect(starts).toBe(0);
+    expect(JSON.stringify(gatedError)).not.toContain('Alice');
+    await expect(gatedAdmission.drainUntil(monotonicNow + 1_000)).resolves.toBe(true);
+
+    // Expiry between start and reply withholds the snapshot and preserves the receipt.
+    const afterReply = await insertServer();
+    inspectImpl = defaultInspectFor(afterReply);
+    wallNow = BASE_WALL;
+    monotonicNow = RCON_BOOT_BARRIER_MS;
+    const replyEnrollment = enrollmentForServer(afterReply, {
+      expiresAtEpochMs: BASE_WALL + 5_000,
+    });
+    let replyStarts = 0;
+    execImpl = (options) =>
+      execFor(rosterReply(['Alice']), {
+        onStart: () => {
+          replyStarts += 1;
+        },
+      })(options);
+    const replyAdmission = admissionFor();
+    const replyService = serviceFor({
+      admission: replyAdmission,
+      proofSource: fixtureProofSource(
+        afterReply,
+        async (call) => {
+          if (call === 3) wallNow = replyEnrollment.input.expiresAtEpochMs;
+        },
+        replyEnrollment,
+      ),
+      approved: [approvedFor(true)],
+      enrollment: replyEnrollment,
+    });
+    const withheld = await rejection(
+      replyService.executePlayerRead(caller(adminId), afterReply.id, roster),
+    );
+    expect(withheld.reason).toBe('enrollment_expired');
+    expect(replyStarts).toBe(1);
+    expect(JSON.stringify(withheld)).not.toContain('Alice');
+    await expect(replyAdmission.drainUntil(monotonicNow + 1_000)).resolves.toBe(true);
+
+    // Clock regression and invalid samples fail closed as untrusted time.
+    const regression = await insertServer();
+    inspectImpl = defaultInspectFor(regression);
+    wallNow = BASE_WALL;
+    monotonicNow = RCON_BOOT_BARRIER_MS;
+    const regressionService = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(regression, async (call) => {
+        if (call === 1) monotonicNow = RCON_BOOT_BARRIER_MS - 1;
+      }),
+      approved: [approvedFor(true)],
+    });
+    expect(
+      (await rejection(regressionService.executePlayerRead(caller(adminId), regression.id, roster)))
+        .reason,
+    ).toBe('enrollment_clock_untrusted');
+
+    const invalidClock = await insertServer();
+    inspectImpl = defaultInspectFor(invalidClock);
+    wallNow = Number.NaN;
+    monotonicNow = RCON_BOOT_BARRIER_MS;
+    const invalidService = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(invalidClock),
+      approved: [approvedFor(true)],
+    });
+    expect(
+      (await rejection(invalidService.executePlayerRead(caller(adminId), invalidClock.id, roster)))
+        .reason,
+    ).toBe('enrollment_clock_untrusted');
   });
 
   it('keeps the production proof adapter unsupported with zero exec in shipped wiring', async () => {
@@ -1230,6 +1454,33 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     const error = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
     expect(error.reason).toBe('unsupported');
     expect(execCalls).toBe(0);
+
+    // Normal build + env overrides + main flag true still never admits or execs.
+    process.env.SERVER_PLAYER_MANAGEMENT_ENABLED = 'true';
+    process.env.SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED = 'true';
+    process.env.PLAYER_READ_SEALED_ENROLLMENT = JSON.stringify(enrollmentForServer(server).input);
+    try {
+      const overrideProofSource = fixtureProofSource(server);
+      const overrideService = new PlayerReadService(
+        new ConfigService({ SERVER_PLAYER_MANAGEMENT_ENABLED: 'true' }),
+        admission,
+        overrideProofSource,
+        dockerFor(),
+        db as unknown as DrizzleDB,
+        [approvedFor(true)],
+      );
+      const overridden = await rejection(
+        overrideService.executePlayerRead(caller(adminId), server.id, roster),
+      );
+      expect(overridden.reason).toBe('unsupported');
+      expect(overrideProofSource.inspect).not.toHaveBeenCalled();
+      expect(execCalls).toBe(0);
+    } finally {
+      delete process.env.SERVER_PLAYER_MANAGEMENT_ENABLED;
+      delete process.env.SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED;
+      delete process.env.PLAYER_READ_SEALED_ENROLLMENT;
+    }
+
     // Shipped construction without fixture evidence also never admits.
     const shipped = new PlayerReadService(
       new ConfigService({ SERVER_PLAYER_MANAGEMENT_ENABLED: 'true' }),

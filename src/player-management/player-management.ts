@@ -1,4 +1,5 @@
 /* eslint-disable anti-slop/no-known-value-widening, anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/require-safety-comment-for-type-assertion */
+import { PLAYER_READ_PROFILE_SCHEMA_V2 } from './player-read-profile';
 export const PLAYER_REPLY_MAX_RAW_BYTES = 65_536;
 export const PLAYER_REPLY_MAX_STDOUT_BYTES = 4_096;
 export const PLAYER_LIST_MAX = 128;
@@ -413,7 +414,8 @@ export interface ProviderRuntimeProof {
   mode: 'ONLINE' | 'OFFLINE';
   provenance: 'MANAGED_CONTAINER' | 'UNBOUND';
   modifiedOrOverridden: boolean;
-  evidenceVersion: 1;
+  evidenceVersion: 2;
+  profileSchema: typeof PLAYER_READ_PROFILE_SCHEMA_V2;
 }
 
 export interface ProviderProfile {
@@ -456,7 +458,8 @@ const profileProofValid = (profile: ProviderProfile): boolean => {
   const proof = profile.proof;
   if (proof === undefined || proof === null) return false;
   return (
-    proof.evidenceVersion === 1 &&
+    proof.evidenceVersion === 2 &&
+    proof.profileSchema === PLAYER_READ_PROFILE_SCHEMA_V2 &&
     typeof proof.artifactIdentity === 'string' &&
     proof.artifactIdentity.length > 0 &&
     typeof proof.runtimeIdentity === 'string' &&
@@ -537,6 +540,7 @@ const PROVIDER_RUNTIME_PROOF_KEYS = [
   'provenance',
   'modifiedOrOverridden',
   'evidenceVersion',
+  'profileSchema',
 ] as const;
 const APPROVED_CAPABILITY_RECORD_KEYS = [
   'provider',
@@ -592,7 +596,8 @@ export const isApprovedCapabilityRecord = (value: unknown): value is ApprovedCap
   const proof = value.proof;
   if (!isRecord(proof) || !hasExactOwnKeys(proof, PROVIDER_RUNTIME_PROOF_KEYS)) return false;
   return (
-    proof.evidenceVersion === 1 &&
+    proof.evidenceVersion === 2 &&
+    proof.profileSchema === PLAYER_READ_PROFILE_SCHEMA_V2 &&
     typeof proof.artifactIdentity === 'string' &&
     proof.artifactIdentity.length > 0 &&
     typeof proof.runtimeIdentity === 'string' &&
@@ -639,6 +644,7 @@ export const sameProviderRuntimeProof = (
   right: ProviderRuntimeProof,
 ): boolean =>
   left.evidenceVersion === right.evidenceVersion &&
+  left.profileSchema === right.profileSchema &&
   left.artifactIdentity === right.artifactIdentity &&
   left.runtimeIdentity === right.runtimeIdentity &&
   left.configDigest === right.configDigest &&
@@ -673,18 +679,21 @@ export const matchApprovedEvidence = (
   if (provider === undefined || provider === PlayerProvider.UNKNOWN) {
     return CapabilityLevel.UNSUPPORTED;
   }
-  const record = records.find(
+  const eligible = records.filter(
     (entry) =>
       isApprovedCapabilityRecord(entry) &&
       entry.provider === provider &&
       entry.version === profile.version &&
       entry.operations.includes(operation),
   );
+  if (eligible.length === 0) return CapabilityLevel.UNSUPPORTED;
+  const exact = eligible.filter((entry) => sameProviderRuntimeProof(profile.proof, entry.proof));
+  if (exact.length === 0) return CapabilityLevel.PROVISIONAL_UNVERIFIED;
+  // Ambiguous duplicate approvals never admit; there is no first-match shadowing.
+  if (exact.length !== 1) return CapabilityLevel.UNSUPPORTED;
+  const record = exact[0];
   if (record === undefined) return CapabilityLevel.UNSUPPORTED;
   if (!approvedRecordProofValid(record)) return CapabilityLevel.PROVISIONAL_UNVERIFIED;
-  if (!sameProviderRuntimeProof(profile.proof, record.proof)) {
-    return CapabilityLevel.PROVISIONAL_UNVERIFIED;
-  }
   if (
     !isVerifiedLevel(record.level) ||
     record.evidence.source !== 'REAL_PRODUCER_FIXTURE' ||

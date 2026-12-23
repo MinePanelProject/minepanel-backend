@@ -41,6 +41,16 @@ import {
   sameServerTargetTuple,
 } from 'src/servers/target-identity';
 import {
+  captureSealedEnrollment,
+  findSealedEnrollmentHandlesForTarget,
+  isSealedEnrollmentRegistryEmpty,
+  readSealedEnrollment,
+  SEALED_ENROLLMENT_REGISTRY,
+  type SealedEnrollmentCapture,
+  type SealedEnrollmentRegistry,
+  validateSealedEnrollmentCapture,
+} from './evidence/sealed-enrollment';
+import {
   type ApprovedCapabilityRecord,
   freezeApprovedCapabilityEvidence,
   isVerifiedCapabilityLevel,
@@ -67,6 +77,10 @@ import {
   type PlayerReadTransportResult,
   resolvePlayerReadOperation,
 } from './player-read.types';
+import {
+  computePortableProfileDigestV2,
+  PLAYER_READ_PROFILE_SCHEMA_V2,
+} from './player-read-profile';
 
 export type PlayerReadDockerSeam = Pick<DockerService, 'executePlayerRead'>;
 
@@ -75,6 +89,11 @@ export type PlayerReadCaller = Readonly<{
   /** Trusted AccessTokenPrincipal.exp epoch-ms; missing/expired fails closed. */
   accessExpiresAtEpochMs?: number;
 }>;
+
+export interface PlayerReadClock {
+  readonly wallNow?: () => number;
+  readonly monotonicNow?: () => number;
+}
 
 export type PlayerReadExecutionOptions = Readonly<{
   signal?: AbortSignal;
@@ -90,6 +109,7 @@ const PROVIDER_RUNTIME_PROOF_KEYS = [
   'provenance',
   'modifiedOrOverridden',
   'evidenceVersion',
+  'profileSchema',
 ] as const;
 const PROVIDER_PROFILE_KEYS = ['provider', 'version', 'proof'] as const;
 const BOUND_READ_PROOF_KEYS = [
@@ -102,6 +122,12 @@ const BOUND_READ_PROOF_KEYS = [
   'version',
   'profile',
   'evidenceRevision',
+  'profileRevision',
+  'startupEnvelopeDigest',
+  'enrollmentHandle',
+  'enrollmentId',
+  'enrollmentRevision',
+  'enrollmentExpiresAtEpochMs',
 ] as const;
 
 const isCanonicalUuid = (value: unknown): value is string =>
@@ -119,7 +145,8 @@ const isClosedProviderRuntimeProof = (value: unknown): value is ProviderRuntimeP
   if (!hasExactKeys(value, PROVIDER_RUNTIME_PROOF_KEYS)) return false;
   const proof = value as Record<string, unknown>;
   return (
-    proof.evidenceVersion === 1 &&
+    proof.evidenceVersion === 2 &&
+    proof.profileSchema === PLAYER_READ_PROFILE_SCHEMA_V2 &&
     typeof proof.artifactIdentity === 'string' &&
     proof.artifactIdentity.length > 0 &&
     typeof proof.runtimeIdentity === 'string' &&
@@ -147,6 +174,9 @@ const isClosedProviderRuntimeProof = (value: unknown): value is ProviderRuntimeP
 @Injectable()
 export class PlayerReadService {
   private readonly approvedEvidence: readonly ApprovedCapabilityRecord[];
+  private readonly sealedRegistry: SealedEnrollmentRegistry;
+  private readonly wallNow: () => number;
+  private readonly monotonicNow: () => number;
 
   constructor(
     private readonly configService: ConfigService,
@@ -156,8 +186,13 @@ export class PlayerReadService {
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     @Inject(PLAYER_READ_APPROVED_EVIDENCE)
     approvedEvidence: readonly ApprovedCapabilityRecord[],
+    sealedRegistry: SealedEnrollmentRegistry = SEALED_ENROLLMENT_REGISTRY,
+    clock?: PlayerReadClock,
   ) {
     this.approvedEvidence = freezeApprovedCapabilityEvidence(approvedEvidence);
+    this.sealedRegistry = sealedRegistry;
+    this.wallNow = clock?.wallNow ?? (() => Date.now());
+    this.monotonicNow = clock?.monotonicNow ?? (() => performance.now());
   }
 
   async executePlayerRead(
@@ -237,18 +272,44 @@ export class PlayerReadService {
         throw new PlayerReadError('unavailable');
       }
 
+      // Capture the sealed enrollment once for the invocation after initial
+      // policy/visibility: both trusted clocks freeze the monotonic expiry cut.
+      const enrollmentSelection = this.selectSealedEnrollment(expectedTarget, kind);
+      if (!enrollmentSelection.ok) throw new PlayerReadError(enrollmentSelection.reason);
+      const captured = captureSealedEnrollment(
+        this.sealedRegistry,
+        enrollmentSelection.handle,
+        kind,
+        this.wallNow(),
+        this.monotonicNow(),
+      );
+      if (!captured.ok) throw new PlayerReadError(captured.reason);
+      const enrollment = captured.capture;
+
       const bound = await this.inspectProof(expectedTarget, kind, signal, invocationDeadline);
       if (!bound.ok) throw new PlayerReadError(this.mapProofFailure(bound.reason));
       const proof = bound.proof;
-      this.assertBoundProof(proof, expectedTarget, kind, expectedBindSource);
-      this.assertApprovedEvidence(proof, kind);
+      this.assertBoundProof(proof, expectedTarget, kind, expectedBindSource, enrollment);
+      this.assertApprovedEvidence(proof, kind, enrollment);
       if (signal.aborted) throw new PlayerReadError('unavailable');
+      const preReserveEnrollment = validateSealedEnrollmentCapture(
+        enrollment,
+        this.wallNow(),
+        this.monotonicNow(),
+      );
+      if (!preReserveEnrollment.ok) throw new PlayerReadError(preReserveEnrollment.reason);
 
       let outcome: RconReservationOutcome;
       try {
         outcome = await this.raceSignal(
           this.admission.reserve(
-            { lane: 'playerRead', serverId, expectedTarget, signal },
+            {
+              lane: 'playerRead',
+              serverId,
+              expectedTarget,
+              signal,
+              sealedEnrollment: enrollment,
+            },
             (tx, locked) =>
               this.checkPolicyInTx(tx, locked, principal, expectedTarget, modPermission),
           ),
@@ -276,6 +337,18 @@ export class PlayerReadService {
         leaseResolved = true;
         throw new PlayerReadError('unavailable');
       }
+      // Expiry after reservation but before any ExecCreate/quantity of work:
+      // release the unused ticket and deny typed with zero Docker work.
+      const postReserveEnrollment = validateSealedEnrollmentCapture(
+        enrollment,
+        this.wallNow(),
+        this.monotonicNow(),
+      );
+      if (!postReserveEnrollment.ok) {
+        this.admission.cancelUnused(activeLease);
+        leaseResolved = true;
+        throw new PlayerReadError(postReserveEnrollment.reason);
+      }
 
       const beforeStart = async (): Promise<void> => {
         if (signal.aborted) throw new PlayerReadError('unavailable');
@@ -289,23 +362,37 @@ export class PlayerReadService {
         } catch (error) {
           if (error instanceof PlayerReadError) throw error;
           if (error instanceof RconStartConfirmationError) {
-            throw new PlayerReadError(
-              error.reason === 'target_missing' ? 'not_found' : 'unavailable',
-            );
+            throw new PlayerReadError(this.mapConfirmationFailure(error.reason));
           }
           if (error instanceof RconTargetBusyError) throw new PlayerReadError('busy');
           throw new PlayerReadError('unavailable');
         }
         if (signal.aborted) throw new PlayerReadError('unavailable');
+        const confirmEnrollment = validateSealedEnrollmentCapture(
+          enrollment,
+          this.wallNow(),
+          this.monotonicNow(),
+        );
+        if (!confirmEnrollment.ok) throw new PlayerReadError(confirmEnrollment.reason);
         // Fresh player evidence immediately before start: any missing proof or
-        // drift in run/artifact/config/mode/revision denies before handoff.
+        // drift in run/artifact/config/mode/revision/enrollment denies handoff.
         const fresh = await this.inspectProof(expectedTarget, kind, signal, invocationDeadline);
         if (!fresh.ok) throw new PlayerReadError(this.mapProofFailure(fresh.reason));
-        this.assertBoundProof(fresh.proof, expectedTarget, kind, expectedBindSource);
-        this.assertApprovedEvidence(fresh.proof, kind);
+        this.assertBoundProof(fresh.proof, expectedTarget, kind, expectedBindSource, enrollment);
+        this.assertApprovedEvidence(fresh.proof, kind, enrollment);
         if (!this.sameBoundProof(proof, fresh.proof)) {
-          throw new PlayerReadError('target_changed');
+          throw new PlayerReadError(
+            this.enrollmentFieldsMatch(proof, fresh.proof)
+              ? 'target_changed'
+              : 'enrollment_mismatch',
+          );
         }
+        const freshEnrollment = validateSealedEnrollmentCapture(
+          enrollment,
+          this.wallNow(),
+          this.monotonicNow(),
+        );
+        if (!freshEnrollment.ok) throw new PlayerReadError(freshEnrollment.reason);
         if (signal.aborted) throw new PlayerReadError('unavailable');
         try {
           this.admission.handoff(activeLease);
@@ -316,8 +403,18 @@ export class PlayerReadService {
       };
 
       const assertStartAllowed = (): void => {
+        const localEnrollment = validateSealedEnrollmentCapture(
+          enrollment,
+          this.wallNow(),
+          this.monotonicNow(),
+        );
+        if (!localEnrollment.ok) throw new ConsoleStartGateError(localEnrollment.reason);
         try {
-          this.admission.assertStartAllowed(activeLease, principal.accessExpiresAtEpochMs);
+          this.admission.assertStartAllowed(
+            activeLease,
+            principal.accessExpiresAtEpochMs,
+            enrollment,
+          );
         } catch (error) {
           if (error instanceof RconStartDeniedError) {
             throw new ConsoleStartGateError(error.reason);
@@ -360,12 +457,21 @@ export class PlayerReadService {
           expectedTarget,
           kind,
           proof,
+          enrollment,
           modPermission,
           signal,
           invocationDeadline,
           expectedBindSource,
         );
         if (withheld !== null) throw new PlayerReadError(withheld);
+        // Synchronous final enrollment/clock check before releasing output; no
+        // await follows this gate before the snapshot is returned.
+        const finalEnrollment = validateSealedEnrollmentCapture(
+          enrollment,
+          this.wallNow(),
+          this.monotonicNow(),
+        );
+        if (!finalEnrollment.ok) throw new PlayerReadError(finalEnrollment.reason);
         if (transportResult.ok) return transportResult.snapshot;
         throw new PlayerReadError(this.mapTransportFailure(transportResult.failure));
       } finally {
@@ -567,11 +673,18 @@ export class PlayerReadService {
     expectedTarget: ServerTargetTuple,
     kind: PlayerReadKind,
     bound: BoundReadProof,
+    enrollment: SealedEnrollmentCapture,
     modPermission: ModPermission | null,
     signal: AbortSignal,
     invocationDeadline: number,
     expectedBindSource: string,
   ): Promise<PlayerReadErrorReason | null> {
+    const enrollmentAtStart = validateSealedEnrollmentCapture(
+      enrollment,
+      this.wallNow(),
+      this.monotonicNow(),
+    );
+    if (!enrollmentAtStart.ok) return enrollmentAtStart.reason;
     let snapshot: CallerPolicySnapshot;
     try {
       snapshot = await this.queryPolicyBounded(
@@ -593,11 +706,22 @@ export class PlayerReadService {
     ) {
       return 'target_changed';
     }
+    const enrollmentMid = validateSealedEnrollmentCapture(
+      enrollment,
+      this.wallNow(),
+      this.monotonicNow(),
+    );
+    if (!enrollmentMid.ok) return enrollmentMid.reason;
     const fresh = await this.inspectProof(expectedTarget, kind, signal, invocationDeadline);
     if (!fresh.ok) return this.mapProofFailure(fresh.reason);
-    if (!this.bindBoundProof(fresh.proof, expectedTarget, kind, expectedBindSource)) {
-      return 'target_changed';
-    }
+    const boundReason = this.bindBoundProofReason(
+      fresh.proof,
+      expectedTarget,
+      kind,
+      expectedBindSource,
+      enrollment,
+    );
+    if (boundReason !== null) return boundReason;
     if (
       !isVerifiedCapabilityLevel(
         matchApprovedEvidence(fresh.proof.profile, kind, this.approvedEvidence),
@@ -605,7 +729,17 @@ export class PlayerReadService {
     ) {
       return 'unsupported';
     }
-    if (!this.sameBoundProof(bound, fresh.proof)) return 'target_changed';
+    if (!this.sameBoundProof(bound, fresh.proof)) {
+      return this.enrollmentFieldsMatch(bound, fresh.proof)
+        ? 'target_changed'
+        : 'enrollment_mismatch';
+    }
+    const enrollmentAtEnd = validateSealedEnrollmentCapture(
+      enrollment,
+      this.wallNow(),
+      this.monotonicNow(),
+    );
+    if (!enrollmentAtEnd.ok) return enrollmentAtEnd.reason;
     return null;
   }
 
@@ -636,7 +770,11 @@ export class PlayerReadService {
       return {
         ok: false,
         reason:
-          result.reason === 'target_changed' || result.reason === 'unsupported'
+          result.reason === 'target_changed' ||
+          result.reason === 'unsupported' ||
+          result.reason === 'enrollment_expired' ||
+          result.reason === 'enrollment_mismatch' ||
+          result.reason === 'enrollment_clock_untrusted'
             ? result.reason
             : 'unavailable',
       };
@@ -644,69 +782,186 @@ export class PlayerReadService {
     return result;
   }
 
+  private selectSealedEnrollment(
+    expectedTarget: ServerTargetTuple,
+    kind: PlayerReadKind,
+  ):
+    | Readonly<{ ok: true; handle: BoundReadProof['enrollmentHandle'] }>
+    | Readonly<{ ok: false; reason: PlayerReadErrorReason }> {
+    const handles = findSealedEnrollmentHandlesForTarget(this.sealedRegistry, {
+      serverId: expectedTarget.id,
+      containerId: expectedTarget.containerId,
+      kind,
+      provider: expectedTarget.provider,
+      gameVersion: expectedTarget.version,
+      onlineMode: expectedTarget.onlineMode,
+    });
+    if (handles.length !== 1) return { ok: false, reason: 'unsupported' };
+    const handle = handles[0];
+    if (handle === undefined) return { ok: false, reason: 'unsupported' };
+    return { ok: true, handle };
+  }
+
   private assertBoundProof(
     proof: BoundReadProof,
     expectedTarget: ServerTargetTuple,
     kind: PlayerReadKind,
     expectedBindSource: string,
+    enrollment: SealedEnrollmentCapture,
   ): void {
-    if (!this.bindBoundProof(proof, expectedTarget, kind, expectedBindSource)) {
-      throw new PlayerReadError('target_changed');
+    const reason = this.bindBoundProofReason(
+      proof,
+      expectedTarget,
+      kind,
+      expectedBindSource,
+      enrollment,
+    );
+    if (reason !== null) throw new PlayerReadError(reason);
+  }
+
+  private assertApprovedEvidence(
+    proof: BoundReadProof,
+    kind: PlayerReadKind,
+    enrollment: SealedEnrollmentCapture,
+  ): void {
+    const level = matchApprovedEvidence(proof.profile, kind, this.approvedEvidence);
+    if (!isVerifiedCapabilityLevel(level)) throw new PlayerReadError('unsupported');
+    if (proof.profile.proof.configDigest !== enrollment.profileConfigDigest) {
+      throw new PlayerReadError('enrollment_mismatch');
     }
   }
 
-  private assertApprovedEvidence(proof: BoundReadProof, kind: PlayerReadKind): void {
-    const level = matchApprovedEvidence(proof.profile, kind, this.approvedEvidence);
-    if (!isVerifiedCapabilityLevel(level)) throw new PlayerReadError('unsupported');
-  }
-
   /**
-   * Exact closed run/container/artifact/config/mode/revision/bind-source
-   * binding. Missing, extra, overridden or DB-inconsistent proof never admits;
-   * the DB tuple is never substituted for the trusted proof values.
+   * Exact closed run/container/artifact/config/mode/revision/bind-source and
+   * sealed-enrollment binding. Missing, extra, overridden, mixed-record or
+   * DB-inconsistent proof never admits; the DB tuple is never substituted for
+   * trusted proof values. Runtime effective config digest is compared against
+   * the sealed enrollment while the portable v2 profile digest is compared
+   * against the enrollment and the independently approved portable record.
    */
-  private bindBoundProof(
+  private bindBoundProofReason(
     proof: BoundReadProof,
     expectedTarget: ServerTargetTuple,
     kind: PlayerReadKind,
     expectedBindSource: string,
-  ): boolean {
-    if (proof === null || proof === undefined || typeof proof !== 'object') return false;
-    if (!hasExactKeys(proof, BOUND_READ_PROOF_KEYS)) return false;
-    if (proof.serverId !== expectedTarget.id) return false;
-    if (proof.containerId !== expectedTarget.containerId) return false;
-    if (proof.kind !== kind) return false;
-    if (typeof proof.evidenceRevision !== 'string' || proof.evidenceRevision.length === 0) {
-      return false;
+    enrollment: SealedEnrollmentCapture,
+  ): PlayerReadErrorReason | null {
+    if (proof === null || proof === undefined || typeof proof !== 'object') {
+      return 'target_changed';
     }
-    if (typeof proof.runIdentity !== 'string') return false;
-    if (parseDockerStartedAtUtcNanos(proof.runIdentity) !== proof.runIdentity) return false;
+    if (!hasExactKeys(proof, BOUND_READ_PROOF_KEYS)) return 'target_changed';
+    if (proof.serverId !== expectedTarget.id) return 'target_changed';
+    if (proof.containerId !== expectedTarget.containerId) return 'target_changed';
+    if (proof.kind !== kind) return 'target_changed';
+    if (typeof proof.evidenceRevision !== 'string' || proof.evidenceRevision.length === 0) {
+      return 'target_changed';
+    }
+    if (typeof proof.runIdentity !== 'string') return 'target_changed';
+    if (parseDockerStartedAtUtcNanos(proof.runIdentity) !== proof.runIdentity) {
+      return 'target_changed';
+    }
     const runtime = proof.runtime;
-    if (!isRuntimeTargetTuple(runtime)) return false;
-    if (runtime.containerId !== proof.containerId) return false;
-    if (runtime.serverLabel !== proof.serverId) return false;
-    if (runtime.startedAt !== proof.runIdentity) return false;
-    if (runtime.dataMountSource !== expectedBindSource) return false;
+    if (!isRuntimeTargetTuple(runtime)) return 'target_changed';
+    if (runtime.containerId !== proof.containerId) return 'target_changed';
+    if (runtime.serverLabel !== proof.serverId) return 'target_changed';
+    if (runtime.startedAt !== proof.runIdentity) return 'target_changed';
+    if (runtime.dataMountSource !== expectedBindSource) return 'target_changed';
     if (
       proof.profile === null ||
       proof.profile === undefined ||
       typeof proof.profile !== 'object'
     ) {
-      return false;
+      return 'target_changed';
     }
-    if (!hasExactKeys(proof.profile, PROVIDER_PROFILE_KEYS)) return false;
+    if (!hasExactKeys(proof.profile, PROVIDER_PROFILE_KEYS)) return 'target_changed';
     const profileProof = proof.profile.proof;
-    if (!isClosedProviderRuntimeProof(profileProof)) return false;
-    if (runtime.imageId !== profileProof.artifactIdentity) return false;
-    if (runtime.effectiveConfigDigest !== profileProof.configDigest) return false;
+    if (!isClosedProviderRuntimeProof(profileProof)) return 'target_changed';
+    if (runtime.imageId !== profileProof.artifactIdentity) return 'target_changed';
     if (proof.profile.provider !== proof.provider || proof.profile.version !== proof.version) {
-      return false;
+      return 'target_changed';
     }
     if (proof.provider !== expectedTarget.provider || proof.version !== expectedTarget.version) {
-      return false;
+      return 'target_changed';
     }
-    if ((profileProof.mode === 'ONLINE') !== expectedTarget.onlineMode) return false;
-    return true;
+    if ((profileProof.mode === 'ONLINE') !== expectedTarget.onlineMode) {
+      return 'target_changed';
+    }
+    const record = readSealedEnrollment(this.sealedRegistry, proof.enrollmentHandle);
+    if (record === null) {
+      return isSealedEnrollmentRegistryEmpty(this.sealedRegistry)
+        ? 'unsupported'
+        : 'enrollment_mismatch';
+    }
+    if (
+      proof.enrollmentHandle !== enrollment.handle ||
+      proof.enrollmentId !== enrollment.enrollmentId ||
+      proof.enrollmentRevision !== enrollment.enrollmentRevision ||
+      proof.enrollmentExpiresAtEpochMs !== enrollment.expiresAtEpochMs ||
+      proof.profileRevision !== enrollment.profileRevision ||
+      proof.startupEnvelopeDigest !== enrollment.startupEnvelopeDigest
+    ) {
+      return 'enrollment_mismatch';
+    }
+    if (
+      proof.enrollmentId !== record.enrollmentId ||
+      proof.enrollmentRevision !== record.enrollmentRevision ||
+      proof.enrollmentExpiresAtEpochMs !== record.expiresAtEpochMs ||
+      proof.profileRevision !== record.profileRevision ||
+      proof.startupEnvelopeDigest !== record.startupEnvelopeDigest ||
+      record.enrollmentId !== enrollment.enrollmentId ||
+      record.enrollmentRevision !== enrollment.enrollmentRevision ||
+      record.expiresAtEpochMs !== enrollment.expiresAtEpochMs
+    ) {
+      return 'enrollment_mismatch';
+    }
+    if (runtime.effectiveConfigDigest !== record.runtimeConfigDigest) return 'target_changed';
+    const portableDigest = computePortableProfileDigestV2(record.portableProfile);
+    if (
+      portableDigest === null ||
+      portableDigest !== record.profileConfigDigest ||
+      profileProof.configDigest !== record.profileConfigDigest ||
+      profileProof.configDigest !== enrollment.profileConfigDigest
+    ) {
+      return 'enrollment_mismatch';
+    }
+    if (profileProof.runtimeIdentity !== record.artifactRuntimeIdentity) {
+      return 'enrollment_mismatch';
+    }
+    if (
+      proof.serverId !== record.serverId ||
+      proof.containerId !== record.containerId ||
+      proof.runIdentity !== record.startedAt ||
+      proof.provider !== record.provider ||
+      proof.version !== record.gameVersion ||
+      proof.kind !== enrollment.operation
+    ) {
+      return 'enrollment_mismatch';
+    }
+    const recordOperation = record.operations.find((entry) => entry.operation === kind);
+    if (
+      recordOperation === undefined ||
+      recordOperation.evidenceRevision !== proof.evidenceRevision
+    ) {
+      return 'target_changed';
+    }
+    if (
+      proof.evidenceRevision !== enrollment.evidenceRevision ||
+      record.profileRevision !== enrollment.profileRevision
+    ) {
+      return 'target_changed';
+    }
+    return null;
+  }
+
+  private enrollmentFieldsMatch(left: BoundReadProof, right: BoundReadProof): boolean {
+    return (
+      left.enrollmentHandle === right.enrollmentHandle &&
+      left.enrollmentId === right.enrollmentId &&
+      left.enrollmentRevision === right.enrollmentRevision &&
+      left.enrollmentExpiresAtEpochMs === right.enrollmentExpiresAtEpochMs &&
+      left.profileRevision === right.profileRevision &&
+      left.startupEnvelopeDigest === right.startupEnvelopeDigest
+    );
   }
 
   private sameBoundProof(left: BoundReadProof, right: BoundReadProof): boolean {
@@ -717,6 +972,7 @@ export class PlayerReadService {
     if (left.runIdentity !== right.runIdentity) return false;
     if (left.provider !== right.provider || left.version !== right.version) return false;
     if (left.evidenceRevision !== right.evidenceRevision) return false;
+    if (!this.enrollmentFieldsMatch(left, right)) return false;
     if (!sameRuntimeTargetTuple(left.runtime, right.runtime)) return false;
     return sameProviderRuntimeProof(left.profile.proof, right.profile.proof);
   }
@@ -724,6 +980,25 @@ export class PlayerReadService {
   private mapProofFailure(reason: PlayerReadProofFailureReason): PlayerReadErrorReason {
     if (reason === 'unsupported') return 'unsupported';
     if (reason === 'target_changed') return 'target_changed';
+    if (reason === 'enrollment_expired') return 'enrollment_expired';
+    if (reason === 'enrollment_mismatch') return 'enrollment_mismatch';
+    if (reason === 'enrollment_clock_untrusted') return 'enrollment_clock_untrusted';
+    return 'unavailable';
+  }
+
+  private mapConfirmationFailure(
+    reason:
+      | 'target_missing'
+      | 'invalid'
+      | 'unavailable'
+      | 'enrollment_expired'
+      | 'enrollment_mismatch'
+      | 'enrollment_clock_untrusted',
+  ): PlayerReadErrorReason {
+    if (reason === 'target_missing') return 'not_found';
+    if (reason === 'enrollment_expired') return 'enrollment_expired';
+    if (reason === 'enrollment_mismatch') return 'enrollment_mismatch';
+    if (reason === 'enrollment_clock_untrusted') return 'enrollment_clock_untrusted';
     return 'unavailable';
   }
 
@@ -735,15 +1010,22 @@ export class PlayerReadService {
         return 'capacity';
       case 'target_unavailable':
         return 'target_unavailable';
+      case 'enrollment_expired':
+        return 'enrollment_expired';
+      case 'enrollment_mismatch':
+        return 'enrollment_mismatch';
+      case 'enrollment_clock_untrusted':
+        return 'enrollment_clock_untrusted';
       default:
         return 'unavailable';
     }
   }
 
-  private mapStartGate(
-    reason: 'stale_authorization' | 'session_expired' | 'unavailable',
-  ): PlayerReadErrorReason {
+  private mapStartGate(reason: string): PlayerReadErrorReason {
     if (reason === 'session_expired') return 'session_expired';
+    if (reason === 'enrollment_expired') return 'enrollment_expired';
+    if (reason === 'enrollment_mismatch') return 'enrollment_mismatch';
+    if (reason === 'enrollment_clock_untrusted') return 'enrollment_clock_untrusted';
     return 'unavailable';
   }
 
@@ -760,6 +1042,12 @@ export class PlayerReadService {
         return 'unsupported';
       case 'session_expired':
         return 'session_expired';
+      case 'enrollment_expired':
+        return 'enrollment_expired';
+      case 'enrollment_mismatch':
+        return 'enrollment_mismatch';
+      case 'enrollment_clock_untrusted':
+        return 'enrollment_clock_untrusted';
       default:
         return 'unavailable';
     }
