@@ -225,6 +225,13 @@
       "when": 1798086400000,
       "tag": "0031_scheduler_timezone_iana",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1798172800000,
+      "tag": "0032_player_management_permissions",
+      "breakpoints": true
     }
   ]
 }

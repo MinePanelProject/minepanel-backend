@@ -96,7 +96,11 @@ SERVER_CONFIG         // modify server settings (future route)
 SERVER_CONSOLE_EXECUTE // execute allowlisted console commands (list/say) via the broker; never grants visibility
 SERVER_CONSOLE_READ    // reserved for read-only console/log streaming; grantable via existing endpoints, unused until streaming lands (SPEC §17.2.2)
 PLUGIN_MANAGEMENT     // install/remove plugins (future route)
-WHITELIST_MANAGEMENT  // add/remove players from whitelist (future route)
+WHITELIST_MANAGEMENT  // whitelist management (inventory existing grants before activation; no auto-grant)
+SERVER_PLAYER_ROSTER_READ // read online roster (MOD, assignable explicitly; never auto-granted)
+SERVER_PLAYER_BAN         // persistent native ban with fixed reason MinePanel (MOD, explicit grant only)
+SERVER_PLAYER_PARDON      // persistent native pardon (MOD, explicit grant only)
+SERVER_PLAYER_KICK        // transient kick (MOD, explicit grant only)
 USER_MANAGEMENT       // view/manage users assigned to a server (future route)
 FILE_MANAGER          // reserved enum only, no route in this round
 ```

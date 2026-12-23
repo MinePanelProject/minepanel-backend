@@ -346,3 +346,10 @@ rm -rf -- "$target"
 ```
 
 > Never share `docker compose config` output: Compose interpolation renders `DATABASE_URL`, `POSTGRES_PASSWORD`, `JWT_SECRET`, and `ENCRYPTION_KEY` values into the expanded configuration. Redact secrets before posting any config output.
+
+### Player management flags (Slice A/B)
+
+| Variable | Default | Values | Notes |
+|---|---|---|---|
+| `SERVER_PLAYER_MANAGEMENT_ENABLED` | `false` | exact `true`/`false` | Boot-only. Invalid disables and logs a static warning. No HTTP routes in Slice A1. |
+| `SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED` | `false` | exact `true`/`false` | Boot-only; effective only when the main flag is `true`. Keep both off until enable gates pass. |

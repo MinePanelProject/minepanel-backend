@@ -1,0 +1,432 @@
+/* eslint-disable anti-slop/no-known-value-widening, anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/require-safety-comment-for-type-assertion */
+export const PLAYER_REPLY_MAX_RAW_BYTES = 65_536;
+export const PLAYER_REPLY_MAX_STDOUT_BYTES = 4_096;
+export const PLAYER_LIST_MAX = 128;
+const FIXED_BAN_REASON = 'MinePanel';
+
+export type PlayerName = string;
+
+const NAME_RE = /^[A-Za-z0-9_]{1,16}$/u;
+
+export const validatePlayerName = (value: unknown): PlayerName => {
+  if (typeof value !== 'string' || !NAME_RE.test(value) || value.length > 16) {
+    throw new PlayerReplyError('INVALID_NAME');
+  }
+  return value;
+};
+
+export const foldPlayerName = (name: PlayerName): string => name.toLowerCase();
+
+export type PlayerOperation =
+  | { kind: 'roster.list' }
+  | { kind: 'whitelist.list' }
+  | { kind: 'whitelist.enable' }
+  | { kind: 'whitelist.disable' }
+  | { kind: 'whitelist.add'; name: PlayerName }
+  | { kind: 'whitelist.remove'; name: PlayerName }
+  | { kind: 'op'; name: PlayerName }
+  | { kind: 'deop'; name: PlayerName }
+  | { kind: 'ban'; name: PlayerName }
+  | { kind: 'pardon'; name: PlayerName }
+  | { kind: 'kick'; name: PlayerName };
+
+export type OperationKind = PlayerOperation['kind'];
+export type OperationClass = 'READ' | 'WRITE';
+export type OperationPersistence = 'NONE' | 'PERSISTENT' | 'TRANSIENT';
+
+export interface OperationMetadata {
+  readonly kind: OperationKind;
+  readonly operationClass: OperationClass;
+  readonly persistence: OperationPersistence;
+  readonly fixturePending: boolean;
+}
+
+export const OPERATION_METADATA: Readonly<Record<OperationKind, OperationMetadata>> = {
+  'roster.list': {
+    kind: 'roster.list',
+    operationClass: 'READ',
+    persistence: 'NONE',
+    fixturePending: false,
+  },
+  'whitelist.list': {
+    kind: 'whitelist.list',
+    operationClass: 'READ',
+    persistence: 'NONE',
+    fixturePending: false,
+  },
+  'whitelist.enable': {
+    kind: 'whitelist.enable',
+    operationClass: 'WRITE',
+    persistence: 'PERSISTENT',
+    fixturePending: true,
+  },
+  'whitelist.disable': {
+    kind: 'whitelist.disable',
+    operationClass: 'WRITE',
+    persistence: 'PERSISTENT',
+    fixturePending: true,
+  },
+  'whitelist.add': {
+    kind: 'whitelist.add',
+    operationClass: 'WRITE',
+    persistence: 'PERSISTENT',
+    fixturePending: false,
+  },
+  'whitelist.remove': {
+    kind: 'whitelist.remove',
+    operationClass: 'WRITE',
+    persistence: 'PERSISTENT',
+    fixturePending: false,
+  },
+  op: { kind: 'op', operationClass: 'WRITE', persistence: 'PERSISTENT', fixturePending: false },
+  deop: { kind: 'deop', operationClass: 'WRITE', persistence: 'PERSISTENT', fixturePending: false },
+  ban: { kind: 'ban', operationClass: 'WRITE', persistence: 'PERSISTENT', fixturePending: false },
+  pardon: {
+    kind: 'pardon',
+    operationClass: 'WRITE',
+    persistence: 'PERSISTENT',
+    fixturePending: false,
+  },
+  kick: { kind: 'kick', operationClass: 'WRITE', persistence: 'TRANSIENT', fixturePending: true },
+};
+
+export const FIXTURE_PENDING_OPERATIONS: readonly OperationKind[] = [
+  'whitelist.enable',
+  'whitelist.disable',
+  'kick',
+];
+
+/** Exhaustive serializer. There is deliberately no raw command or public bypass. */
+export const serializePlayerOperation = (operation: PlayerOperation): string => {
+  const name = (value: PlayerName): string => validatePlayerName(value);
+  switch (operation.kind) {
+    case 'roster.list':
+      return 'list';
+    case 'whitelist.list':
+      return 'whitelist list';
+    case 'whitelist.enable':
+      return 'whitelist on';
+    case 'whitelist.disable':
+      return 'whitelist off';
+    case 'whitelist.add':
+      return `whitelist add ${name(operation.name)}`;
+    case 'whitelist.remove':
+      return `whitelist remove ${name(operation.name)}`;
+    case 'op':
+      return `op ${name(operation.name)}`;
+    case 'deop':
+      return `deop ${name(operation.name)}`;
+    case 'ban':
+      return `ban ${name(operation.name)} ${FIXED_BAN_REASON}`;
+    case 'pardon':
+      return `pardon ${name(operation.name)}`;
+    case 'kick':
+      return `kick ${name(operation.name)}`;
+    default: {
+      const _exhaustive: never = operation;
+      return _exhaustive;
+    }
+  }
+};
+
+export type PlayerReplyErrorCode =
+  | 'RAW_TOO_LARGE'
+  | 'STDOUT_TOO_LARGE'
+  | 'INVALID_UTF8'
+  | 'INVALID_NAME'
+  | 'MALFORMED'
+  | 'COUNT_MISMATCH'
+  | 'DUPLICATE_NAME'
+  | 'WRONG_NAME'
+  | 'UNKNOWN_REPLY';
+
+export class PlayerReplyError extends Error {
+  constructor(readonly code: PlayerReplyErrorCode) {
+    super(code);
+    this.name = 'PlayerReplyError';
+  }
+}
+
+export interface RosterSnapshot {
+  type: 'roster';
+  count: number;
+  maxPlayers: number;
+  players: { name: PlayerName }[];
+}
+export interface WhitelistSnapshot {
+  type: 'whitelist';
+  players: { name: PlayerName }[];
+}
+export type ParsedPlayerReply =
+  | RosterSnapshot
+  | WhitelistSnapshot
+  | { type: 'changed' }
+  | { type: 'noOp' }
+  | { type: 'rejected'; reason: 'PLAYER_UNRESOLVED' };
+
+export const stripRconCliWrapper = (raw: Uint8Array): string => {
+  if (raw.byteLength > PLAYER_REPLY_MAX_RAW_BYTES) throw new PlayerReplyError('RAW_TOO_LARGE');
+  const decoded = new TextDecoder('utf-8', { fatal: true });
+  let text: string;
+  try {
+    text = decoded.decode(raw);
+  } catch {
+    throw new PlayerReplyError('INVALID_UTF8');
+  }
+  let core = text;
+  if (core.endsWith('\x1b[0m\n')) {
+    core = core.slice(0, -5);
+  } else if (core.endsWith('\n')) {
+    core = core.slice(0, -1);
+  }
+  if (Buffer.byteLength(core, 'utf8') > PLAYER_REPLY_MAX_STDOUT_BYTES) {
+    throw new PlayerReplyError('STDOUT_TOO_LARGE');
+  }
+  if (core.length === 0 || core.includes('\n') || core.includes('\r'))
+    throw new PlayerReplyError('MALFORMED');
+  return core;
+};
+
+const parseCanonicalCount = (digits: string): number => {
+  if (!/^(0|[1-9][0-9]{0,2})$/u.test(digits)) throw new PlayerReplyError('MALFORMED');
+  const value = Number(digits);
+  if (!Number.isSafeInteger(value) || value > PLAYER_LIST_MAX)
+    throw new PlayerReplyError('COUNT_MISMATCH');
+  return value;
+};
+
+const parseNameList = (text: string): { name: PlayerName }[] => {
+  if (text.length === 0) return [];
+  const parts = text.split(', ');
+  const seen = new Set<string>();
+  const players: { name: PlayerName }[] = [];
+  for (const part of parts) {
+    if (!NAME_RE.test(part)) throw new PlayerReplyError('INVALID_NAME');
+    const folded = foldPlayerName(part);
+    if (seen.has(folded)) throw new PlayerReplyError('DUPLICATE_NAME');
+    seen.add(folded);
+    players.push({ name: part });
+  }
+  if (players.length > PLAYER_LIST_MAX) throw new PlayerReplyError('COUNT_MISMATCH');
+  return players;
+};
+
+const parseRoster = (core: string): RosterSnapshot => {
+  const prefix = 'There are ';
+  if (!core.startsWith(prefix)) throw new PlayerReplyError('MALFORMED');
+  const rest = core.slice(prefix.length);
+  const match = /^([0-9]+) of a max of ([0-9]+) players online:(.*)$/u.exec(rest);
+  if (match === null) throw new PlayerReplyError('MALFORMED');
+  const count = parseCanonicalCount(match[1] ?? '');
+  const maxDigits = match[2] ?? '';
+  if (!/^[1-9][0-9]{0,2}$/u.test(maxDigits)) throw new PlayerReplyError('MALFORMED');
+  const maxPlayers = Number(maxDigits);
+  if (!Number.isSafeInteger(maxPlayers) || maxPlayers < 1 || maxPlayers > PLAYER_LIST_MAX) {
+    throw new PlayerReplyError('MALFORMED');
+  }
+  if (count > maxPlayers) throw new PlayerReplyError('COUNT_MISMATCH');
+  const tail = match[3] ?? '';
+  let listText: string;
+  if (count === 0) {
+    if (tail !== '' && tail !== ' ') throw new PlayerReplyError('COUNT_MISMATCH');
+    listText = '';
+  } else {
+    if (!tail.startsWith(' ')) throw new PlayerReplyError('COUNT_MISMATCH');
+    listText = tail.slice(1);
+  }
+  const players = parseNameList(listText);
+  if (players.length !== count) throw new PlayerReplyError('COUNT_MISMATCH');
+  return { type: 'roster', count, maxPlayers, players };
+};
+
+const parseWhitelist = (core: string): WhitelistSnapshot => {
+  if (core === 'There are no whitelisted players') return { type: 'whitelist', players: [] };
+  const match = /^There are ([0-9]+) whitelisted player\(s\): (.+)$/u.exec(core);
+  if (match === null) throw new PlayerReplyError('MALFORMED');
+  const count = parseCanonicalCount(match[1] ?? '');
+  if (count < 1) throw new PlayerReplyError('COUNT_MISMATCH');
+  const players = parseNameList(match[2] ?? '');
+  if (players.length !== count) throw new PlayerReplyError('COUNT_MISMATCH');
+  return { type: 'whitelist', players };
+};
+
+const requireNamedReply = (returned: string, expected: PlayerName): void => {
+  if (!NAME_RE.test(returned)) throw new PlayerReplyError('WRONG_NAME');
+  if (foldPlayerName(returned) !== foldPlayerName(expected))
+    throw new PlayerReplyError('WRONG_NAME');
+};
+
+const parseNamed = (
+  core: string,
+  expected: PlayerName,
+  changed: string,
+  noOp: string,
+): ParsedPlayerReply => {
+  if (core === noOp) return { type: 'noOp' };
+  const c = changed.replace('{name}', expected);
+  // Accept canonical spelling from the game only when it case-insensitively matches.
+  const prefix = c.slice(0, c.indexOf(expected));
+  const suffix = c.slice(c.indexOf(expected) + expected.length);
+  if (
+    core.startsWith(prefix) &&
+    core.endsWith(suffix) &&
+    core.length >= prefix.length + suffix.length
+  ) {
+    const returned = core.slice(prefix.length, core.length - suffix.length);
+    requireNamedReply(returned, expected);
+    return { type: 'changed' };
+  }
+  throw new PlayerReplyError('UNKNOWN_REPLY');
+};
+
+export const parsePlayerReply = (
+  operation: PlayerOperation,
+  raw: Uint8Array,
+): ParsedPlayerReply => {
+  const core = stripRconCliWrapper(raw);
+  const unresolved = 'That player does not exist';
+  switch (operation.kind) {
+    case 'roster.list':
+      return parseRoster(core);
+    case 'whitelist.list':
+      return parseWhitelist(core);
+    case 'whitelist.enable':
+      if (core === 'Whitelist is now turned on') return { type: 'changed' };
+      throw new PlayerReplyError('UNKNOWN_REPLY');
+    case 'whitelist.disable':
+      if (core === 'Whitelist is now turned off') return { type: 'changed' };
+      throw new PlayerReplyError('UNKNOWN_REPLY');
+    case 'whitelist.add':
+      if (core === unresolved) return { type: 'rejected', reason: 'PLAYER_UNRESOLVED' };
+      return parseNamed(
+        core,
+        operation.name,
+        'Added {name} to the whitelist',
+        'Player is already whitelisted',
+      );
+    case 'whitelist.remove':
+      if (core === unresolved) return { type: 'rejected', reason: 'PLAYER_UNRESOLVED' };
+      return parseNamed(
+        core,
+        operation.name,
+        'Removed {name} from the whitelist',
+        'Player is not whitelisted',
+      );
+    case 'op':
+      if (core === unresolved) return { type: 'rejected', reason: 'PLAYER_UNRESOLVED' };
+      return parseNamed(
+        core,
+        operation.name,
+        'Made {name} a server operator',
+        'Nothing changed. The player already is an operator',
+      );
+    case 'deop':
+      if (core === unresolved) return { type: 'rejected', reason: 'PLAYER_UNRESOLVED' };
+      return parseNamed(
+        core,
+        operation.name,
+        'Made {name} no longer a server operator',
+        'Nothing changed. The player is not an operator',
+      );
+    case 'ban':
+      if (core === unresolved) return { type: 'rejected', reason: 'PLAYER_UNRESOLVED' };
+      return parseNamed(
+        core,
+        operation.name,
+        'Banned {name}: MinePanel',
+        'Nothing changed. The player is already banned',
+      );
+    case 'pardon':
+      if (core === unresolved) return { type: 'rejected', reason: 'PLAYER_UNRESOLVED' };
+      return parseNamed(
+        core,
+        operation.name,
+        'Unbanned {name}',
+        "Nothing changed. The player isn't banned",
+      );
+    case 'kick':
+      if (core === unresolved) return { type: 'rejected', reason: 'PLAYER_UNRESOLVED' };
+      if (core === `Kicked ${operation.name}`) return { type: 'changed' };
+      throw new PlayerReplyError('UNKNOWN_REPLY');
+    default: {
+      const _exhaustive: never = operation;
+      throw new PlayerReplyError('UNKNOWN_REPLY');
+    }
+  }
+};
+
+export enum PlayerProvider {
+  VANILLA = 'VANILLA',
+  PAPER = 'PAPER',
+  PURPUR = 'PURPUR',
+  FABRIC = 'FABRIC',
+  FORGE = 'FORGE',
+  UNKNOWN = 'UNKNOWN',
+}
+
+export enum CapabilityLevel {
+  PILOT_VERIFIED = 'PILOT_VERIFIED',
+  PROVIDER_VERIFIED = 'PROVIDER_VERIFIED',
+  UNSUPPORTED = 'UNSUPPORTED',
+}
+
+export interface ProviderProfile {
+  provider: PlayerProvider | string;
+  version: string;
+  modifiedOrOverridden?: boolean;
+}
+
+export interface CapabilityRecord {
+  provider: PlayerProvider;
+  version: string;
+  level: CapabilityLevel;
+  operations: readonly OperationKind[];
+  evidence: { fixturePending: boolean; reference: string };
+}
+
+const REGISTRY: readonly CapabilityRecord[] = [
+  {
+    provider: PlayerProvider.VANILLA,
+    version: '1.21.1',
+    level: CapabilityLevel.PILOT_VERIFIED,
+    operations: ['roster.list', 'whitelist.list'],
+    evidence: {
+      fixturePending: true,
+      reference: 'player-management-v1-fixtures-pending-real-vanilla',
+    },
+  },
+];
+
+export const resolveCapability = (
+  profile: ProviderProfile,
+  operation: OperationKind,
+): CapabilityLevel => {
+  if (profile.modifiedOrOverridden === true) return CapabilityLevel.UNSUPPORTED;
+  const provider = Object.values(PlayerProvider).find((value) => value === profile.provider);
+  if (provider === undefined || provider === PlayerProvider.UNKNOWN)
+    return CapabilityLevel.UNSUPPORTED;
+  const record = REGISTRY.find(
+    (entry) => entry.provider === provider && entry.version === profile.version,
+  );
+  if (record === undefined || !record.operations.includes(operation))
+    return CapabilityLevel.UNSUPPORTED;
+  return record.level;
+};
+
+export const isOperationSupported = (
+  profile: ProviderProfile,
+  operation: PlayerOperation,
+): boolean => resolveCapability(profile, operation.kind) !== CapabilityLevel.UNSUPPORTED;
+
+export const mayExecuteOperation = (
+  profile: ProviderProfile,
+  operation: PlayerOperation,
+): boolean => {
+  if (OPERATION_METADATA[operation.kind].operationClass !== 'READ') return false;
+  return resolveCapability(profile, operation.kind) === CapabilityLevel.PILOT_VERIFIED;
+};
+
+export const advertisedCapabilities = (provider: PlayerProvider): readonly OperationKind[] =>
+  REGISTRY.filter(
+    (entry) => entry.provider === provider && entry.level !== CapabilityLevel.UNSUPPORTED,
+  ).flatMap((entry) => entry.operations);

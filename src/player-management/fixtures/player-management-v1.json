@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "profile": "vanilla-1.21.1-pilot",
+  "producerProof": "fixture-pending-real-vanilla-1.21.1",
+  "replyWrapperSuffix": "\u001b[0m\n",
+  "cases": [
+    {
+      "operation": { "kind": "roster.list" },
+      "stdout": "There are 0 of a max of 20 players online: ",
+      "result": { "type": "roster", "count": 0, "maxPlayers": 20, "players": [] }
+    },
+    {
+      "operation": { "kind": "roster.list" },
+      "stdout": "There are 0 of a max of 20 players online:",
+      "result": { "type": "roster", "count": 0, "maxPlayers": 20, "players": [] }
+    },
+    {
+      "operation": { "kind": "roster.list" },
+      "stdout": "There are 2 of a max of 20 players online: Alice, Bob_1",
+      "result": {
+        "type": "roster",
+        "count": 2,
+        "maxPlayers": 20,
+        "players": [{ "name": "Alice" }, { "name": "Bob_1" }]
+      }
+    },
+    {
+      "operation": { "kind": "whitelist.list" },
+      "stdout": "There are no whitelisted players",
+      "result": { "type": "whitelist", "players": [] }
+    },
+    {
+      "operation": { "kind": "whitelist.list" },
+      "stdout": "There are 1 whitelisted player(s): Alice",
+      "result": { "type": "whitelist", "players": [{ "name": "Alice" }] }
+    },
+    {
+      "operation": { "kind": "whitelist.add", "name": "Alice" },
+      "stdout": "Added Alice to the whitelist",
+      "result": { "type": "changed" }
+    },
+    {
+      "operation": { "kind": "whitelist.add", "name": "Alice" },
+      "stdout": "Player is already whitelisted",
+      "result": { "type": "noOp" }
+    },
+    {
+      "operation": { "kind": "whitelist.remove", "name": "Alice" },
+      "stdout": "Removed Alice from the whitelist",
+      "result": { "type": "changed" }
+    },
+    {
+      "operation": { "kind": "whitelist.remove", "name": "Alice" },
+      "stdout": "Player is not whitelisted",
+      "result": { "type": "noOp" }
+    },
+    {
+      "operation": { "kind": "op", "name": "Alice" },
+      "stdout": "Made Alice a server operator",
+      "result": { "type": "changed" }
+    },
+    {
+      "operation": { "kind": "op", "name": "Alice" },
+      "stdout": "Nothing changed. The player already is an operator",
+      "result": { "type": "noOp" }
+    },
+    {
+      "operation": { "kind": "deop", "name": "Alice" },
+      "stdout": "Made Alice no longer a server operator",
+      "result": { "type": "changed" }
+    },
+    {
+      "operation": { "kind": "deop", "name": "Alice" },
+      "stdout": "Nothing changed. The player is not an operator",
+      "result": { "type": "noOp" }
+    },
+    {
+      "operation": { "kind": "ban", "name": "Alice" },
+      "stdout": "Banned Alice: MinePanel",
+      "result": { "type": "changed" }
+    },
+    {
+      "operation": { "kind": "ban", "name": "Alice" },
+      "stdout": "Nothing changed. The player is already banned",
+      "result": { "type": "noOp" }
+    },
+    {
+      "operation": { "kind": "pardon", "name": "Alice" },
+      "stdout": "Unbanned Alice",
+      "result": { "type": "changed" }
+    },
+    {
+      "operation": { "kind": "pardon", "name": "Alice" },
+      "stdout": "Nothing changed. The player isn't banned",
+      "result": { "type": "noOp" }
+    },
+    {
+      "operation": { "kind": "whitelist.enable" },
+      "stdout": "Whitelist is now turned on",
+      "result": { "type": "changed" },
+      "provisional": true
+    },
+    {
+      "operation": { "kind": "whitelist.disable" },
+      "stdout": "Whitelist is now turned off",
+      "result": { "type": "changed" },
+      "provisional": true
+    },
+    {
+      "operation": { "kind": "kick", "name": "Alice" },
+      "stdout": "Kicked Alice",
+      "result": { "type": "changed" },
+      "provisional": true
+    },
+    {
+      "operation": { "kind": "whitelist.add", "name": "Alice" },
+      "stdout": "That player does not exist",
+      "result": { "type": "rejected", "reason": "PLAYER_UNRESOLVED" }
+    }
+  ]
+}

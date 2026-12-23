@@ -259,6 +259,18 @@ const envFields = {
     })
     .default('false')
     .catch('false'),
+  SERVER_PLAYER_MANAGEMENT_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'SERVER_PLAYER_MANAGEMENT_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
+  SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
   SERVER_FILE_MANAGER_ENABLED: z
     .enum(['true', 'false'], {
       message: 'SERVER_FILE_MANAGER_ENABLED must be exactly "true" or "false"',
@@ -347,6 +359,8 @@ export const CONSUMED_ENV_KEYS = [
   'SERVER_FILESYSTEM_RESTORE_ENABLED',
   'SERVER_FILESYSTEM_WRITES_ENABLED',
   'SERVER_FILE_MANAGER_ENABLED',
+  'SERVER_PLAYER_MANAGEMENT_ENABLED',
+  'SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED',
   'SERVER_NOTIFICATIONS_ENABLED',
   'FS_BACKUP_PATH_HOST',
   'FS_RESTORE_STAGE_PATH_HOST',
