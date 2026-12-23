@@ -22,6 +22,7 @@ import type {
   ConsoleCommand,
   ConsoleFailurePhase,
   ConsoleFailureReason,
+  ConsoleOutput,
   ConsoleTarget,
   ConsoleTransportOptions,
   TransportFailure,
@@ -34,6 +35,17 @@ import {
   hasReservedRconWarning,
 } from 'src/console/console-output';
 import type { Server } from 'src/db/schema';
+import {
+  PLAYER_READ_RAW_LIMIT_BYTES,
+  PLAYER_READ_STDOUT_LIMIT_BYTES,
+  type PlayerReadOperation,
+  type PlayerReadSnapshot,
+  type PlayerReadTransportOptions,
+  type PlayerReadTransportResult,
+  parsePlayerReadSnapshot,
+  playerReadCommandLine,
+  resolvePlayerReadOperation,
+} from 'src/player-management/player-read.types';
 import { parsePlayerListReply } from 'src/player-telemetry/player-list-parser';
 import type {
   ExecutionReceipt,
@@ -351,6 +363,24 @@ type ConsoleStreamConsumption = { status: 'ended' } | { status: 'invalid' } | { 
 
 type ConsoleExecInspect = { Running?: boolean; ExitCode?: number | null };
 
+/** Which lane requested the shared low-level exec routine. */
+type RconExecMode =
+  | Readonly<{ mode: 'console' }>
+  | Readonly<{ mode: 'playerRead'; operation: PlayerReadOperation }>;
+
+type RconExecSuccessValue =
+  | Readonly<{ mode: 'console'; output: ConsoleOutput }>
+  | Readonly<{ mode: 'playerRead'; snapshot: PlayerReadSnapshot }>;
+
+type RconExecFailure = Readonly<{
+  reason: ConsoleFailureReason | 'malformed';
+  phase: ConsoleFailurePhase;
+}>;
+
+type RconExecResult =
+  | Readonly<{ ok: true; value: RconExecSuccessValue; receipt: ExecutionReceipt }>
+  | Readonly<{ ok: false; failure: RconExecFailure; receipt: ExecutionReceipt }>;
+
 export type RuntimeTargetInspectResult =
   | Readonly<{ ok: true; tuple: RuntimeTargetTuple }>
   | Readonly<{ ok: false; reason: 'target_changed' | 'unsupported' | 'unavailable' }>;
@@ -568,20 +598,110 @@ export class DockerService {
   }
 
   /**
-   * Private low-level Docker exec transport shared by the console and telemetry
-   * lanes. `beforeStart` (ordered confirmation / dispatch intent) and
-   * `assertStartAllowed` (synchronous start-edge gate) are mandatory and this
-   * method fails closed without creating or starting any exec when either is
-   * omitted, so no lane can reach `exec.start` without a start-edge gate.
+   * Typed internal player-read transport (B1 Phase 2, design §4). Only the
+   * closed `roster.list` / `whitelist.list` operations reach the exec path;
+   * raw stdout is parsed inside this boundary by the strict A1 parser and
+   * never returned. Shares the single low-level Docker exec routine with the
+   * console transport; no public console surface is used or extended.
    */
+  async executePlayerRead(
+    target: ConsoleTarget,
+    operationInput: PlayerReadOperation,
+    options: PlayerReadTransportOptions,
+  ): Promise<PlayerReadTransportResult> {
+    const operation = resolvePlayerReadOperation(operationInput);
+    if (operation === null) {
+      // Never creates or starts an exec; typed unsupported with a trusted receipt.
+      return {
+        ok: false,
+        failure: { reason: 'unsupported', phase: 'not_started' },
+        receipt: mintTrustedExecutionReceipt({
+          ticket: options.ticket,
+          runIdentity: null,
+          execId: null,
+          phase: 'NEVER_INVOKED',
+          startInvoked: false,
+        }),
+      };
+    }
+    const transportOptions: ConsoleTransportOptions = {
+      signal: options.signal,
+      stdoutLimitBytes: PLAYER_READ_STDOUT_LIMIT_BYTES,
+      beforeStart: options.beforeStart,
+      assertStartAllowed: options.assertStartAllowed,
+      ticket: options.ticket,
+      expectedRunIdentity: options.expectedRunIdentity,
+    };
+    const result = await this.executeRconExecTransport(
+      target,
+      buildConsoleExecArgv(playerReadCommandLine(operation)),
+      { mode: 'playerRead', operation },
+      transportOptions,
+    );
+    if (!result.ok) {
+      return {
+        ok: false,
+        failure: { reason: result.failure.reason, phase: result.failure.phase },
+        receipt: result.receipt,
+      };
+    }
+    if (result.value.mode !== 'playerRead') {
+      return {
+        ok: false,
+        failure: { reason: 'invalid_stream', phase: 'finished' },
+        receipt: result.receipt,
+      };
+    }
+    return { ok: true, snapshot: result.value.snapshot, receipt: result.receipt };
+  }
+
   private async executeConsoleTransport(
     target: ConsoleTarget,
     command: ConsoleCommand,
     options: ConsoleTransportOptions,
   ): Promise<TransportResult> {
+    const result = await this.executeRconExecTransport(
+      target,
+      buildConsoleExecArgv(serializeConsoleCommand(command)),
+      { mode: 'console' },
+      options,
+    );
+    if (result.ok) {
+      if (result.value.mode !== 'console') {
+        return {
+          ok: false,
+          failure: { reason: 'invalid_stream', phase: 'finished' },
+          receipt: result.receipt,
+        };
+      }
+      return { ok: true, value: result.value.output, receipt: result.receipt };
+    }
+    const reason = result.failure.reason;
+    return {
+      ok: false,
+      failure: {
+        reason: reason === 'malformed' ? 'invalid_stream' : reason,
+        phase: result.failure.phase,
+      },
+      receipt: result.receipt,
+    };
+  }
+
+  /**
+   * Private low-level Docker exec transport shared by the console, telemetry
+   * and player-read lanes. `beforeStart` (ordered confirmation / dispatch intent)
+   * and `assertStartAllowed` (synchronous start-edge gate) are mandatory and
+   * this method fails closed without creating or starting any exec when either
+   * is omitted, so no lane can reach `exec.start` without a start-edge gate.
+   */
+  private async executeRconExecTransport(
+    target: ConsoleTarget,
+    argv: readonly string[],
+    spec: RconExecMode,
+    options: ConsoleTransportOptions,
+  ): Promise<RconExecResult> {
     const signal = options.signal;
     const ticket = options.ticket;
-    const argv = buildConsoleExecArgv(serializeConsoleCommand(command));
     const container = this.docker.getContainer(target.localContainerId);
     let runIdentity: string | null = null;
     let execId: string | null = null;
@@ -767,7 +887,10 @@ export class DockerService {
       };
     }
 
-    const parser = new DockerMultiplexParser(options.stdoutLimitBytes, CONSOLE_RAW_LIMIT_BYTES);
+    const parser = new DockerMultiplexParser(
+      options.stdoutLimitBytes,
+      spec.mode === 'playerRead' ? PLAYER_READ_RAW_LIMIT_BYTES : CONSOLE_RAW_LIMIT_BYTES,
+    );
     try {
       const consumption = await this.consumeConsoleStream(stream, parser, signal);
       if (consumption.status === 'timeout') {
@@ -848,13 +971,29 @@ export class DockerService {
         };
       }
 
-      const formatted = formatConsoleOutput(parsed);
-      if (hasReservedRconWarning(formatted.output)) {
-        return {
-          ok: false,
-          failure: { reason: 'rcon_failed', phase: 'finished' },
-          receipt,
-        };
+      let successValue: RconExecSuccessValue;
+      if (spec.mode === 'playerRead') {
+        // Bounded raw stdout stays inside the strict A1 parser; truncated,
+        // foreign or oversized output yields malformed before any snapshot.
+        const snapshot = parsePlayerReadSnapshot(spec.operation, parsed.stdout, parsed.truncated);
+        if (snapshot === null) {
+          return {
+            ok: false,
+            failure: { reason: 'malformed', phase: 'finished' },
+            receipt,
+          };
+        }
+        successValue = { mode: 'playerRead', snapshot };
+      } else {
+        const formatted = formatConsoleOutput(parsed);
+        if (hasReservedRconWarning(formatted.output)) {
+          return {
+            ok: false,
+            failure: { reason: 'rcon_failed', phase: 'finished' },
+            receipt,
+          };
+        }
+        successValue = { mode: 'console', output: formatted };
       }
       // Post-reply runtime identity: a fresh inspect with the exact same tuple
       // (including StartedAt run identity) is required before releasing output.
@@ -874,7 +1013,7 @@ export class DockerService {
           receipt,
         };
       }
-      return { ok: true, value: formatted, receipt };
+      return { ok: true, value: successValue, receipt };
     } finally {
       this.destroyConsoleStream(stream);
     }

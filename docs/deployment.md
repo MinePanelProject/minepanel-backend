@@ -351,5 +351,5 @@ rm -rf -- "$target"
 
 | Variable | Default | Values | Notes |
 |---|---|---|---|
-| `SERVER_PLAYER_MANAGEMENT_ENABLED` | `false` | exact `true`/`false` | Boot-only. Invalid disables and logs a static warning. No HTTP routes in Slice A1. |
-| `SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED` | `false` | exact `true`/`false` | Boot-only; effective only when the main flag is `true`. Keep both off until enable gates pass. |
+| `SERVER_PLAYER_MANAGEMENT_ENABLED` | `false` | exact `true`/`false` | Boot-only. Invalid disables and logs a static warning. Installs the dedicated `/api/servers/:id/player-management` subtree ingress: while off, every method/preflight is a uniform bodyless `Cache-Control: no-store` 404 before body parsing/auth/DB/Docker. No HTTP route or controller exists in B1 (Phase 2 internal read lane only; production proof stays unsupported). |
+| `SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED` | `false` | exact `true`/`false` | Boot-only; effective only when the main flag is `true`. No write route exists in B1. Keep both off until enable gates pass. |

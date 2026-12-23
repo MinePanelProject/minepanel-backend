@@ -5,12 +5,16 @@ import { ConfigService } from '@nestjs/config';
 import { modPermissionEnum } from 'src/db/schema';
 import {
   ALL_OPERATIONS_FIXTURE_PENDING,
+  APPROVED_CAPABILITY_EVIDENCE,
+  type ApprovedCapabilityRecord,
   advertisedCapabilities,
   CAPABILITY_REGISTRY,
   CapabilityLevel,
   evaluateCapability,
   FIXTURE_PENDING_OPERATIONS,
   isOperationSupported,
+  isVerifiedCapabilityLevel,
+  matchApprovedEvidence,
   mayExecuteOperation,
   OPERATION_METADATA,
   type PlayerOperation,
@@ -18,6 +22,7 @@ import {
   PlayerReplyError,
   parsePlayerReply,
   resolveCapability,
+  sameProviderRuntimeProof,
   serializePlayerOperation,
   validatePlayerName,
 } from './player-management';
@@ -223,6 +228,99 @@ describe('provider capability model', () => {
       CapabilityLevel.PROVISIONAL_UNVERIFIED,
     );
     expect(advertisedCapabilities(PlayerProvider.VANILLA, fakeVerified)).toEqual([]);
+  });
+});
+
+describe('exact approved evidence matching (B1 Phase 2)', () => {
+  const proof = {
+    artifactIdentity: `sha256:${'a'.repeat(64)}`,
+    runtimeIdentity: 'vanilla-1.21.1',
+    configDigest: 'b'.repeat(64),
+    mode: 'ONLINE' as const,
+    provenance: 'MANAGED_CONTAINER' as const,
+    modifiedOrOverridden: false,
+    evidenceVersion: 1 as const,
+  };
+  const vanilla = { provider: PlayerProvider.VANILLA, version: '1.21.1', proof };
+  const approved: ApprovedCapabilityRecord = {
+    provider: PlayerProvider.VANILLA,
+    version: '1.21.1',
+    level: CapabilityLevel.PILOT_VERIFIED,
+    operations: ['roster.list', 'whitelist.list'],
+    evidence: {
+      source: 'REAL_PRODUCER_FIXTURE',
+      realProducerProof: true,
+      reference: 'real-vanilla-1.21.1-fixture',
+      fixtureVersion: 1,
+    },
+    proof,
+  };
+
+  it('ships an empty approved registry so production never admits', () => {
+    expect(APPROVED_CAPABILITY_EVIDENCE).toEqual([]);
+    expect(matchApprovedEvidence(vanilla, 'roster.list')).toBe(CapabilityLevel.UNSUPPORTED);
+  });
+
+  it('admits only an exact provider/version/operation/fingerprint match', () => {
+    expect(matchApprovedEvidence(vanilla, 'roster.list', [approved])).toBe(
+      CapabilityLevel.PILOT_VERIFIED,
+    );
+    expect(isVerifiedCapabilityLevel(CapabilityLevel.PILOT_VERIFIED)).toBe(true);
+    expect(
+      matchApprovedEvidence({ ...vanilla, version: '1.21.2' }, 'roster.list', [approved]),
+    ).toBe(CapabilityLevel.UNSUPPORTED);
+    expect(matchApprovedEvidence(vanilla, 'whitelist.add', [approved])).toBe(
+      CapabilityLevel.UNSUPPORTED,
+    );
+    expect(
+      matchApprovedEvidence({ ...vanilla, provider: PlayerProvider.PAPER }, 'roster.list', [
+        approved,
+      ]),
+    ).toBe(CapabilityLevel.UNSUPPORTED);
+  });
+
+  it('rejects synthetic, provisional, unproven and drifted proof fingerprints', () => {
+    const provisional: ApprovedCapabilityRecord = {
+      ...approved,
+      level: CapabilityLevel.PROVISIONAL_UNVERIFIED,
+    };
+    expect(matchApprovedEvidence(vanilla, 'roster.list', [provisional])).toBe(
+      CapabilityLevel.PROVISIONAL_UNVERIFIED,
+    );
+    const synthetic: ApprovedCapabilityRecord = {
+      ...approved,
+      evidence: { ...approved.evidence, source: 'SYNTHETIC_FIXTURE', realProducerProof: false },
+    };
+    expect(matchApprovedEvidence(vanilla, 'roster.list', [synthetic])).toBe(
+      CapabilityLevel.PROVISIONAL_UNVERIFIED,
+    );
+    for (const drifted of [
+      { ...proof, artifactIdentity: `sha256:${'c'.repeat(64)}` },
+      { ...proof, runtimeIdentity: 'vanilla-1.21.2' },
+      { ...proof, configDigest: 'c'.repeat(64) },
+      { ...proof, mode: 'OFFLINE' as const },
+    ]) {
+      expect(matchApprovedEvidence({ ...vanilla, proof: drifted }, 'roster.list', [approved])).toBe(
+        CapabilityLevel.PROVISIONAL_UNVERIFIED,
+      );
+      expect(sameProviderRuntimeProof(proof, drifted)).toBe(false);
+    }
+    // An overridden profile proof is invalid shape: never even provisional.
+    expect(
+      matchApprovedEvidence(
+        { ...vanilla, proof: { ...proof, modifiedOrOverridden: true } },
+        'roster.list',
+        [approved],
+      ),
+    ).toBe(CapabilityLevel.UNSUPPORTED);
+    expect(sameProviderRuntimeProof(proof, { ...proof, modifiedOrOverridden: true })).toBe(false);
+    expect(
+      matchApprovedEvidence(
+        { ...vanilla, proof: { ...proof, configDigest: 'not-hex' } },
+        'roster.list',
+        [approved],
+      ),
+    ).toBe(CapabilityLevel.UNSUPPORTED);
   });
 });
 

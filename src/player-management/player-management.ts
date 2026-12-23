@@ -515,6 +515,79 @@ export const mayExecuteOperation = (
   return resolveCapability(profile, operation.kind) === CapabilityLevel.PILOT_VERIFIED;
 };
 
+export interface ApprovedCapabilityRecord extends CapabilityRecord {
+  /** Exact approved proof fingerprint; compared field-by-field with no normalization. */
+  readonly proof: ProviderRuntimeProof;
+}
+
+/**
+ * Approved real-producer evidence fingerprints (B1 design §4). Empty in B1:
+ * no trusted producer/effective-config attestation exists yet, so exact
+ * matching below never admits a read and nothing is advertised.
+ */
+export const APPROVED_CAPABILITY_EVIDENCE: readonly ApprovedCapabilityRecord[] = [];
+
+/** Exact field-by-field proof fingerprint comparison; no trimming or folding. */
+export const sameProviderRuntimeProof = (
+  left: ProviderRuntimeProof,
+  right: ProviderRuntimeProof,
+): boolean =>
+  left.evidenceVersion === right.evidenceVersion &&
+  left.artifactIdentity === right.artifactIdentity &&
+  left.runtimeIdentity === right.runtimeIdentity &&
+  left.configDigest === right.configDigest &&
+  left.mode === right.mode &&
+  left.provenance === right.provenance &&
+  left.modifiedOrOverridden === right.modifiedOrOverridden;
+
+const approvedRecordProofValid = (record: ApprovedCapabilityRecord): boolean =>
+  record.proof !== undefined &&
+  record.proof !== null &&
+  profileProofValid({ provider: record.provider, version: record.version, proof: record.proof });
+
+const isVerifiedLevel = (level: CapabilityLevel): boolean =>
+  level === CapabilityLevel.PILOT_VERIFIED || level === CapabilityLevel.PROVIDER_VERIFIED;
+
+export const isVerifiedCapabilityLevel = (level: CapabilityLevel): boolean =>
+  isVerifiedLevel(level);
+
+/**
+ * Exact evidence-matching capability check for the read lane: `PILOT_VERIFIED`
+ * and `PROVIDER_VERIFIED` admit only when the observed proof fingerprint equals
+ * an approved real-producer record for that exact provider, version and
+ * operation. Missing, unapproved, synthetic or overridden evidence never admits.
+ */
+export const matchApprovedEvidence = (
+  profile: ProviderProfile,
+  operation: OperationKind,
+  records: readonly ApprovedCapabilityRecord[] = APPROVED_CAPABILITY_EVIDENCE,
+): CapabilityLevel => {
+  if (!profileProofValid(profile)) return CapabilityLevel.UNSUPPORTED;
+  const provider = Object.values(PlayerProvider).find((value) => value === profile.provider);
+  if (provider === undefined || provider === PlayerProvider.UNKNOWN) {
+    return CapabilityLevel.UNSUPPORTED;
+  }
+  const record = records.find(
+    (entry) =>
+      entry.provider === provider &&
+      entry.version === profile.version &&
+      entry.operations.includes(operation),
+  );
+  if (record === undefined) return CapabilityLevel.UNSUPPORTED;
+  if (!approvedRecordProofValid(record)) return CapabilityLevel.PROVISIONAL_UNVERIFIED;
+  if (!sameProviderRuntimeProof(profile.proof, record.proof)) {
+    return CapabilityLevel.PROVISIONAL_UNVERIFIED;
+  }
+  if (
+    !isVerifiedLevel(record.level) ||
+    record.evidence.source !== 'REAL_PRODUCER_FIXTURE' ||
+    !record.evidence.realProducerProof
+  ) {
+    return CapabilityLevel.PROVISIONAL_UNVERIFIED;
+  }
+  return record.level;
+};
+
 export const advertisedCapabilities = (
   provider: PlayerProvider,
   records: readonly CapabilityRecord[] = CAPABILITY_REGISTRY,

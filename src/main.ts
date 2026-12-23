@@ -22,6 +22,8 @@ import { SocketReservationService } from './gateway/socket-reservation.service';
 import { readNotificationsConfig } from './notifications/notification-config';
 import { notificationsIngress } from './notifications/notifications.ingress';
 import { warnOnInvalidPlayerManagementFlags } from './player-management/player-management.boot';
+import { readPlayerManagementConfig } from './player-management/player-management.config';
+import { playerManagementIngress } from './player-management/player-management.ingress';
 import { playerTelemetryIngress } from './player-telemetry/player-telemetry-ingress';
 import { parseSchedulerFlag } from './scheduler/scheduler.config';
 import { schedulerIngress } from './scheduler/scheduler.ingress';
@@ -154,6 +156,9 @@ async function bootstrap() {
   // Installed before Nest initializes its body parser; feature-off ingress must
   // not parse bodies, authenticate, or touch telemetry storage.
   app.use(playerTelemetryIngress());
+  // Dedicated Player Management subtree: off is a uniform bodyless no-store
+  // 404 before body parsing/auth/DB/Docker; B1 registers no route behind it.
+  app.use(playerManagementIngress(readPlayerManagementConfig(configService).enabled));
   app.use(
     schedulerIngress(
       parseSchedulerFlag(configService.get<string>('SERVER_SCHEDULER_ENABLED')).enabled,

@@ -866,7 +866,7 @@ and 23 h admission. Authority detector, PENDING seal, drain/health gauge/runbook
 and real-Docker/Pi gates remain pending: keep it off. See
 `docs/scheduled-tasks.md`.
 
-### 17.2.8 Player management — owner decisions 2026-12-23 `[IMPLEMENTED Slice A1 + B1 Phase 1 (flag-off); B1 Phase 2/C/D pending]`
+### 17.2.8 Player management — owner decisions 2026-12-23 `[IMPLEMENTED Slice A1 + B1 Phase 1 + B1 Phase 2 internal lane (flag-off); B1 Phase 2 public routes/enablement and C/D pending]`
 
 `SERVER_PLAYER_MANAGEMENT_ENABLED=false` and `SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED=false` gate item 11.
 The owner adopted the following product and security direction; it supersedes Vanilla-only pilot
@@ -925,6 +925,19 @@ limitations of `plans/minepanel-phase3-player-management-design-20261221.md` whe
   write cutover per the revised design. Default-off flags are independent of enablement; closure
   requires verification at `VERIFIED` and the operational enable gates at `OPERATIONAL`/`CLOSED` per
   `ROADMAP.md` §1.2.
+
+B1 Phase 2 (internal read lane, branch `feat/player-management-b1p2` base `a013e21`) lands only with
+both flags off and no HTTP surface: an internal typed `PlayerReadService` on the shared `playerRead`
+admission lane with mandatory start-edge gate, bound proof/seam and exact approved-evidence
+matching, strict A1 parsing confined to the private Docker transport, DB-fresh visibility/permission
+checks before start and after reply (withheld snapshot on denial), and a pure boot/ingress off
+matcher for the dedicated `/api/servers/:id/player-management` subtree (uniform bodyless
+`Cache-Control: no-store` 404 before body parsers/guards/DB/Docker, neighbor routes unaffected). No
+public route/controller/handler, capability advertisement, `/api/info` field, Swagger surface,
+`playerManagementWrites` change, write path, journal or migration exists; the production proof
+adapter and empty approved-evidence registry keep every read unsupported until trusted real-producer
+evidence lands with the separate public read routes and enable gates. Phase 1's deployment gate for
+enabled console/telemetry hosts remains open.
 
 ### 17.3 Platform foundations — constraints
 

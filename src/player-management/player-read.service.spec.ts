@@ -1,0 +1,720 @@
+/* eslint-disable anti-slop/no-chained-type-assertions, anti-slop/no-known-value-widening, anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, anti-slop/require-safety-comment-for-type-assertion */
+import { ConfigService } from '@nestjs/config';
+import { ConsoleStartGateError } from 'src/console/console.errors';
+import type { DrizzleDB } from 'src/db/db.module';
+import type { ExecutionReceipt } from 'src/servers/execution-receipt';
+import type { FenceTx } from 'src/servers/lifecycle-fence';
+import {
+  type RconAdmissionService,
+  RconStartConfirmationError,
+  RconStartDeniedError,
+  RconTargetBusyError,
+} from 'src/servers/rcon-admission.service';
+import {
+  type ApprovedCapabilityRecord,
+  CapabilityLevel,
+  PlayerProvider,
+} from './player-management';
+import type { PlayerReadCaller, PlayerReadDockerSeam } from './player-read.service';
+import { PlayerReadService } from './player-read.service';
+import {
+  type BoundReadProof,
+  PlayerReadError,
+  type PlayerReadOperation,
+  type PlayerReadProofResult,
+  type PlayerReadProofSource,
+  type PlayerReadResult,
+  type PlayerReadTransportOptions,
+  type PlayerReadTransportResult,
+} from './player-read.types';
+
+const USER_ID = '11111111-1111-4111-8111-111111111111';
+const SERVER_ID = '22222222-2222-4222-8222-222222222222';
+const CONTAINER_ID = 'a'.repeat(64);
+const RUN_IDENTITY = '2026-01-01T00:00:00.000000000Z';
+const FUTURE_EXPIRY = Date.now() + 600_000;
+const IMAGE_ID = `sha256:${'a'.repeat(64)}`;
+const CONFIG_DIGEST = 'b'.repeat(64);
+
+const receipt = Object.freeze({}) as unknown as ExecutionReceipt;
+
+const proofProfile = {
+  artifactIdentity: IMAGE_ID,
+  runtimeIdentity: 'vanilla-1.21.1',
+  configDigest: CONFIG_DIGEST,
+  mode: 'ONLINE' as const,
+  provenance: 'MANAGED_CONTAINER' as const,
+  modifiedOrOverridden: false,
+  evidenceVersion: 1 as const,
+};
+
+const approvedRecord: ApprovedCapabilityRecord = {
+  provider: PlayerProvider.VANILLA,
+  version: '1.21.1',
+  level: CapabilityLevel.PILOT_VERIFIED,
+  operations: ['roster.list', 'whitelist.list'],
+  evidence: {
+    source: 'REAL_PRODUCER_FIXTURE',
+    realProducerProof: true,
+    reference: 'fixture-real-vanilla-1.21.1',
+    fixtureVersion: 1,
+  },
+  proof: proofProfile,
+};
+
+const boundProof = (kind: PlayerReadOperation['kind'] = 'roster.list'): BoundReadProof => ({
+  serverId: SERVER_ID,
+  containerId: CONTAINER_ID,
+  kind,
+  runIdentity: RUN_IDENTITY,
+  runtime: {
+    containerId: CONTAINER_ID,
+    managedLabel: 'true',
+    serverLabel: SERVER_ID,
+    running: true,
+    paused: false,
+    restarting: false,
+    imageId: IMAGE_ID,
+    effectiveConfigDigest: CONFIG_DIGEST,
+    dataMountKind: 'bind',
+    dataMountDestination: '/data',
+    dataMountSource: `/mc-data/${SERVER_ID}`,
+    dataMountMode: 'rw',
+    startedAt: RUN_IDENTITY,
+  },
+  provider: PlayerProvider.VANILLA,
+  version: '1.21.1',
+  profile: {
+    provider: PlayerProvider.VANILLA,
+    version: '1.21.1',
+    proof: proofProfile,
+  },
+  evidenceRevision: 'fixture-revision-1',
+});
+
+const tupleFields = {
+  id: SERVER_ID,
+  containerId: CONTAINER_ID,
+  status: 'RUNNING',
+  provider: 'VANILLA',
+  version: '1.21.1',
+  port: 25565,
+  maxPlayers: 20,
+  difficulty: 'normal',
+  gamemode: 'survival',
+  pvp: true,
+  memoryLimitMb: 1024,
+  motd: 'hello',
+  levelSeed: null,
+  onlineMode: true,
+  viewDistance: 10,
+  allowFlight: false,
+  worldPath: null,
+};
+
+interface PolicyRowOverrides {
+  role?: string;
+  status?: string;
+  mustChangePassword?: boolean;
+  visible?: boolean;
+  hasPermission?: boolean;
+  serverId?: string | null;
+  serverStatus?: string | null;
+  containerId?: string | null;
+  provider?: string | null;
+  version?: string | null;
+  onlineMode?: boolean | null;
+}
+
+const policyRow = (overrides?: PolicyRowOverrides) => ({
+  userId: USER_ID,
+  role: overrides?.role ?? 'ADMIN',
+  status: overrides?.status ?? 'ACTIVE',
+  mustChangePassword: overrides?.mustChangePassword ?? false,
+  serverId: overrides?.serverId === undefined ? SERVER_ID : overrides.serverId,
+  serverStatus: overrides?.serverStatus === undefined ? 'RUNNING' : overrides.serverStatus,
+  containerId: overrides?.containerId === undefined ? CONTAINER_ID : overrides.containerId,
+  visible: overrides?.visible ?? true,
+  hasPermission: overrides?.hasPermission ?? true,
+  provider: overrides?.provider === undefined ? 'VANILLA' : overrides.provider,
+  version: overrides?.version === undefined ? '1.21.1' : overrides.version,
+  port: tupleFields.port,
+  maxPlayers: tupleFields.maxPlayers,
+  difficulty: tupleFields.difficulty,
+  gamemode: tupleFields.gamemode,
+  pvp: tupleFields.pvp,
+  memoryLimitMb: tupleFields.memoryLimitMb,
+  motd: tupleFields.motd,
+  levelSeed: tupleFields.levelSeed,
+  onlineMode: overrides?.onlineMode === undefined ? true : overrides.onlineMode,
+  viewDistance: tupleFields.viewDistance,
+  allowFlight: tupleFields.allowFlight,
+  worldPath: tupleFields.worldPath,
+});
+
+const rosterSnapshot = (kind: PlayerReadOperation['kind'] = 'roster.list'): PlayerReadResult => {
+  const observedAt = new Date('2026-01-01T00:00:01.000Z');
+  if (kind === 'roster.list') {
+    return Object.freeze({
+      type: 'roster',
+      count: 1,
+      maxPlayers: 20,
+      players: [Object.freeze({ name: 'Alice' })],
+      observedAt,
+    });
+  }
+  return Object.freeze({
+    type: 'whitelist',
+    players: [Object.freeze({ name: 'Alice' })],
+    observedAt,
+  });
+};
+
+interface Harness {
+  service: PlayerReadService;
+  admission: {
+    assertTargetEligible: jest.Mock;
+    reserve: jest.Mock;
+    confirmBeforeStart: jest.Mock;
+    handoff: jest.Mock;
+    assertStartAllowed: jest.Mock;
+    cancelUnused: jest.Mock;
+    finish: jest.Mock;
+  };
+  admissionState: {
+    reserveOutcome: { granted: true; reservation: unknown } | { granted: false; reason: string };
+    confirmError: unknown;
+    startDenied: unknown;
+  };
+  proofSource: { inspect: jest.Mock };
+  docker: { executePlayerRead: jest.Mock };
+  dockerState: {
+    result: PlayerReadTransportResult;
+    throwError: unknown;
+    runBeforeStart: boolean;
+    runAssertStart: boolean;
+  };
+  rows: { queue: unknown[][] };
+  dbExecute: jest.Mock;
+}
+
+const makeHarness = (options?: {
+  enabled?: boolean;
+  approved?: readonly ApprovedCapabilityRecord[];
+  caller?: PlayerReadCaller;
+}): Harness => {
+  const rows = { queue: [] as unknown[][] };
+  const dbExecute = jest.fn(async () => {
+    const next = rows.queue.shift();
+    return next ?? [policyRow()];
+  });
+  const db = { execute: dbExecute } as unknown as DrizzleDB;
+  const tx = { execute: dbExecute } as unknown as FenceTx;
+
+  const reservedLease = Object.freeze({
+    serverId: SERVER_ID,
+    lane: 'playerRead',
+    generation: 1,
+    ownerEpoch: null,
+    deadline: 1_000_000,
+    signal: new AbortController().signal,
+    cancelUnused: jest.fn(() => true),
+    finish: jest.fn(),
+  });
+  const admissionState: {
+    reserveOutcome: { granted: true; reservation: unknown } | { granted: false; reason: string };
+    confirmError: unknown;
+    startDenied: unknown;
+  } = {
+    reserveOutcome: { granted: true, reservation: reservedLease },
+    confirmError: undefined,
+    startDenied: undefined,
+  };
+
+  const admission = {
+    assertTargetEligible: jest.fn(),
+    reserve: jest.fn(
+      async (request: unknown, checkPolicy?: (t: FenceTx, s: unknown) => Promise<void>) => {
+        if (checkPolicy !== undefined) await checkPolicy(tx, tupleFields);
+        return admissionState.reserveOutcome;
+      },
+    ),
+    confirmBeforeStart: jest.fn(
+      async (_lease: unknown, checkPolicy?: (t: FenceTx, s: unknown) => Promise<void>) => {
+        if (admissionState.confirmError !== undefined) throw admissionState.confirmError;
+        if (checkPolicy !== undefined) await checkPolicy(tx, tupleFields);
+      },
+    ),
+    handoff: jest.fn(),
+    assertStartAllowed: jest.fn(() => {
+      if (admissionState.startDenied !== undefined) throw admissionState.startDenied;
+    }),
+    cancelUnused: jest.fn(() => true),
+    finish: jest.fn(),
+  };
+
+  const proofSource = {
+    inspect: jest.fn(async (_target: unknown, kind: PlayerReadOperation['kind']) => ({
+      ok: true,
+      proof: boundProof(kind),
+    })),
+  };
+
+  const dockerState = {
+    result: { ok: true, snapshot: rosterSnapshot(), receipt } as PlayerReadTransportResult,
+    throwError: undefined as unknown,
+    runBeforeStart: true,
+    runAssertStart: true,
+  };
+  const docker = {
+    executePlayerRead: jest.fn(
+      async (
+        _target: unknown,
+        _operation: unknown,
+        transportOptions: PlayerReadTransportOptions,
+      ) => {
+        if (dockerState.runBeforeStart) await transportOptions.beforeStart();
+        if (dockerState.runAssertStart) transportOptions.assertStartAllowed();
+        if (dockerState.throwError !== undefined) throw dockerState.throwError;
+        return dockerState.result;
+      },
+    ),
+  };
+
+  const configService = new ConfigService({
+    SERVER_PLAYER_MANAGEMENT_ENABLED: options?.enabled === false ? 'false' : 'true',
+  });
+  const service = new PlayerReadService(
+    configService,
+    admission as unknown as RconAdmissionService,
+    proofSource as unknown as PlayerReadProofSource,
+    docker as unknown as PlayerReadDockerSeam,
+    db,
+    options?.approved ?? [approvedRecord],
+  );
+
+  return {
+    service,
+    admission,
+    admissionState,
+    proofSource,
+    docker,
+    dockerState,
+    rows,
+    dbExecute,
+  };
+};
+
+const caller: PlayerReadCaller = { userId: USER_ID, accessExpiresAtEpochMs: FUTURE_EXPIRY };
+const roster: PlayerReadOperation = { kind: 'roster.list' };
+const whitelist: PlayerReadOperation = { kind: 'whitelist.list' };
+
+const expectRejection = async (promise: Promise<unknown>, reason: string): Promise<void> => {
+  await expect(promise).rejects.toBeInstanceOf(PlayerReadError);
+  await promise.catch((error: PlayerReadError) => {
+    expect(error.reason).toBe(reason);
+    expect(error.message).toBe(`Player read rejected: ${reason}`);
+  });
+};
+
+describe('PlayerReadService gating and policy', () => {
+  it('rejects flag-off before any DB, proof, admission or Docker work', async () => {
+    const h = makeHarness({ enabled: false });
+    await expectRejection(h.service.executePlayerRead(caller, SERVER_ID, roster), 'flag_off');
+    expect(h.dbExecute).not.toHaveBeenCalled();
+    expect(h.proofSource.inspect).not.toHaveBeenCalled();
+    expect(h.admission.reserve).not.toHaveBeenCalled();
+    expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
+  });
+
+  it('rejects every non-read or malformed operation before any side effect', async () => {
+    const h = makeHarness();
+    for (const bad of [
+      { kind: 'whitelist.add', name: 'Alice' },
+      { kind: 'kick', name: 'Alice' },
+      { kind: 'roster.list', extra: 1 },
+      null,
+      {},
+    ]) {
+      await expectRejection(
+        h.service.executePlayerRead(caller, SERVER_ID, bad as unknown as PlayerReadOperation),
+        'unsupported',
+      );
+    }
+    expect(h.dbExecute).not.toHaveBeenCalled();
+    expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
+  });
+
+  it('rejects missing/expired credentials and hidden or forbidden callers', async () => {
+    const h = makeHarness();
+    await expectRejection(
+      h.service.executePlayerRead({ userId: USER_ID }, SERVER_ID, roster),
+      'session_expired',
+    );
+    expect(h.dbExecute).not.toHaveBeenCalled();
+    await expectRejection(
+      h.service.executePlayerRead(
+        { userId: USER_ID, accessExpiresAtEpochMs: Date.now() - 1 },
+        SERVER_ID,
+        roster,
+      ),
+      'session_expired',
+    );
+    h.rows.queue.push([policyRow({ visible: true, serverId: null, serverStatus: null })]);
+    await expectRejection(h.service.executePlayerRead(caller, SERVER_ID, roster), 'not_found');
+    h.rows.queue.push([policyRow({ role: 'MOD', hasPermission: false })]);
+    await expectRejection(h.service.executePlayerRead(caller, SERVER_ID, roster), 'forbidden');
+    h.rows.queue.push([policyRow({ serverStatus: 'STOPPED' })]);
+    await expectRejection(
+      h.service.executePlayerRead(caller, SERVER_ID, roster),
+      'target_unavailable',
+    );
+    expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the admission boot/ownership gate rejects', async () => {
+    const h = makeHarness();
+    h.admission.assertTargetEligible.mockImplementation(() => {
+      throw new Error('boot');
+    });
+    await expectRejection(h.service.executePlayerRead(caller, SERVER_ID, roster), 'unavailable');
+    expect(h.proofSource.inspect).not.toHaveBeenCalled();
+    expect(h.admission.reserve).not.toHaveBeenCalled();
+    expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
+  });
+});
+
+describe('PlayerReadService proof and evidence gates', () => {
+  it('maps proof failures without reserving or touching Docker', async () => {
+    for (const [proofResult, expected] of [
+      [{ ok: false, reason: 'unsupported' }, 'unsupported'],
+      [{ ok: false, reason: 'target_changed' }, 'target_changed'],
+      [{ ok: false, reason: 'unavailable' }, 'unavailable'],
+    ] as const) {
+      const h = makeHarness();
+      h.proofSource.inspect.mockResolvedValueOnce(proofResult as PlayerReadProofResult);
+      await expectRejection(h.service.executePlayerRead(caller, SERVER_ID, roster), expected);
+      expect(h.admission.reserve).not.toHaveBeenCalled();
+      expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
+    }
+    const h = makeHarness();
+    h.proofSource.inspect.mockRejectedValueOnce(new Error('daemon'));
+    await expectRejection(h.service.executePlayerRead(caller, SERVER_ID, roster), 'unavailable');
+    expect(h.admission.reserve).not.toHaveBeenCalled();
+  });
+
+  it('never admits synthetic, provisional, unapproved or overridden evidence', async () => {
+    const noEvidence = makeHarness({ approved: [] });
+    await expectRejection(
+      noEvidence.service.executePlayerRead(caller, SERVER_ID, roster),
+      'unsupported',
+    );
+    expect(noEvidence.admission.reserve).not.toHaveBeenCalled();
+
+    for (const record of [
+      { ...approvedRecord, level: CapabilityLevel.PROVISIONAL_UNVERIFIED },
+      {
+        ...approvedRecord,
+        evidence: {
+          ...approvedRecord.evidence,
+          source: 'SYNTHETIC_FIXTURE' as const,
+          realProducerProof: false,
+        },
+      },
+      { ...approvedRecord, proof: { ...proofProfile, modifiedOrOverridden: true } },
+      { ...approvedRecord, proof: { ...proofProfile, configDigest: 'c'.repeat(64) } },
+      { ...approvedRecord, proof: { ...proofProfile, runtimeIdentity: 'other' } },
+      { ...approvedRecord, operations: ['whitelist.list'] as const },
+    ]) {
+      const h = makeHarness({ approved: [record] });
+      await expectRejection(h.service.executePlayerRead(caller, SERVER_ID, roster), 'unsupported');
+      expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
+    }
+
+    const overridden = makeHarness();
+    const overriddenProof = boundProof();
+    overridden.proofSource.inspect.mockResolvedValueOnce({
+      ok: true,
+      proof: {
+        ...overriddenProof,
+        profile: {
+          ...overriddenProof.profile,
+          proof: { ...proofProfile, modifiedOrOverridden: true },
+        },
+      },
+    });
+    await expectRejection(
+      overridden.service.executePlayerRead(caller, SERVER_ID, roster),
+      'unsupported',
+    );
+  });
+
+  it('rejects bound proof that is missing fields or inconsistent with the DB tuple', async () => {
+    const cases: BoundReadProof[] = [
+      { ...boundProof(), serverId: '33333333-3333-4333-8333-333333333333' },
+      { ...boundProof(), containerId: 'b'.repeat(64) },
+      { ...boundProof('whitelist.list') },
+      { ...boundProof(), evidenceRevision: '' },
+      { ...boundProof(), runIdentity: '2026-01-01T00:00:00.000Z' },
+      { ...boundProof(), version: '1.20.0' },
+      { ...boundProof(), provider: PlayerProvider.PAPER },
+      {
+        ...boundProof(),
+        runtime: { ...boundProof().runtime, managedLabel: 'false' as 'true' },
+      },
+      { ...boundProof(), runtime: { ...boundProof().runtime, running: false as true } },
+      {
+        ...boundProof(),
+        runtime: { ...boundProof().runtime, dataMountDestination: '/other' as '/data' },
+      },
+      {
+        ...boundProof(),
+        profile: { ...boundProof().profile, proof: { ...proofProfile, mode: 'OFFLINE' as const } },
+      },
+    ];
+    for (const proof of cases) {
+      const h = makeHarness();
+      h.proofSource.inspect.mockResolvedValueOnce({ ok: true, proof });
+      await expectRejection(
+        h.service.executePlayerRead(caller, SERVER_ID, roster),
+        'target_changed',
+      );
+      expect(h.admission.reserve).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe('PlayerReadService admission and transport', () => {
+  it('runs the ordered playerRead lane, handoff, start gate and returns the typed snapshot', async () => {
+    const h = makeHarness();
+    const result = await h.service.executePlayerRead(caller, SERVER_ID, roster);
+    expect(result).toMatchObject({
+      type: 'roster',
+      count: 1,
+      maxPlayers: 20,
+      players: [{ name: 'Alice' }],
+    });
+    const reserveRequest = h.admission.reserve.mock.calls[0]?.[0];
+    expect(reserveRequest).toMatchObject({ lane: 'playerRead', serverId: SERVER_ID });
+    expect(reserveRequest.expectedTarget).toMatchObject(tupleFields);
+    expect(h.admission.confirmBeforeStart).toHaveBeenCalledTimes(1);
+    expect(h.admission.confirmBeforeStart.mock.calls[0]?.length).toBe(2);
+    expect(h.proofSource.inspect).toHaveBeenCalledTimes(3);
+    expect(h.admission.handoff).toHaveBeenCalledTimes(1);
+    expect(h.admission.assertStartAllowed).toHaveBeenCalledWith(expect.anything(), FUTURE_EXPIRY);
+    expect(h.admission.finish).toHaveBeenCalledWith(expect.anything(), receipt);
+    const transportCall = h.docker.executePlayerRead.mock.calls[0];
+    expect(transportCall?.[0]).toMatchObject({
+      serverId: SERVER_ID,
+      localContainerId: CONTAINER_ID,
+    });
+    expect(transportCall?.[1]).toEqual({ kind: 'roster.list' });
+    expect(transportCall?.[2].expectedRunIdentity).toBe(RUN_IDENTITY);
+    expect(h.admission.cancelUnused).not.toHaveBeenCalled();
+  });
+
+  it('supports the whitelist read through ADMIN-only policy with the same lane', async () => {
+    const h = makeHarness();
+    h.dockerState.result = { ok: true, snapshot: rosterSnapshot('whitelist.list'), receipt };
+    const result = await h.service.executePlayerRead(caller, SERVER_ID, whitelist);
+    expect(result).toMatchObject({ type: 'whitelist', players: [{ name: 'Alice' }] });
+    expect(h.admission.reserve.mock.calls[0]?.[0].lane).toBe('playerRead');
+  });
+
+  it('maps reservation denials to typed reasons without Docker work', async () => {
+    for (const [reason, expected] of [
+      ['busy', 'busy'],
+      ['capacity', 'capacity'],
+      ['target_unavailable', 'target_unavailable'],
+      ['unavailable', 'unavailable'],
+    ] as const) {
+      const h = makeHarness();
+      h.admissionState.reserveOutcome = { granted: false, reason };
+      await expectRejection(h.service.executePlayerRead(caller, SERVER_ID, roster), expected);
+      expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
+    }
+  });
+
+  it('denies before handoff when pre-start proof drifts or disappears', async () => {
+    const h = makeHarness();
+    const drifted = { ...boundProof(), evidenceRevision: 'fixture-revision-2' };
+    h.proofSource.inspect
+      .mockResolvedValueOnce({ ok: true, proof: boundProof() })
+      .mockResolvedValueOnce({ ok: true, proof: drifted })
+      .mockResolvedValue({ ok: true, proof: boundProof() });
+    await expectRejection(h.service.executePlayerRead(caller, SERVER_ID, roster), 'target_changed');
+    expect(h.admission.handoff).not.toHaveBeenCalled();
+    expect(h.admission.cancelUnused).toHaveBeenCalledTimes(1);
+    expect(h.docker.executePlayerRead).toHaveBeenCalledTimes(1);
+
+    const missing = makeHarness();
+    missing.proofSource.inspect
+      .mockResolvedValueOnce({ ok: true, proof: boundProof() })
+      .mockResolvedValueOnce({ ok: false, reason: 'unavailable' });
+    await expectRejection(
+      missing.service.executePlayerRead(caller, SERVER_ID, roster),
+      'unavailable',
+    );
+    expect(missing.admission.handoff).not.toHaveBeenCalled();
+  });
+
+  it('maps confirmation, busy, handoff and start-gate failures without releasing capacity', async () => {
+    const confirmMissing = makeHarness();
+    confirmMissing.admissionState.confirmError = new RconStartConfirmationError('target_missing');
+    await expectRejection(
+      confirmMissing.service.executePlayerRead(caller, SERVER_ID, roster),
+      'not_found',
+    );
+    expect(confirmMissing.admission.handoff).not.toHaveBeenCalled();
+
+    const confirmBusy = makeHarness();
+    confirmBusy.admissionState.confirmError = new RconTargetBusyError();
+    await expectRejection(confirmBusy.service.executePlayerRead(caller, SERVER_ID, roster), 'busy');
+
+    const handoff = makeHarness();
+    handoff.admission.handoff.mockImplementation(() => {
+      throw new Error('invalid');
+    });
+    await expectRejection(
+      handoff.service.executePlayerRead(caller, SERVER_ID, roster),
+      'unavailable',
+    );
+    expect(handoff.admission.cancelUnused).toHaveBeenCalledTimes(1);
+
+    const started = makeHarness();
+    started.dockerState.runAssertStart = false;
+    started.admissionState.startDenied = new RconStartDeniedError('session_expired');
+    started.docker.executePlayerRead.mockImplementation(
+      async (_t: unknown, _o: unknown, opts: PlayerReadTransportOptions) => {
+        await opts.beforeStart();
+        try {
+          opts.assertStartAllowed();
+        } catch (error) {
+          if (error instanceof ConsoleStartGateError) {
+            return {
+              ok: false,
+              failure: { reason: error.reason, phase: 'not_started' },
+              receipt,
+            } as PlayerReadTransportResult;
+          }
+          throw error;
+        }
+        return started.dockerState.result;
+      },
+    );
+    await expectRejection(
+      started.service.executePlayerRead(caller, SERVER_ID, roster),
+      'session_expired',
+    );
+    expect(started.admission.finish).toHaveBeenCalledWith(expect.anything(), receipt);
+  });
+
+  it('maps transport failures and unknown receipts to typed rejections', async () => {
+    for (const [failureReason, expected] of [
+      ['malformed', 'malformed'],
+      ['invalid_stream', 'malformed'],
+      ['timeout', 'timeout'],
+      ['target_changed', 'target_changed'],
+      ['unsupported', 'unsupported'],
+      ['daemon_unavailable', 'unavailable'],
+      ['rcon_failed', 'unavailable'],
+      ['authorization_stale', 'unavailable'],
+      ['authorization_unavailable', 'unavailable'],
+    ] as const) {
+      const h = makeHarness();
+      h.dockerState.result = {
+        ok: false,
+        failure: { reason: failureReason, phase: 'finished' },
+        receipt,
+      };
+      await expectRejection(h.service.executePlayerRead(caller, SERVER_ID, roster), expected);
+      expect(h.admission.finish).toHaveBeenCalledWith(expect.anything(), receipt);
+    }
+  });
+
+  it('withholds the snapshot when policy or proof is revoked after the reply', async () => {
+    const revoked = makeHarness();
+    revoked.rows.queue.push(
+      [policyRow()],
+      [policyRow()],
+      [policyRow()],
+      [policyRow({ role: 'ADMIN', visible: false, serverId: null, serverStatus: null })],
+    );
+    await expectRejection(
+      revoked.service.executePlayerRead(caller, SERVER_ID, roster),
+      'not_found',
+    );
+    expect(revoked.admission.finish).toHaveBeenCalledWith(expect.anything(), receipt);
+
+    const forbidden = makeHarness();
+    forbidden.rows.queue.push(
+      [policyRow()],
+      [policyRow()],
+      [policyRow()],
+      [policyRow({ role: 'MOD', hasPermission: false })],
+    );
+    await expectRejection(
+      forbidden.service.executePlayerRead(caller, SERVER_ID, roster),
+      'forbidden',
+    );
+
+    const revokedGrant = makeHarness();
+    revokedGrant.rows.queue.push(
+      [policyRow()],
+      [policyRow()],
+      [policyRow()],
+      [policyRow({ role: 'MOD', hasPermission: false })],
+    );
+    await expectRejection(
+      revokedGrant.service.executePlayerRead(caller, SERVER_ID, whitelist),
+      'forbidden',
+    );
+
+    const drifted = makeHarness();
+    drifted.proofSource.inspect
+      .mockResolvedValueOnce({ ok: true, proof: boundProof() })
+      .mockResolvedValueOnce({ ok: true, proof: boundProof() })
+      .mockResolvedValueOnce({
+        ok: true,
+        proof: { ...boundProof(), evidenceRevision: 'fixture-revision-2' },
+      });
+    await expectRejection(
+      drifted.service.executePlayerRead(caller, SERVER_ID, roster),
+      'target_changed',
+    );
+
+    const uncertain = makeHarness();
+    uncertain.rows.queue.push([policyRow()], [policyRow()], [policyRow()]);
+    uncertain.dbExecute.mockImplementation(async () => {
+      const next = uncertain.rows.queue.shift();
+      if (next !== undefined) return next;
+      throw new Error('db down');
+    });
+    await expectRejection(
+      uncertain.service.executePlayerRead(caller, SERVER_ID, roster),
+      'unavailable',
+    );
+  });
+
+  it('never leaks names, raw output or payloads in rejections', async () => {
+    const h = makeHarness();
+    h.dockerState.result = {
+      ok: false,
+      failure: { reason: 'malformed', phase: 'finished' },
+      receipt,
+    };
+    const error = await h.service
+      .executePlayerRead(caller, SERVER_ID, roster)
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(PlayerReadError);
+    expect(JSON.stringify(error)).not.toContain('Alice');
+    expect(String(error)).toBe('PlayerReadError: Player read rejected: malformed');
+    expect(JSON.stringify(error)).not.toContain('There are');
+    const success = await (() => {
+      const ok = makeHarness();
+      return ok.service.executePlayerRead(caller, SERVER_ID, roster);
+    })();
+    expect(JSON.stringify(success)).not.toContain('\\u001b[0m');
+    expect(success).not.toHaveProperty('stdout');
+  });
+});

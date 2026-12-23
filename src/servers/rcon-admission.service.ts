@@ -241,9 +241,16 @@ export type RconSlotLease = RconReservation;
 export type ConsoleSlotLease = RconReservation;
 
 const sqlErrorCode = (error: unknown): string | undefined => {
-  if (typeof error !== 'object' || error === null) return undefined;
-  const code = (error as { code?: unknown }).code;
-  return typeof code === 'string' ? code : undefined;
+  // Drizzle wraps driver errors in DrizzleQueryError with the pg error as
+  // `cause`; the SQLSTATE (e.g. 55P03 lock_not_available) lives there.
+  let current: unknown = error;
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (typeof current !== 'object' || current === null) return undefined;
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string') return code;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
 };
 
 const boundedOption = (value: number | undefined, fallback: number, max: number): number => {
@@ -741,10 +748,16 @@ export class RconAdmissionService implements OnModuleDestroy {
       request.deadline ?? Number.POSITIVE_INFINITY,
     );
 
-    // Pre-lock checks are early rejection only, never authorization.
-    if (this.activeSlots.size >= RCON_MAX_SLOTS) return { granted: false, reason: 'capacity' };
-    if (this.laneCount(request.lane) >= this.laneCap(request.lane)) {
-      return { granted: false, reason: 'capacity' };
+    // Pre-lock checks are early rejection only, never authorization. Policy and
+    // target checks precede contention disclosure (design §2.2), so a server
+    // that already holds a slot goes through the ordered transaction where
+    // `installProvisional` reports `busy`; other servers may short-circuit on
+    // shared/lane capacity.
+    if (!this.activeSlots.has(request.serverId)) {
+      if (this.activeSlots.size >= RCON_MAX_SLOTS) return { granted: false, reason: 'capacity' };
+      if (this.laneCount(request.lane) >= this.laneCap(request.lane)) {
+        return { granted: false, reason: 'capacity' };
+      }
     }
     if (this.pendingAdmissions >= this.maxPendingAdmissions) {
       return { granted: false, reason: 'busy' };

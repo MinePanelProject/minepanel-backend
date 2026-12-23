@@ -1,0 +1,973 @@
+/* eslint-disable anti-slop/no-chained-type-assertions, anti-slop/no-known-value-widening, anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, anti-slop/require-safety-comment-for-type-assertion */
+/**
+ * B1 Phase 2 internal read lane at the true boundary (PostgreSQL e2e).
+ *
+ * Real migrations, real Drizzle/SQL, real shared RconAdmissionService ordered
+ * reservation and real DockerService transport with a scripted Dockerode
+ * effect double; only the trusted proof source and the approved evidence
+ * fingerprint are fixture-injected. Runs against PG16 and PG17.
+ */
+import 'reflect-metadata';
+import crypto from 'node:crypto';
+import { performance } from 'node:perf_hooks';
+import { PassThrough } from 'node:stream';
+import { ConfigService } from '@nestjs/config';
+import { eq } from 'drizzle-orm';
+import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import postgres from 'postgres';
+import type { DrizzleDB } from 'src/db/db.module';
+import * as schema from 'src/db/schema';
+import { DockerService } from 'src/docker/docker.service';
+import {
+  type ApprovedCapabilityRecord,
+  CapabilityLevel,
+  PlayerProvider,
+  type ProviderRuntimeProof,
+} from 'src/player-management/player-management';
+import { PlayerReadService } from 'src/player-management/player-read.service';
+import {
+  type BoundReadProof,
+  PLAYER_READ_APPROVED_EVIDENCE,
+  PlayerReadError,
+  type PlayerReadKind,
+  type PlayerReadOperation,
+  type PlayerReadProofResult,
+  type PlayerReadProofSource,
+} from 'src/player-management/player-read.types';
+import { DockerPlayerReadProofSource } from 'src/player-management/player-read-proof-source';
+import {
+  type FenceTx,
+  LIFECYCLE_LOCK_KEY,
+  lockLifecycle,
+  lockServerRowForUpdate,
+} from 'src/servers/lifecycle-fence';
+import type { ProcessOwnershipGuard } from 'src/servers/process-ownership';
+import {
+  RCON_BOOT_BARRIER_MS,
+  type RconAdmissionOptions,
+  RconAdmissionService,
+  RconTargetBusyError,
+} from 'src/servers/rcon-admission.service';
+import type { ServerTargetTuple } from 'src/servers/target-identity';
+import {
+  makeRuntimeContainerInspect,
+  RUNTIME_TEST_IMAGE_ID,
+  RUNTIME_TEST_STARTED_AT,
+  RUNTIME_TEST_STARTED_AT_CANONICAL,
+  runtimeBindSource,
+} from './support/runtime-inspect-fixture';
+import { assertSafeTestDatabase } from './test-database';
+
+jest.setTimeout(40_000);
+
+const CONFIG_DIGEST = 'c'.repeat(64);
+const WRAPPER = '\x1b[0m\n';
+
+const frame = (type: number, payload: string): Buffer => {
+  const body = Buffer.from(payload, 'utf8');
+  const header = Buffer.alloc(8);
+  header[0] = type;
+  header.writeUInt32BE(body.length, 4);
+  return Buffer.concat([header, body]);
+};
+
+const rosterReply = (names: string[]): Buffer =>
+  frame(
+    1,
+    `There are ${names.length} of a max of 20 players online:${names.length > 0 ? ` ${names.join(', ')}` : ''}${WRAPPER}`,
+  );
+
+const whitelistReply = (names: string[]): Buffer =>
+  frame(
+    1,
+    names.length === 0
+      ? `There are no whitelisted players${WRAPPER}`
+      : `There are ${names.length} whitelisted player(s): ${names.join(', ')}${WRAPPER}`,
+  );
+
+const makeStream = (chunks: Buffer[], end = true): PassThrough => {
+  const stream = new PassThrough();
+  for (const chunk of chunks) stream.write(chunk);
+  if (end) stream.end();
+  return stream;
+};
+
+const profileProof = (onlineMode: boolean): ProviderRuntimeProof => ({
+  artifactIdentity: RUNTIME_TEST_IMAGE_ID,
+  runtimeIdentity: 'vanilla-1.21.1',
+  configDigest: CONFIG_DIGEST,
+  mode: onlineMode ? 'ONLINE' : 'OFFLINE',
+  provenance: 'MANAGED_CONTAINER',
+  modifiedOrOverridden: false,
+  evidenceVersion: 1,
+});
+
+const approvedFor = (onlineMode: boolean): ApprovedCapabilityRecord => ({
+  provider: PlayerProvider.VANILLA,
+  version: '1.21.1',
+  level: CapabilityLevel.PILOT_VERIFIED,
+  operations: ['roster.list', 'whitelist.list'],
+  evidence: {
+    source: 'REAL_PRODUCER_FIXTURE',
+    realProducerProof: true,
+    reference: 'e2e-fixture-vanilla-1.21.1',
+    fixtureVersion: 1,
+  },
+  proof: profileProof(onlineMode),
+});
+
+const proofFor = (server: schema.Server, kind: PlayerReadKind): BoundReadProof => {
+  const containerId = server.containerId ?? '';
+  const onlineMode = server.onlineMode === true;
+  return {
+    serverId: server.id,
+    containerId,
+    kind,
+    runIdentity: RUNTIME_TEST_STARTED_AT_CANONICAL,
+    runtime: {
+      containerId,
+      managedLabel: 'true',
+      serverLabel: server.id,
+      running: true,
+      paused: false,
+      restarting: false,
+      imageId: RUNTIME_TEST_IMAGE_ID,
+      effectiveConfigDigest: CONFIG_DIGEST,
+      dataMountKind: 'bind',
+      dataMountDestination: '/data',
+      dataMountSource: runtimeBindSource(server.id),
+      dataMountMode: 'rw',
+      startedAt: RUNTIME_TEST_STARTED_AT_CANONICAL,
+    },
+    provider: PlayerProvider.VANILLA,
+    version: '1.21.1',
+    profile: {
+      provider: PlayerProvider.VANILLA,
+      version: '1.21.1',
+      proof: profileProof(onlineMode),
+    },
+    evidenceRevision: 'e2e-fixture-revision-1',
+  };
+};
+
+const makeOwnership = () => {
+  let epoch: number | null = 1;
+  let admitting = true;
+  const guard: ProcessOwnershipGuard = {
+    canAdmit: () => admitting,
+    get ownerEpoch() {
+      return epoch;
+    },
+  };
+  return {
+    guard,
+    lose(): void {
+      admitting = false;
+      epoch = 2;
+    },
+  };
+};
+
+const tick = (): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
+  let sql: postgres.Sql;
+  let db: PostgresJsDatabase<typeof schema>;
+  let adminId: string;
+  let modId: string;
+  let nextPort = 27_000;
+  let monotonicNow = performance.now();
+  const trackedServers: string[] = [];
+
+  let inspectImpl: (containerId: string) => Promise<unknown>;
+  let execImpl: (execOptions: unknown, containerId: string) => Promise<unknown>;
+
+  const insertServer = async (
+    overrides: Partial<schema.NewServer> = {},
+  ): Promise<schema.Server> => {
+    const id = crypto.randomUUID();
+    const containerId = crypto.randomBytes(32).toString('hex');
+    const [row] = await db
+      .insert(schema.servers)
+      .values({
+        id,
+        name: `read-${id.slice(0, 8)}`,
+        provider: 'VANILLA',
+        version: '1.21.1',
+        port: nextPort++,
+        containerId,
+        status: 'RUNNING',
+        maxPlayers: 20,
+        difficulty: 'NORMAL',
+        gamemode: 'SURVIVAL',
+        pvp: true,
+        memoryLimitMb: 1024,
+        motd: 'hello',
+        levelSeed: null,
+        onlineMode: true,
+        viewDistance: 10,
+        allowFlight: false,
+        worldPath: '/data/world',
+        ownerId: adminId,
+        accessType: 'OPEN',
+        ...overrides,
+      })
+      .returning();
+    if (row === undefined) throw new Error('server insert failed');
+    trackedServers.push(row.id);
+    return row;
+  };
+
+  const admissionFor = (
+    ownership?: ProcessOwnershipGuard,
+    extra: Partial<RconAdmissionOptions> = {},
+  ): RconAdmissionService =>
+    new RconAdmissionService(
+      ownership,
+      {
+        now: () => monotonicNow,
+        bootStartedAt: 0,
+        lockTimeoutMs: 3_000,
+        statementTimeoutMs: 5_000,
+        wallDeadlineMs: 4_000,
+        allowLegacyUnorderedReserve: false,
+        ...extra,
+      },
+      db as unknown as DrizzleDB,
+    );
+
+  const dockerFor = (): DockerService => {
+    const dockerode = {
+      getContainer: jest.fn((containerId: string) => ({
+        inspect: jest.fn(() => inspectImpl(containerId)),
+        exec: jest.fn((execOptions: unknown) => execImpl(execOptions, containerId)),
+      })),
+      getImage: jest.fn(() => ({
+        inspect: jest.fn().mockResolvedValue({ Id: RUNTIME_TEST_IMAGE_ID }),
+      })),
+    };
+    return new DockerService(
+      // SAFETY: DockerService only calls getContainer().inspect/exec and
+      // getImage().inspect on the player-read transport path driven here.
+      dockerode as unknown as ConstructorParameters<typeof DockerService>[0],
+      new ConfigService({}),
+    );
+  };
+
+  const defaultInspectFor = (server: schema.Server) => () =>
+    Promise.resolve(
+      makeRuntimeContainerInspect({
+        serverId: server.id,
+        containerId: server.containerId ?? '',
+        startedAt: RUNTIME_TEST_STARTED_AT,
+      }),
+    );
+
+  const execFor = (
+    payload: Buffer,
+    hooks?: {
+      onStart?: () => void;
+      onTerminalInspect?: () => Promise<void> | void;
+      holdStream?: PassThrough;
+    },
+  ): ((execOptions: unknown) => Promise<unknown>) => {
+    return (execOptions: unknown) =>
+      Promise.resolve({
+        id: 'exec-1',
+        options: execOptions,
+        start: jest.fn(async () => {
+          hooks?.onStart?.();
+          if (hooks?.holdStream !== undefined) return hooks.holdStream;
+          return makeStream([payload]);
+        }),
+        inspect: jest.fn(async () => {
+          await hooks?.onTerminalInspect?.();
+          return { Running: false, ExitCode: 0 };
+        }),
+      });
+  };
+
+  const defer = (): { promise: Promise<void>; resolve: () => void } => {
+    let resolve: () => void = () => undefined;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  };
+
+  const fixtureProofSource = (
+    server: schema.Server,
+    onInspect?: (
+      call: number,
+      target: ServerTargetTuple,
+      kind: PlayerReadKind,
+    ) => Promise<void> | void,
+  ): PlayerReadProofSource & { inspect: jest.Mock } => {
+    let calls = 0;
+    const inspect = jest.fn(
+      async (target: ServerTargetTuple, kind: PlayerReadKind): Promise<PlayerReadProofResult> => {
+        calls += 1;
+        await onInspect?.(calls, target, kind);
+        return { ok: true, proof: proofFor(server, kind) };
+      },
+    );
+    return { inspect };
+  };
+
+  const serviceFor = (input: {
+    admission: RconAdmissionService;
+    proofSource: PlayerReadProofSource;
+    docker?: DockerService;
+    approved?: readonly ApprovedCapabilityRecord[];
+  }): PlayerReadService =>
+    new PlayerReadService(
+      new ConfigService({ SERVER_PLAYER_MANAGEMENT_ENABLED: 'true' }),
+      input.admission,
+      input.proofSource,
+      input.docker ?? dockerFor(),
+      db as unknown as DrizzleDB,
+      input.approved ?? [approvedFor(true), approvedFor(false)],
+    );
+
+  const caller = (userId: string, expiresAt: number = Date.now() + 600_000) => ({
+    userId,
+    accessExpiresAtEpochMs: expiresAt,
+  });
+  const roster: PlayerReadOperation = { kind: 'roster.list' };
+  const whitelist: PlayerReadOperation = { kind: 'whitelist.list' };
+
+  const rejection = async (promise: Promise<unknown>): Promise<PlayerReadError> => {
+    const error = await promise.then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(PlayerReadError);
+    return error as PlayerReadError;
+  };
+
+  beforeAll(async () => {
+    const url = assertSafeTestDatabase();
+    sql = postgres(url, { max: 12, onnotice: () => {} });
+    await sql`SELECT 1`;
+    db = drizzle(sql, { schema });
+    adminId = crypto.randomUUID();
+    modId = crypto.randomUUID();
+    await db.insert(schema.users).values([
+      {
+        id: adminId,
+        email: `${adminId}@example.com`,
+        username: `read-admin-${adminId.slice(0, 8)}`,
+        passwordHash: 'not-used',
+        role: 'ADMIN',
+        status: 'ACTIVE',
+      },
+      {
+        id: modId,
+        email: `${modId}@example.com`,
+        username: `read-mod-${modId.slice(0, 8)}`,
+        passwordHash: 'not-used',
+        role: 'MOD',
+        status: 'ACTIVE',
+      },
+    ]);
+  });
+
+  beforeEach(() => {
+    monotonicNow = RCON_BOOT_BARRIER_MS;
+    inspectImpl = () => Promise.resolve({});
+    execImpl = () => Promise.resolve({});
+  });
+
+  afterEach(async () => {
+    for (const id of trackedServers.splice(0)) {
+      await db
+        .delete(schema.serverBackups)
+        .where(eq(schema.serverBackups.serverId, id))
+        .catch(() => undefined);
+      await db
+        .delete(schema.modPermissions)
+        .where(eq(schema.modPermissions.serverId, id))
+        .catch(() => undefined);
+      await db.delete(schema.servers).where(eq(schema.servers.id, id));
+    }
+    await db.delete(schema.modPermissions).where(eq(schema.modPermissions.userId, modId));
+  });
+
+  afterAll(async () => {
+    if (db !== undefined) {
+      await db.delete(schema.modPermissions).where(eq(schema.modPermissions.userId, modId));
+      await db.delete(schema.users).where(eq(schema.users.id, adminId));
+      await db.delete(schema.users).where(eq(schema.users.id, modId));
+    }
+    await sql.end({ timeout: 5 });
+  });
+
+  it('executes a roster read through the real lane, returns typed names and writes no audit row', async () => {
+    const server = await insertServer();
+    inspectImpl = defaultInspectFor(server);
+    const seenCmds: string[][] = [];
+    execImpl = async (execOptions) => {
+      seenCmds.push((execOptions as { Cmd: string[] }).Cmd);
+      return execFor(rosterReply(['Alice', 'Bob_1']))(execOptions);
+    };
+    const admission = admissionFor();
+    const proofSource = fixtureProofSource(server);
+    const service = serviceFor({ admission, proofSource, approved: [approvedFor(true)] });
+
+    const auditBefore = await db
+      .select()
+      .from(schema.auditLog)
+      .where(eq(schema.auditLog.targetId, server.id));
+    const result = await service.executePlayerRead(caller(adminId), server.id, roster);
+    expect(result).toMatchObject({
+      type: 'roster',
+      count: 2,
+      maxPlayers: 20,
+      players: [{ name: 'Alice' }, { name: 'Bob_1' }],
+    });
+    expect(result.observedAt).toBeInstanceOf(Date);
+    expect(seenCmds).toHaveLength(1);
+    expect(seenCmds[0]?.slice(-1)).toEqual(['list']);
+    expect(proofSource.inspect).toHaveBeenCalledTimes(3);
+    const auditAfter = await db
+      .select()
+      .from(schema.auditLog)
+      .where(eq(schema.auditLog.targetId, server.id));
+    expect(auditAfter).toHaveLength(auditBefore.length);
+    // Slot released by the terminal receipt: an immediate second read succeeds.
+    await expect(
+      service.executePlayerRead(caller(adminId), server.id, roster),
+    ).resolves.toMatchObject({ type: 'roster', count: 2 });
+  });
+
+  it('applies ADMIN-only whitelist and MOD SERVER_PLAYER_ROSTER_READ ordering', async () => {
+    const server = await insertServer();
+    inspectImpl = defaultInspectFor(server);
+    execImpl = execFor(whitelistReply(['Alice']));
+    const service = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(server),
+      approved: [approvedFor(true)],
+    });
+
+    await expect(
+      service.executePlayerRead(caller(adminId), server.id, whitelist),
+    ).resolves.toMatchObject({
+      type: 'whitelist',
+      players: [{ name: 'Alice' }],
+    });
+
+    // No grant: forbidden before any proof or Docker work.
+    const before = execImpl;
+    let execCalls = 0;
+    execImpl = (options, containerId) => {
+      execCalls += 1;
+      return before(options, containerId);
+    };
+    expect(
+      (await rejection(service.executePlayerRead(caller(modId), server.id, roster))).reason,
+    ).toBe('forbidden');
+    expect(
+      (await rejection(service.executePlayerRead(caller(modId), server.id, whitelist))).reason,
+    ).toBe('forbidden');
+
+    // Roster grant admits MOD roster reads only; whitelist stays ADMIN-only.
+    await db.insert(schema.modPermissions).values({
+      userId: modId,
+      permission: 'SERVER_PLAYER_ROSTER_READ',
+      serverId: server.id,
+    });
+    execImpl = execFor(rosterReply(['Alice']));
+    await expect(
+      service.executePlayerRead(caller(modId), server.id, roster),
+    ).resolves.toMatchObject({
+      type: 'roster',
+      count: 1,
+    });
+    expect(
+      (await rejection(service.executePlayerRead(caller(modId), server.id, whitelist))).reason,
+    ).toBe('forbidden');
+    expect(execCalls).toBe(0);
+
+    // WHITELIST_MANAGEMENT never implies the new read permission or ADMIN-only whitelist.
+    await db.delete(schema.modPermissions).where(eq(schema.modPermissions.userId, modId));
+    await db.insert(schema.modPermissions).values({
+      userId: modId,
+      permission: 'WHITELIST_MANAGEMENT',
+      serverId: server.id,
+    });
+    expect(
+      (await rejection(service.executePlayerRead(caller(modId), server.id, roster))).reason,
+    ).toBe('forbidden');
+    expect(
+      (await rejection(service.executePlayerRead(caller(modId), server.id, whitelist))).reason,
+    ).toBe('forbidden');
+  });
+
+  it('fails closed for hidden, stopped and expired callers without touching Docker', async () => {
+    const hidden = await insertServer({ accessType: 'PRIVATE' });
+    inspectImpl = defaultInspectFor(hidden);
+    let execCalls = 0;
+    execImpl = (options) => {
+      execCalls += 1;
+      return execFor(rosterReply([]))(options);
+    };
+    const hiddenService = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(hidden),
+      approved: [approvedFor(true)],
+    });
+    expect(
+      (await rejection(hiddenService.executePlayerRead(caller(modId), hidden.id, roster))).reason,
+    ).toBe('not_found');
+    const stopped = await insertServer({ status: 'STOPPED' });
+    inspectImpl = defaultInspectFor(stopped);
+    const stoppedService = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(stopped),
+      approved: [approvedFor(true)],
+    });
+    expect(
+      (await rejection(stoppedService.executePlayerRead(caller(adminId), stopped.id, roster)))
+        .reason,
+    ).toBe('target_unavailable');
+    expect(
+      (
+        await rejection(
+          stoppedService.executePlayerRead(caller(adminId, Date.now() - 1), stopped.id, roster),
+        )
+      ).reason,
+    ).toBe('session_expired');
+    expect(execCalls).toBe(0);
+  });
+
+  it('honours the real 7332 lock budget and succeeds once the blocker commits', async () => {
+    const server = await insertServer();
+    inspectImpl = defaultInspectFor(server);
+    execImpl = execFor(rosterReply([]));
+    const proofSource = fixtureProofSource(server);
+
+    const blocker = await sql.reserve();
+    await blocker`BEGIN`;
+    await blocker`SELECT pg_advisory_xact_lock(${LIFECYCLE_LOCK_KEY})`;
+    try {
+      const tight = serviceFor({
+        admission: admissionFor(undefined, { lockTimeoutMs: 120, wallDeadlineMs: 1_500 }),
+        proofSource,
+        approved: [approvedFor(true)],
+      });
+      const denied = await rejection(tight.executePlayerRead(caller(adminId), server.id, roster));
+      expect(denied.reason).toBe('busy');
+
+      const waiting = serviceFor({
+        admission: admissionFor(),
+        proofSource,
+        approved: [approvedFor(true)],
+      });
+      const pending = waiting.executePlayerRead(caller(adminId), server.id, roster);
+      const waitForWaiter = async (): Promise<void> => {
+        const deadline = Date.now() + 5_000;
+        for (;;) {
+          const rows = await sql<{ count: number }[]>`
+            SELECT count(*)::int AS count
+              FROM pg_locks
+             WHERE locktype = 'advisory'
+               AND NOT granted
+               AND classid::bigint = ${Math.floor(LIFECYCLE_LOCK_KEY / 4_294_967_296)}
+               AND objid::bigint = ${LIFECYCLE_LOCK_KEY % 4_294_967_296}
+          `;
+          if ((rows[0]?.count ?? 0) >= 1) return;
+          if (Date.now() > deadline) throw new Error('expected a 7332 waiter');
+          await tick();
+        }
+      };
+      await waitForWaiter();
+      await blocker`COMMIT`;
+      await expect(pending).resolves.toMatchObject({ type: 'roster' });
+    } finally {
+      await blocker.release();
+    }
+  });
+
+  it('denies on durable backup fence, boot barrier, shutdown and ownership loss before start', async () => {
+    const server = await insertServer();
+    inspectImpl = defaultInspectFor(server);
+    let execCalls = 0;
+    const started = { count: 0 };
+    execImpl = (options) => {
+      execCalls += 1;
+      return execFor(rosterReply(['Alice']), {
+        onStart: () => {
+          started.count += 1;
+        },
+      })(options);
+    };
+    const proofSource = fixtureProofSource(server);
+
+    const backup = await db
+      .insert(schema.serverBackups)
+      .values({
+        id: crypto.randomUUID(),
+        serverId: server.id,
+        actorId: adminId,
+        requestId: null,
+        idempotencyKey: crypto.randomUUID(),
+        containerIdAtClaim: server.containerId,
+        minecraftVersionAtClaim: server.version,
+        archiveBudgetBytes: 1_000,
+        status: 'PENDING',
+        deadlineAt: new Date(Date.now() + 60_000),
+      })
+      .returning();
+    const fenced = serviceFor({
+      admission: admissionFor(),
+      proofSource,
+      approved: [approvedFor(true)],
+    });
+    expect(
+      (await rejection(fenced.executePlayerRead(caller(adminId), server.id, roster))).reason,
+    ).toBe('busy');
+    await db.delete(schema.serverBackups).where(eq(schema.serverBackups.id, backup[0]!.id));
+
+    const bootHeld = new RconAdmissionService(
+      undefined,
+      { now: () => monotonicNow, bootStartedAt: monotonicNow, allowLegacyUnorderedReserve: false },
+      db as unknown as DrizzleDB,
+    );
+    const bootService = serviceFor({
+      admission: bootHeld,
+      proofSource,
+      approved: [approvedFor(true)],
+    });
+    expect(
+      (await rejection(bootService.executePlayerRead(caller(adminId), server.id, roster))).reason,
+    ).toBe('unavailable');
+
+    const shuttingDown = admissionFor();
+    const shutdownService = serviceFor({
+      admission: shuttingDown,
+      proofSource,
+      approved: [approvedFor(true)],
+    });
+    shuttingDown.beginShutdown();
+    expect(
+      (await rejection(shutdownService.executePlayerRead(caller(adminId), server.id, roster)))
+        .reason,
+    ).toBe('unavailable');
+
+    const ownership = makeOwnership();
+    const ownerService = serviceFor({
+      admission: admissionFor(ownership.guard),
+      proofSource,
+      approved: [approvedFor(true)],
+    });
+    let inspections = 0;
+    inspectImpl = () => {
+      inspections += 1;
+      // Ownership lost between the reserved ticket and the start edge.
+      if (inspections === 2) ownership.lose();
+      return defaultInspectFor(server)();
+    };
+    const denied = await rejection(
+      ownerService.executePlayerRead(caller(adminId), server.id, roster),
+    );
+    expect(denied.reason).toBe('unavailable');
+    expect(started.count).toBe(0);
+    expect(execCalls).toBe(1);
+  });
+
+  it('serializes the single playerRead slot across same-server and lane contention', async () => {
+    const server = await insertServer();
+    inspectImpl = defaultInspectFor(server);
+    const held = new PassThrough();
+    const started = defer();
+    let execCalls = 0;
+    execImpl = (options) => {
+      execCalls += 1;
+      if (execCalls === 1) {
+        return execFor(rosterReply(['Alice']), {
+          holdStream: held,
+          onStart: () => started.resolve(),
+        })(options);
+      }
+      return execFor(rosterReply(['Alice']))(options);
+    };
+    const service = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(server),
+      approved: [approvedFor(true)],
+    });
+    const first = service.executePlayerRead(caller(adminId), server.id, roster);
+    await started.promise;
+    // The first read is inside exec.start holding the sole playerRead slot.
+    try {
+      const sameServer = await rejection(
+        service.executePlayerRead(caller(adminId), server.id, roster),
+      );
+      expect(sameServer.reason).toBe('busy');
+    } finally {
+      held.write(rosterReply(['Alice']));
+      held.end();
+    }
+    await expect(first).resolves.toMatchObject({ type: 'roster', count: 1 });
+    expect(execCalls).toBe(1);
+
+    // Lane cap is global: while another server's read holds the single slot,
+    // a different server denies capacity without a second start.
+    const firstServer = await insertServer();
+    const otherServer = await insertServer();
+    const hold2 = new PassThrough();
+    const firstStarted = defer();
+    execCalls = 0;
+    execImpl = (options, containerId) => {
+      if (containerId !== firstServer.containerId) {
+        return execFor(rosterReply([]))(options);
+      }
+      execCalls += 1;
+      if (execCalls === 1) {
+        return execFor(rosterReply([]), {
+          holdStream: hold2,
+          onStart: () => firstStarted.resolve(),
+        })(options);
+      }
+      return execFor(rosterReply([]))(options);
+    };
+    inspectImpl = (containerId) =>
+      defaultInspectFor(containerId === otherServer.containerId ? otherServer : firstServer)();
+    const admission = admissionFor();
+    const firstService = serviceFor({
+      admission,
+      proofSource: fixtureProofSource(firstServer),
+      approved: [approvedFor(true)],
+    });
+    const secondService = serviceFor({
+      admission,
+      proofSource: fixtureProofSource(otherServer),
+      approved: [approvedFor(true)],
+    });
+    const holding = firstService.executePlayerRead(caller(adminId), firstServer.id, roster);
+    await firstStarted.promise;
+    expect(
+      (await rejection(secondService.executePlayerRead(caller(adminId), otherServer.id, roster)))
+        .reason,
+    ).toBe('capacity');
+    hold2.write(rosterReply([]));
+    hold2.end();
+    await expect(holding).resolves.toMatchObject({ type: 'roster' });
+    expect(execCalls).toBe(1);
+  });
+
+  it('keeps a conflicting lifecycle claim out while the read holds the slot', async () => {
+    const server = await insertServer();
+    const admission = admissionFor();
+    inspectImpl = defaultInspectFor(server);
+    const held = new PassThrough();
+    const started = defer();
+    execImpl = execFor(rosterReply([]), { holdStream: held, onStart: () => started.resolve() });
+    const service = serviceFor({
+      admission,
+      proofSource: fixtureProofSource(server),
+      approved: [approvedFor(true)],
+    });
+    const pending = service.executePlayerRead(caller(adminId), server.id, roster);
+    await started.promise;
+    let outcome: 'committed' | 'busy' = 'committed';
+    try {
+      await db.transaction(async (tx) => {
+        // SAFETY: drizzle transaction exposes the FenceTx surface used by lifecycle-fence.
+        const fenceTx = tx as unknown as FenceTx;
+        await lockLifecycle(fenceTx);
+        await lockServerRowForUpdate(fenceTx, server.id);
+        admission.assertTargetIdleInTx(fenceTx, server.id);
+        await tx
+          .update(schema.servers)
+          .set({ status: 'STOPPING' })
+          .where(eq(schema.servers.id, server.id));
+      });
+    } catch (error) {
+      if (error instanceof RconTargetBusyError) outcome = 'busy';
+      else throw error;
+    } finally {
+      held.write(rosterReply([]));
+      held.end();
+    }
+    expect(outcome).toBe('busy');
+    await expect(pending).resolves.toMatchObject({ type: 'roster' });
+  });
+
+  it('holds capacity on unknown outcome and releases only with terminal proof', async () => {
+    const server = await insertServer();
+    inspectImpl = defaultInspectFor(server);
+    let starts = 0;
+    let execCalls = 0;
+    execImpl = (options) => {
+      execCalls += 1;
+      if (execCalls === 1) {
+        return Promise.resolve({
+          id: 'exec-1',
+          start: jest.fn(async () => {
+            starts += 1;
+            throw new Error('start failed');
+          }),
+          inspect: jest.fn(async () => ({ Running: false, ExitCode: 0 })),
+        });
+      }
+      return execFor(rosterReply([]), {
+        onStart: () => {
+          starts += 1;
+        },
+      })(options);
+    };
+    const admission = admissionFor();
+    const service = serviceFor({
+      admission,
+      proofSource: fixtureProofSource(server),
+      approved: [approvedFor(true)],
+    });
+    const failed = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+    expect(failed.reason).toBe('unavailable');
+    expect(starts).toBe(1);
+    // The unknown-outcome hold keeps the slot charged: no second start or retry.
+    const contended = await rejection(
+      service.executePlayerRead(caller(adminId), server.id, roster),
+    );
+    expect(contended.reason).toBe('busy');
+    expect(starts).toBe(1);
+    expect(execCalls).toBe(1);
+  });
+
+  it('rejects target tuple drift under the lock but ignores display-only changes', async () => {
+    const server = await insertServer();
+    inspectImpl = defaultInspectFor(server);
+    execImpl = execFor(rosterReply(['Alice']));
+    const drifting = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(server, async (call) => {
+        if (call === 1) {
+          await db
+            .update(schema.servers)
+            .set({ motd: 'changed-under-read' })
+            .where(eq(schema.servers.id, server.id));
+        }
+      }),
+      approved: [approvedFor(true)],
+    });
+    expect(
+      (await rejection(drifting.executePlayerRead(caller(adminId), server.id, roster))).reason,
+    ).toBe('target_changed');
+
+    const displayOnly = await insertServer();
+    inspectImpl = defaultInspectFor(displayOnly);
+    execImpl = execFor(rosterReply(['Alice']));
+    const display = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(displayOnly, async (call) => {
+        if (call === 1) {
+          await db
+            .update(schema.servers)
+            .set({ name: 'renamed-display' })
+            .where(eq(schema.servers.id, displayOnly.id));
+        }
+      }),
+      approved: [approvedFor(true)],
+    });
+    await expect(
+      display.executePlayerRead(caller(adminId), displayOnly.id, roster),
+    ).resolves.toMatchObject({
+      type: 'roster',
+      count: 1,
+    });
+  });
+
+  it('withholds output when the grant is revoked after reply and survives an over-age permit', async () => {
+    const server = await insertServer();
+    inspectImpl = defaultInspectFor(server);
+    await db.insert(schema.modPermissions).values({
+      userId: modId,
+      permission: 'SERVER_PLAYER_ROSTER_READ',
+      serverId: server.id,
+    });
+    execImpl = execFor(rosterReply(['Alice']), {
+      onTerminalInspect: async () => {
+        await db.delete(schema.modPermissions).where(eq(schema.modPermissions.userId, modId));
+      },
+    });
+    const service = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(server),
+      approved: [approvedFor(true)],
+    });
+    const withheld = await rejection(service.executePlayerRead(caller(modId), server.id, roster));
+    expect(withheld.reason).toBe('forbidden');
+    expect(JSON.stringify(withheld)).not.toContain('Alice');
+    expect(withheld.message).toBe('Player read rejected: forbidden');
+
+    // Over-age permit: the credential expires between the policy snapshot and the
+    // synchronous exec.start gate.
+    const expiring = await insertServer();
+    inspectImpl = defaultInspectFor(expiring);
+    let epochNow = Date.now();
+    const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => epochNow);
+    try {
+      let starts = 0;
+      execImpl = (options) => {
+        const base = execFor(rosterReply(['Alice']), {
+          onStart: () => {
+            starts += 1;
+          },
+        });
+        return base(options);
+      };
+      const proof = fixtureProofSource(expiring, async (call) => {
+        if (call === 2) epochNow += 5_000;
+      });
+      const expiringService = serviceFor({
+        admission: admissionFor(),
+        proofSource: proof,
+        approved: [approvedFor(true)],
+      });
+      const expired = await rejection(
+        expiringService.executePlayerRead(caller(adminId, epochNow + 1_000), expiring.id, roster),
+      );
+      expect(expired.reason).toBe('session_expired');
+      expect(starts).toBe(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('keeps the production proof adapter unsupported with zero exec in shipped wiring', async () => {
+    const server = await insertServer();
+    inspectImpl = defaultInspectFor(server);
+    let execCalls = 0;
+    execImpl = (options) => {
+      execCalls += 1;
+      return execFor(rosterReply([]))(options);
+    };
+    const admission = admissionFor();
+    const service = new PlayerReadService(
+      new ConfigService({ SERVER_PLAYER_MANAGEMENT_ENABLED: 'true' }),
+      admission,
+      new DockerPlayerReadProofSource(dockerFor()),
+      dockerFor(),
+      db as unknown as DrizzleDB,
+      [approvedFor(true)],
+    );
+    const error = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+    expect(error.reason).toBe('unsupported');
+    expect(execCalls).toBe(0);
+    // Shipped construction without fixture evidence also never admits.
+    const shipped = new PlayerReadService(
+      new ConfigService({ SERVER_PLAYER_MANAGEMENT_ENABLED: 'true' }),
+      admission,
+      fixtureProofSource(server),
+      dockerFor(),
+      db as unknown as DrizzleDB,
+    );
+    expect(
+      (await rejection(shipped.executePlayerRead(caller(adminId), server.id, roster))).reason,
+    ).toBe('unsupported');
+    expect(execCalls).toBe(0);
+    expect(PLAYER_READ_APPROVED_EVIDENCE).toBeDefined();
+  });
+});
