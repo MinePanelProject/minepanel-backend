@@ -1,4 +1,7 @@
-import type { PlayerTelemetrySourceFailure } from './docker-player-telemetry-source';
+import type {
+  PlayerTelemetrySourceFailure,
+  TelemetrySampleContext,
+} from './docker-player-telemetry-source';
 
 export type PlayerTelemetryListResult =
   | Readonly<{ ok: true; count: number; observedAt: Date }>
@@ -22,6 +25,7 @@ export interface PlayerTelemetrySource {
     serverId: string,
     containerId: string,
     signal: AbortSignal,
+    context: TelemetrySampleContext,
   ): Promise<PlayerTelemetryListResult>;
   openLog(
     serverId: string,

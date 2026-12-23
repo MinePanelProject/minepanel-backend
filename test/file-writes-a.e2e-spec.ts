@@ -18,6 +18,7 @@ import {
 import type { ServerPrincipal } from '../src/servers/server-access';
 import type { ServersService } from '../src/servers/servers.service';
 import { SystemEventsService } from '../src/system-events/system-events.service';
+import { openTestAdmission } from './fixtures/admission';
 
 const proof = { helperEpoch: 'epoch-1', workspaceDevice: '1', workspaceInode: '2' };
 
@@ -53,7 +54,12 @@ describe('Filesystem writes increment A (PostgreSQL e2e)', () => {
       ownerId: adminId,
       accessType: 'PRIVATE',
     });
-    service = new FileEnrollmentService(db, new AuditService(db), new SystemEventsService(db));
+    service = new FileEnrollmentService(
+      db,
+      new AuditService(db),
+      new SystemEventsService(db),
+      openTestAdmission(db),
+    );
     await db.execute(drizzleSql`DELETE FROM server_file_enrollment`);
     await db.execute(drizzleSql`DELETE FROM server_file_operations`);
   }, 60_000);
@@ -142,6 +148,7 @@ describe('Filesystem writes increment A (PostgreSQL e2e)', () => {
       new SystemEventsService(db),
       // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion
       {} as never,
+      openTestAdmission(db),
     );
     for (const role of ['USER', 'MOD', 'ADMIN'] as const) {
       await expect(

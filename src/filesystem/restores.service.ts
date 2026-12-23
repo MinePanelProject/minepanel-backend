@@ -1,4 +1,4 @@
-import { ConflictException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { ConflictException, Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, eq } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
@@ -85,11 +85,10 @@ export class RestoresService {
     private readonly audit: AuditService,
     private readonly systemEvents: SystemEventsService,
     private readonly execution: RestoreExecutionService,
-    @Optional() private readonly admission?: RconAdmissionService,
+    private readonly admission: RconAdmissionService,
   ) {}
 
   private assertTargetIdle(tx: FenceTx, serverId: string): void {
-    if (this.admission === undefined) return;
     try {
       this.admission.assertTargetIdleInTx(tx, serverId);
     } catch (error) {

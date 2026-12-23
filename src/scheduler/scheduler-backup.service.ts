@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, eq, gt, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
@@ -60,7 +60,7 @@ export class SchedulerBackupService {
     private readonly helper: HelperClient,
     private readonly audit: AuditService,
     private readonly events: SystemEventsService,
-    @Optional() private readonly admission?: RconAdmissionService,
+    private readonly admission: RconAdmissionService,
   ) {}
 
   /** Scheduler permit gate: same 7332/server-lock/idle order as backup admission. */
@@ -68,7 +68,6 @@ export class SchedulerBackupService {
     tx: Parameters<Parameters<DrizzleDB['transaction']>[0]>[0],
     serverId: string,
   ): string | null {
-    if (this.admission === undefined) return null;
     try {
       this.admission.assertTargetIdleInTx(tx, serverId);
       return null;

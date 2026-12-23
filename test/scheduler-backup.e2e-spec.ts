@@ -14,6 +14,7 @@ import { SchedulerPlannerService } from '../src/scheduler/scheduler.planner.serv
 import { detectAuthorityLoss } from '../src/scheduler/scheduler-authority';
 import { SchedulerBackupService } from '../src/scheduler/scheduler-backup.service';
 import { SystemEventsService } from '../src/system-events/system-events.service';
+import { openTestAdmission } from './fixtures/admission';
 
 describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
   let sql: postgres.Sql;
@@ -77,6 +78,7 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
       helper as unknown as HelperClient,
       new AuditService(db),
       new SystemEventsService(db),
+      openTestAdmission(db),
     );
   }, 60_000);
 
@@ -636,6 +638,7 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
       helper as unknown as HelperClient,
       new AuditService(db),
       new SystemEventsService(db),
+      openTestAdmission(db),
     );
     await Promise.all([service.reconcile(), second.reconcile()]);
     const [row] = await db
@@ -673,6 +676,7 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
         helper as unknown as HelperClient,
         new AuditService(db),
         new SystemEventsService(db),
+        openTestAdmission(db),
       ),
     );
     await db
@@ -742,6 +746,7 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
       helper as unknown as HelperClient,
       new AuditService(db),
       new SystemEventsService(db),
+      openTestAdmission(db),
     );
     const reserved = await sql.reserve();
     await reserved.unsafe('BEGIN');
@@ -865,6 +870,7 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
       helper as unknown as HelperClient,
       new AuditService(db),
       new SystemEventsService(db),
+      openTestAdmission(db),
     );
     // SAFETY: narrow adapter fake used only for planner eligibility calls in this test.
     const planner = new SchedulerPlannerService(
@@ -932,6 +938,7 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
       helper as unknown as HelperClient,
       new AuditService(db),
       new SystemEventsService(db),
+      openTestAdmission(db),
     );
     const run = await runRow();
     const call = freshService as unknown as { permit: (...args: unknown[]) => Promise<boolean> };
@@ -1031,6 +1038,7 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
       helper as unknown as HelperClient,
       new AuditService(db),
       new SystemEventsService(db),
+      openTestAdmission(db),
     );
     const close = await runRow({ startBy: new Date(Date.now() + 1000) });
     docker.checkBackupQuiescence.mockRejectedValueOnce(new Error('helper unavailable'));
@@ -1055,6 +1063,7 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
       helper as unknown as HelperClient,
       new AuditService(db),
       new SystemEventsService(db),
+      openTestAdmission(db),
     );
     const warn = jest.spyOn(Logger.prototype, 'warn');
     try {

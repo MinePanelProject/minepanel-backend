@@ -96,6 +96,16 @@ export type RestoreContainerInspect = {
 
 export type RestoreAgentWait = { exitCode: number };
 
+export interface SamplePlayerListOptions {
+  readonly ticket: ExecutionTicket;
+  /** Mandatory ordered confirmation before the start edge. */
+  readonly beforeStart: () => Promise<void>;
+  /** Mandatory synchronous start-edge authority check. */
+  readonly assertStartAllowed: () => void;
+  /** Exact run identity captured before the reservation; drift denies start. */
+  readonly expectedRunIdentity?: string;
+}
+
 export type HostInfo = { totalRamMb: number | null; cpuCount: number | null };
 
 export type DiskInfo = { totalDiskMb: number | null; freeDiskMb: number | null };
@@ -156,6 +166,14 @@ type ContainerSummaryCandidate = { Id?: string; State?: string };
 
 const isNonEmptyString = (value: string | undefined): value is string =>
   typeof value === 'string' && value.length > 0;
+
+/** Runtime fail-closed guard: the start-edge callbacks are mandatory on every lane. */
+const isBeforeStartCallback = (
+  value: (() => Promise<void>) | undefined,
+): value is () => Promise<void> => typeof value === 'function';
+
+const isStartGateCallback = (value: (() => void) | undefined): value is () => void =>
+  typeof value === 'function';
 
 export class RconUnavailableError extends Error {
   constructor(message = 'RCON unavailable') {
@@ -349,7 +367,7 @@ export class DockerService {
     serverId: string,
     containerId: string,
     signal: AbortSignal,
-    ticket: ExecutionTicket,
+    options: SamplePlayerListOptions,
   ): Promise<
     | Readonly<{
         ok: true;
@@ -363,10 +381,20 @@ export class DockerService {
         receipt: ExecutionReceipt;
       }>
   > {
+    const transportOptions: ConsoleTransportOptions = {
+      signal,
+      stdoutLimitBytes: 4096,
+      beforeStart: options.beforeStart,
+      assertStartAllowed: options.assertStartAllowed,
+      ticket: options.ticket,
+    };
+    if (options.expectedRunIdentity !== undefined) {
+      transportOptions.expectedRunIdentity = options.expectedRunIdentity;
+    }
     const result = await this.executeConsoleTransport(
       { serverId, localContainerId: containerId },
       { verb: 'list' },
-      { signal, stdoutLimitBytes: 4096, beforeStart: async () => undefined, ticket },
+      transportOptions,
     );
     if (!result.ok) {
       if (result.failure.reason === 'timeout') {
@@ -390,7 +418,23 @@ export class DockerService {
     };
   }
 
-  async executeConsoleTransport(
+  /** Public console transport entry used by the console adapter. */
+  executeConsole(
+    target: ConsoleTarget,
+    command: ConsoleCommand,
+    options: ConsoleTransportOptions,
+  ): Promise<TransportResult> {
+    return this.executeConsoleTransport(target, command, options);
+  }
+
+  /**
+   * Private low-level Docker exec transport shared by the console and telemetry
+   * lanes. `beforeStart` (ordered confirmation / dispatch intent) and
+   * `assertStartAllowed` (synchronous start-edge gate) are mandatory and this
+   * method fails closed without creating or starting any exec when either is
+   * omitted, so no lane can reach `exec.start` without a start-edge gate.
+   */
+  private async executeConsoleTransport(
     target: ConsoleTarget,
     command: ConsoleCommand,
     options: ConsoleTransportOptions,
@@ -421,6 +465,17 @@ export class DockerService {
       });
     };
 
+    if (
+      !isBeforeStartCallback(options.beforeStart) ||
+      !isStartGateCallback(options.assertStartAllowed)
+    ) {
+      return {
+        ok: false,
+        failure: { reason: 'authorization_unavailable', phase: 'not_started' },
+        receipt: issueReceipt('NEVER_INVOKED', false),
+      };
+    }
+
     try {
       // SAFETY: Dockerode Container.inspect produces the narrow target-state fields read
       // below; only id, managed/server labels, running flags and StartedAt are consumed.
@@ -437,6 +492,13 @@ export class DockerService {
       }
       const startedAt = info.State?.StartedAt;
       if (startedAt === undefined || startedAt === '') {
+        return {
+          ok: false,
+          failure: { reason: 'target_changed', phase: 'not_started' },
+          receipt: issueReceipt('NEVER_INVOKED', false),
+        };
+      }
+      if (options.expectedRunIdentity !== undefined && startedAt !== options.expectedRunIdentity) {
         return {
           ok: false,
           failure: { reason: 'target_changed', phase: 'not_started' },
@@ -520,24 +582,22 @@ export class DockerService {
       };
     }
 
-    if (options.assertStartAllowed !== undefined) {
-      try {
-        options.assertStartAllowed();
-      } catch (error) {
-        const reason: ConsoleFailureReason =
-          error instanceof ConsoleStartGateError
-            ? error.reason === 'session_expired'
-              ? 'session_expired'
-              : error.reason === 'stale_authorization'
-                ? 'authorization_stale'
-                : 'authorization_unavailable'
-            : 'authorization_unavailable';
-        return {
-          ok: false,
-          failure: { reason, phase: 'not_started' },
-          receipt: issueReceipt('NEVER_INVOKED', false),
-        };
-      }
+    try {
+      options.assertStartAllowed();
+    } catch (error) {
+      const reason: ConsoleFailureReason =
+        error instanceof ConsoleStartGateError
+          ? error.reason === 'session_expired'
+            ? 'session_expired'
+            : error.reason === 'stale_authorization'
+              ? 'authorization_stale'
+              : 'authorization_unavailable'
+          : 'authorization_unavailable';
+      return {
+        ok: false,
+        failure: { reason, phase: 'not_started' },
+        receipt: issueReceipt('NEVER_INVOKED', false),
+      };
     }
 
     let stream: Readable;

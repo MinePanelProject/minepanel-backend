@@ -44,6 +44,7 @@ import { RealtimeModule } from '../src/realtime/realtime.module';
 import { ConsoleStreamTicketService } from '../src/realtime/stream-ticket.service';
 import { SetupModule } from '../src/setup/setup.module';
 import { UsersModule } from '../src/users/users.module';
+import { TestOwnershipModule } from './fixtures/process-ownership';
 import { assertSafeTestDatabase } from './test-database';
 
 const E2E_SETUP_TOKEN = 'e2e-stream-setup-token-9f27c4d1a6b34802';
@@ -466,6 +467,7 @@ describe('Console log streaming Slice 1 (PostgreSQL e2e, mocked Docker log seam)
         DockerModule,
         GatewayModule,
         RealtimeModule,
+        TestOwnershipModule,
       ],
       controllers: [AppController],
       providers: [

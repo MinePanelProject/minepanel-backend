@@ -92,7 +92,10 @@ export class AppModule {
       global: true,
       providers: [
         { provide: PROCESS_OWNERSHIP, useValue: processOwnership },
-        { provide: RCON_ADMISSION_OPTIONS, useValue: { bootStartedAt } },
+        {
+          provide: RCON_ADMISSION_OPTIONS,
+          useValue: { bootStartedAt, allowLegacyUnorderedReserve: false },
+        },
       ],
       exports: [PROCESS_OWNERSHIP, RCON_ADMISSION_OPTIONS],
     };

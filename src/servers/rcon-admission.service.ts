@@ -68,6 +68,12 @@ export interface RconAdmissionOptions {
   readonly statementTimeoutMs?: number;
   readonly wallDeadlineMs?: number;
   readonly maxPendingAdmissions?: number;
+  /**
+   * Legacy unordered slot installation is test-only. Production wiring in
+   * `AppModule.forRoot` sets this to false so any shipped caller that still
+   * reaches `reserveSlot` fails closed; shipped lanes use `reserve`.
+   */
+  readonly allowLegacyUnorderedReserve?: boolean;
 }
 
 export type RconAdmissionLane = 'console' | 'playerRead' | 'telemetry';
@@ -111,6 +117,14 @@ export class RconTargetBusyError extends Error {
   constructor() {
     super('Target has an active RCON reservation');
     this.name = 'RconTargetBusyError';
+  }
+}
+
+/** The test-only unordered slot API was reached through production wiring. */
+export class RconUnorderedReserveDisabledError extends Error {
+  constructor() {
+    super('Unordered reserveSlot is disabled in shipped wiring');
+    this.name = 'RconUnorderedReserveDisabledError';
   }
 }
 
@@ -257,6 +271,7 @@ export class RconAdmissionService implements OnModuleDestroy {
   private readonly statementTimeoutMs: number;
   private readonly wallDeadlineMs: number;
   private readonly maxPendingAdmissions: number;
+  private readonly allowLegacyUnorderedReserve: boolean;
   private shuttingDown = false;
   private pendingAdmissions = 0;
   private generationCounter = 0;
@@ -264,16 +279,15 @@ export class RconAdmissionService implements OnModuleDestroy {
   readonly bootNotBefore: number;
 
   constructor(
-    @Optional()
     @Inject(PROCESS_OWNERSHIP)
     private readonly ownership?: ProcessOwnershipGuard,
     @Optional()
     @Inject(RCON_ADMISSION_OPTIONS)
     options?: RconAdmissionOptions,
-    @Optional()
     @Inject(DRIZZLE)
     private readonly db?: DrizzleDB,
   ) {
+    this.allowLegacyUnorderedReserve = options?.allowLegacyUnorderedReserve ?? true;
     this.monotonicNow = options?.now ?? (() => performance.now());
     const bootStartedAt = options?.bootStartedAt ?? this.monotonicNow();
     const barrierMs = Math.max(
@@ -388,7 +402,15 @@ export class RconAdmissionService implements OnModuleDestroy {
     this.globalBucket = globalBucket;
   }
 
+  /**
+   * Test-only unordered slot installation kept for existing unit/e2e fixtures.
+   * Production wiring disables it via `allowLegacyUnorderedReserve: false`; the
+   * shipped console and telemetry lanes must go through `reserve`.
+   */
   reserveSlot(serverId: string, lane: RconAdmissionLane = 'console'): RconSlotLease {
+    if (!this.allowLegacyUnorderedReserve) {
+      throw new RconUnorderedReserveDisabledError();
+    }
     this.assertProcessOwned();
     this.assertBootAllowed(serverId);
     if (this.activeSlots.has(serverId)) {
@@ -558,10 +580,12 @@ export class RconAdmissionService implements OnModuleDestroy {
    * acknowledged confirmation, unexpired trusted credential and <=250 ms since
    * the pre-policy monotonic timestamp, including commit ACK and final
    * outside-PG runtime/proof checks. Denial never rewrites or retries the start.
+   * The telemetry lane has no caller credential and passes `null`; any other
+   * lane must carry a trusted credential expiry (`undefined` fails closed).
    */
   assertStartAllowed(
     reservation: RconReservation,
-    accessExpiresAtEpochMs: number | undefined,
+    accessExpiresAtEpochMs: number | undefined | null,
   ): void {
     const record = this.reservationRecords.get(reservation);
     const confirmation = record?.startConfirmation;
@@ -591,6 +615,12 @@ export class RconAdmissionService implements OnModuleDestroy {
     const policyAge = now - confirmation.policyObservedAt;
     if (policyAge < 0 || policyAge > RCON_START_POLICY_MAX_AGE_MS) {
       throw new RconStartDeniedError('stale_authorization');
+    }
+    if (accessExpiresAtEpochMs === null) {
+      // Telemetry samples have no caller credential; collector lease/ownership
+      // and the reservation deadline are enforced by confirmation and this check.
+      if (record.lane !== 'telemetry') throw new RconStartDeniedError('unavailable');
+      return;
     }
     if (isCallerCredentialExpired(accessExpiresAtEpochMs)) {
       throw new RconStartDeniedError('session_expired');

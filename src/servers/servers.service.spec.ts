@@ -42,6 +42,7 @@ import { SystemEventsService } from 'src/system-events/system-events.service';
 import { CreateServerDto } from './dto/create-server.dto';
 import { ListServersQueryDto } from './dto/list-servers-query.dto';
 import { mintExecutionReceipt } from './execution-receipt-registry';
+import { PROCESS_OWNERSHIP } from './process-ownership';
 import { RconAdmissionService } from './rcon-admission.service';
 import { type ServerPrincipal } from './server-access';
 import { ServersService } from './servers.service';
@@ -259,6 +260,7 @@ describe('ServersService', () => {
       providers: [
         ServersService,
         RconAdmissionService,
+        { provide: PROCESS_OWNERSHIP, useValue: { canAdmit: () => true, ownerEpoch: 1 } },
         { provide: DRIZZLE, useValue: db },
         { provide: DockerService, useValue: docker },
         { provide: ConfigService, useValue: config },

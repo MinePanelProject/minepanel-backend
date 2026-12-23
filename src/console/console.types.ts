@@ -41,9 +41,12 @@ export type TransportResult =
 export interface ConsoleTransportOptions {
   signal: AbortSignal;
   stdoutLimitBytes: number;
+  /** Mandatory: ordered confirmation / dispatch intent before the start edge. */
   beforeStart: () => Promise<void>;
-  /** Synchronous start-edge authority check immediately before exec.start. */
-  assertStartAllowed?: () => void;
+  /** Mandatory synchronous start-edge authority check immediately before exec.start. */
+  assertStartAllowed: () => void;
+  /** Optional exact run binding captured before reservation. */
+  expectedRunIdentity?: string;
   ticket: ExecutionTicket;
 }
 

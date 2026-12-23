@@ -44,6 +44,7 @@ import { fileWritesIngress } from '../src/filesystem/file-writes.ingress';
 import { FileWritesEnabledGuard } from '../src/filesystem/file-writes-enabled.guard';
 import { FilesController } from '../src/filesystem/files.controller';
 import { SystemEventsService } from '../src/system-events/system-events.service';
+import { openTestAdmission } from './fixtures/admission';
 
 const TOKEN = 'manager-helper-token';
 const proof = { helperEpoch: 'epoch-1', workspaceDevice: '1', workspaceInode: '2' };
@@ -378,6 +379,7 @@ describe('File manager API (PostgreSQL e2e)', () => {
       new SystemEventsService(db),
       verifier as unknown as RefreshSessionVerifier,
       docker as unknown as DockerService,
+      openTestAdmission(db),
     );
     const configService = new ConfigService(process.env);
     const moduleRef = await Test.createTestingModule({
@@ -411,6 +413,7 @@ describe('File manager API (PostgreSQL e2e)', () => {
       db,
       new AuditService(db),
       new SystemEventsService(db),
+      openTestAdmission(db),
     );
     await enrollment.enroll(adminId, serverId, crypto.randomUUID(), proof);
     await db.insert(schema.serverAccess).values([

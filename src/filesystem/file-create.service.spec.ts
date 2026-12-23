@@ -9,6 +9,7 @@ import {
   ConsoleSessionInvalidError,
   ConsoleStreamStateUnavailableError,
 } from 'src/realtime/realtime.errors';
+import { RCON_BOOT_BARRIER_MS, RconAdmissionService } from 'src/servers/rcon-admission.service';
 import {
   capacityHasHeadroom,
   FileCreateService,
@@ -476,6 +477,12 @@ describe('FileCreateService session and pre-commit drift', () => {
       eventsArg,
       verifierArg,
       dockerArg,
+      // SAFETY: admission only reads its local slot map for this unit fixture.
+      new RconAdmissionService(
+        undefined,
+        { now: () => RCON_BOOT_BARRIER_MS, bootStartedAt: 0 },
+        dbArg,
+      ),
     );
     return { service, helper, tokenFile };
   };

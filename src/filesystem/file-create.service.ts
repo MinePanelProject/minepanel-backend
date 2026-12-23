@@ -4,13 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
-import {
-  Inject,
-  Injectable,
-  OnModuleInit,
-  Optional,
-  ServiceUnavailableException,
-} from '@nestjs/common';
+import { Inject, Injectable, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, sql as drizzleSql, eq, gte, inArray, ne } from 'drizzle-orm';
 import type { Request } from 'express';
@@ -386,11 +380,10 @@ export class FileCreateService implements OnModuleInit {
     private readonly events: SystemEventsService,
     private readonly refreshVerifier: RefreshSessionVerifier,
     private readonly docker: DockerService,
-    @Optional() private readonly admission?: RconAdmissionService,
+    private readonly admission: RconAdmissionService,
   ) {}
 
   private assertTargetIdle(tx: FenceTx, serverId: string): void {
-    if (this.admission === undefined) return;
     try {
       this.admission.assertTargetIdleInTx(tx, serverId);
     } catch (error) {
@@ -1559,9 +1552,7 @@ export class FileCreateService implements OnModuleInit {
       await lockLifecycle(tx);
       await lockServerRowForUpdate(tx, operation.serverId);
       try {
-        if (this.admission !== undefined) {
-          this.admission.assertTargetIdleInTx(tx, operation.serverId);
-        }
+        this.admission.assertTargetIdleInTx(tx, operation.serverId);
       } catch (error) {
         if (error instanceof RconTargetBusyError) return 'FENCE_BUSY';
         if (error instanceof RconStateUnavailableError) return 'TARGET_DRIFT';

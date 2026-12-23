@@ -17,6 +17,6 @@ export class DockerConsoleTransport implements ConsoleTransport {
     command: ConsoleCommand,
     options: ConsoleTransportOptions,
   ): Promise<TransportResult> {
-    return this.dockerService.executeConsoleTransport(target, command, options);
+    return this.dockerService.executeConsole(target, command, options);
   }
 }

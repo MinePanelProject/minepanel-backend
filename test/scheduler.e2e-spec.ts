@@ -35,6 +35,7 @@ import { isSupportedTimeZone } from '../src/scheduler/scheduler-time';
 import { ServersModule } from '../src/servers/servers.module';
 import { ServersService } from '../src/servers/servers.service';
 import { SystemEventsService } from '../src/system-events/system-events.service';
+import { TestOwnershipModule } from './fixtures/process-ownership';
 
 const buildApp = async (enabled: boolean): Promise<INestApplication> => {
   const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -46,6 +47,7 @@ const buildApp = async (enabled: boolean): Promise<INestApplication> => {
       AuthModule,
       ServersModule,
       SchedulerModule.register(enabled),
+      TestOwnershipModule,
     ],
     providers: [
       { provide: APP_FILTER, useClass: ThrottlerExceptionFilter },
@@ -2022,6 +2024,7 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
         DbModule,
         SchedulerModule.register(true),
         SchedulerBackupModule.register(),
+        TestOwnershipModule,
       ],
     }).compile();
     const backupApp = moduleRef.createNestApplication();

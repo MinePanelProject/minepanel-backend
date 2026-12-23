@@ -29,6 +29,7 @@ import {
 } from '../src/docker/docker.service';
 import { RconAdmissionService } from '../src/servers/rcon-admission.service';
 import { ServersModule } from '../src/servers/servers.module';
+import { TestOwnershipModule } from './fixtures/process-ownership';
 
 import { assertSafeTestDatabase } from './test-database';
 
@@ -164,7 +165,7 @@ describe('Servers lifecycle (PostgreSQL e2e)', () => {
     docker = dockerOverride ?? makeDocker();
     // SAFETY: The test-controlled value satisfies the concrete framework contract used by this assertion.
     const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [ConfigModule.forRoot({ isGlobal: true }), ServersModule],
+      imports: [ConfigModule.forRoot({ isGlobal: true }), ServersModule, TestOwnershipModule],
       providers: [
         { provide: APP_GUARD, useClass: E2eAuthGuard },
         { provide: APP_GUARD, useClass: E2eRolesGuard },

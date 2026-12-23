@@ -1,13 +1,22 @@
 import { Inject, Injectable } from '@nestjs/common';
-import {
-  ConsoleBusyError,
-  ConsoleCapacityError,
-  ConsoleRateLimitError,
-  ConsoleStateUnavailableError,
-} from 'src/console/console.errors';
+import { ConsoleStartGateError } from 'src/console/console.errors';
+import type { Server } from 'src/db/schema';
 import { APPROVED_MINECRAFT_IMAGE, DockerService } from 'src/docker/docker.service';
 import { DockerLogFrameDecoder } from 'src/realtime/stream-output';
-import { RconAdmissionService, type RconReservation } from 'src/servers/rcon-admission.service';
+import type { FenceTx } from 'src/servers/lifecycle-fence';
+import {
+  RconAdmissionService,
+  type RconReservation,
+  RconStartConfirmationError,
+  RconStartDeniedError,
+  RconTargetBusyError,
+} from 'src/servers/rcon-admission.service';
+import {
+  buildServerTargetTuple,
+  type ServerTargetTuple,
+  sameServerTargetTuple,
+} from 'src/servers/target-identity';
+import { type CollectorLease, PlayerCollectorLeaseService } from './player-collector-lease.service';
 
 export type PlayerTelemetrySourceFailure =
   | 'target_changed'
@@ -26,11 +35,19 @@ export type PlayerTelemetryLogOpen =
   | Readonly<{ ok: true; runIdentity: string; lines: AsyncIterable<string> }>
   | Readonly<{ ok: false; reason: PlayerTelemetrySourceFailure }>;
 
+/** Collector-side proof required to admit a telemetry sample on the reservation lane. */
+export interface TelemetrySampleContext {
+  readonly expectedTarget: ServerTargetTuple;
+  readonly expectedRunIdentity: string;
+  readonly lease: CollectorLease;
+}
+
 export interface PlayerTelemetrySource {
   sampleList(
     serverId: string,
     containerId: string,
     signal: AbortSignal,
+    context: TelemetrySampleContext,
   ): Promise<PlayerTelemetryListResult>;
   openLog(
     serverId: string,
@@ -124,6 +141,14 @@ const linkAbortSignals = (primary: AbortSignal, secondary: AbortSignal): LinkedA
   };
 };
 
+/** Internal typed denial raised inside the ordered reservation/confirmation transaction. */
+class TelemetryAdmissionError extends Error {
+  constructor(readonly reason: 'target_changed' | 'admission_busy') {
+    super(`telemetry admission denied: ${reason}`);
+    this.name = 'TelemetryAdmissionError';
+  }
+}
+
 export type PlayerTelemetryDockerSeam = Pick<
   DockerService,
   'inspectContainer' | 'samplePlayerList' | 'openManagedLogStream'
@@ -134,38 +159,66 @@ export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
   constructor(
     @Inject(DockerService) private readonly docker: PlayerTelemetryDockerSeam,
     @Inject(RconAdmissionService) private readonly admission: RconAdmissionService,
+    @Inject(PlayerCollectorLeaseService)
+    private readonly leases: Pick<PlayerCollectorLeaseService, 'isCurrent'>,
   ) {}
 
   async sampleList(
     serverId: string,
     containerId: string,
     signal: AbortSignal,
+    context: TelemetrySampleContext,
   ): Promise<PlayerTelemetryListResult> {
     let reservation: RconReservation;
     try {
-      reservation = this.admission.reserveSlot(serverId, 'telemetry');
-    } catch (error) {
-      if (
-        error instanceof ConsoleBusyError ||
-        error instanceof ConsoleCapacityError ||
-        error instanceof ConsoleRateLimitError ||
-        error instanceof ConsoleStateUnavailableError
-      ) {
-        return { ok: false, reason: 'admission_busy' };
+      const outcome = await this.admission.reserve(
+        {
+          lane: 'telemetry',
+          serverId,
+          expectedTarget: context.expectedTarget,
+          signal,
+        },
+        (tx, locked) => this.checkTelemetryPolicy(tx, locked, containerId, context),
+      );
+      if (!outcome.granted) {
+        return {
+          ok: false,
+          reason: outcome.reason === 'target_unavailable' ? 'target_changed' : 'admission_busy',
+        };
       }
+      reservation = outcome.reservation;
+    } catch (error) {
+      if (error instanceof TelemetryAdmissionError) return { ok: false, reason: error.reason };
+      if (error instanceof RconTargetBusyError) return { ok: false, reason: 'admission_busy' };
       throw error;
     }
+
     const linked = linkAbortSignals(signal, reservation.signal);
     let handedOff = false;
     try {
-      this.admission.handoff(reservation);
-      handedOff = true;
-      const sampled = await this.docker.samplePlayerList(
-        serverId,
-        containerId,
-        linked.signal,
-        reservation,
-      );
+      const beforeStart = async (): Promise<void> => {
+        await this.admission.confirmBeforeStart(reservation, (tx, locked) =>
+          this.checkTelemetryPolicy(tx, locked, containerId, context),
+        );
+        this.admission.handoff(reservation);
+        handedOff = true;
+      };
+      const assertStartAllowed = (): void => {
+        try {
+          this.admission.assertStartAllowed(reservation, null);
+        } catch (error) {
+          if (error instanceof RconStartDeniedError) {
+            throw new ConsoleStartGateError(error.reason);
+          }
+          throw new ConsoleStartGateError('unavailable');
+        }
+      };
+      const sampled = await this.docker.samplePlayerList(serverId, containerId, linked.signal, {
+        ticket: reservation,
+        beforeStart,
+        assertStartAllowed,
+        expectedRunIdentity: context.expectedRunIdentity,
+      });
       this.admission.finish(reservation, sampled.receipt);
       if (sampled.ok) {
         return { ok: true, count: sampled.count, observedAt: sampled.observedAt };
@@ -176,6 +229,14 @@ export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
         this.admission.cancelUnused(reservation);
       } else {
         this.admission.finish(reservation);
+      }
+      if (error instanceof TelemetryAdmissionError) return { ok: false, reason: error.reason };
+      if (error instanceof RconTargetBusyError) return { ok: false, reason: 'admission_busy' };
+      if (error instanceof RconStartConfirmationError) {
+        return {
+          ok: false,
+          reason: error.reason === 'target_missing' ? 'target_changed' : 'unavailable',
+        };
       }
       throw error;
     } finally {
@@ -229,5 +290,32 @@ export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
     // decoder above validates every frame before any line is emitted.
     const lines = decodePlayerLogLines(opened.handle.stream as AsyncIterable<Buffer>);
     return { ok: true, runIdentity, lines };
+  }
+
+  /**
+   * DB-only ordered policy recheck on the same transaction/server row lock:
+   * exact target tuple, container identity and current collector lease.
+   */
+  private async checkTelemetryPolicy(
+    tx: FenceTx,
+    locked: Server,
+    containerId: string,
+    context: TelemetrySampleContext,
+  ): Promise<void> {
+    const actual = buildServerTargetTuple(locked);
+    if (
+      actual === null ||
+      !sameServerTargetTuple(actual, context.expectedTarget) ||
+      locked.containerId !== containerId
+    ) {
+      throw new TelemetryAdmissionError('target_changed');
+    }
+    let current = false;
+    try {
+      current = await this.leases.isCurrent(context.lease, tx);
+    } catch {
+      throw new TelemetryAdmissionError('admission_busy');
+    }
+    if (!current) throw new TelemetryAdmissionError('admission_busy');
   }
 }

@@ -48,6 +48,7 @@ import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
 import { SystemEventsService } from '../src/system-events/system-events.service';
 import { UsersModule } from '../src/users/users.module';
+import { TestOwnershipModule } from './fixtures/process-ownership';
 import { assertSafeTestDatabase } from './test-database';
 
 const E2E_SETUP_TOKEN = 'e2e-setup-token-9f27c4d1a6b34802';
@@ -120,6 +121,10 @@ const makeDockerDouble = () => ({
   getHostInfo: jest.fn(),
   getHostDiskInfo: jest.fn(),
 });
+
+const CONTAINER_1 = 'a'.repeat(64);
+const CONTAINER_2 = 'b'.repeat(64);
+const CONTAINER_DRIFTED = 'c'.repeat(64);
 
 describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () => {
   let sql: postgres.Sql;
@@ -257,6 +262,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
         AdminModule,
         DockerModule,
         ServersModule,
+        TestOwnershipModule,
         ConsoleModule,
         GatewayModule,
       ],
@@ -336,13 +342,13 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
       name: 'console-running',
       port: 25571,
       status: 'RUNNING',
-      containerId: 'console-container-1',
+      containerId: CONTAINER_1,
     });
     secondRunningServerId = await createServerRow({
       name: 'console-running-2',
       port: 25572,
       status: 'RUNNING',
-      containerId: 'console-container-2',
+      containerId: CONTAINER_2,
     });
     stoppedServerId = await createServerRow({
       name: 'console-stopped',
@@ -601,7 +607,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
         expect(currentRequestId()).toBe(requestId);
         expect(target).toEqual({
           serverId: runningServerId,
-          localContainerId: 'console-container-1',
+          localContainerId: CONTAINER_1,
         });
         expect(command).toEqual({ verb: 'say', text: commandSentinel });
         await options.beforeStart();
@@ -1117,7 +1123,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
         options.assertStartAllowed?.();
         await db
           .update(schema.servers)
-          .set({ containerId: 'console-container-drifted' })
+          .set({ containerId: CONTAINER_DRIFTED })
           .where(eq(schema.servers.id, runningServerId));
         return successTransportResult(options.ticket, 'SENTINEL_DRIFT_OUTPUT', false);
       },
@@ -1134,7 +1140,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
     } finally {
       await db
         .update(schema.servers)
-        .set({ containerId: 'console-container-1' })
+        .set({ containerId: CONTAINER_1 })
         .where(eq(schema.servers.id, runningServerId));
     }
     const driftAudits = await auditRows(driftRequestId);

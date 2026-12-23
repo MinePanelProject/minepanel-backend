@@ -87,6 +87,8 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
   let secondServerId: string;
   let extraServerIds: string[] = [];
   let config: ConfigService;
+  const containerIdFor = (seed: string): string =>
+    crypto.createHash('sha256').update(seed).digest('hex');
 
   const collectorFor = (
     source: PlayerTelemetrySource,
@@ -123,7 +125,7 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
         version: '1.21.1',
         port: 30001,
         status: 'RUNNING',
-        containerId: 'container-one',
+        containerId: containerIdFor('container-one'),
         ownerId,
         accessType: 'OPEN',
       },
@@ -134,7 +136,7 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
         version: '1.21.1',
         port: 31001,
         status: 'RUNNING',
-        containerId: 'container-two',
+        containerId: containerIdFor('container-two'),
         ownerId,
         accessType: 'OPEN',
       },
@@ -145,7 +147,7 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
         version: '1.21.1',
         port: 32000 + index,
         status: 'RUNNING' as const,
-        containerId: `container-extra-${index}`,
+        containerId: containerIdFor(`container-extra-${index}`),
         ownerId,
         accessType: 'OPEN' as const,
       })),
@@ -238,7 +240,7 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
         sequence: segment.sequence,
         runIdentity: segment.runIdentity ?? 'run-1',
         collectorSessionId: segment.collectorSessionId ?? '',
-        containerId: segment.containerId ?? 'container-one',
+        containerId: segment.containerId ?? containerIdFor('container-one'),
       },
       lease,
       [
@@ -288,7 +290,12 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
     const leaseA = await first.acquire(15_000);
     if (leaseA === null) throw new Error('lease missing');
     const writer = new PlayerTelemetryWriter(db);
-    const oldSegment = await writer.ensureSegment(serverId, leaseA, 'run-1', 'container-one');
+    const oldSegment = await writer.ensureSegment(
+      serverId,
+      leaseA,
+      'run-1',
+      containerIdFor('container-one'),
+    );
     if (oldSegment === null) throw new Error('segment missing');
     const coverageBefore = (
       await db
@@ -299,7 +306,12 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
     now += 16_000;
     const leaseB = await second.acquire(15_000);
     if (leaseB === null) throw new Error('takeover missing');
-    const newSegment = await writer.ensureSegment(serverId, leaseB, 'run-1', 'container-one');
+    const newSegment = await writer.ensureSegment(
+      serverId,
+      leaseB,
+      'run-1',
+      containerIdFor('container-one'),
+    );
     if (newSegment === null) throw new Error('new segment missing');
     expect(newSegment.id).not.toBe(oldSegment.id);
     const [closed] = await db
@@ -553,6 +565,46 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
         .where(eq(schema.playerCollectionState.serverId, serverId));
       return row?.state === 'unavailable';
     });
+    for (const stream of source.streams) stream.closed = true;
+    await collector.onModuleDestroy();
+  }, 20_000);
+
+  it('starts the independent log follower even when sample admission is busy', async () => {
+    const source = new FakeSource();
+    source.listResults.push({ ok: false, reason: 'admission_busy' });
+    source.lineBatches.push(['[12:00:00] [Server thread/INFO]: Alice joined the game']);
+    await db
+      .update(schema.servers)
+      .set({ status: 'STOPPED' })
+      .where(inArray(schema.servers.id, [secondServerId, ...extraServerIds]));
+    await db
+      .update(schema.servers)
+      .set({ status: 'RUNNING', provider: 'VANILLA' })
+      .where(eq(schema.servers.id, serverId));
+    await db
+      .delete(schema.playerCollectionState)
+      .where(eq(schema.playerCollectionState.serverId, serverId));
+    const lease = new PlayerCollectorLeaseService(db);
+    const writer = new PlayerTelemetryWriter(db);
+    const collector = collectorFor(source, lease, writer);
+
+    await collector.collectOnce(Date.now());
+    await waitFor(async () => {
+      const [row] = await db
+        .select({ state: schema.playerCollectionState.eventsState })
+        .from(schema.playerCollectionState)
+        .where(eq(schema.playerCollectionState.serverId, serverId));
+      return row?.state === 'observing';
+    });
+    expect(source.sampledServerIds).toContain(serverId);
+    expect(source.openCalls).toBe(1);
+    const [state] = await db
+      .select()
+      .from(schema.playerCollectionState)
+      .where(eq(schema.playerCollectionState.serverId, serverId));
+    // Busy admission skips RCON only: no unavailable/fake-zero sample write.
+    expect(state.onlineState).not.toBe('unavailable');
+    expect(state.onlineCount).toBeNull();
     for (const stream of source.streams) stream.closed = true;
     await collector.onModuleDestroy();
   }, 20_000);

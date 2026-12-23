@@ -9,6 +9,7 @@ import { ConfigService } from '@nestjs/config';
 import { asc } from 'drizzle-orm';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { servers } from 'src/db/schema';
+import { buildServerTargetTuple, type ServerTargetTuple } from 'src/servers/target-identity';
 import {
   COLLECTOR_LEASE_RENEW_MS,
   COLLECTOR_LEASE_TTL_MS,
@@ -35,7 +36,12 @@ type Follower = Readonly<{
   task: Promise<void>;
 }>;
 
-type ApprovedTarget = Readonly<{ serverId: string; containerId: string; runIdentity: string }>;
+type ApprovedTarget = Readonly<{
+  serverId: string;
+  containerId: string;
+  runIdentity: string;
+  expectedTarget: ServerTargetTuple;
+}>;
 
 const isCandidateProfile = (row: ServerRow): row is ServerRow & { containerId: string } =>
   row.status === 'RUNNING' &&
@@ -131,14 +137,7 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
     this.lastReconcileAt = now;
     this.approved.clear();
     const rows = await this.db
-      .select({
-        id: servers.id,
-        status: servers.status,
-        provider: servers.provider,
-        version: servers.version,
-        containerId: servers.containerId,
-        createdAt: servers.createdAt,
-      })
+      .select()
       .from(servers)
       .orderBy(asc(servers.createdAt), asc(servers.id))
       .limit(256);
@@ -167,11 +166,17 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
         await this.classify(lease, row.id, 'capacityLimited', 'capacity');
         continue;
       }
+      const expectedTarget = buildServerTargetTuple(row);
+      if (expectedTarget === null) {
+        await this.classify(lease, row.id, 'unavailable', 'unsupported');
+        continue;
+      }
       approvedCount += 1;
       this.approved.set(row.id, {
         serverId: row.id,
         containerId: row.containerId,
         runIdentity: inspected.runIdentity,
+        expectedTarget,
       });
       const follower = this.followers.get(row.id);
       if (follower !== undefined && follower.runIdentity !== inspected.runIdentity) {
@@ -226,12 +231,16 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
     this.sampleControllers.add(controller);
     try {
       this.sampleStarts.push(now);
-      const sample = await this.source.sampleList(serverId, containerId, controller.signal);
+      const sample = await this.source.sampleList(serverId, containerId, controller.signal, {
+        expectedTarget: target.expectedTarget,
+        expectedRunIdentity: target.runIdentity,
+        lease,
+      });
       if (!sample.ok && sample.reason === 'admission_busy') {
+        // Busy sampling skips RCON only; it must not suppress independent log
+        // follower startup below.
         if (this.sampleStarts[this.sampleStarts.length - 1] === now) this.sampleStarts.pop();
-        return;
-      }
-      if (sample.ok) {
+      } else if (sample.ok) {
         this.retryAfter.delete(serverId);
         await this.writer.recordSample(
           serverId,

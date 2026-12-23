@@ -84,6 +84,7 @@ describe('DockerService console transport', () => {
     signal: controller.signal,
     stdoutLimitBytes: 16 * 1024,
     beforeStart: jest.fn().mockResolvedValue(undefined),
+    assertStartAllowed: jest.fn(),
     ticket: makeTicket(),
     ...overrides,
   });
@@ -92,7 +93,7 @@ describe('DockerService console transport', () => {
     command: ConsoleCommand,
     transportOptions?: ConsoleTransportOptions,
   ): Promise<TransportResult> =>
-    service.executeConsoleTransport(target, command, transportOptions ?? options());
+    service.executeConsole(target, command, transportOptions ?? options());
 
   const setExec = (exec: { id?: string; start?: jest.Mock; inspect?: jest.Mock }): void => {
     execStart = exec.start ?? jest.fn();
@@ -575,5 +576,57 @@ describe('DockerService console transport', () => {
       exitCode: 0,
     });
     expect(verifyExecutionReceipt({ ...result.receipt })).toBeNull();
+  });
+
+  it('fails closed without creating or starting an exec when the start-edge gate is omitted', async () => {
+    setExec({
+      start: jest.fn().mockResolvedValue(makeStream([frame(1, 'ok\n')])),
+      inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 0 }),
+    });
+    const incomplete: Partial<ConsoleTransportOptions> = { ...options() };
+    delete incomplete.assertStartAllowed;
+    // SAFETY: The fixture deliberately hands the transport a cast object missing
+    // the mandatory callback to prove the runtime fail-closed guard.
+    const result = await run({ verb: 'list' }, incomplete as ConsoleTransportOptions);
+    expect(result).toMatchObject({
+      ok: false,
+      failure: { reason: 'authorization_unavailable', phase: 'not_started' },
+    });
+    expect(containerInspections).not.toHaveBeenCalled();
+    expect(execCreate).not.toHaveBeenCalled();
+    expect(execStart).not.toHaveBeenCalled();
+    if (result.ok) throw new Error('expected refused console transport');
+    expect(verifyExecutionReceipt(result.receipt)).toMatchObject({
+      phase: 'NEVER_INVOKED',
+      startInvoked: false,
+    });
+  });
+
+  it('calls assertStartAllowed synchronously before exec.start and denies on throw', async () => {
+    const order: string[] = [];
+    setExec({
+      start: jest.fn().mockImplementation(async () => {
+        order.push('start');
+        return makeStream([frame(1, 'ok\n')]);
+      }),
+      inspect: jest.fn().mockResolvedValue({ Running: false, ExitCode: 0 }),
+    });
+    const assertStartAllowed = jest.fn(() => {
+      order.push('gate');
+    });
+    const ok = await run({ verb: 'list' }, options({ assertStartAllowed }));
+    expect(ok.ok).toBe(true);
+    expect(assertStartAllowed).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['gate', 'start']);
+
+    assertStartAllowed.mockImplementation(() => {
+      throw new Error('gate closed');
+    });
+    const denied = await run({ verb: 'list' }, options({ assertStartAllowed }));
+    expect(denied).toMatchObject({
+      ok: false,
+      failure: { reason: 'authorization_unavailable', phase: 'not_started' },
+    });
+    expect(execStart).toHaveBeenCalledTimes(1);
   });
 });

@@ -7,6 +7,7 @@ import {
   ConsoleRateLimitError,
   ConsoleStateUnavailableError,
 } from 'src/console/console.errors';
+import { DRIZZLE } from 'src/db/db.module';
 import { type ExecutionReceipt, verifyExecutionReceipt } from './execution-receipt';
 import { mintExecutionReceipt } from './execution-receipt-registry';
 import { PROCESS_OWNERSHIP, type ProcessOwnershipGuard } from './process-ownership';
@@ -386,6 +387,7 @@ describe('RconAdmissionService', () => {
       providers: [
         RconAdmissionService,
         { provide: PROCESS_OWNERSHIP, useValue: unowned },
+        { provide: DRIZZLE, useValue: {} },
         {
           provide: RCON_ADMISSION_OPTIONS,
           useValue: { now: () => monotonicNow, bootStartedAt: 0 },
@@ -493,6 +495,11 @@ describe('RconAdmissionService', () => {
     const moduleRef = await Test.createTestingModule({
       providers: [
         RconAdmissionService,
+        {
+          provide: PROCESS_OWNERSHIP,
+          useValue: { canAdmit: () => true, ownerEpoch: 1 },
+        },
+        { provide: DRIZZLE, useValue: {} },
         {
           provide: RCON_ADMISSION_OPTIONS,
           useValue: { now: () => monotonicNow, bootStartedAt: 1_000 },

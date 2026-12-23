@@ -21,11 +21,14 @@ import {
 import { type ExecutionTicket, verifyExecutionReceipt } from 'src/servers/execution-receipt';
 import {
   RconAdmissionService,
+  type RconReservation,
+  type RconReservationDenialReason,
   RconStartConfirmationError,
   RconStartDeniedError,
   RconTargetBusyError,
 } from 'src/servers/rcon-admission.service';
 import { ServersService } from 'src/servers/servers.service';
+import { buildServerTargetTuple } from 'src/servers/target-identity';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { CONSOLE_STDOUT_LIMIT_BYTES, CONSOLE_TRANSPORT_BUDGET_MS } from './console.constants';
 import {
@@ -33,6 +36,7 @@ import {
   type ConsoleAdmissionReason,
   ConsoleAuditUnavailableError,
   ConsoleBusyError,
+  ConsoleCapacityError,
   ConsoleDockerUnavailableError,
   ConsoleForbiddenError,
   ConsoleNotFoundError,
@@ -137,10 +141,26 @@ export class ConsoleBrokerService implements ConsoleBroker {
       serverId: server.id,
       localContainerId: server.containerId,
     });
+    // Immutable DB target tuple captured after initial authorization; `reserve`
+    // compares it against the row locked FOR UPDATE under 7332.
+    const expectedTarget = buildServerTargetTuple(server);
+    if (expectedTarget === null) {
+      throw new ConsoleTargetUnavailableError();
+    }
 
     this.admissionService.assertTargetEligible(server.id);
     this.admissionService.consumeRate(principal.userId);
-    const lease = this.admissionService.reserveSlot(server.id);
+    const outcome = await this.admissionService.reserve({
+      lane: 'console',
+      serverId: server.id,
+      expectedTarget,
+      // The admission applies its own monotonic transport budget when no
+      // caller deadline is supplied.
+    });
+    if (!outcome.granted) {
+      throw this.mapReservationDenial(outcome.reason);
+    }
+    const lease: RconReservation = outcome.reservation;
 
     const commandId = randomUUID();
     const startedAt = performance.now();
@@ -494,6 +514,19 @@ export class ConsoleBrokerService implements ConsoleBroker {
           phase: failure.phase,
         }),
       );
+    }
+  }
+
+  private mapReservationDenial(reason: RconReservationDenialReason): Error {
+    switch (reason) {
+      case 'busy':
+        return new ConsoleBusyError();
+      case 'capacity':
+        return new ConsoleCapacityError();
+      case 'target_unavailable':
+        return new ConsoleTargetUnavailableError();
+      default:
+        return new ConsoleStateUnavailableError();
     }
   }
 

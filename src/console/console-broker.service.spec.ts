@@ -9,6 +9,7 @@ import { DRIZZLE } from 'src/db/db.module';
 import { modPermissions, users } from 'src/db/schema';
 import type { ExecutionTicket } from 'src/servers/execution-receipt';
 import { mintExecutionReceipt } from 'src/servers/execution-receipt-registry';
+import { PROCESS_OWNERSHIP } from 'src/servers/process-ownership';
 import {
   RCON_ADMISSION_OPTIONS,
   RCON_BOOT_BARRIER_MS,
@@ -58,10 +59,32 @@ type SnapshotRow = {
 const serverId = '11111111-1111-4111-8111-111111111111';
 const adminId = '22222222-2222-4222-8222-222222222222';
 const modId = '33333333-3333-4333-8333-333333333333';
+const serverContainerId = `${'a'.repeat(64)}`;
+const otherContainerId = `${'b'.repeat(64)}`;
 const serverRow = {
   id: serverId,
-  status: 'RUNNING',
-  containerId: 'container-1',
+  name: 'console-target',
+  status: 'RUNNING' as const,
+  containerId: serverContainerId,
+  provider: 'PAPER' as const,
+  version: '1.21.1',
+  port: 25565,
+  maxPlayers: 20,
+  difficulty: 'NORMAL' as const,
+  gamemode: 'SURVIVAL' as const,
+  pvp: true,
+  memoryLimitMb: 2048,
+  motd: null,
+  levelSeed: null,
+  onlineMode: true,
+  viewDistance: 10,
+  allowFlight: false,
+  worldPath: '/data/world',
+  rconPassword: null,
+  ownerId: '44444444-4444-4444-8444-444444444444',
+  accessType: 'OPEN' as const,
+  createdAt: new Date('2026-01-01T00:00:00Z'),
+  updatedAt: new Date('2026-01-01T00:00:00Z'),
 };
 
 const asAdmin = () => ({
@@ -165,7 +188,7 @@ describe('ConsoleBrokerService', () => {
     mustChangePassword: false,
     serverId,
     serverStatus: 'RUNNING',
-    containerId: 'container-1',
+    containerId: serverContainerId,
     visible: true,
     hasPermission: true,
     ...overrides,
@@ -262,6 +285,10 @@ describe('ConsoleBrokerService', () => {
         ConsoleBrokerService,
         RconAdmissionService,
         {
+          provide: PROCESS_OWNERSHIP,
+          useValue: { canAdmit: () => true, ownerEpoch: 1 },
+        },
+        {
           provide: RCON_ADMISSION_OPTIONS,
           useValue: { now: () => monotonicNow, bootStartedAt: 0 },
         },
@@ -312,7 +339,7 @@ describe('ConsoleBrokerService', () => {
     const transportCall = transportExecute.mock.calls[0];
     expect(transportCall?.[0]).toEqual({
       serverId,
-      localContainerId: 'container-1',
+      localContainerId: serverContainerId,
     });
     expect(transportCall?.[1]).toEqual({ verb: 'say', text: sentinelCommand });
     expect(transportCall?.[2]?.stdoutLimitBytes).toBe(16 * 1024);
@@ -559,7 +586,7 @@ describe('ConsoleBrokerService', () => {
   });
 
   it('rejects a changed target or principal in beforeStart and maps admission errors without terminal audit', async () => {
-    snapshotRow = allowedSnapshot({ containerId: 'other-container' });
+    snapshotRow = allowedSnapshot({ containerId: otherContainerId });
     await expect(broker.execute(asAdmin(), serverId, { command: 'list' })).rejects.toBeInstanceOf(
       ConsoleTargetUnavailableError,
     );
@@ -949,7 +976,7 @@ describe('ConsoleBrokerService', () => {
       {
         label: 'drift',
         mutate: () => {
-          snapshotRow = allowedSnapshot({ containerId: 'other-container' });
+          snapshotRow = allowedSnapshot({ containerId: otherContainerId });
         },
         restore: () => {
           snapshotRow = allowedSnapshot();

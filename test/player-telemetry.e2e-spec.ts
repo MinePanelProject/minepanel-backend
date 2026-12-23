@@ -24,6 +24,7 @@ import { PlayerTelemetryModule } from '../src/player-telemetry/player-telemetry.
 import { PlayerTelemetryService } from '../src/player-telemetry/player-telemetry.service';
 import { playerTelemetryIngress } from '../src/player-telemetry/player-telemetry-ingress';
 import { ServersModule } from '../src/servers/servers.module';
+import { TestOwnershipModule } from './fixtures/process-ownership';
 
 const buildApp = async (enabled: boolean): Promise<INestApplication> => {
   const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -35,6 +36,7 @@ const buildApp = async (enabled: boolean): Promise<INestApplication> => {
       AuthModule,
       ServersModule,
       PlayerTelemetryModule.register(enabled, false),
+      TestOwnershipModule,
     ],
     controllers: [AppController],
     providers: [

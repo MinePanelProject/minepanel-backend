@@ -42,9 +42,12 @@ import { RconAdmissionService } from '../src/servers/rcon-admission.service';
 import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
 import { UsersModule } from '../src/users/users.module';
+import { TestOwnershipModule } from './fixtures/process-ownership';
 import { assertSafeTestDatabase } from './test-database';
 
 const E2E_SETUP_TOKEN = 'e2e-mod-console-setup-token-9f27c4d1a6b34802';
+const containerIdFor = (seed: string): string =>
+  crypto.createHash('sha256').update(seed).digest('hex');
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
 type RegisteredUser = {
@@ -277,6 +280,7 @@ describe('Console broker MOD authorization (PostgreSQL e2e, mocked Docker transp
         AdminModule,
         DockerModule,
         ServersModule,
+        TestOwnershipModule,
         ConsoleModule,
         GatewayModule,
       ],
@@ -341,21 +345,21 @@ describe('Console broker MOD authorization (PostgreSQL e2e, mocked Docker transp
       name: 'e2e-mod-open',
       port: 25601,
       status: 'RUNNING',
-      containerId: 'e2e-mod-container-open',
+      containerId: containerIdFor('open'),
       accessType: 'OPEN',
     });
     secondOpenId = await createServer({
       name: 'e2e-mod-open-2',
       port: 25602,
       status: 'RUNNING',
-      containerId: 'e2e-mod-container-open-2',
+      containerId: containerIdFor('open-2'),
       accessType: 'OPEN',
     });
     privateUnapprovedId = await createServer({
       name: 'e2e-mod-private',
       port: 25603,
       status: 'RUNNING',
-      containerId: 'e2e-mod-container-private',
+      containerId: containerIdFor('private'),
       accessType: 'PRIVATE',
       ownerId: modScoped.id,
     });
@@ -363,14 +367,14 @@ describe('Console broker MOD authorization (PostgreSQL e2e, mocked Docker transp
       name: 'e2e-mod-private-approved',
       port: 25604,
       status: 'RUNNING',
-      containerId: 'e2e-mod-container-private-approved',
+      containerId: containerIdFor('private-approved'),
       accessType: 'PRIVATE',
     });
     requestUnapprovedId = await createServer({
       name: 'e2e-mod-request',
       port: 25605,
       status: 'RUNNING',
-      containerId: 'e2e-mod-container-request',
+      containerId: containerIdFor('request'),
       accessType: 'REQUEST',
     });
     missingServerId = crypto.randomUUID();

@@ -26,6 +26,7 @@ import { RconAdmissionService } from '../src/servers/rcon-admission.service';
 import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
 import { UsersModule } from '../src/users/users.module';
+import { TestOwnershipModule } from './fixtures/process-ownership';
 import { assertSafeTestDatabase } from './test-database';
 
 const E2E_SETUP_TOKEN = 'e2e-setup-token-9f27c4d1a6b34802';
@@ -237,6 +238,7 @@ describe('Server authorization (PostgreSQL e2e)', () => {
         AdminModule,
         DockerModule,
         ServersModule,
+        TestOwnershipModule,
         GatewayModule,
       ],
       providers: [

@@ -41,6 +41,7 @@ import { RconAdmissionService } from '../src/servers/rcon-admission.service';
 import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
 import { UsersModule } from '../src/users/users.module';
+import { TestOwnershipModule } from './fixtures/process-ownership';
 import { assertSafeTestDatabase } from './test-database';
 
 const E2E_SETUP_TOKEN = 'e2e-setup-token-8b45d0a1c9e34217';
@@ -480,6 +481,7 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
         AdminModule,
         DockerModule,
         ServersModule,
+        TestOwnershipModule,
         FilesystemModule,
         GatewayModule,
       ],

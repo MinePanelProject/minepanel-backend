@@ -1,13 +1,6 @@
 import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import {
-  ConflictException,
-  Inject,
-  Injectable,
-  Logger,
-  type OnModuleInit,
-  Optional,
-} from '@nestjs/common';
+import { ConflictException, Inject, Injectable, Logger, type OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, count, desc, eq, inArray, sql } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
@@ -117,11 +110,10 @@ export class BackupsService implements OnModuleInit {
     private readonly helperClient: HelperClient,
     private readonly audit: AuditService,
     private readonly systemEvents: SystemEventsService,
-    @Optional() private readonly admission?: RconAdmissionService,
+    private readonly admission: RconAdmissionService,
   ) {}
 
   private assertTargetIdle(tx: FenceTx, serverId: string): void {
-    if (this.admission === undefined) return;
     try {
       this.admission.assertTargetIdleInTx(tx, serverId);
     } catch (error) {
