@@ -1,11 +1,12 @@
 /* eslint-disable anti-slop/no-runtime-typeof, anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-unknown-returns, anti-slop/no-conditional-empty-object-spread, anti-slop/no-unsafe-dictionary-type anti-slop/no-known-value-widening, anti-slop/no-chained-type-assertions, */
+
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { and, eq, gte, inArray, ne } from 'drizzle-orm';
+import { and, sql as drizzleSql, eq, gte, inArray, ne } from 'drizzle-orm';
 import type { Request } from 'express';
 import { AuditService } from 'src/audit/audit.service';
 import {
@@ -234,6 +235,8 @@ export class FileCreateService implements OnModuleInit {
     );
     if (!mount.ok) throw new FileTargetDriftError();
     const busy = await this.db.transaction(async (tx) => {
+      await tx.execute(drizzleSql.raw("SET LOCAL lock_timeout = '250ms'"));
+      await tx.execute(drizzleSql.raw("SET LOCAL statement_timeout = '2s'"));
       await lockLifecycle(tx);
       return (
         (await hasActiveBackup(tx, serverId)) ||
@@ -281,8 +284,10 @@ export class FileCreateService implements OnModuleInit {
     const ipRetry = this.rateRetry(`list:${req.ip ?? 'unknown'}`, 20, true);
     if (ipRetry !== null) throw new FileRateLimitedError(ipRetry);
     this.enforceReadRate(operatorId);
+    const prePrincipal = await this.loadPrincipal(operatorId);
+    if (!prePrincipal) throw new FileNotFoundError();
+    await this.verifySession(refreshToken, prePrincipal.id);
     const context = await this.managerContext(operatorId, serverId);
-    await this.verifySession(refreshToken, context.principal.id);
     await this.managerReadPreflight(context, serverId);
     const body = await context.helper.entries(context.helperEpoch);
     if (body === null) throw new FileHelperUnavailableError();
@@ -299,8 +304,10 @@ export class FileCreateService implements OnModuleInit {
     const ipRetry = this.rateRetry(`list:${req.ip ?? 'unknown'}`, 20, true);
     if (ipRetry !== null) throw new FileRateLimitedError(ipRetry);
     this.enforceReadRate(operatorId);
+    const prePrincipal = await this.loadPrincipal(operatorId);
+    if (!prePrincipal) throw new FileNotFoundError();
+    await this.verifySession(refreshToken, prePrincipal.id);
     const context = await this.managerContext(operatorId, serverId);
-    await this.verifySession(refreshToken, context.principal.id);
     const name = this.requireManagerName(headers);
     const expected = this.optionalStrongIfMatch(headers);
     await this.managerReadPreflight(context, serverId);
@@ -504,7 +511,7 @@ export class FileCreateService implements OnModuleInit {
   ): Promise<CreatedOperation> {
     const principal = await this.loadPrincipal(operatorId);
     if (!principal) throw new FileNotFoundError();
-    const visible = (await this.loadVisibleAdminServer(serverId)) !== null;
+    const visible = await this.serverVisible(principal, serverId);
     if (!visible) throw new FileNotFoundError();
     const [pilot] = await this.db
       .select()
@@ -1136,7 +1143,10 @@ export class FileCreateService implements OnModuleInit {
     const opened = await context.helper.openContent(context.helperEpoch, name, expected);
     if (opened === null) throw new FileHelperUnavailableError();
     const helperResponse = opened.response;
-    if (helperResponse.status === 416) throw new FileRangeNotSatisfiableError();
+    if (helperResponse.status === 416) {
+      opened.abort();
+      throw new FileRangeNotSatisfiableError();
+    }
     if (helperResponse.status === 404) {
       opened.abort();
       throw new FileNotFoundError();
@@ -1179,53 +1189,73 @@ export class FileCreateService implements OnModuleInit {
     res.status(200);
     const reader = helperResponse.body.getReader();
     let written = 0;
-    const started = Date.now();
+    const totalDeadline = Date.now() + 300_000;
+    const poll = async (): Promise<boolean> => {
+      if (Date.now() > totalDeadline) return false;
+      const valid = await this.sessionStillValid(refreshToken, context.principal.id, refreshRowId);
+      if (!valid) return false;
+      try {
+        const current = await this.managerReadPreflight(context, serverId);
+        return current.containerId === target.containerId && current.runId === target.runId;
+      } catch {
+        return false;
+      }
+    };
+    let pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | null = reader.read();
     try {
-      for (;;) {
-        const chunk = await Promise.race([
-          reader.read(),
-          new Promise<{ timeout: true }>((resolve) =>
-            setTimeout(() => resolve({ timeout: true }), 4500),
-          ),
+      while (pendingRead !== null) {
+        const remaining = totalDeadline - Date.now();
+        if (remaining <= 0) {
+          opened.abort();
+          await reader.cancel().catch(() => undefined);
+          await pendingRead.catch(() => undefined);
+          res.destroy();
+          return;
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const raced = await Promise.race([
+          pendingRead.then((chunk) => ({ kind: 'chunk' as const, chunk })),
+          new Promise<{ kind: 'timeout' }>((resolve) => {
+            timer = setTimeout(() => resolve({ kind: 'timeout' }), Math.min(4500, remaining));
+          }),
         ]);
-        if ('timeout' in chunk) {
-          const valid = await this.sessionStillValid(
-            refreshToken,
-            context.principal.id,
-            refreshRowId,
-          );
-          let targetOk = false;
-          try {
-            const current = await this.managerReadPreflight(context, serverId);
-            targetOk = current.containerId === target.containerId && current.runId === target.runId;
-          } catch {
-            targetOk = false;
-          }
-          if (!valid || !targetOk) {
-            void reader.cancel().catch(() => undefined);
+        if (timer !== undefined) clearTimeout(timer);
+        if (raced.kind === 'timeout') {
+          if (!(await poll())) {
+            opened.abort();
+            await reader.cancel().catch(() => undefined);
+            await pendingRead.catch(() => undefined);
             res.destroy();
             return;
           }
           continue;
         }
+        const chunk = raced.chunk;
+        pendingRead = null;
         if (chunk.done) break;
         written += chunk.value.length;
-        if (written > expectedBytes || written > MAX_FILE_BYTES || Date.now() - started > 300_000) {
+        if (written > expectedBytes || written > MAX_FILE_BYTES || Date.now() > totalDeadline) {
           opened.abort();
-          void reader.cancel().catch(() => undefined);
+          await reader.cancel().catch(() => undefined);
           res.destroy();
           return;
         }
         const ok = res.write(Buffer.from(chunk.value));
         if (ok === false && typeof res.once === 'function') {
-          await new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, 4500);
-            res.once?.('drain', () => {
-              clearTimeout(timer);
-              resolve();
-            });
+          let drainTimer: ReturnType<typeof setTimeout> | undefined;
+          const drained = await new Promise<boolean>((resolve) => {
+            drainTimer = setTimeout(() => resolve(false), 4500);
+            res.once?.('drain', () => resolve(true));
           });
+          if (drainTimer !== undefined) clearTimeout(drainTimer);
+          if (!drained) {
+            opened.abort();
+            await reader.cancel().catch(() => undefined);
+            res.destroy();
+            return;
+          }
         }
+        pendingRead = reader.read();
       }
       if (written !== expectedBytes) {
         opened.abort();
@@ -1234,6 +1264,7 @@ export class FileCreateService implements OnModuleInit {
       }
       res.end();
     } catch {
+      opened.abort();
       await reader.cancel().catch(() => undefined);
       res.destroy();
     }
@@ -1337,7 +1368,12 @@ export class FileCreateService implements OnModuleInit {
       throw new FileIdempotencyConflictError();
     }
     const base = { operationId: row.id, kind: row.kind, status: row.state };
-    if (row.state === 'SUCCEEDED' && row.stageDigest && row.stageCount !== null) {
+    if (
+      row.kind !== 'DELETE' &&
+      row.state === 'SUCCEEDED' &&
+      row.stageDigest &&
+      row.stageCount !== null
+    ) {
       return {
         ...base,
         entry: { name: row.name, sizeBytes: row.stageCount, etag: `"${row.stageDigest}"` },

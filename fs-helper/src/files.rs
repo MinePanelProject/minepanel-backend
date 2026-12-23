@@ -1427,7 +1427,13 @@ impl FilesState {
             return Err(FilesError::ReadBlocked);
         }
         verify_workspace_identity(&self.config)?;
-        let dup = unsafe { libc::dup(self.config.workspace.as_raw_fd()) };
+        let dup = unsafe {
+            libc::openat(
+                self.config.workspace.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
         if dup < 0 {
             return Err(FilesError::EntriesUnavailable);
         }
@@ -1436,6 +1442,13 @@ impl FilesState {
             unsafe { libc::close(dup) };
             return Err(FilesError::EntriesUnavailable);
         }
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                unsafe { libc::closedir(self.0) };
+            }
+        }
+        let _dir_guard = DirGuard(dir);
         let mut raw = 0usize;
         let mut items = Vec::new();
         loop {
@@ -1443,7 +1456,6 @@ impl FilesState {
             let dirent = unsafe { libc::readdir(dir) };
             if dirent.is_null() {
                 let errno = unsafe { *libc::__errno_location() };
-                unsafe { libc::closedir(dir) };
                 if errno != 0 {
                     return Err(FilesError::EntriesUnavailable);
                 }
@@ -1451,7 +1463,6 @@ impl FilesState {
             }
             let c_name = unsafe { std::ffi::CStr::from_ptr((*dirent).d_name.as_ptr()) };
             let Ok(name) = c_name.to_str() else {
-                unsafe { libc::closedir(dir) };
                 return Err(FilesError::EntriesUnavailable);
             };
             if name == "." || name == ".." {
@@ -1459,7 +1470,6 @@ impl FilesState {
             }
             raw += 1;
             if raw > 64 {
-                unsafe { libc::closedir(dir) };
                 return Err(FilesError::EntriesUnavailable);
             }
             let name = name.to_string();
@@ -1470,13 +1480,11 @@ impl FilesState {
                     .metadata()
                     .map_err(|_| FilesError::EntriesUnavailable)?;
                 if !m.is_dir() || m.uid() != 1000 || m.gid() != 1000 {
-                    unsafe { libc::closedir(dir) };
                     return Err(FilesError::EntriesUnavailable);
                 }
                 continue;
             }
             if validate_name(&name).is_err() {
-                unsafe { libc::closedir(dir) };
                 return Err(FilesError::EntriesUnavailable);
             }
             let fd = open_beneath(
@@ -1497,7 +1505,6 @@ impl FilesState {
                 || m.dev() != self.config.workspace_device
                 || m.len() > MAX_FILE_BYTES
             {
-                unsafe { libc::closedir(dir) };
                 return Err(FilesError::EntriesUnavailable);
             }
             items.push(serde_json::json!({ "name": name, "sizeBytes": m.len() }));
@@ -3890,6 +3897,29 @@ mod tests {
                 .await
                 .unwrap_err(),
             FilesError::EntriesUnavailable
+        );
+    }
+    #[tokio::test]
+    async fn item10_repeated_invalid_entries_do_not_leak_dir_fds() {
+        let fixture = Fixture::new();
+        let state = FilesState::new(fixture.config.clone()).expect("state");
+        std::fs::write(fixture.workspace.join("bad.sh"), b"x").unwrap();
+        let count_fds = || {
+            std::fs::read_dir("/proc/self/fd")
+                .map(|it| it.count())
+                .unwrap_or(0)
+        };
+        let before = count_fds();
+        for _ in 0..40 {
+            assert_eq!(
+                state.list_entries("epoch-1").await.unwrap_err(),
+                FilesError::EntriesUnavailable
+            );
+        }
+        let after = count_fds();
+        assert!(
+            after <= before + 2,
+            "fd leak: before={before} after={after}"
         );
     }
 }

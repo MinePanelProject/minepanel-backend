@@ -27,7 +27,7 @@ export const filterDocumentForFilesystem = (
       continue;
     }
     if (filesystem.fileManagerEnabled) continue;
-    const isContent = /\/files\/content$/u.test(lower);
+    const isContent = lower.endsWith('/files/content');
     const isOperation = /\/files\/operations\/[^/]+$/u.test(lower);
     if (isContent) {
       if (pathItem !== undefined) {
