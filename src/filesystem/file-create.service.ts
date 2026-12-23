@@ -164,6 +164,7 @@ const MAX_RATE_KEYS = 1000;
 
 @Injectable()
 export class FileCreateService implements OnModuleInit {
+  private readonly streamPollMs = Number(process.env.FILE_MANAGER_STREAM_POLL_MS ?? '4500');
   private async managerContext(operatorId: string, serverId: string) {
     const principal = await this.loadPrincipal(operatorId);
     if (!principal) throw new FileNotFoundError();
@@ -1140,6 +1141,7 @@ export class FileCreateService implements OnModuleInit {
     const name = this.requireManagerName(headers);
     const expected = this.optionalStrongIfMatch(headers);
     const target = await this.managerReadPreflight(context, serverId);
+    let lastPollAt = Date.now();
     const opened = await context.helper.openContent(context.helperEpoch, name, expected);
     if (opened === null) throw new FileHelperUnavailableError();
     const helperResponse = opened.response;
@@ -1228,11 +1230,21 @@ export class FileCreateService implements OnModuleInit {
             res.destroy();
             return;
           }
+          lastPollAt = Date.now();
           continue;
         }
         const chunk = raced.chunk;
         pendingRead = null;
         if (chunk.done) break;
+        if (Date.now() - lastPollAt >= this.streamPollMs) {
+          if (!(await poll())) {
+            opened.abort();
+            await reader.cancel().catch(() => undefined);
+            res.destroy();
+            return;
+          }
+          lastPollAt = Date.now();
+        }
         written += chunk.value.length;
         if (written > expectedBytes || written > MAX_FILE_BYTES || Date.now() > totalDeadline) {
           opened.abort();
@@ -1584,16 +1596,6 @@ export class FileCreateService implements OnModuleInit {
       .select({ id: users.id, role: users.role })
       .from(users)
       .where(and(eq(users.id, userId), eq(users.status, 'ACTIVE')))
-      .limit(1);
-    return row ?? null;
-  }
-
-  private async loadVisibleAdminServer(serverId: string): Promise<{ id: string } | null> {
-    if (!UUID.test(serverId)) return null;
-    const [row] = await this.db
-      .select({ id: servers.id })
-      .from(servers)
-      .where(and(eq(servers.id, serverId), ne(servers.status, 'CREATING')))
       .limit(1);
     return row ?? null;
   }

@@ -62,6 +62,7 @@ describe('File manager API (PostgreSQL e2e)', () => {
   let slowContent = false;
   let badContentHeaders = false;
   let slowRaceContent = false;
+  let steadyContent = false;
   let content416 = false;
   let dockerFail = false;
   let reserveUncertain = false;
@@ -154,6 +155,26 @@ describe('File manager API (PostgreSQL e2e)', () => {
         return;
       }
       if (req.url === '/v1/files/content') {
+        if (steadyContent) {
+          res.writeHead(200, {
+            'content-type': 'application/octet-stream',
+            'content-length': '15',
+            etag: `"v1.${'a'.repeat(64)}"`,
+          });
+          res.flushHeaders();
+          let sent = 0;
+          const timer = setInterval(() => {
+            if (sent >= 15) {
+              clearInterval(timer);
+              res.end();
+              return;
+            }
+            sent += 1;
+            res.write(Buffer.from('x'));
+          }, 100);
+          req.on('close', () => clearInterval(timer));
+          return;
+        }
         if (content416) {
           send(416, { error: 'RANGE_NOT_SATISFIABLE' });
           return;
@@ -304,6 +325,7 @@ describe('File manager API (PostgreSQL e2e)', () => {
     process.env.FS_FILES_HELPER_TOKEN_FILE = tokenFile;
     process.env.FS_BACKUP_QUOTA_BYTES = '1000000';
     process.env.MC_DATA_PATH = '/tmp';
+    process.env.FILE_MANAGER_STREAM_POLL_MS = '250';
     process.env.MC_DATA_PATH_HOST = '/tmp';
     adminId = crypto.randomUUID();
     modId = crypto.randomUUID();
@@ -434,6 +456,7 @@ describe('File manager API (PostgreSQL e2e)', () => {
     slowContent = false;
     badContentHeaders = false;
     slowRaceContent = false;
+    steadyContent = false;
     content416 = false;
     dockerFail = false;
     reserveUncertain = false;
@@ -1437,6 +1460,7 @@ describe('File manager API (PostgreSQL e2e)', () => {
     expect(ended).toBe(true);
     expect(destroyed).toBe(false);
     slowRaceContent = false;
+    steadyContent = false;
     slowContent = true;
     let writes = 0;
     let stallDestroyed = false;
@@ -1569,6 +1593,104 @@ describe('File manager API (PostgreSQL e2e)', () => {
       void original;
     }
   });
+
+  it('polls session and target during steady sub-interval chunks, aborting without post-revocation bytes', async () => {
+    process.env.FILE_MANAGER_STREAM_POLL_MS = '250';
+    const originalVerify = verify;
+    let calls = 0;
+    verify = async () => {
+      calls += 1;
+      if (calls >= 3) throw new Error('revoked');
+      return { refreshRowId: 'row-1' };
+    };
+    steadyContent = true;
+    const chunks: Buffer[] = [];
+    let destroyed = false;
+    const res = {
+      status: () => undefined,
+      setHeader: () => undefined,
+      write: (chunk: Buffer) => {
+        chunks.push(chunk);
+        return true;
+      },
+      end: () => undefined,
+      destroy: () => {
+        destroyed = true;
+      },
+    };
+    await service.streamContent(
+      adminId,
+      serverId,
+      { 'x-minepanel-file-name': 'notes.txt' },
+      { ip: '10.0.9.1' } as never,
+      res,
+      'tok',
+    );
+    expect(destroyed).toBe(true);
+    expect(chunks.length).toBeLessThan(15);
+    verify = originalVerify;
+    steadyContent = false;
+  }, 15_000);
+
+  it('polls target during steady chunks and aborts on target change before writing more bytes', async () => {
+    steadyContent = true;
+    let writes = 0;
+    let destroyed = false;
+    const res = {
+      status: () => undefined,
+      setHeader: () => undefined,
+      write: () => {
+        writes += 1;
+        if (writes >= 3) dockerFail = true;
+        return true;
+      },
+      end: () => undefined,
+      destroy: () => {
+        destroyed = true;
+      },
+    };
+    await service.streamContent(
+      adminId,
+      serverId,
+      { 'x-minepanel-file-name': 'notes.txt' },
+      { ip: '10.0.9.2' } as never,
+      res,
+      'tok',
+    );
+    expect(destroyed).toBe(true);
+    expect(writes).toBeLessThan(15);
+    dockerFail = false;
+    steadyContent = false;
+  }, 15_000);
+
+  it('completes a normal steady stream with periodic polls', async () => {
+    steadyContent = true;
+    const chunks: Buffer[] = [];
+    let ended = false;
+    const res = {
+      status: () => undefined,
+      setHeader: () => undefined,
+      write: (chunk: Buffer) => {
+        chunks.push(chunk);
+        return true;
+      },
+      end: () => {
+        ended = true;
+      },
+      destroy: () => undefined,
+    };
+    await service.streamContent(
+      adminId,
+      serverId,
+      { 'x-minepanel-file-name': 'notes.txt' },
+      { ip: '10.0.9.3' } as never,
+      res,
+      'tok',
+    );
+    expect(Buffer.concat(chunks).toString()).toBe('x'.repeat(15));
+    expect(ended).toBe(true);
+    steadyContent = false;
+  }, 15_000);
 
   it('ingress flag-off is uniform bodyless 404 including preflight aliases; manager-off keeps item7 only', async () => {
     const appFor = (writesEnabled: boolean, fileManagerEnabled: boolean): express.Express => {
