@@ -752,6 +752,9 @@ export class FileCreateService implements OnModuleInit {
           operation,
           preCommitReason,
         );
+        if (preCommitReason === 'FENCE_BUSY' || preCommitReason === 'OPERATION_STALE') {
+          throw new FileBusyError();
+        }
         if (!confirmed) throw new FileHelperUnavailableError();
         if (preCommitReason === 'CAPACITY_LOW') throw new FileQuotaExceededError();
         if (

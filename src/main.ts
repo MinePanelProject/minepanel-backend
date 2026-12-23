@@ -5,7 +5,8 @@ import { NestFactory } from '@nestjs/core';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
-import { EXPOSED_HEADERS, getCanonicalCorsOrigin } from './common/cors-origin';
+import { buildCorsOptions } from './common/cors-options';
+import { getCanonicalCorsOrigin } from './common/cors-origin';
 import { CustomLogger } from './common/custom-logger';
 import { DbExceptionFilter } from './common/filters/db-exception.filter';
 import { requestIdMiddleware } from './common/request-id.middleware';
@@ -153,34 +154,7 @@ async function bootstrap() {
 
   const canonicalOrigin = getCanonicalCorsOrigin(configService);
 
-  app.enableCors({
-    origin: canonicalOrigin,
-    credentials: true,
-    exposedHeaders: [...EXPOSED_HEADERS, 'ETag'],
-    allowedHeaders: filesystemConfig.fileManagerEnabled
-      ? [
-          'Content-Type',
-          'Authorization',
-          'If-None-Match',
-          'If-Match',
-          'Idempotency-Key',
-          'X-MinePanel-File-Name',
-          'X-Request-Id',
-          'X-Forwarded-For',
-        ]
-      : [
-          'Content-Type',
-          'Authorization',
-          'If-None-Match',
-          'Idempotency-Key',
-          'X-MinePanel-File-Name',
-          'X-Request-Id',
-          'X-Forwarded-For',
-        ],
-    methods: filesystemConfig.fileManagerEnabled
-      ? ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
-      : ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'OPTIONS'],
-  });
+  app.enableCors(buildCorsOptions(canonicalOrigin, filesystemConfig.fileManagerEnabled));
 
   app.useWebSocketAdapter(
     new SocketIoAdapter(app.get(SocketReservationService), configService, app.getHttpServer()),
