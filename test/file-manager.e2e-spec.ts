@@ -1250,7 +1250,29 @@ describe('File manager API (PostgreSQL e2e)', () => {
     expect(entries.status).toBe(200);
     expect(entries.headers['cache-control']).toBe('no-store, private');
     expect(entries.body.items[0].name).toBe('notes.txt');
-    expect(String(entries.headers['access-control-expose-headers'])).toContain('ETag');
+    const exposed = String(entries.headers['access-control-expose-headers']);
+    for (const header of ['ETag', 'Location', 'Retry-After', 'X-Request-Id']) {
+      expect(exposed).toContain(header);
+    }
+    expect(entries.headers['access-control-allow-origin']).toBe('https://app.example');
+    expect(entries.headers['access-control-allow-credentials']).toBe('true');
+    const deniedOrigin = await request(httpApp.getHttpServer() as never)
+      .get(`${base}/entries`)
+      .set('x-test-user', adminId)
+      .set('Origin', 'https://evil.example');
+    expect(deniedOrigin.headers['access-control-allow-origin']).toBeUndefined();
+    const allowPreflight = await request(httpApp.getHttpServer() as never)
+      .options(`${base}/entry`)
+      .set('Origin', 'https://app.example')
+      .set('Access-Control-Request-Method', 'DELETE')
+      .set('Access-Control-Request-Headers', 'if-match, idempotency-key, x-minepanel-file-name');
+    expect([200, 204]).toContain(allowPreflight.status);
+    expect(allowPreflight.headers['access-control-allow-origin']).toBe('https://app.example');
+    expect(allowPreflight.headers['access-control-allow-credentials']).toBe('true');
+    expect(String(allowPreflight.headers['access-control-allow-methods'])).toContain('DELETE');
+    expect(String(allowPreflight.headers['access-control-allow-headers']).toLowerCase()).toContain(
+      'if-match',
+    );
     const entry = await request(httpApp.getHttpServer() as never)
       .get(`${base}/entry`)
       .set('x-test-user', adminId)
@@ -1290,6 +1312,12 @@ describe('File manager API (PostgreSQL e2e)', () => {
       .set('Range', 'bytes=0-1')
       .expect(416);
     await request(httpApp.getHttpServer() as never)
+      .get(`${base}/content`)
+      .set('x-test-user', adminId)
+      .set('x-minepanel-file-name', 'notes.txt')
+      .set('If-Range', `"v1.${'a'.repeat(64)}"`)
+      .expect(416);
+    await request(httpApp.getHttpServer() as never)
       .get(`${base}/entries`)
       .set('x-test-user', modId)
       .expect(403);
@@ -1307,14 +1335,31 @@ describe('File manager API (PostgreSQL e2e)', () => {
       .set('x-test-user', adminId)
       .expect(503);
     helperDown = false;
-    await request(httpApp.getHttpServer() as never)
+    const unauthorized = await request(httpApp.getHttpServer() as never)
+      .delete(`${base}/entry`)
+      .set('x-minepanel-file-name', 'notes.txt')
+      .set('If-Match', `"v1.${'a'.repeat(64)}"`)
+      .set('Idempotency-Key', crypto.randomUUID());
+    expect(unauthorized.status).toBe(401);
+    const deleteKey = crypto.randomUUID();
+    const deleted = await request(httpApp.getHttpServer() as never)
       .delete(`${base}/entry`)
       .set('x-test-user', adminId)
       .set('x-minepanel-file-name', 'notes.txt')
       .set('If-Match', `"v1.${'a'.repeat(64)}"`)
-      .set('Idempotency-Key', crypto.randomUUID())
-      .set('Content-Length', '0')
-      .expect(200);
+      .set('Idempotency-Key', deleteKey)
+      .set('Content-Length', '0');
+    expect(deleted.status).toBe(200);
+    expect(deleted.body.kind).toBe('DELETE');
+    expect(deleted.body.entry).toBeUndefined();
+    const replayDelete = await request(httpApp.getHttpServer() as never)
+      .delete(`${base}/entry`)
+      .set('x-test-user', adminId)
+      .set('x-minepanel-file-name', 'notes.txt')
+      .set('If-Match', `"v1.${'a'.repeat(64)}"`)
+      .set('Idempotency-Key', deleteKey);
+    expect(replayDelete.status).toBe(200);
+    expect(replayDelete.body.operationId).toBe(deleted.body.operationId);
     await request(httpApp.getHttpServer() as never)
       .delete(`${base}/entry`)
       .set('x-test-user', adminId)
@@ -1374,5 +1419,17 @@ describe('File manager API (PostgreSQL e2e)', () => {
     const enabled = appFor(true, true);
     await request(enabled).get('/api/servers/abc/files/entries').expect(200);
     await request(enabled).delete('/api/servers/abc/files/entry').expect(200);
+    const managerOffPreflight = await request(managerOff)
+      .options('/api/servers/abc/files/content')
+      .set('Access-Control-Request-Method', 'PUT')
+      .set('Access-Control-Request-Headers', 'if-match');
+    expect(managerOffPreflight.status).toBe(404);
+    expect(managerOffPreflight.headers['cache-control']).toBe('no-store');
+    expect(managerOffPreflight.text).toBe('');
+    const managerOffReplace = await request(managerOff)
+      .put('/api/servers/abc/files/content')
+      .set('If-Match', `"v1.${'a'.repeat(64)}"`);
+    expect(managerOffReplace.status).toBe(404);
+    expect(managerOffReplace.text).toBe('');
   });
 });

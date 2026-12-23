@@ -93,6 +93,7 @@ export const mapError = (error: Error): Error => {
       HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE,
     );
   }
+  if (error instanceof HttpException) return error;
   if (error instanceof FileForbiddenError) return new ForbiddenException();
   if (error instanceof FileNotFoundError) return new NotFoundException();
   if (error instanceof FileBusyError) {
@@ -317,7 +318,7 @@ export class FilesController {
   private extractUser(req: Request): UserPayload {
     // SAFETY: JwtAuthGuard guarantees the authenticated user payload attached by the token strategy.
     const user = (req as Request & { user?: UserPayload }).user;
-    if (user === undefined) throw new ForbiddenException();
+    if (user === undefined) throw new UnauthorizedException();
     return user;
   }
 }
