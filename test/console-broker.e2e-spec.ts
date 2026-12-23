@@ -47,6 +47,7 @@ import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
 import { SystemEventsService } from '../src/system-events/system-events.service';
 import { UsersModule } from '../src/users/users.module';
+import { TestAdmissionOptionsModule } from './fixtures/admission-options';
 import { TestOwnershipModule } from './fixtures/process-ownership';
 import {
   type TrustedReceiptSpec,
@@ -269,6 +270,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
         DockerModule,
         ServersModule,
         TestOwnershipModule,
+        TestAdmissionOptionsModule,
         ConsoleModule,
         GatewayModule,
       ],

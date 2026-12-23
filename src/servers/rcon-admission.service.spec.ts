@@ -53,6 +53,7 @@ describe('RconAdmissionService', () => {
     new RconAdmissionService(ownership, {
       now: () => monotonicNow,
       bootStartedAt,
+      allowLegacyUnorderedReserve: true,
       ...extra,
     });
 
@@ -491,7 +492,11 @@ describe('RconAdmissionService', () => {
         { provide: DRIZZLE, useValue: {} },
         {
           provide: RCON_ADMISSION_OPTIONS,
-          useValue: { now: () => monotonicNow, bootStartedAt: 0 },
+          useValue: {
+            now: () => monotonicNow,
+            bootStartedAt: 0,
+            allowLegacyUnorderedReserve: true,
+          },
         },
       ],
     }).compile();
@@ -603,7 +608,11 @@ describe('RconAdmissionService', () => {
         { provide: DRIZZLE, useValue: {} },
         {
           provide: RCON_ADMISSION_OPTIONS,
-          useValue: { now: () => monotonicNow, bootStartedAt: 1_000 },
+          useValue: {
+            now: () => monotonicNow,
+            bootStartedAt: 1_000,
+            allowLegacyUnorderedReserve: true,
+          },
         },
       ],
     }).compile();

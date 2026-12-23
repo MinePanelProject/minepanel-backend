@@ -722,6 +722,22 @@ describe('DockerService console transport', () => {
     ],
     ['binds', set(['HostConfig', 'Binds'], ['/other/:/data'])],
     [
+      'unrelated extra bind mount',
+      set(
+        ['Mounts'],
+        [
+          {
+            Type: 'bind',
+            Source: runtimeBindSource(target.serverId),
+            Destination: '/data',
+            Mode: 'rw',
+            RW: true,
+          },
+          { Type: 'bind', Source: '/etc', Destination: '/host-etc', Mode: 'ro', RW: false },
+        ],
+      ),
+    ],
+    [
       'dataMountKind',
       set(
         ['Mounts'],

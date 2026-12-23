@@ -69,9 +69,9 @@ export interface RconAdmissionOptions {
   readonly wallDeadlineMs?: number;
   readonly maxPendingAdmissions?: number;
   /**
-   * Legacy unordered slot installation is test-only. Production wiring in
-   * `AppModule.forRoot` sets this to false so any shipped caller that still
-   * reaches `reserveSlot` fails closed; shipped lanes use `reserve`.
+   * Legacy unordered slot installation is test-only and defaults to false, so
+   * omitted options or a custom composition without the flag fail closed; only
+   * explicit test modules pass true. Shipped lanes use `reserve`.
    */
   readonly allowLegacyUnorderedReserve?: boolean;
 }
@@ -287,7 +287,7 @@ export class RconAdmissionService implements OnModuleDestroy {
     @Inject(DRIZZLE)
     private readonly db?: DrizzleDB,
   ) {
-    this.allowLegacyUnorderedReserve = options?.allowLegacyUnorderedReserve ?? true;
+    this.allowLegacyUnorderedReserve = options?.allowLegacyUnorderedReserve ?? false;
     this.monotonicNow = options?.now ?? (() => performance.now());
     const bootStartedAt = options?.bootStartedAt ?? this.monotonicNow();
     const barrierMs = Math.max(
@@ -404,8 +404,8 @@ export class RconAdmissionService implements OnModuleDestroy {
 
   /**
    * Test-only unordered slot installation kept for existing unit/e2e fixtures.
-   * Production wiring disables it via `allowLegacyUnorderedReserve: false`; the
-   * shipped console and telemetry lanes must go through `reserve`.
+   * Disabled unless a test module passes the explicit legacy option; the shipped
+   * console and telemetry lanes must go through `reserve`.
    */
   reserveSlot(serverId: string, lane: RconAdmissionLane = 'console'): RconSlotLease {
     if (!this.allowLegacyUnorderedReserve) {

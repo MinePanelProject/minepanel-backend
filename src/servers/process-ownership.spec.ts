@@ -376,6 +376,7 @@ describe('ProcessOwnership', () => {
     const admission = new RconAdmissionService(ownership, {
       now: () => monotonicNow,
       bootStartedAt: 1_000 - RCON_BOOT_BARRIER_MS,
+      allowLegacyUnorderedReserve: true,
     });
     const lease = admission.reserveSlot('server-1', 'console');
     const closeApp = jest.fn();

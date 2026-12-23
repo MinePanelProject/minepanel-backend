@@ -32,6 +32,7 @@ describe('ShutdownCoordinator', () => {
     const admission = new RconAdmissionService(undefined, {
       now: () => now,
       bootStartedAt: 1_000 - RCON_BOOT_BARRIER_MS,
+      allowLegacyUnorderedReserve: true,
     });
     const lease = admission.reserveSlot('server-1', 'console');
     const order: string[] = [];
@@ -234,6 +235,7 @@ describe('ShutdownCoordinator', () => {
     const admission = new RconAdmissionService(undefined, {
       now: () => now,
       bootStartedAt: 2_000 - RCON_BOOT_BARRIER_MS,
+      allowLegacyUnorderedReserve: true,
     });
     const lease: RconSlotLease = admission.reserveSlot('telemetry-1', 'telemetry');
     expect(lease.lane).toBe('telemetry');

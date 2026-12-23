@@ -569,6 +569,47 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
     await collector.onModuleDestroy();
   }, 20_000);
 
+  it('settles an ambiguous writer failure as unknown and keeps the existing unavailable fallback', async () => {
+    const source = new FakeSource();
+    const settled: boolean[] = [];
+    source.listResults.push({
+      ok: true,
+      count: 3,
+      observedAt: new Date(),
+      completion: {
+        settle: (value: boolean): void => {
+          settled.push(value);
+        },
+      },
+    });
+    await db
+      .update(schema.servers)
+      .set({ status: 'STOPPED' })
+      .where(inArray(schema.servers.id, [secondServerId, ...extraServerIds]));
+    await db
+      .update(schema.servers)
+      .set({ status: 'RUNNING', provider: 'VANILLA' })
+      .where(eq(schema.servers.id, serverId));
+    const lease = new PlayerCollectorLeaseService(db);
+    const writer = new PlayerTelemetryWriter(db);
+    const recordSample = jest
+      .spyOn(writer, 'recordSample')
+      .mockRejectedValueOnce(new Error('commit outcome unknown'));
+    const collector = collectorFor(source, lease, writer);
+
+    await collector.collectOnce(Date.now());
+    expect(recordSample).toHaveBeenCalledTimes(1);
+    // Writer failure is ambiguous: never release capacity on the receipt.
+    expect(settled).toEqual([false]);
+    const [state] = await db
+      .select()
+      .from(schema.playerCollectionState)
+      .where(eq(schema.playerCollectionState.serverId, serverId));
+    expect(state?.onlineState).toBe('unavailable');
+    expect(state?.onlineCount).toBeNull();
+    await collector.onModuleDestroy();
+  }, 20_000);
+
   it('starts the independent log follower even when sample admission is busy', async () => {
     const source = new FakeSource();
     source.listResults.push({ ok: false, reason: 'admission_busy' });

@@ -144,7 +144,12 @@ describe('RCON ordered reservation and target fences (PostgreSQL e2e)', () => {
   ): RconAdmissionService =>
     new RconAdmissionService(
       ownership,
-      { now, bootStartedAt: now() - RCON_BOOT_BARRIER_MS, ...extra },
+      {
+        now,
+        bootStartedAt: now() - RCON_BOOT_BARRIER_MS,
+        allowLegacyUnorderedReserve: true,
+        ...extra,
+      },
       dbOverride ?? (db as unknown as DrizzleDB),
     );
 

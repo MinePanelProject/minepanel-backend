@@ -1,3 +1,4 @@
+import { runtimeDriftCases } from '../../test/support/runtime-drift-cases';
 import {
   makeRuntimeContainerInspect,
   RUNTIME_TEST_IMAGE_ID,
@@ -161,6 +162,32 @@ describe('runtime target identity', () => {
       ok: false,
       reason: 'target_changed',
     });
+  });
+
+  it('rejects unrelated mounts, privileged containers and non-managed user/stdin', () => {
+    const restricted = new Set([
+      'unrelated extra bind mount',
+      'unrelated extra volume mount',
+      'privileged true',
+      'wrong user',
+      'wrong openStdin',
+    ]);
+    const cases = runtimeDriftCases({
+      serverId,
+      containerId,
+      otherContainerId: 'b'.repeat(64),
+      bindSource: runtimeBindSource(serverId),
+    }).filter(([name]) => restricted.has(name));
+    expect(cases.map(([name]) => name).sort()).toEqual([...restricted].sort());
+    for (const [name, mutate] of cases) {
+      const drifted = inspect();
+      mutate(drifted);
+      expect(evaluateRuntimeTarget(drifted, expectation())).toEqual({
+        ok: false,
+        reason: 'target_changed',
+      });
+      expect(name.length).toBeGreaterThan(0);
+    }
   });
 
   it('validates supplied tuples strictly', () => {

@@ -40,7 +40,7 @@ export const runtimeDriftCases = (
     ['effectiveConfigDigest nanoCpus', set(['HostConfig', 'NanoCpus'], 1_000_000_000)],
     ['effectiveConfigDigest pids', set(['HostConfig', 'PidsLimit'], 1024)],
     ['effectiveConfigDigest network', set(['HostConfig', 'NetworkMode'], 'bridge')],
-    ['effectiveConfigDigest privileged', set(['HostConfig', 'Privileged'], true)],
+    ['privileged true', set(['HostConfig', 'Privileged'], true)],
     ['effectiveConfigDigest readonlyRootfs', set(['HostConfig', 'ReadonlyRootfs'], true)],
     [
       'effectiveConfigDigest restartPolicy',
@@ -49,12 +49,51 @@ export const runtimeDriftCases = (
     ['effectiveConfigDigest portBindings', set(['HostConfig', 'PortBindings'], null)],
     ['effectiveConfigDigest logType', set(['HostConfig', 'LogConfig', 'Type'], 'journald')],
     ['effectiveConfigDigest tty', set(['Config', 'Tty'], true)],
-    ['effectiveConfigDigest user', set(['Config', 'User'], 'root')],
-    ['effectiveConfigDigest openStdin', set(['Config', 'OpenStdin'], true)],
+    ['wrong user', set(['Config', 'User'], 'root')],
+    ['wrong openStdin', set(['Config', 'OpenStdin'], true)],
     ['effectiveConfigDigest workingDir', set(['Config', 'WorkingDir'], '/root')],
     ['effectiveConfigDigest entrypoint', set(['Config', 'Entrypoint'], ['/bin/sh'])],
     ['effectiveConfigDigest cmd', set(['Config', 'Cmd'], ['true'])],
     ['binds', set(['HostConfig', 'Binds'], ['/other/:/data'])],
+    [
+      'unrelated extra bind mount',
+      set(
+        ['Mounts'],
+        [
+          {
+            Type: 'bind',
+            Source: context.bindSource,
+            Destination: '/data',
+            Mode: 'rw',
+            RW: true,
+          },
+          { Type: 'bind', Source: '/etc', Destination: '/host-etc', Mode: 'ro', RW: false },
+        ],
+      ),
+    ],
+    [
+      'unrelated extra volume mount',
+      set(
+        ['Mounts'],
+        [
+          {
+            Type: 'bind',
+            Source: context.bindSource,
+            Destination: '/data',
+            Mode: 'rw',
+            RW: true,
+          },
+          {
+            Type: 'volume',
+            Name: 'unrelated',
+            Source: '/var/lib/docker/volumes/unrelated/_data',
+            Destination: '/extra',
+            Mode: 'rw',
+            RW: true,
+          },
+        ],
+      ),
+    ],
     [
       'dataMountKind',
       set(

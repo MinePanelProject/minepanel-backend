@@ -43,7 +43,7 @@ import { trustedExecutionReceipt } from '../../test/support/trusted-receipt-fact
 import { CreateServerDto } from './dto/create-server.dto';
 import { ListServersQueryDto } from './dto/list-servers-query.dto';
 import { PROCESS_OWNERSHIP } from './process-ownership';
-import { RconAdmissionService } from './rcon-admission.service';
+import { RCON_ADMISSION_OPTIONS, RconAdmissionService } from './rcon-admission.service';
 import { type ServerPrincipal } from './server-access';
 import { ServersService } from './servers.service';
 
@@ -266,6 +266,7 @@ describe('ServersService', () => {
         { provide: ConfigService, useValue: config },
         { provide: AuditService, useValue: audit },
         { provide: SystemEventsService, useValue: systemEvents },
+        { provide: RCON_ADMISSION_OPTIONS, useValue: { allowLegacyUnorderedReserve: true } },
       ],
     }).compile();
 

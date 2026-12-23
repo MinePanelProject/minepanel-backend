@@ -1,11 +1,23 @@
 import type {
   PlayerTelemetrySourceFailure,
+  TelemetrySampleCompletion,
   TelemetrySampleContext,
 } from './docker-player-telemetry-source';
 
+export type { TelemetrySampleCompletion } from './docker-player-telemetry-source';
+
 export type PlayerTelemetryListResult =
-  | Readonly<{ ok: true; count: number; observedAt: Date }>
-  | Readonly<{ ok: false; reason: PlayerTelemetrySourceFailure }>;
+  | Readonly<{
+      ok: true;
+      count: number;
+      observedAt: Date;
+      completion?: TelemetrySampleCompletion;
+    }>
+  | Readonly<{
+      ok: false;
+      reason: PlayerTelemetrySourceFailure;
+      completion?: TelemetrySampleCompletion;
+    }>;
 
 export type PlayerTelemetryLogOpen =
   | Readonly<{ ok: true; runIdentity: string; lines: AsyncIterable<string> }>

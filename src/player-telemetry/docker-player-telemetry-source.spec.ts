@@ -294,8 +294,14 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
         _serverId: string,
         _containerId: string,
         _signal: AbortSignal,
-        options: { ticket: ExecutionTicket },
+        options: {
+          ticket: ExecutionTicket;
+          beforeStart: () => Promise<void>;
+          assertStartAllowed: () => void;
+        },
       ) => {
+        await options.beforeStart();
+        options.assertStartAllowed();
         dockerCalls += 1;
         return {
           ok: true as const,
@@ -348,14 +354,18 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
 
     state.leaseCurrent = true;
     if (held.granted) held.reservation.cancelUnused();
-    await expect(
-      source.sampleList(
-        row.id,
-        row.containerId,
-        new AbortController().signal,
-        contextFor(row, lease),
-      ),
-    ).resolves.toMatchObject({ ok: true, count: 2 });
+    const completed = await source.sampleList(
+      row.id,
+      row.containerId,
+      new AbortController().signal,
+      contextFor(row, lease),
+    );
+    expect(completed).toMatchObject({ ok: true, count: 2 });
+    // The reservation stays held after sampleList returns and is only settled
+    // through the completion handle after the collector's writer settles.
+    expect(() => admission.assertTargetIdleInTx({} as never, row.id)).toThrow();
+    completed.completion?.settle(true);
+    expect(() => admission.assertTargetIdleInTx({} as never, row.id)).not.toThrow();
     expect(dockerCalls).toBe(1);
     admission.onModuleDestroy();
   });
@@ -398,16 +408,18 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
     } satisfies PlayerTelemetryDockerSeam;
     const source = new DockerPlayerTelemetrySource(docker, admission, leasesFor(state));
 
-    await expect(
-      source.sampleList(
-        row.id,
-        row.containerId,
-        new AbortController().signal,
-        contextFor(row, lease),
-      ),
-    ).resolves.toMatchObject({ ok: true, count: 3 });
+    const firstSample = await source.sampleList(
+      row.id,
+      row.containerId,
+      new AbortController().signal,
+      contextFor(row, lease),
+    );
+    expect(firstSample).toMatchObject({ ok: true, count: 3 });
+    expect(firstSample.completion).toBeDefined();
+    expect(firstSample.completion?.settle).toBeInstanceOf(Function);
     expect(seen).toEqual(['confirmed', 'gate']);
     expect(capturedRunIdentity).toBe('2026-12-20T00:00:00.000000000Z');
+    firstSample.completion?.settle(true);
 
     // Ownership/shutdown loss between reservation and start denies with zero start.
     state.locked = row;
@@ -450,15 +462,15 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
       },
     } satisfies PlayerTelemetryDockerSeam;
     const deniedSource = new DockerPlayerTelemetrySource(gated, admission, leasesFor(state));
-    await expect(
-      deniedSource.sampleList(
-        row.id,
-        row.containerId,
-        new AbortController().signal,
-        contextFor(row, lease),
-      ),
-    ).resolves.toEqual({ ok: false, reason: 'unavailable' });
+    const deniedSample = await deniedSource.sampleList(
+      row.id,
+      row.containerId,
+      new AbortController().signal,
+      contextFor(row, lease),
+    );
+    expect(deniedSample).toMatchObject({ ok: false, reason: 'unavailable' });
     expect(started).toBe(false);
+    deniedSample.completion?.settle(true);
     admission.onModuleDestroy();
   });
 
@@ -515,25 +527,25 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
     expect(dockerCalls).toBe(0);
 
     admission.markProvisionedAfterBoot(row.id);
-    await expect(
-      source.sampleList(
-        row.id,
-        row.containerId,
-        new AbortController().signal,
-        contextFor(row, lease),
-      ),
-    ).resolves.toMatchObject({ ok: true, count: 1 });
+    const opened = await source.sampleList(
+      row.id,
+      row.containerId,
+      new AbortController().signal,
+      contextFor(row, lease),
+    );
+    expect(opened).toMatchObject({ ok: true, count: 1 });
+    opened.completion?.settle(true);
     expect(dockerCalls).toBe(1);
 
     now = 1_000 + RCON_BOOT_BARRIER_MS;
-    await expect(
-      source.sampleList(
-        row.id,
-        row.containerId,
-        new AbortController().signal,
-        contextFor(row, lease),
-      ),
-    ).resolves.toMatchObject({ ok: true, count: 1 });
+    const afterBarrier = await source.sampleList(
+      row.id,
+      row.containerId,
+      new AbortController().signal,
+      contextFor(row, lease),
+    );
+    expect(afterBarrier).toMatchObject({ ok: true, count: 1 });
+    afterBarrier.completion?.settle(true);
     expect(dockerCalls).toBe(2);
     admission.onModuleDestroy();
   });
@@ -596,7 +608,10 @@ describe('DockerPlayerTelemetrySource telemetry admission', () => {
     admission.beginShutdown();
     expect(signalSeen?.aborted).toBe(true);
     expect(signalSeen?.reason).toBe('shutdown');
-    await expect(sample).resolves.toEqual({ ok: false, reason: 'timeout' });
+    const timedOut = await sample;
+    expect(timedOut).toMatchObject({ ok: false, reason: 'timeout' });
+    // Unknown transport outcome: settling keeps the slot held for drain proof.
+    timedOut.completion?.settle(true);
     await expect(admission.drainUntil(RCON_BOOT_BARRIER_MS)).resolves.toBe(false);
     await expect(
       source.sampleList(
@@ -686,7 +701,7 @@ describe('DockerPlayerTelemetrySource runtime target drift at the Docker boundar
       const { docker, exec, execStart } = dockerServiceFor([base, drifted]);
       const result = await sampleWith(row, docker);
       if (result.ok) throw new Error(`telemetry accepted pre-start drift on ${name}`);
-      expect(result).toEqual({ ok: false, reason: 'target_changed' });
+      expect(result).toMatchObject({ ok: false, reason: 'target_changed' });
       expect(exec).toHaveBeenCalledTimes(1);
       expect(execStart).not.toHaveBeenCalled();
     }
@@ -701,7 +716,7 @@ describe('DockerPlayerTelemetrySource runtime target drift at the Docker boundar
       const { docker, execStart } = dockerServiceFor([base, base, drifted]);
       const result = await sampleWith(row, docker);
       if (result.ok) throw new Error(`telemetry released count on post-reply drift on ${name}`);
-      expect(result).toEqual({ ok: false, reason: 'target_changed' });
+      expect(result).toMatchObject({ ok: false, reason: 'target_changed' });
       expect(execStart).toHaveBeenCalledTimes(1);
       expect(JSON.stringify(result)).not.toContain('count');
     }
@@ -716,7 +731,7 @@ describe('DockerPlayerTelemetrySource runtime target drift at the Docker boundar
       const { docker, exec } = dockerServiceFor([malformed]);
       const result = await sampleWith(row, docker);
       if (result.ok) throw new Error(`telemetry accepted malformed inspect on ${name}`);
-      expect(result).toEqual({ ok: false, reason: 'target_changed' });
+      expect(result).toMatchObject({ ok: false, reason: 'target_changed' });
       expect(exec).not.toHaveBeenCalled();
     }
   });

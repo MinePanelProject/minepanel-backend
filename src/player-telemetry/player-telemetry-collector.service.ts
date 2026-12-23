@@ -18,7 +18,11 @@ import {
 } from './player-collector-lease.service';
 import { type ParsedPlayerLogEvent, parsePlayerLogLine } from './player-log-parser';
 import { parsePlayerTelemetryFlag } from './player-telemetry.config';
-import { PLAYER_TELEMETRY_SOURCE, type PlayerTelemetrySource } from './player-telemetry-source';
+import {
+  PLAYER_TELEMETRY_SOURCE,
+  type PlayerTelemetrySource,
+  type TelemetrySampleCompletion,
+} from './player-telemetry-source';
 import { type PlayerSegment, PlayerTelemetryWriter } from './player-telemetry-writer';
 
 const SCAN_INTERVAL_MS = 30_000;
@@ -242,15 +246,13 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
         if (this.sampleStarts[this.sampleStarts.length - 1] === now) this.sampleStarts.pop();
       } else if (sample.ok) {
         this.retryAfter.delete(serverId);
-        await this.writer.recordSample(
-          serverId,
-          lease,
-          sample.count,
-          sample.observedAt,
-          containerId,
+        await this.settleAfterWriter(sample.completion, () =>
+          this.writer.recordSample(serverId, lease, sample.count, sample.observedAt, containerId),
         );
       } else {
-        await this.writer.recordSampleUnavailable(serverId, lease, containerId);
+        await this.settleAfterWriter(sample.completion, () =>
+          this.writer.recordSampleUnavailable(serverId, lease, containerId),
+        );
         this.scheduleRetry(serverId, now);
       }
       if (!alreadyFollowing) {
@@ -268,6 +270,25 @@ export class PlayerTelemetryCollectorService implements OnApplicationBootstrap, 
       this.sampleControllers.delete(controller);
       const recent = this.sampleStarts.filter((startedAt) => now - startedAt < 60_000);
       this.sampleStarts.splice(0, this.sampleStarts.length, ...recent);
+    }
+  }
+
+  /**
+   * Keeps the telemetry sample reservation held through the collector's writer
+   * transaction. A thrown writer error is an ambiguous outcome, so the slot
+   * stays counted under the unknown-outcome hold rules instead of releasing.
+   */
+  private async settleAfterWriter<T>(
+    completion: TelemetrySampleCompletion | undefined,
+    write: () => Promise<T>,
+  ): Promise<T> {
+    let settled = false;
+    try {
+      const result = await write();
+      settled = true;
+      return result;
+    } finally {
+      completion?.settle(settled);
     }
   }
 

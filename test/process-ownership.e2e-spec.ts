@@ -39,6 +39,7 @@ const openAdmission = (ownership: ProcessOwnership): RconAdmissionService =>
   new RconAdmissionService(ownership, {
     now: () => RCON_BOOT_BARRIER_MS,
     bootStartedAt: 0,
+    allowLegacyUnorderedReserve: true,
   });
 
 const holdingLockCount = async (sql: postgres.Sql): Promise<number> => {
@@ -268,6 +269,7 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     const successorAdmission = new RconAdmissionService(second, {
       now: () => now,
       bootStartedAt: 1_000,
+      allowLegacyUnorderedReserve: true,
     });
     expect(successorAdmission.isBootHeld('server-1')).toBe(true);
     expect(() => successorAdmission.reserveSlot('server-1', 'console')).toThrow(
@@ -293,6 +295,7 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     const admission = new RconAdmissionService(first, {
       now: () => now,
       bootStartedAt: 1_000,
+      allowLegacyUnorderedReserve: true,
     });
 
     expect(admission.isBootHeld('pre-existing-server')).toBe(true);
@@ -315,6 +318,7 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     const admission = new RconAdmissionService(first, {
       now: () => now,
       bootStartedAt: 1_000 - RCON_BOOT_BARRIER_MS,
+      allowLegacyUnorderedReserve: true,
     });
     const lease = admission.reserveSlot('server-1', 'console');
     const order: string[] = [];
@@ -353,6 +357,7 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     const admission = new RconAdmissionService(first, {
       now: () => performance.now(),
       bootStartedAt: performance.now() - RCON_BOOT_BARRIER_MS,
+      allowLegacyUnorderedReserve: true,
     });
     const lease = admission.reserveSlot('server-1', 'console');
     const closeApp = jest.fn();
@@ -453,6 +458,7 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     const admission = new RconAdmissionService(first, {
       now: () => 1_000,
       bootStartedAt: 1_000 - RCON_BOOT_BARRIER_MS,
+      allowLegacyUnorderedReserve: true,
     });
     const lease = admission.reserveSlot('server-1', 'console');
     const closeApp = jest.fn();
@@ -501,6 +507,7 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     const successorAdmission = new RconAdmissionService(second, {
       now: () => now,
       bootStartedAt: 1_000,
+      allowLegacyUnorderedReserve: true,
     });
     expect(successorAdmission.isBootHeld('server-1')).toBe(true);
     expect(() => successorAdmission.reserveSlot('server-1', 'console')).toThrow(

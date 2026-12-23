@@ -27,9 +27,29 @@ export type PlayerTelemetrySourceFailure =
   | 'unsupported'
   | 'admission_busy';
 
+/**
+ * Settlement handle for a telemetry sample admission (design §2). The source
+ * keeps the reservation held after `sampleList` returns; the collector settles
+ * it only after the sample writer transaction settles: `settle(true)` once the
+ * writer outcome is known, `settle(false)` when the writer outcome is ambiguous
+ * so capacity stays held under the existing unknown-outcome hold rules.
+ */
+export interface TelemetrySampleCompletion {
+  readonly settle: (settled: boolean) => void;
+}
+
 export type PlayerTelemetryListResult =
-  | Readonly<{ ok: true; count: number; observedAt: Date }>
-  | Readonly<{ ok: false; reason: PlayerTelemetrySourceFailure }>;
+  | Readonly<{
+      ok: true;
+      count: number;
+      observedAt: Date;
+      completion?: TelemetrySampleCompletion;
+    }>
+  | Readonly<{
+      ok: false;
+      reason: PlayerTelemetrySourceFailure;
+      completion?: TelemetrySampleCompletion;
+    }>;
 
 export type PlayerTelemetryLogOpen =
   | Readonly<{ ok: true; runIdentity: string; lines: AsyncIterable<string> }>
@@ -219,11 +239,32 @@ export class DockerPlayerTelemetrySource implements PlayerTelemetrySource {
         assertStartAllowed,
         expectedRunIdentity: context.expectedRunIdentity,
       });
-      this.admission.finish(reservation, sampled.receipt);
+      // Design §2: keep the telemetry reservation held through the collector's
+      // sample writer CAS/commit. Capacity is settled only by the returned
+      // completion handle once the writer transaction outcome is known.
+      let completed = false;
+      const completion: TelemetrySampleCompletion = Object.freeze({
+        settle: (settled: boolean): void => {
+          if (completed) return;
+          completed = true;
+          if (settled) {
+            this.admission.finish(reservation, sampled.receipt);
+            return;
+          }
+          // Ambiguous writer outcome: no release before settlement; the
+          // receipt cannot free capacity, so apply the unknown-outcome hold.
+          this.admission.finish(reservation);
+        },
+      });
       if (sampled.ok) {
-        return { ok: true, count: sampled.count, observedAt: sampled.observedAt };
+        return {
+          ok: true,
+          count: sampled.count,
+          observedAt: sampled.observedAt,
+          completion,
+        };
       }
-      return { ok: false, reason: sampled.reason };
+      return { ok: false, reason: sampled.reason, completion };
     } catch (error) {
       if (!handedOff) {
         this.admission.cancelUnused(reservation);

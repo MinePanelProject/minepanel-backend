@@ -145,7 +145,11 @@ const build = (
   extra: Partial<RconAdmissionOptions> = {},
   ownership?: ProcessOwnershipGuard,
 ): RconAdmissionService =>
-  new RconAdmissionService(ownership, { now: () => 1_000_000, bootStartedAt: 0, ...extra }, db);
+  new RconAdmissionService(
+    ownership,
+    { now: () => 1_000_000, bootStartedAt: 0, allowLegacyUnorderedReserve: true, ...extra },
+    db,
+  );
 
 const receiptFor = (
   reservation: RconReservation,
@@ -589,7 +593,7 @@ describe('RconAdmissionService ordered reservation', () => {
     let now = 1_000_000;
     const admission = new RconAdmissionService(
       undefined,
-      { now: () => now, bootStartedAt: 0 },
+      { now: () => now, bootStartedAt: 0, allowLegacyUnorderedReserve: true },
       fake.db,
     );
     const lease = admission.reserveSlot(SERVER_A, 'console');
@@ -633,7 +637,7 @@ describe('RconAdmissionService ordered reservation', () => {
     let now = 1_000_000;
     const admission = new RconAdmissionService(
       undefined,
-      { now: () => now, bootStartedAt: 0, wallDeadlineMs: 25 },
+      { now: () => now, bootStartedAt: 0, wallDeadlineMs: 25, allowLegacyUnorderedReserve: true },
       fake.db,
     );
     const lease = admission.reserveSlot(SERVER_A, 'console');
@@ -661,7 +665,7 @@ describe('RconAdmissionService ordered reservation', () => {
     fenced.execute.mockResolvedValue([{ present: 1 }]);
     const admissionFenced = new RconAdmissionService(
       undefined,
-      { now: () => 1_000_000, bootStartedAt: 0 },
+      { now: () => 1_000_000, bootStartedAt: 0, allowLegacyUnorderedReserve: true },
       fenced.db,
     );
     const fencedLease = admissionFenced.reserveSlot(SERVER_A, 'console');
@@ -673,7 +677,7 @@ describe('RconAdmissionService ordered reservation', () => {
     const fake = makeFakeDb({ row: () => row });
     const admission = new RconAdmissionService(
       undefined,
-      { now: () => 1_000_000, bootStartedAt: 0 },
+      { now: () => 1_000_000, bootStartedAt: 0, allowLegacyUnorderedReserve: true },
       fake.db,
     );
     const lease = admission.reserveSlot(SERVER_A, 'console');

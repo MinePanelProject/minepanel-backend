@@ -26,12 +26,20 @@ import { DockerService } from 'src/docker/docker.service';
 import { DockerConsoleTransport } from 'src/docker/docker-console.transport';
 import { DockerPlayerTelemetrySource } from 'src/player-telemetry/docker-player-telemetry-source';
 import { PlayerCollectorLeaseService } from 'src/player-telemetry/player-collector-lease.service';
-import { LIFECYCLE_LOCK_KEY } from 'src/servers/lifecycle-fence';
+import { PlayerTelemetryCollectorService } from 'src/player-telemetry/player-telemetry-collector.service';
+import { PlayerTelemetryWriter } from 'src/player-telemetry/player-telemetry-writer';
+import {
+  type FenceTx,
+  LIFECYCLE_LOCK_KEY,
+  lockLifecycle,
+  lockServerRowForUpdate,
+} from 'src/servers/lifecycle-fence';
 import type { ProcessOwnershipGuard } from 'src/servers/process-ownership';
 import {
   RCON_BOOT_BARRIER_MS,
   type RconAdmissionOptions,
   RconAdmissionService,
+  RconTargetBusyError,
 } from 'src/servers/rcon-admission.service';
 import { ServersService } from 'src/servers/servers.service';
 import { buildServerTargetTuple, type ServerTargetTuple } from 'src/servers/target-identity';
@@ -212,6 +220,33 @@ describe('B1 Phase 1 service-level lane wiring (PostgreSQL e2e)', () => {
     await blocker`BEGIN`;
     await blocker`SELECT pg_advisory_xact_lock(${LIFECYCLE_LOCK_KEY})`;
     return blocker;
+  };
+
+  /**
+   * Runs the same ordered lifecycle claim shape as ServersService
+   * (7332 -> server row FOR UPDATE -> local admission idle gate -> CAS update)
+   * against the real database and admission instance.
+   */
+  const attemptLifecycleClaim = async (
+    admission: RconAdmissionService,
+    serverId: string,
+    status: schema.Server['status'] = 'STOPPING',
+  ): Promise<'committed' | 'busy'> => {
+    try {
+      await db.transaction(async (tx) => {
+        // SAFETY: drizzle transaction exposes the same FenceTx surface used by
+        // lifecycle-fence helpers and ServersService claims.
+        const fenceTx = tx as unknown as FenceTx;
+        await lockLifecycle(fenceTx);
+        await lockServerRowForUpdate(fenceTx, serverId);
+        admission.assertTargetIdleInTx(fenceTx, serverId);
+        await tx.update(schema.servers).set({ status }).where(eq(schema.servers.id, serverId));
+      });
+      return 'committed';
+    } catch (error) {
+      if (error instanceof RconTargetBusyError) return 'busy';
+      throw error;
+    }
   };
 
   beforeAll(async () => {
@@ -475,13 +510,20 @@ describe('B1 Phase 1 service-level lane wiring (PostgreSQL e2e)', () => {
       lease,
     };
 
-    await expect(
-      source.sampleList(server.id, containerId, new AbortController().signal, context),
-    ).resolves.toEqual({ ok: false, reason: 'unavailable' });
+    const ownershipLost = await source.sampleList(
+      server.id,
+      containerId,
+      new AbortController().signal,
+      context,
+    );
+    expect(ownershipLost).toMatchObject({ ok: false, reason: 'unavailable' });
     expect(inspections).toBe(2);
     expect(execCreate).toHaveBeenCalledTimes(1);
     expect(execStart).not.toHaveBeenCalled();
+    // Ownership is restored, then the never-invoked completion releases the slot.
     ownership.restore();
+    ownershipLost.completion?.settle(true);
+    expect(() => admission.assertTargetIdleInTx({} as never, server.id)).not.toThrow();
   });
 
   it('telemetry: caller abort between reservation and exec.start denies with zero exec.start', async () => {
@@ -517,10 +559,11 @@ describe('B1 Phase 1 service-level lane wiring (PostgreSQL e2e)', () => {
       lease,
     };
 
-    await expect(
-      source.sampleList(server.id, containerId, controller.signal, context),
-    ).resolves.toEqual({ ok: false, reason: 'timeout' });
+    const aborted = await source.sampleList(server.id, containerId, controller.signal, context);
+    expect(aborted).toMatchObject({ ok: false, reason: 'timeout' });
     expect(execStart).not.toHaveBeenCalled();
+    aborted.completion?.settle(true);
+    expect(() => admission.assertTargetIdleInTx({} as never, server.id)).not.toThrow();
     await tick();
   });
 
@@ -644,15 +687,17 @@ describe('B1 Phase 1 service-level lane wiring (PostgreSQL e2e)', () => {
     const preStart = scriptedDocker([base, drifted]);
     const preAdmission = admissionFor();
     const preSource = new DockerPlayerTelemetrySource(preStart.docker, preAdmission, leaseService);
-    await expect(
-      preSource.sampleList(
-        server.id,
-        server.containerId ?? '',
-        new AbortController().signal,
-        context,
-      ),
-    ).resolves.toEqual({ ok: false, reason: 'target_changed' });
+    const preSample = await preSource.sampleList(
+      server.id,
+      server.containerId ?? '',
+      new AbortController().signal,
+      context,
+    );
+    expect(preSample).toMatchObject({ ok: false, reason: 'target_changed' });
     expect(preStart.execStart).not.toHaveBeenCalled();
+    // The reservation stays held until the completion is settled.
+    expect(() => preAdmission.assertTargetIdleInTx({} as never, server.id)).toThrow();
+    preSample.completion?.settle(true);
     expect(() => preAdmission.assertTargetIdleInTx({} as never, server.id)).not.toThrow();
 
     const postReply = scriptedDocker([base, base, drifted]);
@@ -662,15 +707,16 @@ describe('B1 Phase 1 service-level lane wiring (PostgreSQL e2e)', () => {
       postAdmission,
       leaseService,
     );
-    await expect(
-      postSource.sampleList(
-        server.id,
-        server.containerId ?? '',
-        new AbortController().signal,
-        context,
-      ),
-    ).resolves.toEqual({ ok: false, reason: 'target_changed' });
+    const postSample = await postSource.sampleList(
+      server.id,
+      server.containerId ?? '',
+      new AbortController().signal,
+      context,
+    );
+    expect(postSample).toMatchObject({ ok: false, reason: 'target_changed' });
     expect(postReply.execStart).toHaveBeenCalledTimes(1);
+    expect(() => postAdmission.assertTargetIdleInTx({} as never, server.id)).toThrow();
+    postSample.completion?.settle(true);
     expect(() => postAdmission.assertTargetIdleInTx({} as never, server.id)).not.toThrow();
     await db
       .delete(schema.playerObservationSegments)
@@ -744,14 +790,131 @@ describe('B1 Phase 1 service-level lane wiring (PostgreSQL e2e)', () => {
     const telemetryRun = scriptedDocker([base, display, display]);
     const admission = admissionFor();
     const source = new DockerPlayerTelemetrySource(telemetryRun.docker, admission, leaseService);
-    await expect(
-      source.sampleList(server.id, server.containerId ?? '', new AbortController().signal, {
+    const displaySample = await source.sampleList(
+      server.id,
+      server.containerId ?? '',
+      new AbortController().signal,
+      {
         expectedTarget: tupleOf(server),
         expectedRunIdentity: CONTAINER_STARTED_AT_CANONICAL,
         lease,
-      }),
-    ).resolves.toEqual({ ok: true, count: 0, observedAt: expect.any(Date) });
+      },
+    );
+    expect(displaySample).toMatchObject({ ok: true, count: 0, observedAt: expect.any(Date) });
     expect(telemetryRun.execStart).toHaveBeenCalledTimes(1);
+    displaySample.completion?.settle(true);
     expect(() => admission.assertTargetIdleInTx({} as never, server.id)).not.toThrow();
+  });
+
+  const telemetryRaceSetup = async () => {
+    const server = await insertServer();
+    const containerId = server.containerId ?? '';
+    const admission = admissionFor();
+    const leaseService = new PlayerCollectorLeaseService(db as unknown as DrizzleDB);
+    const lease = await leaseService.acquire(60_000);
+    if (lease === null) throw new Error('lease missing');
+    const writer = new PlayerTelemetryWriter(db as unknown as DrizzleDB);
+    return { server, containerId, admission, leaseService, lease, writer };
+  };
+
+  it('telemetry: a lifecycle claim cannot interleave between sampleList return and the sample writer settlement', async () => {
+    const { server, containerId, admission, leaseService, lease, writer } =
+      await telemetryRaceSetup();
+    const base = baseInspectFor(server);
+    const run = scriptedDocker([base, base, base]);
+    const source = new DockerPlayerTelemetrySource(run.docker, admission, leaseService);
+    const sample = await source.sampleList(server.id, containerId, new AbortController().signal, {
+      expectedTarget: tupleOf(server),
+      expectedRunIdentity: CONTAINER_STARTED_AT_CANONICAL,
+      lease,
+    });
+    if (!sample.ok) throw new Error(`sample failed: ${sample.reason}`);
+    expect(sample.completion).toBeDefined();
+    expect(run.execStart).toHaveBeenCalledTimes(1);
+
+    // Reservation still counted after sampleList returned: a real lifecycle
+    // claim (7332 -> row FOR UPDATE -> idle gate -> CAS) is refused busy.
+    expect(() => admission.assertTargetIdleInTx({} as never, server.id)).toThrow(
+      RconTargetBusyError,
+    );
+    expect(await attemptLifecycleClaim(admission, server.id)).toBe('busy');
+
+    // Collector writer CAS/commit happens while the slot is still held.
+    const recorded = await writer.recordSample(
+      server.id,
+      lease,
+      sample.count,
+      sample.observedAt,
+      containerId,
+    );
+    expect(recorded).toBe(true);
+    expect(await attemptLifecycleClaim(admission, server.id)).toBe('busy');
+
+    // Completion settlement after writer commit releases capacity.
+    sample.completion?.settle(true);
+    expect(() => admission.assertTargetIdleInTx({} as never, server.id)).not.toThrow();
+    expect(await attemptLifecycleClaim(admission, server.id)).toBe('committed');
+    admission.onModuleDestroy();
+  });
+
+  it('telemetry: an ambiguous writer outcome keeps the reservation held and blocks lifecycle claims', async () => {
+    const { server, containerId, admission, leaseService, lease } = await telemetryRaceSetup();
+    const base = baseInspectFor(server);
+    const run = scriptedDocker([base, base, base]);
+    const source = new DockerPlayerTelemetrySource(run.docker, admission, leaseService);
+    const sample = await source.sampleList(server.id, containerId, new AbortController().signal, {
+      expectedTarget: tupleOf(server),
+      expectedRunIdentity: CONTAINER_STARTED_AT_CANONICAL,
+      lease,
+    });
+    if (!sample.ok) throw new Error(`sample failed: ${sample.reason}`);
+    sample.completion?.settle(false);
+    expect(() => admission.assertTargetIdleInTx({} as never, server.id)).toThrow(
+      RconTargetBusyError,
+    );
+    expect(await attemptLifecycleClaim(admission, server.id)).toBe('busy');
+    admission.onModuleDestroy();
+  });
+
+  it('telemetry collector keeps the reservation held through its writer commit and settles afterwards', async () => {
+    const { server, admission, leaseService, writer } = await telemetryRaceSetup();
+    const base = baseInspectFor(server);
+    const run = scriptedDocker([base]);
+    const source = new DockerPlayerTelemetrySource(run.docker, admission, leaseService);
+    const heldDuringWriter: boolean[] = [];
+    const originalRecordSample = writer.recordSample.bind(writer);
+    const recordSampleSpy = jest
+      .spyOn(writer, 'recordSample')
+      .mockImplementation(async (serverId, sampleLease, count, observedAt, sampleContainerId) => {
+        if (serverId === server.id) {
+          let held = false;
+          try {
+            admission.assertTargetIdleInTx({} as never, serverId);
+          } catch (error) {
+            if (!(error instanceof RconTargetBusyError)) throw error;
+            held = true;
+          }
+          heldDuringWriter.push(held);
+        }
+        return originalRecordSample(serverId, sampleLease, count, observedAt, sampleContainerId);
+      });
+    const collector = new PlayerTelemetryCollectorService(
+      db as unknown as DrizzleDB,
+      new ConfigService({ SERVER_PLAYER_TELEMETRY_ENABLED: 'true' }),
+      leaseService,
+      writer,
+      source,
+    );
+    await collector.collectOnce(Date.now());
+    expect(recordSampleSpy.mock.calls.some(([serverId]) => serverId === server.id)).toBe(true);
+    expect(heldDuringWriter).toEqual([true]);
+    const [state] = await db
+      .select()
+      .from(schema.playerCollectionState)
+      .where(eq(schema.playerCollectionState.serverId, server.id));
+    expect(state?.onlineState).toBe('fresh');
+    expect(() => admission.assertTargetIdleInTx({} as never, server.id)).not.toThrow();
+    await collector.onModuleDestroy();
+    admission.onModuleDestroy();
   });
 });

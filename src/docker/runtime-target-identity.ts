@@ -152,18 +152,19 @@ const configDigest = (input: {
   readonly managedLabel: 'true';
   readonly config: {
     readonly tty: false;
-    readonly openStdin: boolean;
-    readonly user: string;
+    readonly openStdin: false;
+    readonly user: '';
     readonly workingDir: string;
     readonly entrypoint: string[] | null;
     readonly cmd: string[] | null;
   };
   readonly host: {
     readonly binds: string[];
+    readonly mounts: readonly ManagedMountProjection[];
     readonly memory: number;
     readonly nanoCpus: number;
     readonly pidsLimit: number;
-    readonly privileged: boolean;
+    readonly privileged: false;
     readonly readonlyRootfs: boolean;
     readonly networkMode: string;
     readonly restartPolicy: string;
@@ -172,7 +173,7 @@ const configDigest = (input: {
   };
 }): string => {
   const projection = {
-    version: 1,
+    version: 2,
     imageId: input.imageId,
     managedLabel: input.managedLabel,
     serverLabel: input.serverLabel,
@@ -186,6 +187,7 @@ const configDigest = (input: {
     },
     host: {
       binds: input.host.binds,
+      mounts: input.host.mounts,
       memory: input.host.memory,
       nanoCpus: input.host.nanoCpus,
       pidsLimit: input.host.pidsLimit,
@@ -200,38 +202,52 @@ const configDigest = (input: {
   return crypto.createHash('sha256').update(canonicalJson(projection), 'utf8').digest('hex');
 };
 
-const managedBindValid = (
+/**
+ * Managed containers are provisioned without a `User` override, without stdin
+ * and without TTY (`DockerService.createContainer`), and Docker reports those
+ * defaults as `''`, `false` and `false`. Any other value means the running
+ * container is no longer the exact managed profile.
+ */
+const MANAGED_CONTAINER_USER = '';
+const MANAGED_CONTAINER_OPEN_STDIN = false;
+
+interface ManagedMountProjection {
+  readonly type: 'bind';
+  readonly source: string;
+  readonly destination: '/data';
+  readonly mode: 'rw';
+  readonly rw: true;
+}
+
+/**
+ * Exact single-mount allow-list: the only accepted container mount is the
+ * managed data bind (`expectedSource:/data`, rw). Unrelated extra binds,
+ * volumes or duplicate mounts fail closed. Returns the canonical projection
+ * used in the effective-config identity.
+ */
+const managedMount = (
   bindsRaw: unknown,
   mountsRaw: unknown,
   expectedSource: string,
-): boolean => {
-  if (!Array.isArray(bindsRaw) || bindsRaw.length !== 1) return false;
+): ManagedMountProjection | null => {
+  if (!Array.isArray(bindsRaw) || bindsRaw.length !== 1) return null;
   const [bind] = bindsRaw;
-  if (typeof bind !== 'string' || bind !== `${expectedSource}:/data`) return false;
-  if (!Array.isArray(mountsRaw)) return false;
-  let dataMounts = 0;
-  for (const mount of mountsRaw) {
-    if (!isRecord(mount)) return false;
-    const { Type, Source, Destination, Mode, RW } = mount;
-    if (
-      typeof Type !== 'string' ||
-      typeof Source !== 'string' ||
-      typeof Destination !== 'string' ||
-      typeof Mode !== 'string' ||
-      typeof RW !== 'boolean'
-    ) {
-      return false;
-    }
-    const underManagedSource = Source === expectedSource || Source.startsWith(`${expectedSource}/`);
-    if (Destination === '/data') {
-      dataMounts += 1;
-      if (Type !== 'bind' || Mode !== 'rw' || RW !== true) return false;
-      if (Source !== expectedSource) return false;
-      continue;
-    }
-    if (underManagedSource) return false;
+  if (typeof bind !== 'string' || bind !== `${expectedSource}:/data`) return null;
+  if (!Array.isArray(mountsRaw) || mountsRaw.length !== 1) return null;
+  const [mount] = mountsRaw;
+  if (!isRecord(mount)) return null;
+  const { Type, Source, Destination, Mode, RW } = mount;
+  if (
+    Type !== 'bind' ||
+    typeof Source !== 'string' ||
+    Source !== expectedSource ||
+    Destination !== '/data' ||
+    Mode !== 'rw' ||
+    RW !== true
+  ) {
+    return null;
   }
-  return dataMounts === 1;
+  return { type: 'bind', source: Source, destination: '/data', mode: 'rw', rw: true };
 };
 
 /**
@@ -285,16 +301,19 @@ export const evaluateRuntimeTarget = (
   const hostConfig = raw.HostConfig;
   if (!isRecord(hostConfig)) return { ok: false, reason: 'target_changed' };
   const bindsRaw = hostConfig.Binds;
-  if (!managedBindValid(bindsRaw, raw.Mounts, expected.dataBindSource)) {
+  const mount = managedMount(bindsRaw, raw.Mounts, expected.dataBindSource);
+  if (mount === null) {
     return { ok: false, reason: 'target_changed' };
   }
 
   const tty = config.Tty;
   if (tty !== false) return { ok: false, reason: 'target_changed' };
   const openStdin = config.OpenStdin;
-  if (typeof openStdin !== 'boolean') return { ok: false, reason: 'target_changed' };
+  if (openStdin !== MANAGED_CONTAINER_OPEN_STDIN) {
+    return { ok: false, reason: 'target_changed' };
+  }
   const user = config.User;
-  if (typeof user !== 'string') return { ok: false, reason: 'target_changed' };
+  if (user !== MANAGED_CONTAINER_USER) return { ok: false, reason: 'target_changed' };
   const workingDir = config.WorkingDir;
   if (typeof workingDir !== 'string') return { ok: false, reason: 'target_changed' };
   const entrypoint = config.Entrypoint;
@@ -314,7 +333,7 @@ export const evaluateRuntimeTarget = (
   }
   const privileged = hostConfig.Privileged;
   const readonlyRootfs = hostConfig.ReadonlyRootfs;
-  if (typeof privileged !== 'boolean' || typeof readonlyRootfs !== 'boolean') {
+  if (privileged !== false || typeof readonlyRootfs !== 'boolean') {
     return { ok: false, reason: 'target_changed' };
   }
   const networkMode = hostConfig.NetworkMode;
@@ -339,7 +358,8 @@ export const evaluateRuntimeTarget = (
     managedLabel: 'true',
     config: { tty: false, openStdin, user, workingDir, entrypoint, cmd },
     host: {
-      binds: [`${expected.dataBindSource}:/data`],
+      binds: [`${mount.source}:${mount.destination}`],
+      mounts: [mount],
       memory,
       nanoCpus,
       pidsLimit,
