@@ -1,11 +1,16 @@
 import { spawnSync } from 'node:child_process';
+import net from 'node:net';
 import { performance } from 'node:perf_hooks';
 import postgres from 'postgres';
 import { ConsoleStateUnavailableError } from 'src/console/console.errors';
 import {
+  openPostgresOwnershipSession,
   PROCESS_OWNERSHIP_LOCK_KEY,
   ProcessOwnership,
   type ProcessOwnershipLogger,
+  type ProcessOwnershipOptions,
+  type ProcessOwnershipRow,
+  type ProcessOwnershipSessionConfig,
 } from 'src/servers/process-ownership';
 import { RCON_BOOT_BARRIER_MS, RconAdmissionService } from 'src/servers/rcon-admission.service';
 import { ShutdownCoordinator } from 'src/servers/shutdown-coordinator';
@@ -19,8 +24,16 @@ const silentLogger: ProcessOwnershipLogger = {
   error: () => {},
 };
 
-const makeOwnership = (databaseUrl: string): ProcessOwnership =>
-  new ProcessOwnership({ databaseUrl, logger: silentLogger, connectTimeoutSeconds: 5 });
+const makeOwnership = (
+  databaseUrl: string,
+  options?: Partial<ProcessOwnershipOptions>,
+): ProcessOwnership =>
+  new ProcessOwnership({ databaseUrl, logger: silentLogger, connectTimeoutSeconds: 5, ...options });
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
 
 const openAdmission = (ownership: ProcessOwnership): RconAdmissionService =>
   new RconAdmissionService(ownership, {
@@ -250,6 +263,25 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     expect(probeAdvisoryLockInSecondProcess(testDatabaseUrl)).toBe(true);
 
     await expect(second.startup()).resolves.toEqual({ ok: true });
+    expect(await holdingLockCount(sql)).toBe(1);
+    let now = 1_000;
+    const successorAdmission = new RconAdmissionService(second, {
+      now: () => now,
+      bootStartedAt: 1_000,
+    });
+    expect(successorAdmission.isBootHeld('server-1')).toBe(true);
+    expect(() => successorAdmission.reserveSlot('server-1', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    now = successorAdmission.bootNotBefore - 1;
+    expect(() => successorAdmission.reserveSlot('server-1', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    expect(() => admission.reserveSlot('server-2', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    now = successorAdmission.bootNotBefore;
+    successorAdmission.reserveSlot('server-1', 'console').cancelUnused();
     await expect(first.teardown()).resolves.toEqual({ drained: true });
     expect(first.state).toBe('released');
   });
@@ -345,5 +377,143 @@ describe('Process ownership advisory lock 7334 (PostgreSQL e2e)', () => {
     expect(await holdingLockCount(sql)).toBe(1);
     await expect(second.startup()).resolves.toEqual({ ok: false, reason: 'contention' });
     lease.cancelUnused();
+  });
+
+  it('runs bounded heartbeats on the pinned connection, configures TCP keepalive, and stops timers on teardown', async () => {
+    let heartbeatQueries = 0;
+    let capturedConfig: ProcessOwnershipSessionConfig | undefined;
+    const keepAliveSpy = jest.spyOn(net.Socket.prototype, 'setKeepAlive');
+    try {
+      const ownership = track(
+        makeOwnership(testDatabaseUrl, {
+          keepAliveSeconds: 12,
+          heartbeatIntervalMs: 70,
+          heartbeatTimeoutMs: 500,
+          heartbeatFailureThreshold: 2,
+          sessionFactory: async (config) => {
+            capturedConfig = config;
+            const base = await openPostgresOwnershipSession(config);
+            return {
+              query: (statement) => {
+                if (statement === 'SELECT 1 AS alive') heartbeatQueries += 1;
+                return base.query(statement);
+              },
+              release: () => base.release(),
+              close: () => base.close(),
+            };
+          },
+        }),
+      );
+
+      await expect(ownership.startup()).resolves.toEqual({ ok: true });
+      expect(capturedConfig).toMatchObject({
+        connectTimeoutSeconds: 5,
+        queryTimeoutMs: 2_000,
+        keepAliveSeconds: 12,
+      });
+      expect(keepAliveSpy).toHaveBeenCalledWith(true, 12_000);
+      expect(ownership.state).toBe('owned');
+
+      await sleep(320);
+      expect(heartbeatQueries).toBeGreaterThanOrEqual(2);
+      expect(ownership.state).toBe('owned');
+      expect(ownership.canAdmit()).toBe(true);
+
+      await expect(ownership.teardown()).resolves.toEqual({ drained: true });
+      expect(ownership.state).toBe('released');
+      expect(await holdingLockCount(sql)).toBe(0);
+      const afterTeardown = heartbeatQueries;
+      await sleep(220);
+      expect(heartbeatQueries).toBe(afterTeardown);
+    } finally {
+      keepAliveSpy.mockRestore();
+    }
+  });
+
+  it('invalidates a silent heartbeat stall, aborts admission through shutdown, and never overlaps the successor', async () => {
+    const stalledHeartbeat = new Promise<ProcessOwnershipRow[]>(() => {});
+    const first = track(
+      makeOwnership(testDatabaseUrl, {
+        heartbeatIntervalMs: 80,
+        heartbeatTimeoutMs: 40,
+        heartbeatFailureThreshold: 1,
+        sessionFactory: async (config) => {
+          const base = await openPostgresOwnershipSession(config);
+          return {
+            query: (statement) =>
+              statement === 'SELECT 1 AS alive' ? stalledHeartbeat : base.query(statement),
+            release: () => base.release(),
+            close: () => base.close(),
+          };
+        },
+      }),
+    );
+    await expect(first.startup()).resolves.toEqual({ ok: true });
+
+    const admission = new RconAdmissionService(first, {
+      now: () => 1_000,
+      bootStartedAt: 1_000 - RCON_BOOT_BARRIER_MS,
+    });
+    const lease = admission.reserveSlot('server-1', 'console');
+    const closeApp = jest.fn();
+    const coordinator = new ShutdownCoordinator({
+      admission,
+      ownership: first,
+      closeApp,
+      now: () => 1_000,
+      logger: silentLogger,
+    });
+    const lost = new Promise<void>((resolve) => {
+      first.onOwnershipLost(() => {
+        void coordinator.shutdown('ownership_lost');
+        resolve();
+      });
+    });
+
+    await lost;
+
+    expect(first.state).toBe('lost');
+    expect(first.canAdmit()).toBe(false);
+    expect(first.ownerEpoch).toBeNull();
+    expect(admission.isShuttingDown).toBe(true);
+    expect(lease.signal.aborted).toBe(true);
+    expect(() => admission.reserveSlot('server-1', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    expect(closeApp).not.toHaveBeenCalled();
+    expect(await holdingLockCount(sql)).toBe(1);
+
+    const second = track(makeOwnership(testDatabaseUrl));
+    await expect(second.startup()).resolves.toEqual({ ok: false, reason: 'contention' });
+
+    lease.cancelUnused();
+    await expect(coordinator.shutdown('ownership_lost')).resolves.toEqual({
+      drained: true,
+      exitCode: 1,
+    });
+    expect(closeApp).toHaveBeenCalledTimes(1);
+    expect(first.state).toBe('released');
+    expect(await holdingLockCount(sql)).toBe(0);
+
+    await expect(second.startup()).resolves.toEqual({ ok: true });
+    expect(await holdingLockCount(sql)).toBe(1);
+    let now = 1_000;
+    const successorAdmission = new RconAdmissionService(second, {
+      now: () => now,
+      bootStartedAt: 1_000,
+    });
+    expect(successorAdmission.isBootHeld('server-1')).toBe(true);
+    expect(() => successorAdmission.reserveSlot('server-1', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    expect(() => admission.reserveSlot('server-2', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    now = successorAdmission.bootNotBefore - 1;
+    expect(() => successorAdmission.reserveSlot('server-1', 'console')).toThrow(
+      ConsoleStateUnavailableError,
+    );
+    now = successorAdmission.bootNotBefore;
+    successorAdmission.reserveSlot('server-1', 'console').cancelUnused();
   });
 });
