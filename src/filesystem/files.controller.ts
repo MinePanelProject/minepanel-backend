@@ -140,7 +140,13 @@ export class FilesController {
   ) {
     res.setHeader('Cache-Control', 'no-store, private');
     try {
-      return await this.service.listEntries(this.extractUser(req).id, serverId, req);
+      const cookies = (req as Request & { cookies?: Record<string, string | undefined> }).cookies;
+      return await this.service.listEntries(
+        this.extractUser(req).id,
+        serverId,
+        req,
+        cookies?.refresh_token,
+      );
     } catch (error) {
       if (error instanceof FileRateLimitedError)
         res.setHeader('Retry-After', String(error.retryAfterSeconds));
@@ -158,7 +164,14 @@ export class FilesController {
   ) {
     res.setHeader('Cache-Control', 'no-store, private');
     try {
-      const result = await this.service.readEntry(this.extractUser(req).id, serverId, headers, req);
+      const cookies = (req as Request & { cookies?: Record<string, string | undefined> }).cookies;
+      const result = await this.service.readEntry(
+        this.extractUser(req).id,
+        serverId,
+        headers,
+        req,
+        cookies?.refresh_token,
+      );
       const entry = result['entry'] as { etag?: string } | undefined;
       if (entry?.etag !== undefined) res.setHeader('ETag', entry.etag);
       return result;

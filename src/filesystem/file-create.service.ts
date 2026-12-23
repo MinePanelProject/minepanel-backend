@@ -163,21 +163,6 @@ const MAX_RATE_KEYS = 1000;
 
 @Injectable()
 export class FileCreateService implements OnModuleInit {
-  private readonly readBuckets = new Map<string, { window: number; count: number }>();
-
-  private consumeReadBudget(key: string, limit: number): void {
-    const now = Date.now();
-    const bucket = this.readBuckets.get(key);
-    if (bucket === undefined || now - bucket.window >= 60_000) {
-      this.readBuckets.set(key, { window: now, count: 1 });
-      return;
-    }
-    if (bucket.count >= limit) {
-      throw new FileRateLimitedError(rateLimitRetrySeconds(bucket.window, 60_000, now));
-    }
-    bucket.count += 1;
-  }
-
   private async managerContext(operatorId: string, serverId: string) {
     const principal = await this.loadPrincipal(operatorId);
     if (!principal) throw new FileNotFoundError();
@@ -292,10 +277,12 @@ export class FileCreateService implements OnModuleInit {
     return raw;
   }
 
-  async listEntries(operatorId: string, serverId: string, req: Request) {
+  async listEntries(operatorId: string, serverId: string, req: Request, refreshToken?: string) {
+    const ipRetry = this.rateRetry(`list:${req.ip ?? 'unknown'}`, 20, true);
+    if (ipRetry !== null) throw new FileRateLimitedError(ipRetry);
+    this.enforceReadRate(operatorId);
     const context = await this.managerContext(operatorId, serverId);
-    this.consumeReadBudget(`ip:${req.ip ?? 'unknown'}`, 20);
-    this.consumeReadBudget(`actor:${operatorId}`, 30);
+    await this.verifySession(refreshToken, context.principal.id);
     await this.managerReadPreflight(context, serverId);
     const body = await context.helper.entries(context.helperEpoch);
     if (body === null) throw new FileHelperUnavailableError();
@@ -307,12 +294,15 @@ export class FileCreateService implements OnModuleInit {
     serverId: string,
     headers: Record<string, string | string[] | undefined>,
     req: Request,
+    refreshToken?: string,
   ) {
+    const ipRetry = this.rateRetry(`list:${req.ip ?? 'unknown'}`, 20, true);
+    if (ipRetry !== null) throw new FileRateLimitedError(ipRetry);
+    this.enforceReadRate(operatorId);
     const context = await this.managerContext(operatorId, serverId);
+    await this.verifySession(refreshToken, context.principal.id);
     const name = this.requireManagerName(headers);
     const expected = this.optionalStrongIfMatch(headers);
-    this.consumeReadBudget(`ip:${req.ip ?? 'unknown'}`, 20);
-    this.consumeReadBudget(`actor:${operatorId}`, 30);
     await this.managerReadPreflight(context, serverId);
     const outcome = await context.helper.entryOutcome(context.helperEpoch, name, expected);
     if (outcome.kind === 'not_found') throw new FileNotFoundError();
@@ -325,7 +315,6 @@ export class FileCreateService implements OnModuleInit {
 
   public resetRateBuckets(): void {
     this.memoryRates.clear();
-    this.readBuckets.clear();
   }
 
   private rateRetry(key: string, limit: number, record: boolean): number | null {
@@ -1124,12 +1113,16 @@ export class FileCreateService implements OnModuleInit {
     res: {
       setHeader(name: string, value: string): unknown;
       status(code: number): unknown;
-      write(chunk: Buffer): unknown;
+      write(chunk: Buffer): boolean | unknown;
       end(): unknown;
       destroy(): unknown;
+      once?: (event: string, listener: () => void) => unknown;
     },
     refreshToken: string | undefined,
   ): Promise<void> {
+    const ipRetry = this.rateRetry(`admit:${req.ip ?? 'unknown'}`, ADMISSION_IP_RATE_LIMIT, true);
+    if (ipRetry !== null) throw new FileRateLimitedError(ipRetry);
+    this.enforceReadRate(operatorId);
     const context = await this.managerContext(operatorId, serverId);
     const refreshRowId = await this.verifySession(refreshToken, context.principal.id);
     if (headers['range'] !== undefined || headers['if-range'] !== undefined) {
@@ -1138,8 +1131,6 @@ export class FileCreateService implements OnModuleInit {
     if (headers['content-encoding'] !== undefined) throw new FileUnsupportedMediaError();
     const name = this.requireManagerName(headers);
     const expected = this.optionalStrongIfMatch(headers);
-    this.consumeReadBudget(`ip:${req.ip ?? 'unknown'}`, 6);
-    this.consumeReadBudget(`actor:${operatorId}`, 30);
     const target = await this.managerReadPreflight(context, serverId);
     const opened = await context.helper.openContent(context.helperEpoch, name, expected);
     if (opened === null) throw new FileHelperUnavailableError();
@@ -1157,24 +1148,37 @@ export class FileCreateService implements OnModuleInit {
       opened.abort();
       throw new FileHelperUnavailableError();
     }
+    const etag = helperResponse.headers.get('etag');
+    const lengthHeader = helperResponse.headers.get('content-length');
+    if (
+      etag === null ||
+      !/^"v1\.[0-9a-f]{64}"$/u.test(etag) ||
+      lengthHeader === null ||
+      !/^[0-9]{1,8}$/u.test(lengthHeader) ||
+      Number(lengthHeader) > MAX_FILE_BYTES
+    ) {
+      opened.abort();
+      throw new FileHelperUnavailableError();
+    }
+    const expectedBytes = Number(lengthHeader);
     await this.audit.record({
       actor: userActor(operatorId),
       action: AUDIT_ACTIONS.serverFsFileDownload,
-      targetType: AUDIT_TARGET_TYPES.serverFileOperation,
-      targetId: operatorId,
-      metadata: { serverId, kind: 'DOWNLOAD_START' },
+      targetType: AUDIT_TARGET_TYPES.server,
+      targetId: serverId,
+      metadata: { serverId, kind: 'DOWNLOAD_START', bytes: expectedBytes },
     });
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('Content-Disposition', 'attachment; filename="minepanel-file"');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store, private');
-    res.setHeader('Vary', 'X-MinePanel-File-Name');
-    const etag = helperResponse.headers.get('etag');
-    const length = helperResponse.headers.get('content-length');
-    if (etag !== null) res.setHeader('ETag', etag);
-    if (length !== null) res.setHeader('Content-Length', length);
+    res.setHeader('Vary', 'Origin, X-MinePanel-File-Name');
+    res.setHeader('ETag', etag);
+    res.setHeader('Content-Length', lengthHeader);
     res.status(200);
     const reader = helperResponse.body.getReader();
+    let written = 0;
+    const started = Date.now();
     try {
       for (;;) {
         const chunk = await Promise.race([
@@ -1204,7 +1208,28 @@ export class FileCreateService implements OnModuleInit {
           continue;
         }
         if (chunk.done) break;
-        res.write(Buffer.from(chunk.value));
+        written += chunk.value.length;
+        if (written > expectedBytes || written > MAX_FILE_BYTES || Date.now() - started > 300_000) {
+          opened.abort();
+          void reader.cancel().catch(() => undefined);
+          res.destroy();
+          return;
+        }
+        const ok = res.write(Buffer.from(chunk.value));
+        if (ok === false && typeof res.once === 'function') {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 4500);
+            res.once?.('drain', () => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
+        }
+      }
+      if (written !== expectedBytes) {
+        opened.abort();
+        res.destroy();
+        return;
       }
       res.end();
     } catch {

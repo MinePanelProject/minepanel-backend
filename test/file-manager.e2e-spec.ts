@@ -378,20 +378,21 @@ describe('File manager API (PostgreSQL e2e)', () => {
   });
 
   it('lists entries, reads entry/content and enforces read budget with Retry-After', async () => {
-    const list = await service.listEntries(adminId, serverId, { ip: '10.0.0.1' } as never);
+    const list = await service.listEntries(adminId, serverId, { ip: '10.0.0.1' } as never, 'tok');
     expect((list['items'] as unknown[]).length).toBe(1);
     const entry = await service.readEntry(
       adminId,
       serverId,
       { 'x-minepanel-file-name': 'notes.txt' },
       { ip: '10.0.0.1' } as never,
+      'tok',
     );
     expect((entry['entry'] as { etag: string }).etag).toContain('v1.');
     for (let i = 0; i < 20; i += 1) {
-      await service.listEntries(adminId, serverId, { ip: '10.0.0.2' } as never);
+      await service.listEntries(adminId, serverId, { ip: '10.0.0.2' } as never, 'tok');
     }
     await expect(
-      service.listEntries(adminId, serverId, { ip: '10.0.0.2' } as never),
+      service.listEntries(adminId, serverId, { ip: '10.0.0.2' } as never, 'tok'),
     ).rejects.toBeInstanceOf(FileRateLimitedError);
   });
 
@@ -915,13 +916,13 @@ describe('File manager API (PostgreSQL e2e)', () => {
 
   it('returns 404 before 403 for non-admin on hidden/missing/non-pilot and enforces ADMIN on operations get', async () => {
     await expect(
-      service.listEntries(modId, crypto.randomUUID(), { ip: '10.0.2.1' } as never),
+      service.listEntries(modId, crypto.randomUUID(), { ip: '10.0.2.1' } as never, 'tok'),
     ).rejects.toBeInstanceOf(FileNotFoundError);
     await expect(
-      service.listEntries(modId, secondServerId, { ip: '10.0.2.2' } as never),
+      service.listEntries(modId, secondServerId, { ip: '10.0.2.2' } as never, 'tok'),
     ).rejects.toBeInstanceOf(FileNotFoundError);
     await expect(
-      service.listEntries(modId, serverId, { ip: '10.0.2.3' } as never),
+      service.listEntries(modId, serverId, { ip: '10.0.2.3' } as never, 'tok'),
     ).rejects.toBeInstanceOf(FileForbiddenError);
     const opId = crypto.randomUUID();
     const headers = {
@@ -1037,6 +1038,32 @@ describe('File manager API (PostgreSQL e2e)', () => {
       .set('Access-Control-Request-Headers', 'if-match, idempotency-key');
     expect(response.status).toBe(404);
     expect(response.text).toBe('');
+  });
+
+  it('rejects revoked refresh session on metadata reads and resets all budgets', async () => {
+    verify = async () => {
+      throw new Error('revoked');
+    };
+    await expect(
+      service.listEntries(adminId, serverId, { ip: '10.0.5.1' } as never, 'revoked'),
+    ).rejects.toBeInstanceOf(Error);
+    await expect(
+      service.readEntry(
+        adminId,
+        serverId,
+        { 'x-minepanel-file-name': 'notes.txt' },
+        { ip: '10.0.5.2' } as never,
+        'revoked',
+      ),
+    ).rejects.toBeInstanceOf(Error);
+    verify = async () => ({ refreshRowId: 'row-1' });
+    for (let i = 0; i < 19; i += 1) {
+      await service.listEntries(adminId, serverId, { ip: '10.0.5.3' } as never, 'tok');
+    }
+    service.resetRateBuckets();
+    await expect(
+      service.listEntries(adminId, serverId, { ip: '10.0.5.3' } as never, 'tok'),
+    ).resolves.toBeDefined();
   });
 
   it('ingress flag-off is uniform bodyless 404 including preflight aliases; manager-off keeps item7 only', async () => {
