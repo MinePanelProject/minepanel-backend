@@ -4,6 +4,7 @@ import { AuditService } from 'src/audit/audit.service';
 import { AUDIT_ACTIONS, SYSTEM_EVENT_TYPES } from 'src/audit/audit-actions';
 import { DRIZZLE } from 'src/db/db.module';
 import { modPermissions, users } from 'src/db/schema';
+import { RconAdmissionService } from 'src/servers/rcon-admission.service';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import {
@@ -25,7 +26,6 @@ import {
   type ConsoleTransportOptions,
   type TransportResult,
 } from './console.types';
-import { ConsoleAdmissionService } from './console-admission.service';
 import { ConsoleBrokerService } from './console-broker.service';
 
 type FreshRow = { role: string; status: string; mustChangePassword: boolean };
@@ -135,7 +135,7 @@ describe('ConsoleBrokerService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         ConsoleBrokerService,
-        ConsoleAdmissionService,
+        RconAdmissionService,
         { provide: ConfigService, useValue: { get: configGet } },
         { provide: ServersService, useValue: { findVisibleServerForConsole: findVisible } },
         { provide: CONSOLE_TRANSPORT, useValue: { execute: transportExecute } },

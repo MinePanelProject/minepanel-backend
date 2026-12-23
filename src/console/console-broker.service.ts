@@ -13,6 +13,7 @@ import {
 import { hasModPermission } from 'src/auth/mod-permission-policy';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { type Server, users } from 'src/db/schema';
+import { RconAdmissionService } from 'src/servers/rcon-admission.service';
 import { ServersService } from 'src/servers/servers.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { CONSOLE_STDOUT_LIMIT_BYTES, CONSOLE_TRANSPORT_BUDGET_MS } from './console.constants';
@@ -41,7 +42,6 @@ import {
   type TransportFailure,
   type TransportResult,
 } from './console.types';
-import { ConsoleAdmissionService } from './console-admission.service';
 import { parseConsoleCommand } from './console-command';
 import { parseConsoleFlag } from './console-config';
 
@@ -60,7 +60,7 @@ export class ConsoleBrokerService implements ConsoleBroker {
   constructor(
     private readonly configService: ConfigService,
     private readonly serversService: ServersService,
-    private readonly admissionService: ConsoleAdmissionService,
+    private readonly admissionService: RconAdmissionService,
     @Inject(CONSOLE_TRANSPORT) private readonly transport: ConsoleTransport,
     private readonly auditService: AuditService,
     private readonly systemEventsService: SystemEventsService,

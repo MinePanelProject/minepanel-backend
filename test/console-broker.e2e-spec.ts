@@ -35,13 +35,13 @@ import {
   type ConsoleTransportOptions,
   type TransportResult,
 } from '../src/console/console.types';
-import { ConsoleAdmissionService } from '../src/console/console-admission.service';
 import { DbModule, DRIZZLE } from '../src/db/db.module';
 import * as schema from '../src/db/schema';
 import { DOCKERODE } from '../src/docker/docker.constants';
 import { DockerModule } from '../src/docker/docker.module';
 import { DockerService } from '../src/docker/docker.service';
 import { GatewayModule } from '../src/gateway/gateway.module';
+import { RconAdmissionService } from '../src/servers/rcon-admission.service';
 import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
 import { SystemEventsService } from '../src/system-events/system-events.service';
@@ -337,7 +337,7 @@ describe('Console command broker (PostgreSQL e2e, mocked Docker transport)', () 
   });
 
   afterEach(() => {
-    app.get(ConsoleAdmissionService).onModuleDestroy();
+    app.get(RconAdmissionService).onModuleDestroy();
     transportExecute.mockReset();
     setupDefaultTransport();
     jest.restoreAllMocks();

@@ -1,7 +1,7 @@
-import { ConsoleBusyError, ConsoleRateLimitError } from './console.errors';
-import { ConsoleAdmissionService } from './console-admission.service';
+import { ConsoleBusyError, ConsoleRateLimitError } from 'src/console/console.errors';
+import { RconAdmissionService } from './rcon-admission.service';
 
-describe('ConsoleAdmissionService', () => {
+describe('RconAdmissionService', () => {
   beforeEach(() => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-12-18T12:00:00Z'));
@@ -12,7 +12,7 @@ describe('ConsoleAdmissionService', () => {
   });
 
   it('allows 6 commands per user per 60 seconds and resets the window', () => {
-    const admission = new ConsoleAdmissionService();
+    const admission = new RconAdmissionService();
     for (let attempt = 0; attempt < 6; attempt += 1) {
       expect(() => admission.consumeRate('user-a')).not.toThrow();
     }
@@ -24,7 +24,7 @@ describe('ConsoleAdmissionService', () => {
   });
 
   it('allows 30 commands globally per 60 seconds across users', () => {
-    const admission = new ConsoleAdmissionService();
+    const admission = new RconAdmissionService();
     for (let user = 0; user < 5; user += 1) {
       for (let attempt = 0; attempt < 6; attempt += 1) {
         admission.consumeRate(`user-${user}`);
@@ -36,7 +36,7 @@ describe('ConsoleAdmissionService', () => {
   });
 
   it('caps active user buckets at 1024 without evicting active buckets', () => {
-    const admission = new ConsoleAdmissionService();
+    const admission = new RconAdmissionService();
     type BucketMap = Map<string, { windowStartedAt: number; count: number }>;
     const descriptor = Object.getOwnPropertyDescriptor(admission, 'userBuckets');
     if (descriptor === undefined) throw new Error('missing userBuckets test fixture');
@@ -63,7 +63,7 @@ describe('ConsoleAdmissionService', () => {
   });
 
   it('enforces one slot per server and four global slots', () => {
-    const admission = new ConsoleAdmissionService();
+    const admission = new RconAdmissionService();
     const leases = ['server-1', 'server-2', 'server-3', 'server-4'].map((id) =>
       admission.reserveSlot(id),
     );
@@ -79,7 +79,7 @@ describe('ConsoleAdmissionService', () => {
   });
 
   it('holds server and global slots through the 10 second cooldown', () => {
-    const admission = new ConsoleAdmissionService();
+    const admission = new RconAdmissionService();
     const first = admission.reserveSlot('server-1');
     first.release({ cooldown: true });
     first.release({ cooldown: false });
@@ -95,7 +95,7 @@ describe('ConsoleAdmissionService', () => {
   });
 
   it('clears cooldown timers on module destroy', () => {
-    const admission = new ConsoleAdmissionService();
+    const admission = new RconAdmissionService();
     admission.reserveSlot('server-1').release({ cooldown: true });
     expect(jest.getTimerCount()).toBe(1);
     admission.onModuleDestroy();

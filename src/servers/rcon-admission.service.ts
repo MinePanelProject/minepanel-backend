@@ -1,13 +1,15 @@
 import { Injectable, type OnModuleDestroy } from '@nestjs/common';
-import {
-  CONSOLE_COOLDOWN_MS,
-  CONSOLE_GLOBAL_RATE_LIMIT,
-  CONSOLE_MAX_RATE_BUCKETS,
-  CONSOLE_MAX_SLOTS,
-  CONSOLE_RATE_WINDOW_MS,
-  CONSOLE_USER_RATE_LIMIT,
-} from './console.constants';
-import { ConsoleBusyError, ConsoleRateLimitError } from './console.errors';
+import { ConsoleBusyError, ConsoleRateLimitError } from 'src/console/console.errors';
+
+export const RCON_TRANSPORT_BUDGET_MS = 10_000;
+export const RCON_COOLDOWN_MS = 10_000;
+export const RCON_USER_RATE_LIMIT = 6;
+export const RCON_GLOBAL_RATE_LIMIT = 30;
+export const RCON_RATE_WINDOW_MS = 60_000;
+export const RCON_MAX_RATE_BUCKETS = 1024;
+export const RCON_MAX_SLOTS = 4;
+
+export type RconAdmissionLane = 'console' | 'playerRead' | 'telemetry';
 
 interface RateBucket {
   windowStartedAt: number;
@@ -15,20 +17,29 @@ interface RateBucket {
 }
 
 interface SlotRecord {
+  lane: RconAdmissionLane;
   released: boolean;
   timer?: ReturnType<typeof setTimeout>;
 }
 
-export interface ConsoleSlotReleaseOptions {
+export interface RconSlotReleaseOptions {
   cooldown: boolean;
 }
 
-export interface ConsoleSlotLease {
-  release(options: ConsoleSlotReleaseOptions): void;
+export interface RconSlotLease {
+  readonly lane: RconAdmissionLane;
+  release(options: RconSlotReleaseOptions): void;
 }
 
+export type ConsoleSlotReleaseOptions = RconSlotReleaseOptions;
+export type ConsoleSlotLease = RconSlotLease;
+
+/**
+ * Sole process-local RCON admission owner for console, playerRead and telemetry lanes.
+ * Serializes each server across lanes and caps aggregate active slots at four.
+ */
 @Injectable()
-export class ConsoleAdmissionService implements OnModuleDestroy {
+export class RconAdmissionService implements OnModuleDestroy {
   private readonly userBuckets = new Map<string, RateBucket>();
   private globalBucket: RateBucket | undefined;
   private readonly activeSlots = new Map<string, SlotRecord>();
@@ -38,25 +49,19 @@ export class ConsoleAdmissionService implements OnModuleDestroy {
     this.pruneExpiredBuckets(now);
 
     let globalBucket = this.globalBucket;
-    if (
-      globalBucket === undefined ||
-      now - globalBucket.windowStartedAt >= CONSOLE_RATE_WINDOW_MS
-    ) {
+    if (globalBucket === undefined || now - globalBucket.windowStartedAt >= RCON_RATE_WINDOW_MS) {
       globalBucket = { windowStartedAt: now, count: 0 };
     }
 
     let userBucket = this.userBuckets.get(userId);
     if (userBucket === undefined) {
-      if (this.userBuckets.size >= CONSOLE_MAX_RATE_BUCKETS) {
+      if (this.userBuckets.size >= RCON_MAX_RATE_BUCKETS) {
         throw new ConsoleRateLimitError();
       }
       userBucket = { windowStartedAt: now, count: 0 };
     }
 
-    if (
-      userBucket.count >= CONSOLE_USER_RATE_LIMIT ||
-      globalBucket.count >= CONSOLE_GLOBAL_RATE_LIMIT
-    ) {
+    if (userBucket.count >= RCON_USER_RATE_LIMIT || globalBucket.count >= RCON_GLOBAL_RATE_LIMIT) {
       throw new ConsoleRateLimitError();
     }
 
@@ -66,19 +71,20 @@ export class ConsoleAdmissionService implements OnModuleDestroy {
     this.globalBucket = globalBucket;
   }
 
-  reserveSlot(serverId: string): ConsoleSlotLease {
+  reserveSlot(serverId: string, lane: RconAdmissionLane = 'console'): RconSlotLease {
     if (this.activeSlots.has(serverId)) {
       throw new ConsoleBusyError();
     }
-    if (this.activeSlots.size >= CONSOLE_MAX_SLOTS) {
+    if (this.activeSlots.size >= RCON_MAX_SLOTS) {
       throw new ConsoleRateLimitError();
     }
 
-    const record: SlotRecord = { released: false };
+    const record: SlotRecord = { lane, released: false };
     this.activeSlots.set(serverId, record);
 
     return {
-      release: (options: ConsoleSlotReleaseOptions): void => {
+      lane,
+      release: (options: RconSlotReleaseOptions): void => {
         if (record.released) return;
         record.released = true;
 
@@ -94,7 +100,7 @@ export class ConsoleAdmissionService implements OnModuleDestroy {
             this.activeSlots.delete(serverId);
           }
           record.timer = undefined;
-        }, CONSOLE_COOLDOWN_MS);
+        }, RCON_COOLDOWN_MS);
       },
     };
   }
@@ -110,7 +116,7 @@ export class ConsoleAdmissionService implements OnModuleDestroy {
 
   private pruneExpiredBuckets(now: number): void {
     for (const [userId, bucket] of this.userBuckets) {
-      if (now - bucket.windowStartedAt >= CONSOLE_RATE_WINDOW_MS) {
+      if (now - bucket.windowStartedAt >= RCON_RATE_WINDOW_MS) {
         this.userBuckets.delete(userId);
       }
     }
