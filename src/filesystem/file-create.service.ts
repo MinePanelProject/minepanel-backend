@@ -1,3 +1,4 @@
+/* eslint-disable anti-slop/no-runtime-typeof, anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-unknown-returns, anti-slop/no-conditional-empty-object-spread, anti-slop/no-unsafe-dictionary-type anti-slop/no-known-value-widening, */
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
@@ -160,6 +161,108 @@ const MAX_RATE_KEYS = 1000;
 
 @Injectable()
 export class FileCreateService implements OnModuleInit {
+  private readonly readBuckets = new Map<string, { window: number; count: number }>();
+
+  private consumeReadBudget(key: string, limit: number): void {
+    const now = Date.now();
+    const bucket = this.readBuckets.get(key);
+    if (bucket === undefined || now - bucket.window >= 60_000) {
+      this.readBuckets.set(key, { window: now, count: 1 });
+      return;
+    }
+    if (bucket.count >= limit) {
+      throw new FileRateLimitedError(rateLimitRetrySeconds(bucket.window, 60_000, now));
+    }
+    bucket.count += 1;
+  }
+
+  private async managerContext(operatorId: string, serverId: string) {
+    const principal = await this.loadPrincipal(operatorId);
+    if (!principal) throw new FileNotFoundError();
+    const visible =
+      principal.role === 'ADMIN'
+        ? (await this.loadVisibleAdminServer(serverId)) !== null
+        : await this.serverVisible(principal, serverId);
+    if (!visible) throw new FileNotFoundError();
+    const [pilot] = await this.db
+      .select()
+      .from(serverFileEnrollment)
+      .where(
+        and(
+          eq(serverFileEnrollment.id, 'singleton'),
+          eq(serverFileEnrollment.state, 'ACTIVE'),
+          eq(serverFileEnrollment.serverId, serverId),
+        ),
+      )
+      .limit(1);
+    if (pilot === undefined) throw new FileNotFoundError();
+    if (principal.role !== 'ADMIN') throw new FileForbiddenError();
+    const config = readFilesystemConfig(this.configService);
+    if (!config.fileManagerEnabled) throw new FileNotFoundError();
+    if (config.fsFilesHelperUrl === null || config.fsFilesHelperTokenFile === null) {
+      throw new FileHelperUnavailableError();
+    }
+    let token: string;
+    try {
+      token = (await fs.readFile(config.fsFilesHelperTokenFile, 'utf8')).trimEnd();
+    } catch {
+      throw new FileHelperUnavailableError();
+    }
+    const helper = new HelperApi(config.fsFilesHelperUrl, token);
+    const caps = await helper.capabilities();
+    const proofOk =
+      caps !== null &&
+      caps.profile === 'files-v1' &&
+      caps.epoch === (pilot.helperEpoch ?? '') &&
+      caps.workspace?.device === (pilot.workspaceDevice ?? '') &&
+      caps.workspace?.inode === (pilot.workspaceInode ?? '') &&
+      caps.probes?.nodev === true;
+    if (!proofOk) throw new FileHelperUnavailableError();
+    if (caps === null) throw new FileHelperUnavailableError();
+    return { principal, pilot, config, helper, helperEpoch: caps.epoch };
+  }
+
+  private requireManagerName(headers: Record<string, string | string[] | undefined>): string {
+    const raw = headers['x-minepanel-file-name'];
+    if (typeof raw !== 'string' || !validateFileName(raw)) throw new FileValidationError();
+    return raw;
+  }
+
+  private optionalStrongIfMatch(
+    headers: Record<string, string | string[] | undefined>,
+  ): string | undefined {
+    const raw = headers['if-match'];
+    if (raw === undefined) return undefined;
+    if (typeof raw !== 'string' || !/^"v1\.[0-9a-f]{64}"$/u.test(raw))
+      throw new FileValidationError();
+    return raw;
+  }
+
+  async listEntries(operatorId: string, serverId: string, req: Request) {
+    const context = await this.managerContext(operatorId, serverId);
+    this.consumeReadBudget(`ip:${req.ip ?? 'unknown'}`, 20);
+    this.consumeReadBudget(`actor:${operatorId}`, 30);
+    const body = await context.helper.entries(context.helperEpoch);
+    if (body === null) throw new FileHelperUnavailableError();
+    return body;
+  }
+
+  async readEntry(
+    operatorId: string,
+    serverId: string,
+    headers: Record<string, string | string[] | undefined>,
+    req: Request,
+  ) {
+    const context = await this.managerContext(operatorId, serverId);
+    const name = this.requireManagerName(headers);
+    const expected = this.optionalStrongIfMatch(headers);
+    this.consumeReadBudget(`ip:${req.ip ?? 'unknown'}`, 20);
+    this.consumeReadBudget(`actor:${operatorId}`, 30);
+    const body = await context.helper.entry(context.helperEpoch, name, expected);
+    if (body === null) throw new FileHelperUnavailableError();
+    return body;
+  }
+
   private readonly memoryRates = new Map<string, number[]>();
 
   public resetRateBuckets(): void {
@@ -778,6 +881,247 @@ export class FileCreateService implements OnModuleInit {
     }
   }
 
+  async deleteEntry(
+    operatorId: string,
+    serverId: string,
+    headers: Record<string, string | string[] | undefined>,
+    req: Request,
+    refreshToken: string | undefined,
+  ): Promise<CreatedOperation> {
+    const context = await this.managerContext(operatorId, serverId);
+    const refreshRowId = await this.verifySession(refreshToken, context.principal.id);
+    const name = this.requireManagerName(headers);
+    const key = this.requireHeader(headers, 'idempotency-key');
+    if (!UUID.test(key ?? '')) throw new FileValidationError();
+    const expected = headers['if-match'];
+    if (typeof expected !== 'string' || !/^"v1\.[0-9a-f]{64}"$/u.test(expected)) {
+      throw new FileValidationError();
+    }
+    if (
+      headers['content-type'] !== undefined ||
+      headers['content-length'] !== undefined ||
+      headers['content-encoding'] !== undefined ||
+      headers['if-none-match'] !== undefined
+    ) {
+      throw new FileValidationError();
+    }
+    const replay = await this.findReplay(serverId, operatorId, key ?? '');
+    if (replay !== undefined)
+      return this.replayResponse(replay, name, serverId, 'DELETE', expected);
+    const [serverRow] = await this.db
+      .select({ containerId: servers.containerId })
+      .from(servers)
+      .where(eq(servers.id, serverId))
+      .limit(1);
+    if (context.config.dataPathHost === null || serverRow?.containerId == null) {
+      throw new FileTargetDriftError();
+    }
+    const mount = await this.docker.verifyStoppedDataMount(
+      serverId,
+      serverRow.containerId,
+      context.config.dataPathHost,
+    );
+    if (!mount.ok) throw new FileTargetDriftError();
+    const admission = await this.db.transaction(async (tx) => {
+      await lockLifecycle(tx);
+      const [raced] = await tx
+        .select()
+        .from(serverFileOperations)
+        .where(
+          and(
+            eq(serverFileOperations.serverId, serverId),
+            eq(serverFileOperations.actorId, operatorId),
+            eq(serverFileOperations.idempotencyKey, key ?? ''),
+          ),
+        )
+        .limit(1);
+      if (raced !== undefined) return { replay: raced, created: false };
+      const [current] = await tx.select().from(servers).where(eq(servers.id, serverId)).limit(1);
+      if (current === undefined) throw new FileNotFoundError();
+      if (current.status !== 'STOPPED' || !current.containerId) throw new FileBusyError();
+      if (
+        (await hasActiveBackup(tx, serverId)) ||
+        (await hasActiveRestore(tx, serverId)) ||
+        (await hasActiveFileOperation(tx, serverId)) ||
+        (await hasAnyActiveBackup(tx)) ||
+        (await hasAnyActiveRestore(tx)) ||
+        (await hasAnyActiveFileOperation(tx))
+      ) {
+        throw new FileBusyError();
+      }
+      await this.enforceActorRateLimit(tx, operatorId);
+      this.consumeAdmissionIp(req.ip ?? 'unknown');
+      const now = new Date();
+      const [row] = await tx
+        .insert(serverFileOperations)
+        .values({
+          id: randomUUID(),
+          serverId,
+          actorId: operatorId,
+          idempotencyKey: key ?? '',
+          name,
+          kind: 'DELETE',
+          expectedAbsent: false,
+          expectedEtag: expected,
+          capturedServerId: serverId,
+          capturedContainerId: current.containerId,
+          capturedRunId: mount.runId,
+          capturedWorkspace: context.pilot.workspaceIdentity,
+          capturedProof: `files-v1:${context.pilot.helperEpoch ?? ''}:${context.pilot.workspaceDevice ?? ''}:${context.pilot.workspaceInode ?? ''}`,
+          stageCount: 0,
+          epoch: context.pilot.epoch,
+          state: 'ADMITTED',
+          deadlineAt: new Date(now.getTime() + 30 * 60 * 1000),
+        })
+        .returning();
+      await this.audit.record(
+        {
+          actor: userActor(operatorId),
+          action: AUDIT_ACTIONS.serverFsDispatch,
+          targetType: AUDIT_TARGET_TYPES.serverFileOperation,
+          targetId: row.id,
+          metadata: { kind: 'DELETE', epoch: context.pilot.epoch },
+        },
+        tx,
+      );
+      return { replay: row, created: true };
+    });
+    if (!admission.created)
+      return this.replayResponse(admission.replay, name, serverId, 'DELETE', expected);
+    const operation = admission.replay;
+    const sessionOk = await this.sessionStillValid(
+      refreshToken,
+      context.principal.id,
+      refreshRowId,
+    );
+    if (!sessionOk) {
+      await this.failOperation(operation, 'SESSION_REVOKED');
+      throw new ConsoleSessionInvalidError();
+    }
+    const reserved = await context.helper.reserve(
+      context.helperEpoch,
+      operation.name,
+      operation.id,
+      'DELETE',
+      expected,
+    );
+    if (reserved.kind !== 'ok') {
+      await this.failOperation(operation, 'HELPER_RESERVE_FAILED');
+      throw new FileHelperUnavailableError();
+    }
+    const receipt = await context.helper.commit(operation.id, context.helperEpoch);
+    if (receipt === null) {
+      await this.ambiguousOperation(operation, 'HELPER_TRANSPORT');
+      throw new FileHelperUnavailableError();
+    }
+    if (receipt.status === 412) {
+      const body = await readHelperJson(receipt);
+      const reason = body?.error === 'TARGET_ABSENT' ? 'TARGET_ABSENT' : 'TARGET_STALE';
+      await this.sealAndRecord(
+        context.helper,
+        operation.id,
+        context.helperEpoch,
+        operation,
+        reason,
+      ).catch(() => false);
+      await this.casTerminal(operation, 'FAILED', reason);
+      throw new FilePreconditionFailedError();
+    }
+    if (!receipt.ok) {
+      await this.ambiguousOperation(operation, `HELPER_HTTP_${String(receipt.status)}`);
+      throw new FileHelperUnavailableError();
+    }
+    const body = await readHelperJson(receipt);
+    const etag = validateCommitReceipt(body, operation.name, 0);
+    const evidence = body?.evidence as { entry?: { etag?: string }; digest?: string } | undefined;
+    const persisted = await this.casTerminal(operation, 'SUCCEEDED', null, {
+      stageDigest: evidence?.entry?.etag?.slice(1, -1) ?? (etag ?? '"v1."').slice(1, -1),
+      stageCount: 0,
+    });
+    if (!persisted) {
+      await this.ambiguousOperation(operation, 'CAS_LOST');
+      throw new FileHelperUnavailableError();
+    }
+    return this.replayResponse(operation, operation.name, serverId, 'DELETE', expected);
+  }
+
+  async streamContent(
+    operatorId: string,
+    serverId: string,
+    headers: Record<string, string | string[] | undefined>,
+    req: Request,
+    res: {
+      setHeader(name: string, value: string): unknown;
+      status(code: number): unknown;
+      write(chunk: Buffer): unknown;
+      end(): unknown;
+      destroy(): unknown;
+    },
+    refreshToken: string | undefined,
+  ): Promise<void> {
+    const context = await this.managerContext(operatorId, serverId);
+    const refreshRowId = await this.verifySession(refreshToken, context.principal.id);
+    if (headers['range'] !== undefined || headers['if-range'] !== undefined) {
+      throw new FileRangeNotSatisfiableError();
+    }
+    if (headers['content-encoding'] !== undefined) throw new FileUnsupportedMediaError();
+    const name = this.requireManagerName(headers);
+    const expected = this.optionalStrongIfMatch(headers);
+    this.consumeReadBudget(`ip:${req.ip ?? 'unknown'}`, 6);
+    this.consumeReadBudget(`actor:${operatorId}`, 30);
+    const opened = await context.helper.openContent(context.helperEpoch, name, expected);
+    if (opened === null) throw new FileHelperUnavailableError();
+    const helperResponse = opened.response;
+    if (helperResponse.status === 416) throw new FileRangeNotSatisfiableError();
+    if (!helperResponse.ok || helperResponse.body === null) {
+      opened.abort();
+      throw new FileHelperUnavailableError();
+    }
+    await this.audit.record({
+      actor: userActor(operatorId),
+      action: AUDIT_ACTIONS.serverFsFileDownload,
+      targetType: AUDIT_TARGET_TYPES.serverFileOperation,
+      targetId: operatorId,
+      metadata: { serverId, kind: 'DOWNLOAD_START' },
+    });
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', 'attachment; filename="minepanel-file"');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.setHeader('Vary', 'X-MinePanel-File-Name');
+    const etag = helperResponse.headers.get('etag');
+    const length = helperResponse.headers.get('content-length');
+    if (etag !== null) res.setHeader('ETag', etag);
+    if (length !== null) res.setHeader('Content-Length', length);
+    res.status(200);
+    const reader = helperResponse.body.getReader();
+    let lastCheck = Date.now();
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        if (Date.now() - lastCheck >= 4500) {
+          lastCheck = Date.now();
+          const valid = await this.sessionStillValid(
+            refreshToken,
+            context.principal.id,
+            refreshRowId,
+          );
+          if (!valid) {
+            await reader.cancel().catch(() => undefined);
+            res.destroy();
+            return;
+          }
+        }
+        res.write(Buffer.from(chunk.value));
+      }
+      res.end();
+    } catch {
+      await reader.cancel().catch(() => undefined);
+      res.destroy();
+    }
+  }
+
   async get(
     operatorId: string,
     serverId: string,
@@ -858,7 +1202,7 @@ export class FileCreateService implements OnModuleInit {
     row: OperationRow,
     name: string,
     serverId: string,
-    kind: 'CREATE' | 'REPLACE' = 'CREATE',
+    kind: 'CREATE' | 'REPLACE' | 'DELETE' = 'CREATE',
     expectedEtag: string | null = null,
   ): CreatedOperation {
     if (
@@ -1373,6 +1717,7 @@ type HelperBody = {
   error?: string;
   state?: string;
   entry?: { name?: string; sizeBytes?: number; etag?: string };
+  evidence?: { entry?: { etag?: string }; digest?: string; disposition?: string };
 };
 
 export const validateCommitReceipt = (

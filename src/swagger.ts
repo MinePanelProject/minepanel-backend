@@ -31,23 +31,24 @@ export const setupSwagger = (app: INestApplication, configService: ConfigService
 
   const document = SwaggerModule.createDocument(app, config);
   const filesystem = readFilesystemConfig(configService);
-  for (const path of Object.keys(document.paths)) {
-    const lower = path.toLowerCase();
+  for (const filePath of Object.keys(document.paths)) {
+    const lower = filePath.toLowerCase();
     if (!lower.includes('/files')) continue;
-    const filePath = lower.includes('operations') && !filesystem.writesEnabled;
-    const managerOnly = !filesystem.fileManagerEnabled;
-    if (!filesystem.writesEnabled) delete document.paths[path];
-    else if (filePath) delete document.paths[path];
-    else if (managerOnly) {
-      const item7 = /\/files\/content$/u.test(lower) || /\/files\/operations\//u.test(lower);
-      if (!item7) delete document.paths[path];
-      else if (document.paths[path] !== undefined) {
-        for (const method of Object.keys(document.paths[path])) {
-          if (lower.endsWith('/files/content') && method.toLowerCase() === 'put') {
-            // item-7 create stays documented; replace is documented as same path.
-          }
-        }
-      }
+    if (!filesystem.writesEnabled) {
+      delete document.paths[filePath];
+      continue;
+    }
+    if (filesystem.fileManagerEnabled) continue;
+    const item7 = /\/files\/content$/u.test(lower) || /\/files\/operations\/[^/]+$/u.test(lower);
+    if (!item7) {
+      delete document.paths[filePath];
+      continue;
+    }
+    const pathItem = document.paths[filePath];
+    if (pathItem !== undefined && /\/files\/content$/u.test(lower)) {
+      delete pathItem.delete;
+      delete pathItem.get;
+      delete pathItem.patch;
     }
   }
   SwaggerModule.setup('docs', app, document);

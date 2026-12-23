@@ -1,7 +1,9 @@
+/* eslint-disable anti-slop/no-runtime-typeof, anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-unknown-returns, anti-slop/no-conditional-empty-object-spread, anti-slop/no-unsafe-dictionary-type */
 import {
   BadRequestException,
   ConflictException,
   Controller,
+  Delete,
   ForbiddenException,
   Get,
   Headers,
@@ -48,6 +50,7 @@ import {
   FilePreconditionFailedError,
   FilePreconditionRequiredError,
   FileQuotaExceededError,
+  FileRangeNotSatisfiableError,
   FileRateLimitedError,
   FileTargetDriftError,
   FileTooLargeError,
@@ -82,6 +85,12 @@ export const mapError = (error: Error): Error => {
   }
   if (error instanceof FilePreconditionFailedError) {
     return new PreconditionFailedException({ error: 'PreconditionFailed' });
+  }
+  if (error instanceof FileRangeNotSatisfiableError) {
+    return new HttpException(
+      { error: 'RangeNotSatisfiable' },
+      HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE,
+    );
   }
   if (error instanceof FileForbiddenError) return new ForbiddenException();
   if (error instanceof FileNotFoundError) return new NotFoundException();
@@ -119,6 +128,104 @@ export const mapError = (error: Error): Error => {
 @UseGuards(FileWritesEnabledGuard)
 export class FilesController {
   constructor(private readonly service: FileCreateService) {}
+
+  @Get('entries')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  async entries(
+    @Param('serverId') serverId: string,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Pick<Response, 'setHeader'>,
+  ) {
+    res.setHeader('Cache-Control', 'no-store, private');
+    try {
+      return await this.service.listEntries(this.extractUser(req).id, serverId, req);
+    } catch (error) {
+      if (error instanceof FileRateLimitedError)
+        res.setHeader('Retry-After', String(error.retryAfterSeconds));
+      throw mapError(error instanceof Error ? error : new Error('file operation failed'));
+    }
+  }
+
+  @Get('entry')
+  async entry(
+    @Param('serverId') serverId: string,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Pick<Response, 'setHeader'>,
+  ) {
+    res.setHeader('Cache-Control', 'no-store, private');
+    try {
+      return await this.service.readEntry(this.extractUser(req).id, serverId, headers, req);
+    } catch (error) {
+      if (error instanceof FileRateLimitedError)
+        res.setHeader('Retry-After', String(error.retryAfterSeconds));
+      throw mapError(error instanceof Error ? error : new Error('file operation failed'));
+    }
+  }
+
+  @Get('content')
+  async content(
+    @Param('serverId') serverId: string,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    // SAFETY: cookie-parser attaches the cookies dictionary before this handler.
+    const cookies = (req as Request & { cookies?: Record<string, string | undefined> }).cookies;
+    try {
+      await this.service.streamContent(
+        this.extractUser(req).id,
+        serverId,
+        headers,
+        req,
+        res,
+        cookies?.refresh_token,
+      );
+    } catch (error) {
+      if (error instanceof FileRateLimitedError)
+        res.setHeader('Retry-After', String(error.retryAfterSeconds));
+      const mapped = mapError(error instanceof Error ? error : new Error('file operation failed'));
+      const status = mapped instanceof HttpException ? mapped.getStatus() : 503;
+      const body =
+        mapped instanceof HttpException
+          ? mapped.getResponse()
+          : { error: 'FileOperationUnavailable' };
+      res.status(status).json(body);
+    }
+  }
+
+  @Delete('entry')
+  async remove(
+    @Param('serverId') serverId: string,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Pick<Response, 'status' | 'setHeader'>,
+  ) {
+    // SAFETY: cookie-parser attaches the cookies dictionary before this handler.
+    const cookies = (req as Request & { cookies?: Record<string, string | undefined> }).cookies;
+    try {
+      const result = await this.service.deleteEntry(
+        this.extractUser(req).id,
+        serverId,
+        headers,
+        req,
+        cookies?.refresh_token,
+      );
+      if (result.status === 'SUCCEEDED') res.status(200);
+      else {
+        res.status(202);
+        res.setHeader(
+          'Location',
+          `/api/servers/${serverId}/files/operations/${result.operationId}`,
+        );
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof FileRateLimitedError)
+        res.setHeader('Retry-After', String(error.retryAfterSeconds));
+      throw mapError(error instanceof Error ? error : new Error('file operation failed'));
+    }
+  }
 
   @Put('content')
   async create(

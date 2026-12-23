@@ -157,6 +157,26 @@ async function bootstrap() {
     origin: canonicalOrigin,
     credentials: true,
     exposedHeaders: [...EXPOSED_HEADERS, 'ETag'],
+    allowedHeaders: filesystemConfig.fileManagerEnabled
+      ? [
+          'Content-Type',
+          'Authorization',
+          'If-None-Match',
+          'If-Match',
+          'Idempotency-Key',
+          'X-MinePanel-File-Name',
+          'X-Request-Id',
+          'X-Forwarded-For',
+        ]
+      : [
+          'Content-Type',
+          'Authorization',
+          'If-None-Match',
+          'Idempotency-Key',
+          'X-MinePanel-File-Name',
+          'X-Request-Id',
+          'X-Forwarded-For',
+        ],
     methods: filesystemConfig.fileManagerEnabled
       ? ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
       : ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'OPTIONS'],
