@@ -5,6 +5,7 @@ import { IdentityService } from './identity.service';
 const makeUser = (overrides: Partial<User> = {}): User => ({
   id: 'user-1',
   email: 'user@example.com',
+  emailRevision: 1,
   username: 'player',
   passwordHash: null,
   googleId: 'google-user-1',

@@ -25,6 +25,7 @@ import { UsersService } from './users.service';
 const makeUser = (overrides: Partial<User> = {}): User => ({
   id: 'user-1',
   email: 'user@example.com',
+  emailRevision: 1,
   username: 'player',
   passwordHash: '$2b$10$abcdefghijklmnopqrstuv',
   googleId: null,

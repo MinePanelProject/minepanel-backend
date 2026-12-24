@@ -1,0 +1,184 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { ConfigService } from '@nestjs/config';
+import { normalizeMailbox } from './email-address';
+import {
+  isPublicIp,
+  parseAllowedIps,
+  parseNotificationsFlag,
+  parseIpRange,
+  readNotificationsConfig,
+} from './notification-config';
+
+const makeConfig = (values: Record<string, string | undefined>): ConfigService =>
+  // SAFETY: ConfigService.get only reads the provided map in this unit test.
+  ({ get: (key: string) => values[key] }) as unknown as ConfigService;
+
+const withSecretFile = (content: string, mode: number): { file: string; dir: string } => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notif-config-'));
+  const file = path.join(dir, 'smtp-password');
+  fs.writeFileSync(file, content, { mode });
+  fs.chmodSync(file, mode);
+  return { file, dir };
+};
+
+const validEnv = (passwordFile: string): Record<string, string> => ({
+  SERVER_NOTIFICATIONS_ENABLED: 'true',
+  SERVER_NOTIFICATIONS_SMTP_ENABLED: 'true',
+  NOTIFICATIONS_SMTP_HOST: 'relay.example.com',
+  NOTIFICATIONS_SMTP_PORT: '465',
+  NOTIFICATIONS_SMTP_FROM: 'notify@example.com',
+  NOTIFICATIONS_SMTP_ALLOWED_IPS: '8.8.8.8/32',
+  NOTIFICATIONS_SMTP_USERNAME: 'relay-user',
+  NOTIFICATIONS_SMTP_PASSWORD_FILE: passwordFile,
+  NOTIFICATIONS_SMTP_CONFIG_REVISION: 'r1',
+  NOTIFICATIONS_PUBLIC_URL: 'https://panel.example.com',
+});
+
+describe('notification flags and static SMTP configuration', () => {
+  it('parses only exact true/false literals and disables on anything else', () => {
+    expect(parseNotificationsFlag('true')).toEqual({ enabled: true, invalid: false });
+    expect(parseNotificationsFlag('false')).toEqual({ enabled: false, invalid: false });
+    expect(parseNotificationsFlag(undefined)).toEqual({ enabled: false, invalid: false });
+    expect(parseNotificationsFlag('TRUE')).toEqual({ enabled: false, invalid: true });
+    expect(parseNotificationsFlag('1')).toEqual({ enabled: false, invalid: true });
+  });
+
+  it('keeps email disabled unless the main feature flag is enabled', () => {
+    const { file, dir } = withSecretFile('s3cret\n', 0o600);
+    try {
+      const config = readNotificationsConfig(
+        makeConfig({ ...validEnv(file), SERVER_NOTIFICATIONS_ENABLED: 'false' }),
+      );
+      expect(config.email).toBe(false);
+      expect(config.smtp).toBeNull();
+      expect(config.warnings).toContain(
+        'email notifications require the main notifications feature flag',
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('builds an effective email relay config from static env and a 0600 secret file', () => {
+    const { file, dir } = withSecretFile('s3cret-pass\n', 0o600);
+    try {
+      const config = readNotificationsConfig(makeConfig(validEnv(file)));
+      expect(config.email).toBe(true);
+      expect(config.smtp?.host).toBe('relay.example.com');
+      expect(config.smtp?.port).toBe(465);
+      expect(config.smtp?.implicitTls).toBe(true);
+      expect(config.smtp?.from).toBe('notify@example.com');
+      expect(config.smtp?.username).toBe('relay-user');
+      expect(config.smtp?.password).toBe('s3cret-pass');
+      expect(config.smtp?.allowedIps).toEqual([
+        { address: '8.8.8.8', prefix: 32, family: 4 },
+      ]);
+      expect(config.smtp?.preferencesUrl).toBe(
+        'https://panel.example.com/notifications/preferences',
+      );
+      expect(JSON.stringify(config.warnings)).not.toContain('s3cret-pass');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects private, loopback and metadata relay IPs in the allowlist', () => {
+    const { file, dir } = withSecretFile('pass\n', 0o600);
+    try {
+      for (const allowed of ['127.0.0.1/32', '10.0.0.5', '169.254.169.254', '::1', 'fd00::1']) {
+        const config = readNotificationsConfig(
+          makeConfig({ ...validEnv(file), NOTIFICATIONS_SMTP_ALLOWED_IPS: allowed }),
+        );
+        expect(config.email).toBe(false);
+        expect(config.smtp).toBeNull();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects invalid hostnames, ports, senders, revisions and insecure public URLs', () => {
+    const { file, dir } = withSecretFile('pass\n', 0o600);
+    try {
+      const cases: Array<Record<string, string>> = [
+        { NOTIFICATIONS_SMTP_HOST: '8.8.8.8' },
+        { NOTIFICATIONS_SMTP_HOST: 'localhost' },
+        { NOTIFICATIONS_SMTP_PORT: '25' },
+        { NOTIFICATIONS_SMTP_FROM: 'MinePanel <notify@example.com>' },
+        { NOTIFICATIONS_SMTP_FROM: 'notify@example.com\r\nBcc: x@example.com' },
+        { NOTIFICATIONS_SMTP_CONFIG_REVISION: '' },
+        { NOTIFICATIONS_PUBLIC_URL: 'http://panel.example.com' },
+        { NOTIFICATIONS_PUBLIC_URL: 'https://panel.example.com/path' },
+        { NOTIFICATIONS_SMTP_PASSWORD_FILE: '' },
+      ];
+      for (const override of cases) {
+        const config = readNotificationsConfig(makeConfig({ ...validEnv(file), ...override }));
+        expect(config.email).toBe(false);
+        expect(config.smtp).toBeNull();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a secret file readable by group or others and a missing secret file', () => {
+    const wide = withSecretFile('pass\n', 0o644);
+    try {
+      const config = readNotificationsConfig(makeConfig(validEnv(wide.file)));
+      expect(config.email).toBe(false);
+    } finally {
+      fs.rmSync(wide.dir, { recursive: true, force: true });
+    }
+    const missing = readNotificationsConfig(
+      makeConfig(validEnv(path.join(os.tmpdir(), 'does-not-exist-smtp-secret'))),
+    );
+    expect(missing.email).toBe(false);
+  });
+
+  it('reports an invalid SMTP feature flag separately', () => {
+    const config = readNotificationsConfig(
+      makeConfig({ SERVER_NOTIFICATIONS_ENABLED: 'true', SERVER_NOTIFICATIONS_SMTP_ENABLED: 'yes' }),
+    );
+    expect(config.smtpInvalidFlag).toBe(true);
+    expect(config.email).toBe(false);
+  });
+});
+
+describe('IP classification and mailbox validation', () => {
+  it('classifies globally routable unicast addresses only', () => {
+    expect(isPublicIp('8.8.8.8')).toBe(true);
+    expect(isPublicIp('203.0.113.10')).toBe(false);
+    expect(isPublicIp('10.0.0.1')).toBe(false);
+    expect(isPublicIp('172.16.5.4')).toBe(false);
+    expect(isPublicIp('192.168.1.1')).toBe(false);
+    expect(isPublicIp('127.0.0.1')).toBe(false);
+    expect(isPublicIp('169.254.169.254')).toBe(false);
+    expect(isPublicIp('100.64.0.1')).toBe(false);
+    expect(isPublicIp('::1')).toBe(false);
+    expect(isPublicIp('fd00::1')).toBe(false);
+    expect(isPublicIp('fe80::1')).toBe(false);
+    expect(isPublicIp('::ffff:8.8.8.8')).toBe(false);
+    expect(isPublicIp('2001:4860:4860::8888')).toBe(true);
+  });
+
+  it('accepts single ranges and rejects overly broad prefixes', () => {
+    expect(parseIpRange('8.8.8.8')).toEqual({ address: '8.8.8.8', prefix: 32, family: 4 });
+    expect(parseIpRange('8.8.8.0/24')).not.toBeNull();
+    expect(parseIpRange('8.0.0.0/4')).toBeNull();
+    expect(parseAllowedIps('8.8.8.8, 2001:4860:4860::8888')).toHaveLength(2);
+    expect(parseAllowedIps('')).toBeNull();
+  });
+
+  it('accepts only one plain mailbox without control characters', () => {
+    expect(normalizeMailbox('User@Example.COM')).toBe('User@example.com');
+    expect(normalizeMailbox('notify@example.com')).toBe('notify@example.com');
+    expect(normalizeMailbox('a@b')).toBeNull();
+    expect(normalizeMailbox('notify@example.com\r\nBcc: x@example.com')).toBeNull();
+    expect(normalizeMailbox('Mine <notify@example.com>')).toBeNull();
+    expect(normalizeMailbox('a@example.com,b@example.com')).toBeNull();
+    expect(normalizeMailbox('.a@example.com')).toBeNull();
+    expect(normalizeMailbox('')).toBeNull();
+  });
+});

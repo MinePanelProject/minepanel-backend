@@ -45,7 +45,7 @@ export interface PanelCapabilities {
     filesystemWrites: boolean;
     fileManager: boolean;
     schedulerBackup: boolean;
-    notifications: { inApp: boolean };
+    notifications: { inApp: boolean; email: boolean; webhook: boolean };
   };
 }
 
@@ -85,6 +85,7 @@ export class AppController {
     res.setHeader('Cache-Control', 'no-store');
 
     const filesystem = readFilesystemConfig(this.configService);
+    const notifications = readNotificationsConfig(this.configService);
     return {
       name: this.configService.get<string>('PANEL_NAME', 'MinePanel'),
       version: resolvePanelVersion(this.configService.get<string>('PANEL_VERSION')),
@@ -122,7 +123,11 @@ export class AppController {
           filesystemWrites: filesystem.writesEnabled,
           fileManager: filesystem.fileManagerEnabled,
           schedulerBackup: backupAdmissionEnabled(this.configService),
-          notifications: { inApp: readNotificationsConfig(this.configService).enabled },
+          notifications: {
+            inApp: notifications.enabled,
+            email: notifications.email,
+            webhook: false,
+          },
         },
       },
     };

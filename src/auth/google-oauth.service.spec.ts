@@ -11,6 +11,7 @@ const CHALLENGE = 'A'.repeat(43);
 const makeUser = (overrides: Partial<User> = {}): User => ({
   id: 'user-1',
   email: 'player@example.com',
+  emailRevision: 1,
   username: 'player',
   passwordHash: null,
   googleId: 'google-subject',

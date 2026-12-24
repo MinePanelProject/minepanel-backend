@@ -2,7 +2,7 @@ import type { User } from 'src/db/schema';
 
 export type PublicUser = Omit<
   User,
-  'passwordHash' | 'tempPasswordHash' | 'totpBackupCodes' | 'totpSecret'
+  'passwordHash' | 'tempPasswordHash' | 'totpBackupCodes' | 'totpSecret' | 'emailRevision'
 >;
 
 export const toPublicUser = ({
@@ -10,5 +10,6 @@ export const toPublicUser = ({
   tempPasswordHash: _tempPasswordHash,
   totpBackupCodes: _totpBackupCodes,
   totpSecret: _totpSecret,
+  emailRevision: _emailRevision,
   ...user
 }: User): PublicUser => user;

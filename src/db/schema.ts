@@ -88,6 +88,7 @@ export const users = pgTable('users', {
     .primaryKey()
     .$defaultFn(() => crypto.randomUUID()),
   email: varchar('email', { length: 254 }).notNull().unique(),
+  emailRevision: integer('email_revision').default(1).notNull(),
   username: varchar('username', { length: 32 }).notNull().unique(),
   passwordHash: text('password_hash'),
   googleId: text('google_id').unique(),
@@ -973,6 +974,11 @@ export const notificationControl = pgTable(
     leaderGeneration: bigint('leader_generation', { mode: 'number' }).default(0).notNull(),
     leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
     lastPollAt: timestamp('last_poll_at', { withTimezone: true }),
+    emailActivationXid: xid8('email_activation_xid'),
+    deliveryOwner: text('delivery_owner'),
+    deliveryGeneration: bigint('delivery_generation', { mode: 'number' }).default(0).notNull(),
+    deliveryLeaseExpiresAt: timestamp('delivery_lease_expires_at', { withTimezone: true }),
+    deliveryStarts: integer('delivery_starts').default(0).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true })
       .defaultNow()
@@ -983,6 +989,10 @@ export const notificationControl = pgTable(
     check(
       'notification_control_singleton_check',
       sql`${table.id} = 'singleton' AND ${table.epoch} >= 1 AND ${table.leaderGeneration} >= 0 AND ${table.sourceSeq} >= 0`,
+    ),
+    check(
+      'notification_control_delivery_check',
+      sql`${table.deliveryGeneration} >= 0 AND ${table.deliveryStarts} >= 0`,
     ),
   ],
 );
@@ -995,7 +1005,9 @@ export const notificationPreferences = pgTable(
       .references(() => users.id, { onDelete: 'cascade' }),
     version: integer('version').default(1).notNull(),
     inAppEnabled: boolean('in_app_enabled').default(false).notNull(),
+    emailEnabled: boolean('email_enabled').default(false).notNull(),
     startXid: xid8('start_xid').default(sql`pg_current_xact_id()`).notNull(),
+    emailStartXid: xid8('email_start_xid').default(sql`pg_current_xact_id()`).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true })
       .defaultNow()
@@ -1016,7 +1028,9 @@ export const notificationRules = pgTable(
     scopeKey: text('scope_key').notNull(),
     serverId: text('server_id').references(() => servers.id, { onDelete: 'cascade' }),
     inApp: boolean('in_app').default(false).notNull(),
+    email: boolean('email').default(false).notNull(),
     startXid: xid8('start_xid').default(sql`pg_current_xact_id()`).notNull(),
+    emailStartXid: xid8('email_start_xid').default(sql`pg_current_xact_id()`).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
@@ -1034,6 +1048,7 @@ export const notificationRules = pgTable(
       'notification_rules_scope_check',
       sql`(${table.topic} = 'ACCOUNT_SECURITY' AND ${table.serverId} IS NULL AND ${table.scopeKey} = 'self') OR (${table.topic} <> 'ACCOUNT_SECURITY' AND ${table.serverId} IS NOT NULL AND ${table.scopeKey} = 'server:' || ${table.serverId})`,
     ),
+    check('notification_rules_email_in_app_check', sql`NOT ${table.email} OR ${table.inApp}`),
   ],
 );
 
@@ -1087,6 +1102,132 @@ export const notificationDedupe = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [index('notification_dedupe_expiry_idx').on(table.expiresAt)],
+);
+
+export const notificationEmailContacts = pgTable(
+  'notification_email_contacts',
+  {
+    userId: text('user_id')
+      .primaryKey()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    emailRevision: integer('email_revision').notNull(),
+    verifiedAt: timestamp('verified_at', { withTimezone: true }).notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('notification_email_contacts_expiry_idx').on(table.expiresAt),
+    check(
+      'notification_email_contacts_revision_check',
+      sql`${table.emailRevision} >= 1 AND ${table.expiresAt} > ${table.verifiedAt}`,
+    ),
+  ],
+);
+
+export const notificationEmailChallenges = pgTable(
+  'notification_email_challenges',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    emailRevision: integer('email_revision').notNull(),
+    codeDigest: text('code_digest'),
+    digestCommittedAt: timestamp('digest_committed_at', { withTimezone: true }),
+    failures: integer('failures').default(0).notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    closedAt: timestamp('closed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('notification_email_challenges_live_unique')
+      .on(table.userId)
+      .where(sql`${table.closedAt} IS NULL`),
+    index('notification_email_challenges_expiry_idx').on(table.expiresAt),
+    check(
+      'notification_email_challenges_state_check',
+      sql`${table.emailRevision} >= 1 AND ${table.failures} >= 0 AND ${table.failures} <= 5 AND ${table.expiresAt} > ${table.createdAt} AND ((${table.codeDigest} IS NULL) = (${table.digestCommittedAt} IS NULL)) AND (${table.codeDigest} IS NULL OR ${table.codeDigest} ~ '^[0-9a-f]{64}$')`,
+    ),
+  ],
+);
+
+export const notificationDeliveries = pgTable(
+  'notification_deliveries',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    channel: text('channel').notNull(),
+    targetKind: text('target_kind').notNull(),
+    inboxId: uuid('inbox_id').references(() => notificationInbox.id, { onDelete: 'set null' }),
+    challengeId: uuid('challenge_id').references(() => notificationEmailChallenges.id, {
+      onDelete: 'set null',
+    }),
+    configRevision: text('config_revision').notNull(),
+    preferenceVersion: integer('preference_version').notNull(),
+    contactRevision: integer('contact_revision').notNull(),
+    state: text('state').notNull(),
+    safeReason: text('safe_reason'),
+    attemptCount: integer('attempt_count').default(0).notNull(),
+    claimGeneration: bigint('claim_generation', { mode: 'number' }).default(0).notNull(),
+    owner: text('owner'),
+    leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+    readyAt: timestamp('ready_at', { withTimezone: true }).defaultNow().notNull(),
+    intentAt: timestamp('intent_at', { withTimezone: true }),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    uniqueIndex('notification_deliveries_inbox_channel_unique')
+      .on(table.inboxId, table.channel)
+      .where(sql`${table.inboxId} IS NOT NULL`),
+    uniqueIndex('notification_deliveries_challenge_channel_unique')
+      .on(table.challengeId, table.channel)
+      .where(sql`${table.challengeId} IS NOT NULL`),
+    index('notification_deliveries_ready_idx')
+      .on(table.readyAt, table.id)
+      .where(sql`${table.state} IN ('QUEUED','RETRY_WAIT')`),
+    index('notification_deliveries_lease_idx')
+      .on(table.leaseExpiresAt)
+      .where(sql`${table.state} IN ('CLAIMED','INTENT')`),
+    index('notification_deliveries_expiry_idx').on(table.expiresAt),
+    check(
+      'notification_deliveries_state_check',
+      sql`${table.channel} = 'email'
+        AND ${table.targetKind} IN ('NOTIFICATION','VERIFICATION')
+        AND ${table.state} IN ('QUEUED','RETRY_WAIT','CLAIMED','INTENT','DELIVERED','FAILED','SUPPRESSED','EXPIRED','UNKNOWN')
+        AND ${table.preferenceVersion} >= 1
+        AND ${table.contactRevision} >= 1
+        AND ${table.attemptCount} >= 0 AND ${table.attemptCount} <= 3
+        AND ${table.claimGeneration} >= 0
+        AND ${table.expiresAt} > ${table.createdAt}
+        AND ((${table.targetKind} = 'NOTIFICATION' AND ${table.challengeId} IS NULL) OR (${table.targetKind} = 'VERIFICATION' AND ${table.inboxId} IS NULL))
+        AND ((${table.state} IN ('CLAIMED','INTENT')) = (${table.owner} IS NOT NULL))
+        AND ((${table.state} IN ('CLAIMED','INTENT')) = (${table.leaseExpiresAt} IS NOT NULL))
+        AND (${table.state} <> 'INTENT' OR ${table.intentAt} IS NOT NULL)
+        AND (${table.finishedAt} IS NULL OR ${table.state} IN ('DELIVERED','FAILED','SUPPRESSED','EXPIRED','UNKNOWN'))`,
+    ),
+  ],
+);
+
+export const notificationRateBuckets = pgTable(
+  'notification_rate_buckets',
+  {
+    bucketKey: text('bucket_key').primaryKey(),
+    count: integer('count').default(0).notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    index('notification_rate_buckets_expiry_idx').on(table.expiresAt),
+    check('notification_rate_buckets_count_check', sql`${table.count} >= 0`),
+  ],
 );
 
 // --- Inferred types ---

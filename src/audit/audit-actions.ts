@@ -44,6 +44,7 @@ export const AUDIT_ACTIONS = {
   serverFsFileReconcile: 'server.fs.file.reconcile',
   notificationPreferencesChanged: 'notification.preferences.changed',
   notificationUnsubscribed: 'notification.unsubscribed',
+  notificationEmailVerified: 'notification.email.verified',
   serverBackupCreate: 'server.backup.create',
   serverBackupDownloadStarted: 'server.backup.download.started',
   serverBackupDownloadFinished: 'server.backup.download.finished',

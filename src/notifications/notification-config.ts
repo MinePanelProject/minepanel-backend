@@ -1,10 +1,47 @@
+import fs from 'node:fs';
+import net from 'node:net';
 import type { ConfigService } from '@nestjs/config';
+import { normalizeMailbox } from './email-address';
 
 export const NOTIFICATIONS_ENABLED_ENV = 'SERVER_NOTIFICATIONS_ENABLED';
+export const NOTIFICATIONS_SMTP_ENABLED_ENV = 'SERVER_NOTIFICATIONS_SMTP_ENABLED';
+export const SMTP_HOST_ENV = 'NOTIFICATIONS_SMTP_HOST';
+export const SMTP_PORT_ENV = 'NOTIFICATIONS_SMTP_PORT';
+export const SMTP_FROM_ENV = 'NOTIFICATIONS_SMTP_FROM';
+export const SMTP_ALLOWED_IPS_ENV = 'NOTIFICATIONS_SMTP_ALLOWED_IPS';
+export const SMTP_USERNAME_ENV = 'NOTIFICATIONS_SMTP_USERNAME';
+export const SMTP_PASSWORD_FILE_ENV = 'NOTIFICATIONS_SMTP_PASSWORD_FILE';
+export const SMTP_CA_FILE_ENV = 'NOTIFICATIONS_SMTP_CA_FILE';
+export const SMTP_REVISION_ENV = 'NOTIFICATIONS_SMTP_CONFIG_REVISION';
+export const PUBLIC_URL_ENV = 'NOTIFICATIONS_PUBLIC_URL';
+
+export interface IpRange {
+  address: string;
+  prefix: number;
+  family: 4 | 6;
+}
+
+export interface SmtpRelayConfig {
+  host: string;
+  port: number;
+  implicitTls: boolean;
+  from: string;
+  username: string | null;
+  password: string | null;
+  caPem: string | null;
+  allowedIps: IpRange[];
+  revision: string;
+  preferencesUrl: string;
+}
 
 export interface NotificationsConfig {
   enabled: boolean;
   invalidFlag: boolean;
+  smtpEnabled: boolean;
+  smtpInvalidFlag: boolean;
+  email: boolean;
+  smtp: SmtpRelayConfig | null;
+  warnings: string[];
 }
 
 export const parseNotificationsFlag = (value: string | undefined) => {
@@ -13,7 +50,296 @@ export const parseNotificationsFlag = (value: string | undefined) => {
   return { enabled: false, invalid: true };
 };
 
+const HOSTNAME_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+const REVISION = /^[A-Za-z0-9._-]{1,64}$/u;
+const USERNAME = /^[^\s\u0000-\u001f\u007f]{1,255}$/u;
+
+export const isCanonicalHostname = (value: string): boolean => {
+  if (value.length === 0 || value.length > 253) return false;
+  if (value !== value.trim()) return false;
+  if (net.isIP(value) !== 0) return false;
+  const labels = value.toLowerCase().split('.');
+  if (labels.length < 2) return false;
+  if (!labels.every((label) => HOSTNAME_LABEL.test(label))) return false;
+  return !/^[0-9]+$/u.test(labels.at(-1) ?? '');
+};
+
+const ipv4ToInt = (address: string): number | null => {
+  const parts = address.split('.');
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/u.test(part)) return null;
+    const octet = Number(part);
+    if (octet > 255) return null;
+    value = value * 256 + octet;
+  }
+  return value;
+};
+
+const IPV4_BLOCKED: Array<[string, number]> = [
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.0.0.0', 24],
+  ['192.0.2.0', 24],
+  ['192.88.99.0', 24],
+  ['192.168.0.0', 16],
+  ['198.18.0.0', 15],
+  ['198.51.100.0', 24],
+  ['203.0.113.0', 24],
+  ['224.0.0.0', 4],
+  ['240.0.0.0', 4],
+];
+
+const ipv4InRange = (value: number, base: string, prefix: number): boolean => {
+  const baseValue = ipv4ToInt(base);
+  if (baseValue === null) return false;
+  if (prefix === 0) return true;
+  const mask = prefix === 32 ? 0xffffffff : (~((1 << (32 - prefix)) - 1) & 0xffffffff) >>> 0;
+  return ((value & mask) >>> 0) === ((baseValue & mask) >>> 0);
+};
+
+/** Globally routable unicast IPv4 only; blocks private, loopback, link-local/metadata, CGNAT, documentation, multicast and reserved ranges. */
+export const isPublicIpv4 = (address: string): boolean => {
+  const value = ipv4ToInt(address);
+  if (value === null) return false;
+  for (const [base, prefix] of IPV4_BLOCKED) {
+    if (ipv4InRange(value, base, prefix)) return false;
+  }
+  return true;
+};
+
+const parseIpv6 = (address: string): number[] | null => {
+  if (!address.includes(':')) return null;
+  const lower = address.toLowerCase();
+  const [headRaw, tailRaw, extra] = lower.split('::');
+  if (extra !== undefined) return null;
+  const parseSide = (side: string): number[] | null => {
+    if (side.length === 0) return [];
+    const groups = side.split(':');
+    const out: number[] = [];
+    for (const [index, group] of groups.entries()) {
+      if (group.includes('.')) {
+        if (index !== groups.length - 1) return null;
+        const v4 = ipv4ToInt(group);
+        if (v4 === null) return null;
+        out.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+        continue;
+      }
+      if (!/^[0-9a-f]{1,4}$/u.test(group)) return null;
+      out.push(Number.parseInt(group, 16));
+    }
+    return out;
+  };
+  if (tailRaw === undefined) {
+    const groups = parseSide(headRaw ?? '');
+    return groups !== null && groups.length === 8 ? groups : null;
+  }
+  const head = parseSide(headRaw ?? '');
+  const tail = parseSide(tailRaw);
+  if (head === null || tail === null) return null;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 1) return null;
+  return [...head, ...Array<number>(missing).fill(0), ...tail];
+};
+
+/** Globally routable unicast IPv6 only; blocks loopback, ULA, link-local, documentation, transition, multicast and IPv4-mapped forms. */
+export const isPublicIpv6 = (address: string): boolean => {
+  const groups = parseIpv6(address);
+  if (groups === null) return false;
+  const [g0 = 0, g1 = 0] = groups;
+  if (groups.every((group) => group === 0)) return false;
+  if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) return false;
+  if ((g0 & 0xffc0) === 0xfe80) return false;
+  if ((g0 & 0xfe00) === 0xfc00) return false;
+  if ((g0 & 0xff00) === 0xff00) return false;
+  if (g0 === 0x2001 && g1 === 0x0db8) return false;
+  if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010) return false;
+  if (g0 === 0x2001 && g1 === 0x0000) return false;
+  if (g0 === 0x2002) return false;
+  if (g0 === 0x0064 && g1 === 0xff9b) return false;
+  if (g0 === 0x0100 && g1 === 0) return false;
+  if (g0 === 0 && g1 === 0) return false;
+  const isMapped = groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff;
+  if (isMapped) return false;
+  return true;
+};
+
+export const isPublicIp = (address: string): boolean => {
+  const family = net.isIP(address);
+  if (family === 4) return isPublicIpv4(address);
+  if (family === 6) return isPublicIpv6(address);
+  return false;
+};
+
+export const parseIpRange = (raw: string): IpRange | null => {
+  const value = raw.trim();
+  if (value.length === 0) return null;
+  const [addressRaw, prefixRaw] = value.split('/');
+  const address = (addressRaw ?? '').trim();
+  const family = net.isIP(address);
+  if (family !== 4 && family !== 6) return null;
+  if (!isPublicIp(address)) return null;
+  let prefix = family === 4 ? 32 : 128;
+  if (prefixRaw !== undefined) {
+    if (!/^\d{1,3}$/u.test(prefixRaw)) return null;
+    prefix = Number(prefixRaw);
+    const minPrefix = family === 4 ? 8 : 32;
+    if (prefix < minPrefix || prefix > (family === 4 ? 32 : 128)) return null;
+  }
+  return { address: address.toLowerCase(), prefix, family };
+};
+
+export const parseAllowedIps = (raw: string): IpRange[] | null => {
+  const entries = raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (entries.length === 0 || entries.length > 16) return null;
+  const out: IpRange[] = [];
+  for (const entry of entries) {
+    const range = parseIpRange(entry);
+    if (range === null) return null;
+    out.push(range);
+  }
+  return out;
+};
+
+const readSecretFile = (filePath: string): { value: string } | { error: string } => {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return { error: 'file is not readable' };
+  }
+  if (!stat.isFile()) return { error: 'file is not a regular file' };
+  if ((stat.mode & 0o077) !== 0) return { error: 'file permissions are too broad' };
+  try {
+    const content = fs.readFileSync(filePath, 'utf8').replace(/\r?\n$/u, '');
+    if (content.length === 0 || content.length > 1024) return { error: 'file content is invalid' };
+    if (/[\r\n\u0000]/u.test(content)) return { error: 'file content is invalid' };
+    return { value: content };
+  } catch {
+    return { error: 'file is not readable' };
+  }
+};
+
+const parsePublicUrl = (raw: string | undefined): string | null => {
+  if (raw === undefined) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username !== '' || parsed.password !== '') return null;
+  if (parsed.search !== '' || parsed.hash !== '') return null;
+  if (parsed.pathname !== '/' && parsed.pathname !== '') return null;
+  return parsed.origin;
+};
+
+const parseSmtpConfig = (configService: ConfigService, warnings: string[]): SmtpRelayConfig | null => {
+  const rawHost = configService.get<string>(SMTP_HOST_ENV)?.trim() ?? '';
+  if (!isCanonicalHostname(rawHost)) {
+    warnings.push('notification SMTP host is not a canonical public DNS name; email disabled');
+    return null;
+  }
+  const rawPort = configService.get<string>(SMTP_PORT_ENV)?.trim() ?? '465';
+  if (rawPort !== '465' && rawPort !== '587') {
+    warnings.push('notification SMTP port must be 465 or 587; email disabled');
+    return null;
+  }
+  const from = normalizeMailbox(configService.get<string>(SMTP_FROM_ENV)?.trim());
+  if (from === null) {
+    warnings.push('notification SMTP sender is not a plain mailbox; email disabled');
+    return null;
+  }
+  const allowedIps = parseAllowedIps(configService.get<string>(SMTP_ALLOWED_IPS_ENV) ?? '');
+  if (allowedIps === null) {
+    warnings.push(
+      'notification SMTP allowed relay IPs are missing or not public unicast; email disabled',
+    );
+    return null;
+  }
+  const usernameRaw = configService.get<string>(SMTP_USERNAME_ENV)?.trim() ?? '';
+  const passwordFile = configService.get<string>(SMTP_PASSWORD_FILE_ENV)?.trim() ?? '';
+  let username: string | null = null;
+  let password: string | null = null;
+  if (usernameRaw !== '' || passwordFile !== '') {
+    if (usernameRaw === '' || passwordFile === '' || !USERNAME.test(usernameRaw)) {
+      warnings.push('notification SMTP credentials are incomplete; email disabled');
+      return null;
+    }
+    const secret = readSecretFile(passwordFile);
+    if ('error' in secret) {
+      warnings.push(`notification SMTP credential ${secret.error}; email disabled`);
+      return null;
+    }
+    username = usernameRaw;
+    password = secret.value;
+  }
+  const caFile = configService.get<string>(SMTP_CA_FILE_ENV)?.trim() ?? '';
+  let caPem: string | null = null;
+  if (caFile !== '') {
+    try {
+      const stat = fs.statSync(caFile);
+      const pem = stat.isFile() ? fs.readFileSync(caFile, 'utf8') : '';
+      if (pem.length === 0 || !pem.includes('-----BEGIN CERTIFICATE-----')) {
+        warnings.push('notification SMTP CA file is invalid; email disabled');
+        return null;
+      }
+      caPem = pem;
+    } catch {
+      warnings.push('notification SMTP CA file is not readable; email disabled');
+      return null;
+    }
+  }
+  const revision = configService.get<string>(SMTP_REVISION_ENV)?.trim() ?? '';
+  if (!REVISION.test(revision)) {
+    warnings.push('notification SMTP config revision is invalid; email disabled');
+    return null;
+  }
+  const publicUrl = parsePublicUrl(configService.get<string>(PUBLIC_URL_ENV));
+  if (publicUrl === null) {
+    warnings.push('notification public URL must be a bare https origin; email disabled');
+    return null;
+  }
+  return {
+    host: rawHost.toLowerCase(),
+    port: Number(rawPort),
+    implicitTls: rawPort === '465',
+    from,
+    username,
+    password,
+    caPem,
+    allowedIps,
+    revision,
+    preferencesUrl: `${publicUrl}/notifications/preferences`,
+  };
+};
+
 export const readNotificationsConfig = (configService: ConfigService): NotificationsConfig => {
   const flag = parseNotificationsFlag(configService.get<string>(NOTIFICATIONS_ENABLED_ENV));
-  return { enabled: flag.enabled, invalidFlag: flag.invalid };
+  const smtpFlag = parseNotificationsFlag(configService.get<string>(NOTIFICATIONS_SMTP_ENABLED_ENV));
+  const warnings: string[] = [];
+  let smtp: SmtpRelayConfig | null = null;
+  if (flag.enabled && smtpFlag.enabled) {
+    smtp = parseSmtpConfig(configService, warnings);
+  } else if (smtpFlag.enabled && !flag.enabled) {
+    warnings.push('email notifications require the main notifications feature flag');
+  }
+  return {
+    enabled: flag.enabled,
+    invalidFlag: flag.invalid,
+    smtpEnabled: smtpFlag.enabled,
+    smtpInvalidFlag: smtpFlag.invalid,
+    email: flag.enabled && smtpFlag.enabled && smtp !== null,
+    smtp,
+    warnings,
+  };
 };
