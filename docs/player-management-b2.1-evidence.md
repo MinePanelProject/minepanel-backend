@@ -225,3 +225,41 @@ therefore remains incomplete with no acceptance claim until a later reviewed cap
 scheduled trusted operator/account populates evidence and emits a private canary overlay
 using the procedure above; no public route, controller, capability, Swagger/`/api/info`
 field, write/journal, migration or flag enable is included in this branch.
+
+## Real capture seam verification (2026-12-24)
+
+Code seam fixes committed at `798f12b2ccefcd60f1199f00bd9da0969bba0c8c` (not
+pushed) were verified against the pinned image `itzg/minecraft-server:2026.8.2`
+(`sha256:efa878...b31d2ce4`) on Docker 29.9.3 / API 1.56 (linux/arm64), Java
+`jdk-25.0.4+7`, real headless PrismLauncher 12.0.0 Vanilla 1.21.1 client and
+disposable PG16 authorities. Verified producer facts: `Mounts[0].Mode == ""` with
+`RW == true` for the writable `/data` bind (canonicalized to `rw`, explicit `rw`
+fixture form remains accepted); container labels are exactly the 9 immutable
+`org.opencontainers.image.*` labels (`authors`, `created`, `description`, `licenses`,
+`revision f61f7219...`, `source`, `title`, `url`, `version 2026.8.2`) plus
+`minepanel.managed=true` and `minepanel.server-id`; flattened `Config.Env` is the 8
+reviewed baseline keys (`GID=1000`, `JAVA_HOME=/opt/java/openjdk`,
+`JAVA_VERSION=jdk-25.0.4+7`, `LANG=en_US.UTF-8`, `LANGUAGE=en_US:en`,
+`LC_ALL=en_US.UTF-8`, `PATH=/opt/java/openjdk/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/bin`,
+`UID=1000`) plus the managed-create keys. Non-TTY `rcon-cli` reply grammar v2 ends
+with one LF and no ANSI wrapper; captured zero-name hex are roster
+`5468657265206172652030206f662061206d6178206f6620323020706c6179657273206f6e6c696e653a200a`
+and whitelist-empty
+`546865726520617265206e6f2077686974656c697374656420706c61796572730a`.
+
+Matrix outcome (`workspaces/hephaestus/b2.1-real-capture-20261224-fixed/`):
+`online-wloff`, `online-wlon`, `offline-wloff`, `offline-wlon` all native PASS
+(50/50 assertions, 4/4 real join events, 2/2 native whitelist refusals), shipped
+parser accepted 4/4 rows, `runtimeConfigDigest` and `startupEnvelopeDigest` computed
+for every row, and the shipped service lane completed 4/4 with a real per-row
+private canary enrollment (each canary overlay built outside the repo from a
+reviewed candidate input; 4 candidate inputs and `ApprovedCapabilityRecord` data in
+`candidate-enrollment/` and `candidate-approved-capability.json`). The tracked
+normal sealed-enrollment module remains empty/frozen (0 handles); nothing was
+promoted into `APPROVED_CAPABILITY_EVIDENCE`. `HostConfig.Memory == 0` on
+`rpi-torino` (kernel `cgroup_disable=memory`) is recorded as an operational caveat;
+the shipped seam accepts the real non-negative 0 without fabrication. Remaining
+gates: execute the harness's `bounds-128`/`bounds-129` stopped-seeded boundary rows
+(implemented but not run in this pass), independent Argus rerun/review, and owner
+decision on the memory caveat; B2.1 remains INCOMPLETE, not merged, with flags
+false and no public route.
