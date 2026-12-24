@@ -190,3 +190,55 @@ run explicitly with `PLAYER_MANAGEMENT_CADDY_E2E=1 bunx jest --config
 required gate set. No B2.1 approved evidence, migrations, journal, writes or live
 services were changed; Stage 2/3 are committed only on the local worktree branch,
 with no push, merge or flag enablement.
+
+## Stage 7a — capacity-gate driver extension (owner decision `af0f6ea`, local branch only)
+
+Owner decision master `af0f6ea` (`SPEC.md` §17.2.8, `ROADMAP.md` §5.1): premerge Pi
+capacity gate uses the GC-stabilized steady-state RSS metric per Argus protocol
+(same canary/build, 3 off + 3 on arms, 600 s samples, existing warm-up identical
+both arms; after arm quiescence with no traffic, `Bun.gc(true)` twice 5 s apart,
+wait 30 s, sample `VmRSS` every 5 s for 30 s; value = median steady-state RSS;
+delta on minus off; 64 MiB limit unchanged). Raw sample-window min/mean/max and
+before/after-GC RSS remain mandatory and visible, evaluated separately against
+the documented container operational memory budget (nestjs compose service has
+no cgroup limit; reference is Pi host MemTotal minus 1024 MiB game allocation);
+raw exceedance is never hidden. Leak guard: post-GC RSS at warm-up end vs
+arm-end median (16 MiB limit) plus raw first/second-half growth. Prolonged
+no-forced-GC load verification is required and never a gate pass claim. All §5
+contention arms run only on the isolated Pi canary with temporary enablement
+(not B1 Phase 1 deployment-gate approval; original config restored; no host
+enablement).
+
+Driver/preload remain outside the repo at
+`rpi-torino:~/minepanel-work/fixtures/b2.2-capacity-gate/` (schema
+`minepanel.b2.2.pi-capacity-fixture.v2`). Changes: GC-stabilized steady-state
+median + raw/before/after/leak fields; §5 contention arms (both endpoints, max
+list 128, slow replies, one/two principals at aggregate cap, console +
+telemetry + lifecycle/backup contention, identical core API/lifecycle baseline);
+console/telemetry/filesystem flags enabled only in disposable canary child env
+for contention arms; lifecycle/backup run on separate non-enrolled targets
+(alpine lifecycle container; stopped private backup target via local fs-helper)
+so the enrolled target is never invalidated; trace busy sub-typing
+(`same_target_slot`, `pending_admission_cap`, `fence`, `lock_or_unknown`,
+`other_install_denial`) with only same-target/pending-cap exclusions and
+fence/lock failing; new `--mode prolonged` diagnostic with raw 5 s RSS series,
+half-growth/slope and conservative conclusion. Slow replies use clearly labeled
+harness fault-injection delay at `DockerService.executePlayerRead` return
+(`PM_SLOW_REPLY_MS` + SIGUSR1), not a real Minecraft slow-reply condition.
+
+Actual Stage 7a verification (candidate code `e758077`):
+- Smoke `20261224T163314Z-22e181` (20 s sample, shortened smoke GC timing):
+  exit 0, cleanup clean; auth 11/11; off raw 175.68 mean / GC steady 177.66 MiB,
+  on raw 193.52 / GC steady 179.57 MiB (steady delta 1.91 MiB, leak deltas
+  10.32/8.99 < 16); busy 5/5 traced `same_target_slot`; console 8, lifecycle
+  stop/start 2/2, backup 2 (202), telemetry trace reservations 2, slow-reply
+  applied 9; smoke `failedThresholds=[perCoreCpuDelta]` (smoke never gate pass).
+- Prolonged `20261224T164424Z-806e14` (300 s, no forced GC): exit 0, cleanup
+  clean; raw RSS 215.5–308.45 (mean 265.57) with GC sawtooth drops (~190/235/295 s)
+  and late plateau 277.41 for ~40 s; half-growth 31.2 MiB, slope 11.222 MiB/min;
+  conservative report conclusion "possible progressive growth" (diagnostic
+  only, `gatePassClaimed=false`). Owner/Argus review needed.
+- Not run: full 3x3 600 s gate (~80–90 min on rpi-torino). Still pending: full
+  rerun with updated driver SHA, Argus review, Aether merge/push. No
+  ROADMAP/SPEC/roadmap.json merge-status change; no B2.1 evidence change; flags
+  remain default off and no host enablement.
