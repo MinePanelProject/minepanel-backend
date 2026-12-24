@@ -17,6 +17,12 @@ import { DockerModule } from './docker/docker.module';
 import { FilesystemModule } from './filesystem/filesystem.module';
 import { GatewayModule } from './gateway/gateway.module';
 import { NotificationsModule } from './notifications/notifications.module';
+import {
+  PLAYER_MANAGEMENT_BOOT_SNAPSHOT,
+  type PlayerManagementBootSnapshot,
+  resolvePlayerManagementBootSnapshot,
+} from './player-management/player-management.boot';
+import { PlayerManagementModule } from './player-management/player-management.module';
 import { PlayerTelemetryModule } from './player-telemetry/player-telemetry.module';
 import { RealtimeModule } from './realtime/realtime.module';
 import { SchedulerModule } from './scheduler/scheduler.module';
@@ -86,18 +92,32 @@ import { UsersModule } from './users/users.module';
   ],
 })
 export class AppModule {
-  static forRoot(processOwnership: ProcessOwnershipGuard, bootStartedAt?: number): DynamicModule {
+  static forRoot(
+    processOwnership: ProcessOwnershipGuard,
+    bootStartedAt?: number,
+    playerManagementBoot?: PlayerManagementBootSnapshot,
+  ): DynamicModule {
+    const playerManagement =
+      playerManagementBoot ??
+      resolvePlayerManagementBootSnapshot({
+        get: (key) => process.env[key],
+      });
     return {
       module: AppModule,
       global: true,
+      imports: [PlayerManagementModule.register(playerManagement.enabled)],
       providers: [
         { provide: PROCESS_OWNERSHIP, useValue: processOwnership },
         {
           provide: RCON_ADMISSION_OPTIONS,
           useValue: { bootStartedAt, allowLegacyUnorderedReserve: false },
         },
+        {
+          provide: PLAYER_MANAGEMENT_BOOT_SNAPSHOT,
+          useValue: playerManagement,
+        },
       ],
-      exports: [PROCESS_OWNERSHIP, RCON_ADMISSION_OPTIONS],
+      exports: [PROCESS_OWNERSHIP, RCON_ADMISSION_OPTIONS, PLAYER_MANAGEMENT_BOOT_SNAPSHOT],
     };
   }
 }

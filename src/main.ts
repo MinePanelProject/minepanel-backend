@@ -21,9 +21,15 @@ import { SocketIoAdapter } from './gateway/socket-io.adapter';
 import { SocketReservationService } from './gateway/socket-reservation.service';
 import { readNotificationsConfig } from './notifications/notification-config';
 import { notificationsIngress } from './notifications/notifications.ingress';
-import { warnOnInvalidPlayerManagementFlags } from './player-management/player-management.boot';
-import { readPlayerManagementConfig } from './player-management/player-management.config';
-import { playerManagementIngress } from './player-management/player-management.ingress';
+import {
+  resolvePlayerManagementBootSnapshot,
+  warnOnInvalidPlayerManagementFlags,
+  warnOnUnsupportedPlayerManagementWrites,
+} from './player-management/player-management.boot';
+import {
+  playerManagementCorsDelegate,
+  playerManagementIngress,
+} from './player-management/player-management.ingress';
 import { playerTelemetryIngress } from './player-telemetry/player-telemetry-ingress';
 import { parseSchedulerFlag } from './scheduler/scheduler.config';
 import { schedulerIngress } from './scheduler/scheduler.ingress';
@@ -67,6 +73,7 @@ async function bootstrap() {
     throw new Error('process ownership unavailable');
   }
   const bootStartedAt = performance.now();
+  const playerManagementBoot = resolvePlayerManagementBootSnapshot(configService);
 
   const consoleFlag = parseConsoleFlag(configService.get<string>('SERVER_CONSOLE_ENABLED'));
   if (consoleFlag.invalid) {
@@ -141,9 +148,12 @@ async function bootstrap() {
     }
   }
 
-  const app = await NestFactory.create(AppModule.forRoot(ownership, bootStartedAt), {
-    logger,
-  });
+  const app = await NestFactory.create(
+    AppModule.forRoot(ownership, bootStartedAt, playerManagementBoot),
+    {
+      logger,
+    },
+  );
 
   // the only inbound path is the Caddy reverse proxy on the app network:
   // honor X-Forwarded-* from it so protocol/host detection (CSRF same-origin
@@ -152,13 +162,15 @@ async function bootstrap() {
   // bootstrap consumes that exact method to configure trust proxy.
   const httpAdapter = app.getHttpAdapter().getInstance() as HttpAdapterInstance;
   httpAdapter.set('trust proxy', 1);
+  const canonicalOrigin = getCanonicalCorsOrigin(configService);
 
   // Installed before Nest initializes its body parser; feature-off ingress must
   // not parse bodies, authenticate, or touch telemetry storage.
   app.use(playerTelemetryIngress());
   // Dedicated Player Management subtree: off is a uniform bodyless no-store
-  // 404 before body parsing/auth/DB/Docker; B1 registers no route behind it.
-  app.use(playerManagementIngress(readPlayerManagementConfig(configService).enabled));
+  // 404 before body parsing/auth/DB/Docker; on handles exact GET/OPTIONS
+  // precedence and route-scoped CORS before dispatching to the narrow module.
+  app.use(playerManagementIngress(playerManagementBoot.enabled, canonicalOrigin));
   app.use(
     schedulerIngress(
       parseSchedulerFlag(configService.get<string>('SERVER_SCHEDULER_ENABLED')).enabled,
@@ -217,9 +229,13 @@ async function bootstrap() {
   });
 
   warnOnInvalidPlayerManagementFlags(configService);
-  const canonicalOrigin = getCanonicalCorsOrigin(configService);
+  warnOnUnsupportedPlayerManagementWrites(playerManagementBoot);
 
-  app.enableCors(buildCorsOptions(canonicalOrigin, filesystemConfig.fileManagerEnabled));
+  app.enableCors(
+    playerManagementCorsDelegate(
+      buildCorsOptions(canonicalOrigin, filesystemConfig.fileManagerEnabled),
+    ),
+  );
 
   app.useWebSocketAdapter(
     new SocketIoAdapter(app.get(SocketReservationService), configService, app.getHttpServer()),
@@ -229,7 +245,7 @@ async function bootstrap() {
 
   const port = configService.get<number>('PORT', 3000);
 
-  setupSwagger(app, configService);
+  setupSwagger(app, configService, playerManagementBoot.enabled);
 
   await app.listen(port);
 }

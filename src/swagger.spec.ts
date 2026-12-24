@@ -4,7 +4,12 @@ import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { PANEL_VERSION_FALLBACK } from './common/panel-version';
-import { filterDocumentForFilesystem, resolveSwaggerEnabled, setupSwagger } from './swagger';
+import {
+  filterDocumentForFilesystem,
+  filterDocumentForPlayerManagement,
+  resolveSwaggerEnabled,
+  setupSwagger,
+} from './swagger';
 
 interface SwaggerConfigValues {
   swaggerEnabled?: string;
@@ -160,5 +165,42 @@ describe('filterDocumentForFilesystem', () => {
     expect(
       (doc.paths['/api/servers/{id}/files/content'] as Record<string, unknown>)['get'],
     ).toBeDefined();
+  });
+});
+
+const makePlayerManagementDoc = () => ({
+  paths: {
+    '/api/servers/{id}/player-management/online': { get: {}, post: {}, delete: {} },
+    '/api/servers/{id}/player-management/whitelist': { get: {}, put: {} },
+    '/api/servers/{id}/player-management/status': { get: {} },
+    '/api/servers/{id}/player-management/online/extra': { get: {} },
+    '/api/servers/{id}/player-management-x': { get: {} },
+    '/api/info': { get: {} },
+  },
+});
+
+describe('filterDocumentForPlayerManagement', () => {
+  it('omits the whole dedicated path family when disabled and keeps neighbors', () => {
+    const doc = makePlayerManagementDoc();
+    filterDocumentForPlayerManagement(doc, false);
+    const paths = Object.keys(doc.paths);
+    expect(paths.filter((path) => path.includes('/player-management/'))).toEqual([]);
+    expect(paths).toEqual(['/api/servers/{id}/player-management-x', '/api/info']);
+  });
+
+  it('keeps only the two GET paths when enabled and removes other methods/paths', () => {
+    const doc = makePlayerManagementDoc();
+    filterDocumentForPlayerManagement(doc, true);
+    const paths = Object.keys(doc.paths);
+    expect(paths).toContain('/api/servers/{id}/player-management/online');
+    expect(paths).toContain('/api/servers/{id}/player-management/whitelist');
+    expect(paths).toContain('/api/servers/{id}/player-management-x');
+    expect(paths).toContain('/api/info');
+    expect(paths).not.toContain('/api/servers/{id}/player-management/status');
+    expect(paths).not.toContain('/api/servers/{id}/player-management/online/extra');
+    const online = doc.paths['/api/servers/{id}/player-management/online'];
+    const whitelist = doc.paths['/api/servers/{id}/player-management/whitelist'];
+    expect(online).toEqual({ get: {} });
+    expect(whitelist).toEqual({ get: {} });
   });
 });

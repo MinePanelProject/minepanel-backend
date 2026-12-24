@@ -4,6 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { resolvePanelVersion } from './common/panel-version';
 import { readFilesystemConfig } from './filesystem/filesystem-config';
+import { readPlayerManagementConfig } from './player-management/player-management.config';
 
 export const resolveSwaggerEnabled = (
   configured: string | undefined,
@@ -43,23 +44,55 @@ export const filterDocumentForFilesystem = (
   }
 };
 
-export const setupSwagger = (app: INestApplication, configService: ConfigService): void => {
+export const filterDocumentForPlayerManagement = (
+  document: { paths: Record<string, object | undefined> },
+  enabled: boolean,
+): void => {
+  const allowedPath = /(?:^|\/)servers\/\{[^}]+\}\/player-management\/(?:online|whitelist)$/u;
+  for (const filePath of Object.keys(document.paths)) {
+    const lower = filePath.toLowerCase();
+    if (!/\/player-management(?:\/|$)/u.test(lower)) continue;
+    if (!enabled || !allowedPath.test(lower)) {
+      delete document.paths[filePath];
+      continue;
+    }
+    const pathItem = document.paths[filePath];
+    if (pathItem === undefined || pathItem === null || Array.isArray(pathItem)) {
+      delete document.paths[filePath];
+      continue;
+    }
+    for (const method of Object.keys(pathItem)) {
+      if (method !== 'get') Reflect.deleteProperty(pathItem, method);
+    }
+    if (Object.keys(pathItem).length === 0) delete document.paths[filePath];
+  }
+};
+
+export const setupSwagger = (
+  app: INestApplication,
+  configService: ConfigService,
+  playerManagementEnabled?: boolean,
+): void => {
   const enabled = resolveSwaggerEnabled(
     configService.get<string>('SWAGGER_ENABLED'),
     configService.get<string>('NODE_ENV'),
   );
   if (!enabled) return;
+  const playerManagement =
+    playerManagementEnabled ?? readPlayerManagementConfig(configService).enabled;
 
-  const config = new DocumentBuilder()
+  const builder = new DocumentBuilder()
     .setTitle(`${configService.get<string>('PANEL_NAME', 'MinePanel')} API`)
     .setDescription(
       configService.get<string>('PANEL_DESCRIPTION', 'Minecraft server management panel API'),
     )
     .setVersion(resolvePanelVersion(configService.get<string>('PANEL_VERSION')))
-    .addBearerAuth()
-    .build();
+    .addBearerAuth();
+  if (playerManagement) builder.addCookieAuth('access_token');
+  const config = builder.build();
 
   const document = SwaggerModule.createDocument(app, config);
   filterDocumentForFilesystem(document, readFilesystemConfig(configService));
+  filterDocumentForPlayerManagement(document, playerManagement);
   SwaggerModule.setup('docs', app, document);
 };
