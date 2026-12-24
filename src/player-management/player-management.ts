@@ -453,6 +453,7 @@ export interface CapabilityRecord {
 }
 
 export const CAPABILITY_REGISTRY: readonly CapabilityRecord[] = [
+  /* Public registry stays provisional/synthetic in B2.1; promotion is private-seam only. */
   {
     provider: PlayerProvider.VANILLA,
     version: '1.21.1',
@@ -537,13 +538,106 @@ export interface ApprovedCapabilityRecord extends CapabilityRecord {
 }
 
 /**
- * Approved real-producer evidence fingerprints (B1 design §4). Empty in B1:
- * no trusted producer/effective-config attestation exists yet, so exact
- * matching below never admits a read and nothing is advertised.
+ * Approved real-producer evidence fingerprints for the private B2.1 evidence
+ * seam. These four reviewed records were captured from the real Vanilla
+ * 1.21.1 producer fixture on rpi-torino (online/offline x whitelist disabled).
+ * They remain internal: CAPABILITY_REGISTRY keeps its public provisional
+ * synthetic entry, no capability becomes advertised/executable, and the
+ * feature flags stay off. The Pi capture observed HostConfig.Memory=0 because
+ * the host kernel disables the memory cgroup; that is truthful in the bound
+ * proof digests and is not an enforced 1024 MB limit. Any future enablement
+ * or host requiring memory-limit enforcement needs its own verified capture.
  */
-export const APPROVED_CAPABILITY_EVIDENCE: readonly ApprovedCapabilityRecord[] = Object.freeze(
-  [] as ApprovedCapabilityRecord[],
-);
+const APPROVED_CAPABILITY_EVIDENCE_REVIEWED: readonly ApprovedCapabilityRecord[] = [
+  {
+    provider: PlayerProvider.VANILLA,
+    version: '1.21.1',
+    level: CapabilityLevel.PILOT_VERIFIED,
+    operations: ['roster.list', 'whitelist.list'],
+    evidence: {
+      source: 'REAL_PRODUCER_FIXTURE',
+      realProducerProof: true,
+      reference: 'b21-real-capture-online-wloff-candidate',
+      fixtureVersion: 2,
+    },
+    proof: {
+      artifactIdentity: 'sha256:efa878ddb49cf5251b2e5f2ad71b08fd2f7236c1f7907433f6697258b31d2ce4',
+      runtimeIdentity: 'vanilla-1.21.1-bundler-e3bc55693e93cda0-server-c301de10f575027d',
+      configDigest: '81d59e40864ac3e8252e32ba536638e5bb26d9f8283bc5da3d5ac129a9cd19c2',
+      mode: 'ONLINE',
+      provenance: 'MANAGED_CONTAINER',
+      modifiedOrOverridden: false,
+      evidenceVersion: 2,
+      profileSchema: PLAYER_READ_PROFILE_SCHEMA_V2,
+    },
+  },
+  {
+    provider: PlayerProvider.VANILLA,
+    version: '1.21.1',
+    level: CapabilityLevel.PILOT_VERIFIED,
+    operations: ['roster.list', 'whitelist.list'],
+    evidence: {
+      source: 'REAL_PRODUCER_FIXTURE',
+      realProducerProof: true,
+      reference: 'b21-real-capture-online-wlon-candidate',
+      fixtureVersion: 2,
+    },
+    proof: {
+      artifactIdentity: 'sha256:efa878ddb49cf5251b2e5f2ad71b08fd2f7236c1f7907433f6697258b31d2ce4',
+      runtimeIdentity: 'vanilla-1.21.1-bundler-e3bc55693e93cda0-server-c301de10f575027d',
+      configDigest: 'd3dc89f2631e8d023d7d8d1911c1d4044c601a06818516e87160f7d3c07e6761',
+      mode: 'ONLINE',
+      provenance: 'MANAGED_CONTAINER',
+      modifiedOrOverridden: false,
+      evidenceVersion: 2,
+      profileSchema: PLAYER_READ_PROFILE_SCHEMA_V2,
+    },
+  },
+  {
+    provider: PlayerProvider.VANILLA,
+    version: '1.21.1',
+    level: CapabilityLevel.PILOT_VERIFIED,
+    operations: ['roster.list', 'whitelist.list'],
+    evidence: {
+      source: 'REAL_PRODUCER_FIXTURE',
+      realProducerProof: true,
+      reference: 'b21-real-capture-offline-wloff-candidate',
+      fixtureVersion: 2,
+    },
+    proof: {
+      artifactIdentity: 'sha256:efa878ddb49cf5251b2e5f2ad71b08fd2f7236c1f7907433f6697258b31d2ce4',
+      runtimeIdentity: 'vanilla-1.21.1-bundler-e3bc55693e93cda0-server-c301de10f575027d',
+      configDigest: 'b9434781627333565581803c62cd1874bd78dc5775b5167a1cb376c00dfb4522',
+      mode: 'OFFLINE',
+      provenance: 'MANAGED_CONTAINER',
+      modifiedOrOverridden: false,
+      evidenceVersion: 2,
+      profileSchema: PLAYER_READ_PROFILE_SCHEMA_V2,
+    },
+  },
+  {
+    provider: PlayerProvider.VANILLA,
+    version: '1.21.1',
+    level: CapabilityLevel.PILOT_VERIFIED,
+    operations: ['roster.list', 'whitelist.list'],
+    evidence: {
+      source: 'REAL_PRODUCER_FIXTURE',
+      realProducerProof: true,
+      reference: 'b21-real-capture-offline-wlon-candidate',
+      fixtureVersion: 2,
+    },
+    proof: {
+      artifactIdentity: 'sha256:efa878ddb49cf5251b2e5f2ad71b08fd2f7236c1f7907433f6697258b31d2ce4',
+      runtimeIdentity: 'vanilla-1.21.1-bundler-e3bc55693e93cda0-server-c301de10f575027d',
+      configDigest: '32cdf8fef1bb003ce2d1db1cb656d76f1d00462d5ae0a49495c11253e866aabf',
+      mode: 'OFFLINE',
+      provenance: 'MANAGED_CONTAINER',
+      modifiedOrOverridden: false,
+      evidenceVersion: 2,
+      profileSchema: PLAYER_READ_PROFILE_SCHEMA_V2,
+    },
+  },
+];
 
 const PROVIDER_RUNTIME_PROOF_KEYS = [
   'artifactIdentity',
@@ -651,6 +745,9 @@ export const freezeApprovedCapabilityEvidence = (
   return Object.freeze(frozen);
 };
 
+export const APPROVED_CAPABILITY_EVIDENCE: readonly ApprovedCapabilityRecord[] =
+  freezeApprovedCapabilityEvidence(APPROVED_CAPABILITY_EVIDENCE_REVIEWED);
+
 /** Exact field-by-field proof fingerprint comparison; no trimming or folding. */
 export const sameProviderRuntimeProof = (
   left: ProviderRuntimeProof,
@@ -681,6 +778,9 @@ export const isVerifiedCapabilityLevel = (level: CapabilityLevel): boolean =>
  * and `PROVIDER_VERIFIED` admit only when the observed proof fingerprint equals
  * an approved real-producer record for that exact provider, version and
  * operation. Missing, unapproved, synthetic or overridden evidence never admits.
+ * With the default records this recognizes exactly the four reviewed B2.1
+ * Vanilla 1.21.1 profiles for the private seam; it does not advertise a public
+ * capability, alter `CAPABILITY_REGISTRY` or bypass the flag-off wiring.
  */
 export const matchApprovedEvidence = (
   profile: ProviderProfile,

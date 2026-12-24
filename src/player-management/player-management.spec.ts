@@ -292,15 +292,73 @@ describe('exact approved evidence matching (B1 Phase 2)', () => {
     proof,
   };
 
-  it('ships an empty frozen approved registry so production never admits', () => {
-    expect(APPROVED_CAPABILITY_EVIDENCE).toEqual([]);
+  it('ships exactly the four reviewed real-producer records, deeply frozen', () => {
+    expect(APPROVED_CAPABILITY_EVIDENCE).toHaveLength(4);
     expect(Object.isFrozen(APPROVED_CAPABILITY_EVIDENCE)).toBe(true);
+    for (const record of APPROVED_CAPABILITY_EVIDENCE) {
+      expect(isApprovedCapabilityRecord(record)).toBe(true);
+      expect(Object.isFrozen(record)).toBe(true);
+      expect(Object.isFrozen(record.operations)).toBe(true);
+      expect(Object.isFrozen(record.evidence)).toBe(true);
+      expect(Object.isFrozen(record.proof)).toBe(true);
+      expect(record.provider).toBe(PlayerProvider.VANILLA);
+      expect(record.version).toBe('1.21.1');
+      expect(record.level).toBe(CapabilityLevel.PILOT_VERIFIED);
+      expect(record.operations).toEqual(['roster.list', 'whitelist.list']);
+      expect(record.evidence.source).toBe('REAL_PRODUCER_FIXTURE');
+      expect(record.evidence.realProducerProof).toBe(true);
+      expect(record.evidence.fixtureVersion).toBe(2);
+      expect(record.proof.artifactIdentity).toBe(
+        'sha256:efa878ddb49cf5251b2e5f2ad71b08fd2f7236c1f7907433f6697258b31d2ce4',
+      );
+      expect(record.proof.runtimeIdentity).toBe(
+        'vanilla-1.21.1-bundler-e3bc55693e93cda0-server-c301de10f575027d',
+      );
+      expect(record.proof.provenance).toBe('MANAGED_CONTAINER');
+      expect(record.proof.modifiedOrOverridden).toBe(false);
+      expect(record.proof.evidenceVersion).toBe(2);
+      expect(record.proof.profileSchema).toBe('minepanel.player-read-profile.v2');
+    }
+    expect(
+      APPROVED_CAPABILITY_EVIDENCE.map((record) => ({
+        reference: record.evidence.reference,
+        mode: record.proof.mode,
+        configDigest: record.proof.configDigest,
+      })),
+    ).toEqual([
+      {
+        reference: 'b21-real-capture-online-wloff-candidate',
+        mode: 'ONLINE',
+        configDigest: '81d59e40864ac3e8252e32ba536638e5bb26d9f8283bc5da3d5ac129a9cd19c2',
+      },
+      {
+        reference: 'b21-real-capture-online-wlon-candidate',
+        mode: 'ONLINE',
+        configDigest: 'd3dc89f2631e8d023d7d8d1911c1d4044c601a06818516e87160f7d3c07e6761',
+      },
+      {
+        reference: 'b21-real-capture-offline-wloff-candidate',
+        mode: 'OFFLINE',
+        configDigest: 'b9434781627333565581803c62cd1874bd78dc5775b5167a1cb376c00dfb4522',
+      },
+      {
+        reference: 'b21-real-capture-offline-wlon-candidate',
+        mode: 'OFFLINE',
+        configDigest: '32cdf8fef1bb003ce2d1db1cb656d76f1d00462d5ae0a49495c11253e866aabf',
+      },
+    ]);
+  });
+
+  it('filters and deep-freezes approved evidence input', () => {
     expect(isApprovedCapabilityRecord(approved)).toBe(true);
     expect(isApprovedCapabilityRecord({ ...approved, extra: true })).toBe(false);
     expect(isApprovedCapabilityRecord({ ...approved, proof: { ...proof, extra: true } })).toBe(
       false,
     );
-    expect(matchApprovedEvidence(vanilla, 'roster.list')).toBe(CapabilityLevel.UNSUPPORTED);
+    expect(matchApprovedEvidence(vanilla, 'roster.list')).toBe(
+      CapabilityLevel.PROVISIONAL_UNVERIFIED,
+    );
+    expect(matchApprovedEvidence(vanilla, 'roster.list', [])).toBe(CapabilityLevel.UNSUPPORTED);
     const frozen = freezeApprovedCapabilityEvidence([{ ...approved, extra: true }, approved]);
     expect(frozen).toHaveLength(1);
     expect(Object.isFrozen(frozen)).toBe(true);
@@ -311,6 +369,80 @@ describe('exact approved evidence matching (B1 Phase 2)', () => {
     expect(matchApprovedEvidence(vanilla, 'roster.list', frozen)).toBe(
       CapabilityLevel.PILOT_VERIFIED,
     );
+  });
+
+  it('admits only the four reviewed profiles on exact evidence match', () => {
+    for (const record of APPROVED_CAPABILITY_EVIDENCE) {
+      const profile = { provider: record.provider, version: record.version, proof: record.proof };
+      expect(matchApprovedEvidence(profile, 'roster.list')).toBe(CapabilityLevel.PILOT_VERIFIED);
+      expect(matchApprovedEvidence(profile, 'whitelist.list')).toBe(CapabilityLevel.PILOT_VERIFIED);
+      expect(matchApprovedEvidence(profile, 'whitelist.add')).toBe(CapabilityLevel.UNSUPPORTED);
+    }
+  });
+
+  it('rejects wrong fields and unknown providers with shipped records', () => {
+    const first = APPROVED_CAPABILITY_EVIDENCE[0]!;
+    const base = { provider: first.provider, version: first.version, proof: first.proof };
+    for (const proofVariant of [
+      { ...first.proof, artifactIdentity: `sha256:${'f'.repeat(64)}` },
+      { ...first.proof, runtimeIdentity: 'vanilla-1.21.1-other' },
+      { ...first.proof, configDigest: 'f'.repeat(64) },
+      { ...first.proof, mode: 'OFFLINE' as const },
+    ]) {
+      expect(matchApprovedEvidence({ ...base, proof: proofVariant }, 'roster.list')).toBe(
+        CapabilityLevel.PROVISIONAL_UNVERIFIED,
+      );
+    }
+    expect(
+      matchApprovedEvidence(
+        { ...base, proof: { ...base.proof, provenance: 'UNBOUND' as const } },
+        'roster.list',
+      ),
+    ).toBe(CapabilityLevel.UNSUPPORTED);
+    expect(
+      matchApprovedEvidence(
+        { ...base, proof: { ...base.proof, modifiedOrOverridden: true } },
+        'roster.list',
+      ),
+    ).toBe(CapabilityLevel.UNSUPPORTED);
+    expect(
+      matchApprovedEvidence(
+        { ...base, proof: { ...base.proof, evidenceVersion: 1 } as never },
+        'roster.list',
+      ),
+    ).toBe(CapabilityLevel.UNSUPPORTED);
+    expect(matchApprovedEvidence({ ...base, version: '1.21.2' }, 'roster.list')).toBe(
+      CapabilityLevel.UNSUPPORTED,
+    );
+    expect(matchApprovedEvidence({ ...base, provider: PlayerProvider.PAPER }, 'roster.list')).toBe(
+      CapabilityLevel.UNSUPPORTED,
+    );
+    expect(
+      matchApprovedEvidence({ ...base, provider: PlayerProvider.UNKNOWN }, 'roster.list'),
+    ).toBe(CapabilityLevel.UNSUPPORTED);
+    expect(matchApprovedEvidence({ ...base, provider: 'OTHER' }, 'roster.list')).toBe(
+      CapabilityLevel.UNSUPPORTED,
+    );
+  });
+
+  it('keeps public capability provisional with flags off and no advertisement', () => {
+    expect(CAPABILITY_REGISTRY).toHaveLength(1);
+    expect(CAPABILITY_REGISTRY[0]?.level).toBe(CapabilityLevel.PROVISIONAL_UNVERIFIED);
+    expect(advertisedCapabilities(PlayerProvider.VANILLA)).toEqual([]);
+    expect(readPlayerManagementConfig(new ConfigService({}))).toEqual({
+      enabled: false,
+      writesEnabled: false,
+      warnings: [],
+    });
+    for (const record of APPROVED_CAPABILITY_EVIDENCE) {
+      const profile = { provider: record.provider, version: record.version, proof: record.proof };
+      expect(matchApprovedEvidence(profile, 'roster.list')).toBe(CapabilityLevel.PILOT_VERIFIED);
+      expect(resolveCapability(profile, 'roster.list')).toBe(
+        CapabilityLevel.PROVISIONAL_UNVERIFIED,
+      );
+      expect(isOperationSupported(profile, { kind: 'roster.list' })).toBe(false);
+      expect(mayExecuteOperation(profile, { kind: 'roster.list' })).toBe(false);
+    }
   });
 
   it('admits only an exact provider/version/operation/fingerprint match', () => {
