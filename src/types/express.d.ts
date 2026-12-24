@@ -6,6 +6,8 @@ declare global {
         username: string;
         role: string;
       };
+      /** Verified access-token exp epoch-ms set by JwtAuthGuard. */
+      accessTokenExpiresAtMs?: number;
     }
   }
 }

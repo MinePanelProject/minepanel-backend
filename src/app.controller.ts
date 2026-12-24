@@ -1,4 +1,4 @@
-import { Controller, Get, HttpCode, HttpStatus, Inject, Res } from '@nestjs/common';
+import { Controller, Get, HttpCode, HttpStatus, Inject, Optional, Res } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { sql } from 'drizzle-orm';
@@ -10,6 +10,11 @@ import { Public } from './common/decorators/public.decorator';
 import { resolvePanelVersion } from './common/panel-version';
 import { parseConsoleFlag } from './console/console-config';
 import { DockerService } from './docker/docker.service';
+import {
+  PLAYER_MANAGEMENT_BOOT_SNAPSHOT,
+  type PlayerManagementBootSnapshot,
+  resolvePlayerManagementBootSnapshot,
+} from './player-management/player-management.boot';
 import { parsePlayerTelemetryFlag } from './player-telemetry/player-telemetry.config';
 import { parseSchedulerFlag } from './scheduler/scheduler.config';
 import { backupAdmissionEnabled } from './scheduler/scheduler-task-registry';
@@ -34,6 +39,8 @@ export interface PanelCapabilities {
     backupRestore: boolean;
     playerTelemetry: boolean;
     playerStatsHistory: boolean;
+    playerManagement: boolean;
+    playerManagementWrites: boolean;
     scheduler: boolean;
     filesystemWrites: boolean;
     fileManager: boolean;
@@ -52,11 +59,20 @@ export interface PanelInfo {
 @ApiTags('api')
 @Controller()
 export class AppController {
+  private readonly playerManagementEnabled: boolean;
+
   constructor(
     private configService: ConfigService,
     private dockerService: DockerService,
     @Inject(DRIZZLE) private db: DrizzleDB,
-  ) {}
+    @Optional()
+    @Inject(PLAYER_MANAGEMENT_BOOT_SNAPSHOT)
+    playerManagementBoot?: PlayerManagementBootSnapshot,
+  ) {
+    this.playerManagementEnabled = (
+      playerManagementBoot ?? resolvePlayerManagementBootSnapshot(configService)
+    ).enabled;
+  }
 
   @Public()
   @ApiOperation({
@@ -99,6 +115,8 @@ export class AppController {
           playerStatsHistory: parsePlayerTelemetryFlag(
             this.configService.get<string>('SERVER_PLAYER_TELEMETRY_ENABLED'),
           ).enabled,
+          playerManagement: this.playerManagementEnabled,
+          playerManagementWrites: false,
           scheduler: parseSchedulerFlag(this.configService.get<string>('SERVER_SCHEDULER_ENABLED'))
             .enabled,
           filesystemWrites: filesystem.writesEnabled,

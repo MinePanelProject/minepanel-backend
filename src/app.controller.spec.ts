@@ -61,6 +61,8 @@ describe('AppController', () => {
           backupRestore: false,
           playerTelemetry: false,
           playerStatsHistory: false,
+          playerManagement: false,
+          playerManagementWrites: false,
           scheduler: false,
           filesystemWrites: false,
           fileManager: false,
@@ -158,5 +160,35 @@ describe('AppController', () => {
     const info = controller.getInfo(res);
     expect(info.capabilities.servers.scheduler).toBe(true);
     expect(info.capabilities.servers.schedulerBackup).toBe(true);
+  });
+
+  it('resolves playerManagement once at boot and always reports writes false', async () => {
+    const configGet = jest.fn((key: string, defaultValue?: string) => {
+      if (key === 'PANEL_NAME') return 'MinePanel';
+      if (key === 'PANEL_VERSION') return '1.0.0';
+      if (key === 'SERVER_PLAYER_MANAGEMENT_ENABLED') return 'true';
+      if (key === 'SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED') return 'true';
+      return defaultValue;
+    });
+    const bootModule = await Test.createTestingModule({
+      controllers: [AppController],
+      providers: [
+        { provide: ConfigService, useValue: { get: configGet } },
+        { provide: DockerService, useValue: { ping: pingDocker } },
+        { provide: DRIZZLE, useValue: { execute: executeDb } },
+      ],
+    }).compile();
+    const bootController = bootModule.get<AppController>(AppController);
+    const res = { setHeader: jest.fn() };
+    const first = bootController.getInfo(res);
+    expect(first.capabilities.servers.playerManagement).toBe(true);
+    expect(first.capabilities.servers.playerManagementWrites).toBe(false);
+
+    configGet.mockImplementation((key: string, defaultValue?: string) =>
+      key === 'SERVER_PLAYER_MANAGEMENT_ENABLED' ? 'false' : defaultValue,
+    );
+    const second = bootController.getInfo(res);
+    expect(second.capabilities.servers.playerManagement).toBe(true);
+    expect(second.capabilities.servers.playerManagementWrites).toBe(false);
   });
 });

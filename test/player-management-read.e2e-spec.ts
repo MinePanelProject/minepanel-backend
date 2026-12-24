@@ -523,6 +523,37 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     });
   });
 
+  it('keeps the final policy window valid when the pre-start proof exceeds 250 ms', async () => {
+    const server = await insertServer();
+    inspectImpl = defaultInspectFor(server);
+    execImpl = execFor(rosterReply(['Alice']));
+    const admission = admissionFor();
+    const proofSource = fixtureProofSource(server, async (call) => {
+      // Simulate a 251 ms pre-start proof (second proof) before confirm; the
+      // policy-age window starts at confirm, so assertStartAllowed must pass.
+      if (call === 2) monotonicNow += 251;
+    });
+    const service = serviceFor({
+      admission,
+      proofSource,
+      approved: [approvedFor(true)],
+    });
+    const confirm = jest.spyOn(admission, 'confirmBeforeStart');
+    const assertStart = jest.spyOn(admission, 'assertStartAllowed');
+    const result = await runRead(service, caller(adminId), server.id, roster);
+    expect(result).toMatchObject({ type: 'roster', count: 1 });
+    expect(JSON.parse(result.body)).toMatchObject({
+      count: 1,
+      players: [{ name: 'Alice' }],
+    });
+    expect(proofSource.inspect).toHaveBeenCalledTimes(3);
+    const proofOrder = (proofSource.inspect as jest.Mock).mock.invocationCallOrder;
+    expect(proofOrder[1]).toBeLessThan(confirm.mock.invocationCallOrder[0] ?? 0);
+    expect(confirm.mock.invocationCallOrder[0]).toBeLessThan(
+      assertStart.mock.invocationCallOrder[0] ?? 0,
+    );
+  });
+
   it('applies ADMIN-only whitelist and MOD SERVER_PLAYER_ROSTER_READ ordering', async () => {
     const server = await insertServer();
     inspectImpl = defaultInspectFor(server);
@@ -1005,7 +1036,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
   });
 
   it('bounds stalled proofs and shutdown without stranding the slot or drain', async () => {
-    // Stalled initial proof with caller abort: settles and leaves no reservation.
+    // Stalled under-ticket proof with caller abort: settles and releases the reservation.
     const initialServer = await insertServer();
     inspectImpl = defaultInspectFor(initialServer);
     let execCalls = 0;
@@ -1052,7 +1083,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       runRead(initialOkService, caller(adminId), initialServer.id, roster),
     ).resolves.toMatchObject({ type: 'roster', count: 1 });
 
-    // Shutdown during the initial proof aborts the inspection without reserving.
+    // Shutdown during the under-ticket proof aborts the inspection and releases the slot.
     const shutdownServer = await insertServer();
     inspectImpl = defaultInspectFor(shutdownServer);
     const shutdownAdmission = admissionFor();
@@ -1200,7 +1231,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     ).resolves.toMatchObject({ type: 'roster', count: 1 });
   });
 
-  it('binds the closed runtime/proof identity exactly before reserve and after reply', async () => {
+  it('binds the closed runtime/proof identity exactly under ticket after reserve and after reply', async () => {
     const mutations: Array<(proof: BoundReadProof) => BoundReadProof> = [
       (proof) => ({
         ...proof,
@@ -1327,7 +1358,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     ).toBe('enrollment_expired');
     expect(exactExecCalls).toBe(0);
 
-    // Exact monotonic cut equality denies before reserve with zero exec.
+    // Exact monotonic cut equality denies under ticket after reserve with zero exec.
     const exactMono = await insertServer();
     inspectImpl = defaultInspectFor(exactMono);
     const exactMonoEnrollment = enrollmentForServer(exactMono, {
@@ -1358,14 +1389,20 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     ).toBe('enrollment_expired');
     expect(monoExecCalls).toBe(0);
 
-    // Exact immediate pre-exec.start gate (after valid pre-start proof and Docker inspect).
+    // Exact immediate pre-exec.start gate: expiry lands on the final runtime
+    // inspect after confirm/handoff, before assertStartAllowed and exec.start.
     const gated = await insertServer();
-    inspectImpl = defaultInspectFor(gated);
     wallNow = BASE_WALL;
     monotonicNow = RCON_BOOT_BARRIER_MS;
     const gatedEnrollment = enrollmentForServer(gated, {
       expiresAtEpochMs: BASE_WALL + 5_000,
     });
+    let gatedInspects = 0;
+    inspectImpl = () => {
+      gatedInspects += 1;
+      if (gatedInspects === 2) wallNow = gatedEnrollment.input.expiresAtEpochMs;
+      return defaultInspectFor(gated)();
+    };
     let starts = 0;
     execImpl = (options) =>
       execFor(rosterReply(['Alice']), {
@@ -1376,18 +1413,13 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     const gatedAdmission = admissionFor();
     const gatedService = serviceFor({
       admission: gatedAdmission,
-      proofSource: fixtureProofSource(
-        gated,
-        async (call) => {
-          if (call === 2) wallNow = gatedEnrollment.input.expiresAtEpochMs;
-        },
-        gatedEnrollment,
-      ),
+      proofSource: fixtureProofSource(gated, undefined, gatedEnrollment),
       approved: [approvedFor(true)],
       enrollment: gatedEnrollment,
     });
     const gatedError = await rejection(runRead(gatedService, caller(adminId), gated.id, roster));
     expect(gatedError.reason).toBe('enrollment_expired');
+    expect(gatedInspects).toBe(2);
     expect(starts).toBe(0);
     expect(JSON.stringify(gatedError)).not.toContain('Alice');
     await expect(gatedAdmission.drainUntil(monotonicNow + 1_000)).resolves.toBe(true);

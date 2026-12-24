@@ -57,6 +57,7 @@ src/
     guards/               JwtAuthGuard, RolesGuard, PermissionsGuard, PreAuthGuard
   admin/                  ADMIN user management, MOD permission grants
   console/                flag-gated console command broker: controller, ConsoleEnabledGuard, no-store middleware, admission, output sanitizer, Docker-exec transport adapter (SPEC §17.2.1)
+  player-management/      flag-gated B2.2 narrow read module: dedicated ingress, two GET handlers, route-scoped HTTP filter/CORS, shared bounded read budget, B1 read service/proof seam (SPEC §17.2.8)
   servers/                lifecycle state machine, admission, visibility, access workflows
   docker/                 Dockerode boundary + managed-container guardrails
   gateway/                Socket.IO adapter, connection reservation, events gateway, host metrics
@@ -97,6 +98,24 @@ when terminal exit is proven (never rolling back command effects).
 `requestIdMiddleware` runs `next()` inside `runWithRequestId` (`src/common/request-context.ts`,
 `AsyncLocalStorage` carrying only `requestId`); service-level audit/event writers read the active context
 when the caller omits `requestId`, while HTTP/Express types stay in the middleware and controllers.
+
+Before body parsing/Nest routing, `main.ts` also installs narrow feature-subtree ingresses. For the
+Player Management subtree (`SERVER_PLAYER_MANAGEMENT_ENABLED`, default `false`), `playerManagementIngress`
+runs before `helmet`/`cookieParser`/validation: flag off/invalid makes every path/method/preflight a
+uniform bodyless `Cache-Control: no-store` 404; when on it admits only the exact raw canonical
+`/api/servers/<uuid>/player-management/{online,whitelist}` GET and valid OPTIONS preflight, returns fixed
+ingress 400/403 envelopes, applies route-scoped no-store/CORS (bypassing global CORS only for that
+subtree), and never rewrites aliases. Nest's global body parser remains installed; rejected requests
+never reach it and admitted GETs carry zero-byte framing, so the parser receives no bytes. Ingress 400
+envelopes intentionally have no route CORS (wrong-shape/pre-guard 400); canonical route CORS is only on
+recognized GETs and allowed-origin errors. Admitted GETs then pass the existing global guard order
+(`JwtAuthGuard` → `RolesGuard` → `PermissionsGuard` → `ThrottlerGuard`) to the narrow
+`PlayerReadController`; a controller-scoped `PlayerReadHttpFilter` normalizes guard/controller/service
+errors for those two handlers, and `PlayerReadBudget` charges a shared bounded principal/host monotone
+60 s window before the controller invokes `PlayerReadService` (which keeps the B1 ordered `playerRead`
+lane, proof/enrollment binding and single-use receipt rules). Module, routes, Swagger filtering and
+`/api/info` capability bits all use the same boot snapshot; both flags stay default-off pending the
+B2.2 merge/capacity/evidence gates, and production sealed enrollment remains empty.
 
 Global request pipeline (`main.ts` + `app.module.ts`), in execution order:
 

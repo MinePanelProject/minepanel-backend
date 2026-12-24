@@ -30,7 +30,12 @@ import {
   serializePlayerOperation,
   validatePlayerName,
 } from './player-management';
-import { warnOnInvalidPlayerManagementFlags } from './player-management.boot';
+import {
+  PLAYER_MANAGEMENT_WRITES_UNSUPPORTED_WARNING,
+  resolvePlayerManagementBootSnapshot,
+  warnOnInvalidPlayerManagementFlags,
+  warnOnUnsupportedPlayerManagementWrites,
+} from './player-management.boot';
 import { parsePlayerManagementFlag, readPlayerManagementConfig } from './player-management.config';
 
 interface FixtureCase {
@@ -569,6 +574,33 @@ describe('boot-only flags', () => {
       {
         warn: (message: string) => warnings.push(message),
       },
+    );
+    expect(warnings).toEqual([]);
+  });
+
+  it('resolves the boot snapshot once and warns once for raw writes enabled', () => {
+    const snapshot = resolvePlayerManagementBootSnapshot(
+      new ConfigService({
+        SERVER_PLAYER_MANAGEMENT_ENABLED: 'true',
+        SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED: 'true',
+      }),
+    );
+    expect(snapshot).toEqual({
+      enabled: true,
+      writesRequested: true,
+      warnings: [],
+    });
+    const warnings: string[] = [];
+    warnOnUnsupportedPlayerManagementWrites(snapshot, {
+      warn: (message: string) => warnings.push(message),
+    });
+    expect(warnings).toEqual([PLAYER_MANAGEMENT_WRITES_UNSUPPORTED_WARNING]);
+    warnings.length = 0;
+    warnOnUnsupportedPlayerManagementWrites(
+      resolvePlayerManagementBootSnapshot(
+        new ConfigService({ SERVER_PLAYER_MANAGEMENT_ENABLED: 'false' }),
+      ),
+      { warn: (message: string) => warnings.push(message) },
     );
     expect(warnings).toEqual([]);
   });

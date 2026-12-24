@@ -486,7 +486,7 @@ describe('PlayerReadService gating and policy', () => {
 });
 
 describe('PlayerReadService proof and evidence gates', () => {
-  it('maps proof failures without reserving or touching Docker', async () => {
+  it('maps under-ticket proof failures with cancelUnused and zero Docker', async () => {
     for (const [proofResult, expected] of [
       [{ ok: false, reason: 'unsupported' }, 'unsupported'],
       [{ ok: false, reason: 'target_changed' }, 'target_changed'],
@@ -495,13 +495,16 @@ describe('PlayerReadService proof and evidence gates', () => {
       const h = makeHarness();
       h.proofSource.inspect.mockResolvedValueOnce(proofResult as PlayerReadProofResult);
       await expectRejection(readVia(h.service, caller, SERVER_ID, roster), expected);
-      expect(h.admission.reserve).not.toHaveBeenCalled();
+      expect(h.admission.reserve).toHaveBeenCalledTimes(1);
+      expect(h.admission.cancelUnused).toHaveBeenCalledTimes(1);
       expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
     }
     const h = makeHarness();
     h.proofSource.inspect.mockRejectedValueOnce(new Error('daemon'));
     await expectRejection(readVia(h.service, caller, SERVER_ID, roster), 'unavailable');
-    expect(h.admission.reserve).not.toHaveBeenCalled();
+    expect(h.admission.reserve).toHaveBeenCalledTimes(1);
+    expect(h.admission.cancelUnused).toHaveBeenCalledTimes(1);
+    expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
   });
 
   it('never admits synthetic, provisional, unapproved or overridden evidence', async () => {
@@ -510,7 +513,8 @@ describe('PlayerReadService proof and evidence gates', () => {
     const proofProfile = base.proofProfile;
     const noEvidence = makeHarness({ approved: [] });
     await expectRejection(readVia(noEvidence.service, caller, SERVER_ID, roster), 'unsupported');
-    expect(noEvidence.admission.reserve).not.toHaveBeenCalled();
+    expect(noEvidence.admission.cancelUnused).toHaveBeenCalledTimes(1);
+    expect(noEvidence.docker.executePlayerRead).not.toHaveBeenCalled();
 
     for (const record of [
       { ...approvedRecord, level: CapabilityLevel.PROVISIONAL_UNVERIFIED },
@@ -534,6 +538,7 @@ describe('PlayerReadService proof and evidence gates', () => {
     ]) {
       const h = makeHarness({ approved: [record] });
       await expectRejection(readVia(h.service, caller, SERVER_ID, roster), 'unsupported');
+      expect(h.admission.cancelUnused).toHaveBeenCalledTimes(1);
       expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
     }
 
@@ -550,6 +555,8 @@ describe('PlayerReadService proof and evidence gates', () => {
       },
     });
     await expectRejection(readVia(overridden.service, caller, SERVER_ID, roster), 'target_changed');
+    expect(overridden.admission.cancelUnused).toHaveBeenCalledTimes(1);
+    expect(overridden.docker.executePlayerRead).not.toHaveBeenCalled();
   });
 
   it('rejects bound proof that is missing fields or inconsistent with the DB tuple', async () => {
@@ -624,7 +631,8 @@ describe('PlayerReadService proof and evidence gates', () => {
       const h = makeHarness();
       h.proofSource.inspect.mockResolvedValueOnce({ ok: true, proof: mutate(h) });
       await expectRejection(readVia(h.service, caller, SERVER_ID, roster), 'target_changed');
-      expect(h.admission.reserve).not.toHaveBeenCalled();
+      expect(h.admission.cancelUnused).toHaveBeenCalledTimes(1);
+      expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
     }
   });
 });
@@ -649,6 +657,19 @@ describe('PlayerReadService admission and transport', () => {
     expect(h.admission.confirmBeforeStart.mock.calls[0]?.length).toBe(2);
     expect(h.proofSource.inspect).toHaveBeenCalledTimes(3);
     expect(h.admission.handoff).toHaveBeenCalledTimes(1);
+    const proofOrder = h.proofSource.inspect.mock.invocationCallOrder;
+    const reserveOrder = h.admission.reserve.mock.invocationCallOrder[0] ?? 0;
+    const executeOrder = h.docker.executePlayerRead.mock.invocationCallOrder[0] ?? 0;
+    const confirmOrder = h.admission.confirmBeforeStart.mock.invocationCallOrder[0] ?? 0;
+    const handoffOrder = h.admission.handoff.mock.invocationCallOrder[0] ?? 0;
+    expect(proofOrder).toHaveLength(3);
+    // Under-ticket proof after reserve and before executePlayerRead/ExecCreate.
+    expect(proofOrder[0]).toBeGreaterThan(reserveOrder);
+    expect(proofOrder[0]).toBeLessThan(executeOrder);
+    // Pre-start proof inside beforeStart, before confirmBeforeStart and handoff.
+    expect(proofOrder[1]).toBeGreaterThan(executeOrder);
+    expect(proofOrder[1]).toBeLessThan(confirmOrder);
+    expect(confirmOrder).toBeLessThan(handoffOrder);
     expect(h.admission.assertStartAllowed).toHaveBeenCalledWith(
       expect.anything(),
       FUTURE_EXPIRY,
@@ -691,7 +712,19 @@ describe('PlayerReadService admission and transport', () => {
     }
   });
 
-  it('denies before handoff when pre-start proof drifts or disappears', async () => {
+  it('denies under-ticket drift with zero Docker and pre-start drift before confirm/handoff', async () => {
+    const underTicket = makeHarness();
+    const underDrifted = { ...underTicket.boundProof(), evidenceRevision: 'fixture-revision-2' };
+    underTicket.proofSource.inspect.mockResolvedValueOnce({ ok: true, proof: underDrifted });
+    await expectRejection(
+      readVia(underTicket.service, caller, SERVER_ID, roster),
+      'target_changed',
+    );
+    expect(underTicket.admission.reserve).toHaveBeenCalledTimes(1);
+    expect(underTicket.admission.cancelUnused).toHaveBeenCalledTimes(1);
+    expect(underTicket.admission.confirmBeforeStart).not.toHaveBeenCalled();
+    expect(underTicket.docker.executePlayerRead).not.toHaveBeenCalled();
+
     const h = makeHarness();
     const drifted = { ...h.boundProof(), evidenceRevision: 'fixture-revision-2' };
     h.proofSource.inspect
@@ -699,6 +732,7 @@ describe('PlayerReadService admission and transport', () => {
       .mockResolvedValueOnce({ ok: true, proof: drifted })
       .mockResolvedValue({ ok: true, proof: h.boundProof() });
     await expectRejection(readVia(h.service, caller, SERVER_ID, roster), 'target_changed');
+    expect(h.admission.confirmBeforeStart).not.toHaveBeenCalled();
     expect(h.admission.handoff).not.toHaveBeenCalled();
     expect(h.admission.cancelUnused).toHaveBeenCalledTimes(1);
     expect(h.docker.executePlayerRead).toHaveBeenCalledTimes(1);
@@ -708,6 +742,7 @@ describe('PlayerReadService admission and transport', () => {
       .mockResolvedValueOnce({ ok: true, proof: missing.boundProof() })
       .mockResolvedValueOnce({ ok: false, reason: 'unavailable' });
     await expectRejection(readVia(missing.service, caller, SERVER_ID, roster), 'unavailable');
+    expect(missing.admission.confirmBeforeStart).not.toHaveBeenCalled();
     expect(missing.admission.handoff).not.toHaveBeenCalled();
   });
 
@@ -860,7 +895,7 @@ describe('PlayerReadService admission and transport', () => {
       jest.useRealTimers();
     });
 
-    it('settles a stalled initial proof on the invocation deadline without reserving', async () => {
+    it('settles a stalled under-ticket proof on the invocation deadline and releases with cancelUnused', async () => {
       jest.useFakeTimers();
       const h = makeHarness();
       let proofSignal: AbortSignal | undefined;
@@ -874,7 +909,8 @@ describe('PlayerReadService admission and transport', () => {
       await jest.advanceTimersByTimeAsync(RCON_TRANSPORT_BUDGET_MS);
       await rejection;
       expect(proofSignal?.aborted).toBe(true);
-      expect(h.admission.reserve).not.toHaveBeenCalled();
+      expect(h.admission.reserve).toHaveBeenCalledTimes(1);
+      expect(h.admission.cancelUnused).toHaveBeenCalledTimes(1);
       expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
       expect(jest.getTimerCount()).toBe(0);
     });
@@ -917,7 +953,7 @@ describe('PlayerReadService admission and transport', () => {
       expect(jest.getTimerCount()).toBe(0);
     });
 
-    it('aborts a stalled initial proof on shutdown without touching admission', async () => {
+    it('aborts a stalled under-ticket proof on shutdown and releases with cancelUnused', async () => {
       const h = makeHarness();
       let proofSignal: AbortSignal | undefined;
       h.proofSource.inspect.mockImplementation((_target, _kind, signal: AbortSignal) => {
@@ -930,8 +966,9 @@ describe('PlayerReadService admission and transport', () => {
       h.shutdown();
       await rejection;
       expect(proofSignal?.aborted).toBe(true);
-      expect(h.admission.reserve).not.toHaveBeenCalled();
-      expect(h.admission.cancelUnused).not.toHaveBeenCalled();
+      expect(h.admission.reserve).toHaveBeenCalledTimes(1);
+      expect(h.admission.cancelUnused).toHaveBeenCalledTimes(1);
+      expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
       await flushMicrotasks();
     });
 
@@ -990,7 +1027,8 @@ describe('PlayerReadService sealed enrollment binding, clocks and expiry', () =>
       const h = makeHarness();
       h.proofSource.inspect.mockResolvedValueOnce({ ok: true, proof: mutate(h) });
       await expectRejection(readVia(h.service, caller, SERVER_ID, roster), 'enrollment_mismatch');
-      expect(h.admission.reserve).not.toHaveBeenCalled();
+      expect(h.admission.reserve).toHaveBeenCalledTimes(1);
+      expect(h.admission.cancelUnused).toHaveBeenCalledTimes(1);
       expect(h.docker.executePlayerRead).not.toHaveBeenCalled();
     }
 
@@ -1009,6 +1047,9 @@ describe('PlayerReadService sealed enrollment binding, clocks and expiry', () =>
       readVia(runtimeDrift.service, caller, SERVER_ID, roster),
       'target_changed',
     );
+    expect(runtimeDrift.admission.reserve).toHaveBeenCalledTimes(1);
+    expect(runtimeDrift.admission.cancelUnused).toHaveBeenCalledTimes(1);
+    expect(runtimeDrift.docker.executePlayerRead).not.toHaveBeenCalled();
 
     const emptyBase = makeHarness();
     const emptyService = new PlayerReadService(
@@ -1036,7 +1077,7 @@ describe('PlayerReadService sealed enrollment binding, clocks and expiry', () =>
     expect(emptyBase.docker.executePlayerRead).not.toHaveBeenCalled();
   });
 
-  it('denies expiry before fresh proof completes and after reserve with zero exec', async () => {
+  it('denies expiry during under-ticket proof and after reserve with zero exec', async () => {
     const duringProof = makeHarness();
     duringProof.proofSource.inspect.mockImplementationOnce(async () => {
       duringProof.clockState.wall = duringProof.enrollmentInput.expiresAtEpochMs;
@@ -1046,7 +1087,10 @@ describe('PlayerReadService sealed enrollment binding, clocks and expiry', () =>
       readVia(duringProof.service, caller, SERVER_ID, roster),
       'enrollment_expired',
     );
-    expect(duringProof.admission.reserve).not.toHaveBeenCalled();
+    expect(duringProof.admission.reserve).toHaveBeenCalledTimes(1);
+    expect(duringProof.admission.cancelUnused).toHaveBeenCalledTimes(1);
+    expect(duringProof.admission.finish).not.toHaveBeenCalled();
+    expect(duringProof.admission.confirmBeforeStart).not.toHaveBeenCalled();
     expect(duringProof.docker.executePlayerRead).not.toHaveBeenCalled();
 
     const afterReserve = makeHarness();
@@ -1139,7 +1183,9 @@ describe('PlayerReadService sealed enrollment binding, clocks and expiry', () =>
       readVia(exactMono.service, caller, SERVER_ID, roster),
       'enrollment_expired',
     );
-    expect(exactMono.admission.reserve).not.toHaveBeenCalled();
+    expect(exactMono.admission.reserve).toHaveBeenCalledTimes(1);
+    expect(exactMono.admission.cancelUnused).toHaveBeenCalledTimes(1);
+    expect(exactMono.docker.executePlayerRead).not.toHaveBeenCalled();
   });
 
   it('fails closed on clock regression or invalid samples and never revives after rollback', async () => {
@@ -1152,7 +1198,8 @@ describe('PlayerReadService sealed enrollment binding, clocks and expiry', () =>
       readVia(monoRegression.service, caller, SERVER_ID, roster),
       'enrollment_clock_untrusted',
     );
-    expect(monoRegression.admission.reserve).not.toHaveBeenCalled();
+    expect(monoRegression.admission.reserve).toHaveBeenCalledTimes(1);
+    expect(monoRegression.admission.cancelUnused).toHaveBeenCalledTimes(1);
     expect(monoRegression.docker.executePlayerRead).not.toHaveBeenCalled();
 
     const wallRegression = makeHarness();
@@ -1164,6 +1211,8 @@ describe('PlayerReadService sealed enrollment binding, clocks and expiry', () =>
       readVia(wallRegression.service, caller, SERVER_ID, roster),
       'enrollment_clock_untrusted',
     );
+    expect(wallRegression.admission.cancelUnused).toHaveBeenCalledTimes(1);
+    expect(wallRegression.docker.executePlayerRead).not.toHaveBeenCalled();
 
     const invalidSample = makeHarness();
     invalidSample.proofSource.inspect.mockImplementationOnce(async () => {
@@ -1174,6 +1223,8 @@ describe('PlayerReadService sealed enrollment binding, clocks and expiry', () =>
       readVia(invalidSample.service, caller, SERVER_ID, roster),
       'enrollment_clock_untrusted',
     );
+    expect(invalidSample.admission.cancelUnused).toHaveBeenCalledTimes(1);
+    expect(invalidSample.docker.executePlayerRead).not.toHaveBeenCalled();
 
     const latched = makeHarness();
     latched.proofSource.inspect.mockImplementationOnce(async () => {
