@@ -2,6 +2,7 @@
 import { ArgumentsHost, Catch, type ExceptionFilter, HttpException } from '@nestjs/common';
 import type { Response } from 'express';
 import { PlayerReadError, type PlayerReadErrorReason } from './player-read.types';
+import { PlayerReadBudgetExceededError } from './player-read-budget';
 
 export interface PlayerReadHttpError {
   readonly statusCode: number;
@@ -108,6 +109,14 @@ export const mapPlayerReadHttpException = (
   exception: unknown,
   existingRetryAfter?: string,
 ): PlayerReadHttpError => {
+  if (exception instanceof PlayerReadBudgetExceededError) {
+    return {
+      statusCode: 429,
+      error: 'RATE_LIMITED',
+      message: 'Too many requests',
+      retryAfter: String(exception.retryAfterSeconds),
+    };
+  }
   if (exception instanceof PlayerReadError) return mapPlayerReadErrorReason(exception.reason);
   if (exception instanceof HttpException) {
     const status = exception.getStatus();

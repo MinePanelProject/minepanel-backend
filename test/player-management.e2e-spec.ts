@@ -11,6 +11,8 @@
  */
 import 'reflect-metadata';
 import crypto from 'node:crypto';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Controller, Get, type INestApplication } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
@@ -47,6 +49,8 @@ import {
   playerManagementIngress,
 } from '../src/player-management/player-management.ingress';
 import { PlayerManagementModule } from '../src/player-management/player-management.module';
+import { PlayerReadService } from '../src/player-management/player-read.service';
+import { PlayerReadBudget } from '../src/player-management/player-read-budget';
 import { RconAdmissionService } from '../src/servers/rcon-admission.service';
 import { ServersModule } from '../src/servers/servers.module';
 import { TestOwnershipModule } from './fixtures/process-ownership';
@@ -67,9 +71,18 @@ class PlayerManagementNeighborController {
 interface TestApp {
   readonly app: INestApplication;
   readonly downstream: string[];
+  readonly budget: PlayerReadBudget;
+  readonly serviceSpy: jest.SpyInstance;
+  readonly admissionSpies: Readonly<{
+    reserve: jest.SpyInstance;
+    handoff: jest.SpyInstance;
+    finish: jest.SpyInstance;
+    cancelUnused: jest.SpyInstance;
+  }>;
   readonly reset: () => void;
   readonly expectSilent: () => void;
   readonly expectDockerSilent: () => void;
+  readonly expectServiceSilent: () => void;
 }
 
 interface BuildOptions {
@@ -77,16 +90,20 @@ interface BuildOptions {
   readonly canonicalOrigin: string;
   readonly throttleLimit?: number;
   readonly snapshot?: PlayerManagementBootSnapshot;
+  readonly budget?: PlayerReadBudget;
 }
 
 const VALID_ID = '22222222-2222-4222-8222-222222222222';
 
-describe('Player Management B2.2 Stage 1 HTTP surface (PostgreSQL e2e)', () => {
+describe('Player Management B2.2 HTTP surface (PostgreSQL e2e)', () => {
   let sqlClient: postgres.Sql;
   let offApp: TestApp;
   let invalidApp: TestApp;
   let onApp: TestApp;
   let throttleApp: TestApp;
+  let budgetApp: TestApp;
+  let budgetBudget: PlayerReadBudget;
+  let budgetNow = 0;
   let canonicalOrigin: string;
   let adminId: string;
   let modId: string;
@@ -96,6 +113,8 @@ describe('Player Management B2.2 Stage 1 HTTP surface (PostgreSQL e2e)', () => {
   let mustChangeId: string;
   let userId: string;
   let serverId: string;
+  let privateServerId: string;
+  let adminCookie: string;
   let modCookie: string;
   let rosterModCookie: string;
   let pendingCookie: string;
@@ -104,6 +123,7 @@ describe('Player Management B2.2 Stage 1 HTTP surface (PostgreSQL e2e)', () => {
   let userCookie: string;
 
   const buildApp = async (options: BuildOptions): Promise<TestApp> => {
+    const budget = options.budget ?? new PlayerReadBudget();
     const snapshot =
       options.snapshot ??
       Object.freeze({
@@ -137,6 +157,8 @@ describe('Player Management B2.2 Stage 1 HTTP surface (PostgreSQL e2e)', () => {
     })
       .overrideProvider(DOCKERODE)
       .useValue({ ping: jest.fn().mockResolvedValue(true) })
+      .overrideProvider(PlayerReadBudget)
+      .useValue(budget)
       .compile();
     const application = moduleFixture.createNestApplication();
     const httpAdapter = application.getHttpAdapter().getInstance() as {
@@ -170,18 +192,42 @@ describe('Player Management B2.2 Stage 1 HTTP surface (PostgreSQL e2e)', () => {
       jest.spyOn(docker, 'inspectPlayerReadRuntime'),
       jest.spyOn(docker, 'executeRconCommand'),
     ];
+    const service = application.get(PlayerReadService);
+    const serviceSpy = jest.spyOn(service, 'executePlayerRead');
+    const admission = application.get(RconAdmissionService);
+    const admissionSpies = {
+      reserve: jest.spyOn(admission, 'reserve'),
+      handoff: jest.spyOn(admission, 'handoff'),
+      finish: jest.spyOn(admission, 'finish'),
+      cancelUnused: jest.spyOn(admission, 'cancelUnused'),
+    };
     return {
       app: application,
       downstream,
+      budget,
+      serviceSpy,
+      admissionSpies,
       reset: () => {
         downstream.length = 0;
-        for (const spy of [...dbSpies, ...dockerSpies]) spy.mockClear();
+        for (const spy of [
+          ...dbSpies,
+          ...dockerSpies,
+          serviceSpy,
+          ...Object.values(admissionSpies),
+        ]) {
+          spy.mockClear();
+        }
       },
       expectSilent: () => {
-        for (const spy of [...dbSpies, ...dockerSpies]) expect(spy).not.toHaveBeenCalled();
+        for (const spy of [...dbSpies, ...dockerSpies, serviceSpy]) {
+          expect(spy).not.toHaveBeenCalled();
+        }
       },
       expectDockerSilent: () => {
         for (const spy of dockerSpies) expect(spy).not.toHaveBeenCalled();
+      },
+      expectServiceSilent: () => {
+        expect(serviceSpy).not.toHaveBeenCalled();
       },
     };
   };
@@ -222,6 +268,27 @@ describe('Player Management B2.2 Stage 1 HTTP surface (PostgreSQL e2e)', () => {
     expect(response.headers['access-control-allow-headers']).toBeUndefined();
   };
 
+  const expireBudgetWindows = (): void => {
+    budgetNow += 120_000;
+  };
+
+  const budgetGet = (path: string, cookie: string, ip: string): request.Test =>
+    request(budgetApp.app.getHttpServer())
+      .get(path)
+      .set('Cookie', cookie)
+      .set('Origin', canonicalOrigin)
+      .set('X-Forwarded-For', ip);
+
+  const expectRateLimited = (response: request.Response, retryAfter: string): void => {
+    expectFixed(response, 429, 'RATE_LIMITED', 'Too many requests');
+    expect(response.headers['retry-after']).toBe(retryAfter);
+    expect(response.headers['access-control-allow-origin']).toBe(canonicalOrigin);
+    expect(response.headers['access-control-allow-credentials']).toBe('true');
+    expect(response.headers.vary).toContain('Origin');
+    expect(response.headers['access-control-expose-headers']).toContain('Retry-After');
+    expect(response.headers['access-control-expose-headers']).toContain('X-Request-Id');
+  };
+
   beforeAll(async () => {
     process.env.JWT_SECRET ??= 'e2e-jwt-secret-must-be-at-least-some-characters-long';
     process.env.JWT_EXPIRES_IN ??= '15m';
@@ -245,6 +312,8 @@ describe('Player Management B2.2 Stage 1 HTTP surface (PostgreSQL e2e)', () => {
     mustChangeId = crypto.randomUUID();
     userId = crypto.randomUUID();
     serverId = crypto.randomUUID();
+    privateServerId = crypto.randomUUID();
+    const basePort = 25000 + Math.floor(Math.random() * 900);
     const db = postgres(databaseUrl, { max: 1, onnotice: () => {} });
     try {
       await db`
@@ -260,7 +329,9 @@ describe('Player Management B2.2 Stage 1 HTTP surface (PostgreSQL e2e)', () => {
       `;
       await db`
         INSERT INTO servers (id, name, provider, version, port, container_id, status, owner_id, access_type, online_mode)
-        VALUES (${serverId}, ${`pm-server-${suffix}`}, 'VANILLA', '1.21.1', ${25000 + Math.floor(Math.random() * 1000)}, ${'a'.repeat(64)}, 'RUNNING', ${adminId}, 'OPEN', true)
+        VALUES
+          (${serverId}, ${`pm-server-${suffix}`}, 'VANILLA', '1.21.1', ${basePort}, ${'a'.repeat(64)}, 'RUNNING', ${adminId}, 'OPEN', true),
+          (${privateServerId}, ${`pm-private-${suffix}`}, 'VANILLA', '1.21.1', ${basePort + 1}, ${'b'.repeat(64)}, 'RUNNING', ${adminId}, 'PRIVATE', true)
       `;
       await db`
         INSERT INTO mod_permissions (id, user_id, permission, server_id)
@@ -310,9 +381,23 @@ describe('Player Management B2.2 Stage 1 HTTP surface (PostgreSQL e2e)', () => {
         warnings: Object.freeze([]),
       }),
     });
-    for (const target of [onApp, throttleApp]) {
+    budgetBudget = new PlayerReadBudget({ monotonicNow: () => budgetNow });
+    budgetApp = await buildApp({
+      enabled: true,
+      canonicalOrigin,
+      budget: budgetBudget,
+      snapshot: Object.freeze({
+        enabled: true,
+        writesRequested: true,
+        warnings: Object.freeze([]),
+      }),
+    });
+    await budgetApp.app.listen(0, '127.0.0.1');
+    for (const target of [onApp, throttleApp, budgetApp]) {
       target.app.get(RconAdmissionService).markProvisionedAfterBoot(serverId);
+      target.app.get(RconAdmissionService).markProvisionedAfterBoot(privateServerId);
     }
+    adminCookie = await cookieFor(onApp.app, adminId, `pm-admin-${suffix}`);
     modCookie = await cookieFor(onApp.app, modId, `pm-mod-${suffix}`);
     rosterModCookie = await cookieFor(onApp.app, rosterModId, `pm-rmod-${suffix}`);
     pendingCookie = await cookieFor(onApp.app, pendingId, `pm-pending-${suffix}`);
@@ -322,20 +407,22 @@ describe('Player Management B2.2 Stage 1 HTTP surface (PostgreSQL e2e)', () => {
   });
 
   beforeEach(() => {
-    for (const target of [offApp, invalidApp, onApp, throttleApp]) {
+    for (const target of [offApp, invalidApp, onApp, throttleApp, budgetApp]) {
       if (target !== undefined) target.reset();
     }
   });
 
   afterAll(async () => {
-    for (const target of [offApp, invalidApp, onApp, throttleApp]) {
+    for (const target of [offApp, invalidApp, onApp, throttleApp, budgetApp]) {
       if (target !== undefined) await target.app.close();
     }
     if (sqlClient !== undefined) {
       await sqlClient`
         DELETE FROM mod_permissions WHERE user_id = ${rosterModId}
       `.catch(() => undefined);
-      await sqlClient`DELETE FROM servers WHERE id = ${serverId}`.catch(() => undefined);
+      await sqlClient`
+        DELETE FROM servers WHERE id IN (${serverId}, ${privateServerId})
+      `.catch(() => undefined);
       await sqlClient`
         DELETE FROM users WHERE id IN (${adminId}, ${modId}, ${rosterModId}, ${pendingId}, ${bannedId}, ${mustChangeId}, ${userId})
       `.catch(() => undefined);
@@ -604,14 +691,17 @@ describe('Player Management B2.2 Stage 1 HTTP surface (PostgreSQL e2e)', () => {
     onApp.expectSilent();
   });
 
-  it('returns filtered 429 RATE_LIMITED with Retry-After when the IP window is exhausted', async () => {
+  it('returns filtered 429 RATE_LIMITED with Retry-After when the IP window is exhausted and keeps JwtAuthGuard precedence', async () => {
     const adminCookie = await cookieFor(onApp.app, adminId, 'pm-admin');
     const online = `/api/servers/${serverId}/player-management/online`;
+    const chargeSpy = jest.spyOn(throttleApp.budget, 'charge');
     const first = await request(throttleApp.app.getHttpServer())
       .get(online)
       .set('Cookie', adminCookie)
       .set('Origin', canonicalOrigin);
     expectFixed(first, 409, 'PlayerCapabilityUnsupported', 'Player read profile unsupported');
+    expect(chargeSpy).toHaveBeenCalledTimes(1);
+    expect(throttleApp.serviceSpy).toHaveBeenCalledTimes(1);
     const second = await request(throttleApp.app.getHttpServer())
       .get(online)
       .set('Cookie', adminCookie)
@@ -620,5 +710,270 @@ describe('Player Management B2.2 Stage 1 HTTP surface (PostgreSQL e2e)', () => {
     expect(second.headers['retry-after']).toBe('60');
     expect(second.headers['access-control-allow-origin']).toBe(canonicalOrigin);
     expect(second.headers['access-control-expose-headers']).toContain('Retry-After');
+    // ThrottlerGuard denies before the management budget or service executes.
+    expect(chargeSpy).toHaveBeenCalledTimes(1);
+    expect(throttleApp.serviceSpy).toHaveBeenCalledTimes(1);
+    // JwtAuthGuard runs before the throttler/budget and wins even when full.
+    const missing = await request(throttleApp.app.getHttpServer())
+      .get(online)
+      .set('Origin', canonicalOrigin);
+    expectFixed(missing, 401, 'UNAUTHORIZED', 'Authentication required');
+    const pending = await request(throttleApp.app.getHttpServer())
+      .get(online)
+      .set('Cookie', pendingCookie)
+      .set('Origin', canonicalOrigin);
+    expectFixed(pending, 403, 'AccountPending', 'Player read forbidden');
+    expect(chargeSpy).toHaveBeenCalledTimes(1);
+    expect(throttleApp.serviceSpy).toHaveBeenCalledTimes(1);
+    chargeSpy.mockRestore();
+  });
+
+  it('charges both GET handlers against the shared 6/min principal budget and refills at 60 s', async () => {
+    expireBudgetWindows();
+    const start = budgetNow;
+    const ip = '203.0.113.101';
+    const online = `/api/servers/${serverId}/player-management/online`;
+    const whitelist = `/api/servers/${serverId}/player-management/whitelist`;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const response = await budgetGet(attempt % 2 === 0 ? online : whitelist, adminCookie, ip);
+      expectFixed(response, 409, 'PlayerCapabilityUnsupported', 'Player read profile unsupported');
+    }
+    expect(budgetApp.serviceSpy).toHaveBeenCalledTimes(6);
+    const denied = await budgetGet(online, adminCookie, ip);
+    expectRateLimited(denied, '60');
+    expect(budgetApp.serviceSpy).toHaveBeenCalledTimes(6);
+    budgetApp.expectDockerSilent();
+
+    budgetNow = start + 59_999;
+    const boundary = await budgetGet(whitelist, adminCookie, ip);
+    expectRateLimited(boundary, '1');
+    expect(budgetApp.serviceSpy).toHaveBeenCalledTimes(6);
+
+    budgetNow = start + 60_000;
+    const refilled = await budgetGet(whitelist, adminCookie, ip);
+    expectFixed(refilled, 409, 'PlayerCapabilityUnsupported', 'Player read profile unsupported');
+    expect(budgetApp.serviceSpy).toHaveBeenCalledTimes(7);
+  });
+
+  it('charges hidden, absent and visible-but-forbidden targets before 404/403', async () => {
+    expireBudgetWindows();
+    const ip = '203.0.113.102';
+    const absentId = crypto.randomUUID();
+    const cases: readonly (readonly [string, 'online' | 'whitelist', number, string, string])[] = [
+      [privateServerId, 'online', 404, 'NOT_FOUND', 'Not Found'],
+      [privateServerId, 'whitelist', 404, 'NOT_FOUND', 'Not Found'],
+      [absentId, 'online', 404, 'NOT_FOUND', 'Not Found'],
+      [absentId, 'whitelist', 404, 'NOT_FOUND', 'Not Found'],
+      [serverId, 'online', 403, 'FORBIDDEN', 'Player read forbidden'],
+      [serverId, 'whitelist', 403, 'FORBIDDEN', 'Player read forbidden'],
+    ];
+    for (const [id, route, status, error, message] of cases) {
+      const response = await budgetGet(
+        `/api/servers/${id}/player-management/${route}`,
+        modCookie,
+        ip,
+      );
+      expectFixed(response, status, error, message);
+    }
+    expect(budgetApp.serviceSpy).toHaveBeenCalledTimes(6);
+    const denied = await budgetGet(
+      `/api/servers/${serverId}/player-management/online`,
+      modCookie,
+      ip,
+    );
+    expectRateLimited(denied, '60');
+    expect(budgetApp.serviceSpy).toHaveBeenCalledTimes(6);
+    budgetApp.expectDockerSilent();
+  });
+
+  it('bounds 12 host attempts across principals and keeps host/principal dimensions independent', async () => {
+    expireBudgetWindows();
+    const host = '203.0.113.103';
+    const online = `/api/servers/${serverId}/player-management/online`;
+    const whitelist = `/api/servers/${serverId}/player-management/whitelist`;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const response = await budgetGet(attempt % 2 === 0 ? online : whitelist, adminCookie, host);
+      expectFixed(response, 409, 'PlayerCapabilityUnsupported', 'Player read profile unsupported');
+    }
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const response = await budgetGet(online, rosterModCookie, host);
+      expectFixed(response, 409, 'PlayerCapabilityUnsupported', 'Player read profile unsupported');
+    }
+    expect(budgetApp.serviceSpy).toHaveBeenCalledTimes(12);
+    const denied = await budgetGet(online, modCookie, host);
+    expectRateLimited(denied, '60');
+    expect(budgetApp.serviceSpy).toHaveBeenCalledTimes(12);
+
+    const adminOtherHost = await budgetGet(online, adminCookie, '203.0.113.104');
+    expectRateLimited(adminOtherHost, '60');
+    expect(budgetApp.serviceSpy).toHaveBeenCalledTimes(12);
+
+    const unauthOnExhaustedHost = await request(budgetApp.app.getHttpServer())
+      .get(online)
+      .set('Origin', canonicalOrigin)
+      .set('X-Forwarded-For', host);
+    expectFixed(unauthOnExhaustedHost, 401, 'UNAUTHORIZED', 'Authentication required');
+    const pendingOnExhaustedHost = await budgetGet(online, pendingCookie, host);
+    expectFixed(pendingOnExhaustedHost, 403, 'AccountPending', 'Player read forbidden');
+    expect(budgetApp.serviceSpy).toHaveBeenCalledTimes(12);
+
+    const freshOtherHost = await budgetGet(online, modCookie, '203.0.113.105');
+    expectFixed(freshOtherHost, 403, 'FORBIDDEN', 'Player read forbidden');
+    expect(budgetApp.serviceSpy).toHaveBeenCalledTimes(13);
+    budgetApp.expectDockerSilent();
+  });
+
+  it('does not charge budgets for off, invalid ingress, preflight or guard-rejected requests', async () => {
+    expireBudgetWindows();
+    const ip = '203.0.113.106';
+    const online = `/api/servers/${serverId}/player-management/online`;
+    const budgetCharge = jest.spyOn(budgetApp.budget, 'charge');
+    const offCharge = jest.spyOn(offApp.budget, 'charge');
+    const invalidCharge = jest.spyOn(invalidApp.budget, 'charge');
+    expectBodyless404(
+      await request(offApp.app.getHttpServer())
+        .get(online)
+        .set('Cookie', adminCookie)
+        .set('Origin', canonicalOrigin),
+    );
+    expectBodyless404(
+      await request(invalidApp.app.getHttpServer())
+        .get(online)
+        .set('Cookie', adminCookie)
+        .set('Origin', canonicalOrigin),
+    );
+    expect(offCharge).not.toHaveBeenCalled();
+    expect(invalidCharge).not.toHaveBeenCalled();
+
+    const badQuery = await budgetGet(`${online}?x=1`, adminCookie, ip);
+    expectFixed(badQuery, 400, 'BAD_REQUEST', 'Invalid player read request');
+    const badAlias = await request(budgetApp.app.getHttpServer())
+      .get(`/api/servers/${serverId}%2Fabc/player-management/online`)
+      .set('Cookie', adminCookie)
+      .set('Origin', canonicalOrigin);
+    expectBodyless404(badAlias);
+    const head = await request(budgetApp.app.getHttpServer())
+      .head(online)
+      .set('Cookie', adminCookie)
+      .set('Origin', canonicalOrigin);
+    expectBodyless404(head);
+    const post = await request(budgetApp.app.getHttpServer())
+      .post(online)
+      .set('Cookie', adminCookie)
+      .set('Origin', canonicalOrigin)
+      .set('Content-Type', 'application/json')
+      .send('{"bad":');
+    expectBodyless404(post);
+    const badOrigin = await budgetGet(online, adminCookie, ip).set(
+      'Origin',
+      'https://evil.example',
+    );
+    expectFixed(badOrigin, 403, 'FORBIDDEN', 'Player read forbidden');
+    const preflight = await request(budgetApp.app.getHttpServer())
+      .options(online)
+      .set('Origin', canonicalOrigin)
+      .set('Access-Control-Request-Method', 'GET')
+      .set('Access-Control-Request-Headers', 'X-Request-Id');
+    expect(preflight.status).toBe(204);
+    const badPreflight = await request(budgetApp.app.getHttpServer())
+      .options(online)
+      .set('Origin', canonicalOrigin)
+      .set('Access-Control-Request-Method', 'GET')
+      .set('Access-Control-Request-Headers', 'Authorization');
+    expectBodyless404(badPreflight);
+
+    const missing = await request(budgetApp.app.getHttpServer())
+      .get(online)
+      .set('Origin', canonicalOrigin);
+    expectFixed(missing, 401, 'UNAUTHORIZED', 'Authentication required');
+    const forged = await budgetGet(online, 'access_token=forged', ip);
+    expectFixed(forged, 401, 'UNAUTHORIZED', 'Authentication required');
+    const pending = await budgetGet(online, pendingCookie, ip);
+    expectFixed(pending, 403, 'AccountPending', 'Player read forbidden');
+    const banned = await budgetGet(online, bannedCookie, ip);
+    expectFixed(banned, 403, 'AccountBanned', 'Player read forbidden');
+    const mustChange = await budgetGet(online, mustChangeCookie, ip);
+    expectFixed(mustChange, 401, 'UNAUTHORIZED', 'Authentication required');
+    expect(budgetCharge).not.toHaveBeenCalled();
+    expect(budgetApp.serviceSpy).not.toHaveBeenCalled();
+
+    const valid = await budgetGet(online, adminCookie, ip);
+    expectFixed(valid, 409, 'PlayerCapabilityUnsupported', 'Player read profile unsupported');
+    expect(budgetCharge).toHaveBeenCalledTimes(1);
+    expect(budgetApp.serviceSpy).toHaveBeenCalledTimes(1);
+    budgetCharge.mockRestore();
+    offCharge.mockRestore();
+    invalidCharge.mockRestore();
+  });
+
+  it('does not write a response or create terminal admission proof when the client disconnects', async () => {
+    expireBudgetWindows();
+    const online = `/api/servers/${serverId}/player-management/online`;
+    const port = (budgetApp.app.getHttpServer().address() as AddressInfo).port;
+    const blocker = postgres(process.env.TEST_DATABASE_URL ?? '', {
+      max: 1,
+      onnotice: () => {},
+    });
+    await blocker`BEGIN`;
+    try {
+      await blocker`LOCK TABLE servers IN ACCESS EXCLUSIVE MODE`;
+      const beforeService = budgetApp.serviceSpy.mock.calls.length;
+      const beforeAdmission = {
+        reserve: budgetApp.admissionSpies.reserve.mock.calls.length,
+        handoff: budgetApp.admissionSpies.handoff.mock.calls.length,
+        finish: budgetApp.admissionSpies.finish.mock.calls.length,
+        cancelUnused: budgetApp.admissionSpies.cancelUnused.mock.calls.length,
+      };
+      let responseSeen = false;
+      await new Promise<void>((resolve) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port,
+            method: 'GET',
+            path: online,
+            headers: {
+              Cookie: adminCookie,
+              Origin: canonicalOrigin,
+              'X-Forwarded-For': '203.0.113.150',
+            },
+          },
+          (response) => {
+            responseSeen = true;
+            response.resume();
+            resolve();
+          },
+        );
+        req.on('error', () => resolve());
+        req.end();
+        const wait = setInterval(() => {
+          if (budgetApp.serviceSpy.mock.calls.length > beforeService) {
+            clearInterval(wait);
+            req.destroy();
+            setTimeout(resolve, 75);
+          }
+        }, 10);
+        const failSafe = setTimeout(() => {
+          clearInterval(wait);
+          req.destroy();
+          resolve();
+        }, 3_000);
+        failSafe.unref();
+      });
+      await blocker`ROLLBACK`;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(budgetApp.serviceSpy.mock.calls.length).toBeGreaterThan(beforeService);
+      expect(responseSeen).toBe(false);
+      expect(budgetApp.admissionSpies.reserve.mock.calls.length).toBe(beforeAdmission.reserve);
+      expect(budgetApp.admissionSpies.handoff.mock.calls.length).toBe(beforeAdmission.handoff);
+      expect(budgetApp.admissionSpies.finish.mock.calls.length).toBe(beforeAdmission.finish);
+      expect(budgetApp.admissionSpies.cancelUnused.mock.calls.length).toBe(
+        beforeAdmission.cancelUnused,
+      );
+      budgetApp.expectDockerSilent();
+    } finally {
+      await blocker`ROLLBACK`.catch(() => undefined);
+      await blocker.end({ timeout: 5 });
+    }
   });
 });

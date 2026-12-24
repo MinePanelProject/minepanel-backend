@@ -14,6 +14,7 @@ import {
   PLAYER_READ_PROOF_SOURCE,
   type PlayerReadProofSource,
 } from './player-read.types';
+import { PlayerReadBudget } from './player-read-budget';
 import { DockerPlayerReadProofSource } from './player-read-proof-source';
 
 /**
@@ -43,6 +44,10 @@ export class PlayerManagementModule {
         {
           provide: PLAYER_READ_APPROVED_EVIDENCE,
           useValue: APPROVED_CAPABILITY_EVIDENCE,
+        },
+        {
+          provide: PlayerReadBudget,
+          useFactory: (): PlayerReadBudget => new PlayerReadBudget(),
         },
         {
           provide: PlayerReadService,

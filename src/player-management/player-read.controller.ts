@@ -16,6 +16,7 @@ import {
   type PlayerReadOperation,
   type PlayerReadReleaseSink,
 } from './player-read.types';
+import { PlayerReadBudget, PlayerReadBudgetExceededError } from './player-read-budget';
 import { isCanonicalPlayerReadUuid, PLAYER_READ_CANONICAL_UUID_PATTERN } from './player-read-http';
 import { PlayerReadHttpFilter } from './player-read-http.filter';
 
@@ -83,7 +84,10 @@ const errorResponse = (status: number, description: string): ApiResponseOptions 
 @Controller('servers/:id/player-management')
 @UseFilters(PlayerReadHttpFilter)
 export class PlayerReadController {
-  constructor(private readonly playerReadService: PlayerReadService) {}
+  constructor(
+    private readonly playerReadService: PlayerReadService,
+    private readonly playerReadBudget: PlayerReadBudget,
+  ) {}
 
   @ApiOperation({ summary: 'Read the current bounded player roster snapshot' })
   @ApiParam({
@@ -150,6 +154,9 @@ export class PlayerReadController {
     if (!isCanonicalPlayerReadUuid(serverId)) throw new BadRequestException();
     const user = req.user;
     if (user === undefined) throw new PlayerReadError('session_expired');
+    const hostKey = typeof req.ip === 'string' && req.ip.length > 0 ? req.ip : 'unknown-host';
+    const budget = this.playerReadBudget.charge(user.id, hostKey);
+    if (!budget.allowed) throw new PlayerReadBudgetExceededError(budget.retryAfterSeconds);
     const abortController = new AbortController();
     const abortOnDisconnect = (): void => {
       if (!abortController.signal.aborted) abortController.abort('client_disconnect');

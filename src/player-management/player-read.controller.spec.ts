@@ -14,6 +14,7 @@ import {
   type PlayerReadOperation,
   type PlayerReadPreparedResponse,
 } from './player-read.types';
+import { PlayerReadBudget, PlayerReadBudgetExceededError } from './player-read-budget';
 
 const VALID_ID = '22222222-2222-4222-8222-222222222222';
 const PREPARED_ROSTER_BODY =
@@ -58,6 +59,7 @@ const makeRequest = (overrides?: {
   user?: { id: string; username: string; role: string } | undefined;
   accessTokenExpiresAtMs?: number;
   aborted?: boolean;
+  ip?: string;
 }): Request => {
   const req = new EventEmitter() as Request;
   req.user =
@@ -66,6 +68,10 @@ const makeRequest = (overrides?: {
       : { id: '11111111-1111-4111-8111-111111111111', username: 'admin', role: 'ADMIN' };
   req.accessTokenExpiresAtMs = overrides?.accessTokenExpiresAtMs ?? 4_102_444_800_000;
   req.aborted = overrides?.aborted ?? false;
+  Object.defineProperty(req, 'ip', {
+    value: overrides?.ip ?? '203.0.113.10',
+    configurable: true,
+  });
   return req;
 };
 
@@ -101,11 +107,16 @@ const makeController = (
     operation: PlayerReadOperation,
     options: PlayerReadExecutionOptions,
   ) => Promise<void>,
-): { controller: PlayerReadController; execute: jest.Mock } => {
+  budget: PlayerReadBudget = new PlayerReadBudget({ monotonicNow: () => 0 }),
+): { controller: PlayerReadController; execute: jest.Mock; budget: PlayerReadBudget } => {
   const execute = jest.fn(onExecute);
   // SAFETY: the test service implements only executePlayerRead, the sole method consumed by the controller.
   const service = { executePlayerRead: execute } as unknown as PlayerReadService;
-  return { controller: new PlayerReadController(service), execute };
+  return {
+    controller: new PlayerReadController(service, budget),
+    execute,
+    budget,
+  };
 };
 
 describe('PlayerReadController', () => {
@@ -148,6 +159,96 @@ describe('PlayerReadController', () => {
     await controller.whitelist(VALID_ID, makeRequest(), res);
     expect(execute.mock.calls[0]?.[2]).toEqual({ kind: 'whitelist.list' });
     expect(res.bodies[0]?.toString('utf8')).toBe(PREPARED_WHITELIST.body);
+  });
+
+  it('charges the shared budget across both handlers after id/user checks and before service', async () => {
+    let now = 0;
+    const budget = new PlayerReadBudget({ monotonicNow: () => now });
+    const chargeSpy = jest.spyOn(budget, 'charge');
+    const { controller, execute } = makeController(async (_principal, _id, operation, options) => {
+      options.release(operation.kind === 'roster.list' ? PREPARED_ROSTER : PREPARED_WHITELIST);
+    }, budget);
+    await expect(
+      controller.online('not-a-uuid', makeRequest(), makeResponse()),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(
+      controller.whitelist(VALID_ID, makeRequest({ user: undefined }), makeResponse()),
+    ).rejects.toBeInstanceOf(PlayerReadError);
+    expect(chargeSpy).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await controller.online(VALID_ID, makeRequest({ ip: '203.0.113.5' }), makeResponse());
+      await controller.whitelist(VALID_ID, makeRequest({ ip: '203.0.113.5' }), makeResponse());
+    }
+    expect(chargeSpy).toHaveBeenCalledTimes(6);
+    expect(chargeSpy).toHaveBeenNthCalledWith(
+      1,
+      '11111111-1111-4111-8111-111111111111',
+      '203.0.113.5',
+    );
+    expect(execute).toHaveBeenCalledTimes(6);
+
+    await expect(
+      controller.online(VALID_ID, makeRequest({ ip: '203.0.113.5' }), makeResponse()),
+    ).rejects.toBeInstanceOf(PlayerReadBudgetExceededError);
+    await expect(
+      controller.whitelist(VALID_ID, makeRequest({ ip: '203.0.113.5' }), makeResponse()),
+    ).rejects.toMatchObject({ retryAfterSeconds: 60 });
+    expect(execute).toHaveBeenCalledTimes(6);
+
+    now = 60_000;
+    await controller.whitelist(VALID_ID, makeRequest({ ip: '203.0.113.5' }), makeResponse());
+    expect(execute).toHaveBeenCalledTimes(7);
+  });
+
+  it('keys budget by trusted principal id and req.ip, not by target uuid', async () => {
+    const budget = new PlayerReadBudget({ monotonicNow: () => 0 });
+    const chargeSpy = jest.spyOn(budget, 'charge');
+    const { controller } = makeController(async (_principal, _id, operation, options) => {
+      options.release(operation.kind === 'roster.list' ? PREPARED_ROSTER : PREPARED_WHITELIST);
+    }, budget);
+    const otherId = '33333333-3333-4333-8333-333333333333';
+    await controller.online(VALID_ID, makeRequest({ ip: '198.51.100.7' }), makeResponse());
+    await controller.whitelist(otherId, makeRequest({ ip: '198.51.100.7' }), makeResponse());
+    expect(chargeSpy).toHaveBeenNthCalledWith(
+      1,
+      '11111111-1111-4111-8111-111111111111',
+      '198.51.100.7',
+    );
+    expect(chargeSpy).toHaveBeenNthCalledWith(
+      2,
+      '11111111-1111-4111-8111-111111111111',
+      '198.51.100.7',
+    );
+    const args = chargeSpy.mock.calls.flat();
+    expect(args).not.toContain(VALID_ID);
+    expect(args).not.toContain(otherId);
+  });
+
+  it('does not write a response or release after a client disconnect', async () => {
+    let finishService: (() => void) | undefined;
+    let releaseError: unknown;
+    const { controller } = makeController(async (_principal, _id, _operation, options) => {
+      await new Promise<void>((resolve) => {
+        finishService = resolve;
+      });
+      try {
+        options.release(PREPARED_ROSTER);
+      } catch (error) {
+        releaseError = error;
+      }
+    });
+    const req = makeRequest();
+    const res = makeResponse();
+    const pending = controller.online(VALID_ID, req, res);
+    await Promise.resolve();
+    req.emit('aborted');
+    finishService?.();
+    await pending;
+    expect(releaseError).toBeInstanceOf(Error);
+    expect(res.end).not.toHaveBeenCalled();
+    expect(res.bodies).toEqual([]);
   });
 
   it('rejects invalid id and missing user before service work', async () => {

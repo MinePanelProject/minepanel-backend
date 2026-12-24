@@ -192,3 +192,23 @@ player telemetry summary/events routes for the exact server or globally where
 the grant is global. ADMIN does not require the grant; visibility is still
 resolved before the grant. The value is additive in migration 0013 and is
 grantable through the existing ADMIN endpoints.
+
+## Player management read permissions (B2.2)
+
+`GET /api/servers/:id/player-management/online` (`roster.list`) requires a visible
+target and either ADMIN or MOD with a global/exact `SERVER_PLAYER_ROSTER_READ` grant.
+`GET /api/servers/:id/player-management/whitelist` (`whitelist.list`) is **ADMIN-only**
+in this increment: existing `WHITELIST_MANAGEMENT` rows do not authorize either route
+and grant no visibility; legacy global/scoped grants are not modified and their
+Aether/operator inventory and disposition remain a pending gate before any future MOD
+activation. Console/telemetry/lifecycle grants and server ownership never substitute.
+Visibility is resolved DB-fresh before grant decisions, and hidden/absent targets share
+`404`; visible targets without a permitted role/grant return `403`. Both routes share a
+provisional in-process HTTP budget (6 charged attempts/min per `req.user.id`, 12/min per
+client host/IP from trusted-proxy `req.ip`, bounded 1,024-bucket maps, fixed monotone
+60 s windows, fail closed to the next clean window when full, no durable quota), charged
+after the global guards and before any service DB/proof lookup. Exhaustion returns fixed
+`429 RATE_LIMITED / Too many requests` with `Retry-After`, no-store and applicable route
+CORS exposure, without service/DB/proof/Docker lookup. This budget is separate from the
+global Nest IP throttle and B1 lane capacity holds; the latter omits `Retry-After` because
+release time is not reliable. Both flags remain `false` pending the merge/enablement gates.

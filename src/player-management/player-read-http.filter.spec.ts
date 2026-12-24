@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { ThrottlerException } from '@nestjs/throttler';
 import { PlayerReadError, type PlayerReadErrorReason } from './player-read.types';
+import { PlayerReadBudgetExceededError } from './player-read-budget';
 import {
   mapPlayerReadErrorReason,
   mapPlayerReadHttpException,
@@ -136,6 +137,15 @@ describe('PlayerReadHttpFilter mappings', () => {
       retryAfter: '12',
     });
   });
+
+  it('maps management budget exhaustion to 429 with genuine Retry-After', () => {
+    expect(mapPlayerReadHttpException(new PlayerReadBudgetExceededError(37))).toEqual({
+      statusCode: 429,
+      error: 'RATE_LIMITED',
+      message: 'Too many requests',
+      retryAfter: '37',
+    });
+  });
 });
 
 describe('PlayerReadHttpFilter response writer', () => {
@@ -169,6 +179,13 @@ describe('PlayerReadHttpFilter response writer', () => {
     expect(throttled.statusCode).toBe(429);
     expect(throttled.headers.get('retry-after')).toBe('12');
     expect(throttled.end).toHaveBeenCalledTimes(1);
+
+    const budget = makeResponse();
+    filter.catch(new PlayerReadBudgetExceededError(9), makeHost(budget));
+    expect(budget.statusCode).toBe(429);
+    expect(budget.headers.get('retry-after')).toBe('9');
+    expect(budget.headers.get('cache-control')).toBe('no-store');
+    expect(budget.end).toHaveBeenCalledTimes(1);
 
     const capacity = makeResponse();
     filter.catch(new PlayerReadError('capacity'), makeHost(capacity));
