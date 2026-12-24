@@ -41,7 +41,10 @@ import {
   type PlayerReadProofResult,
   type PlayerReadProofSource,
 } from 'src/player-management/player-read.types';
-import { computePortableProfileDigestV2 } from 'src/player-management/player-read-profile';
+import {
+  computePortableProfileDigestV2,
+  PLAYER_READ_IMAGE_BASELINE_ENV_V2,
+} from 'src/player-management/player-read-profile';
 import { DockerPlayerReadProofSource } from 'src/player-management/player-read-proof-source';
 import {
   type FenceTx,
@@ -79,7 +82,7 @@ jest.setTimeout(40_000);
 
 const CONFIG_DIGEST = 'c'.repeat(64);
 const BASE_WALL = FIXTURE_APPROVED_AT_MS + 1_000;
-const WRAPPER = '\x1b[0m\n';
+const WRAPPER = '\n';
 
 const frame = (type: number, payload: string): Buffer => {
   const body = Buffer.from(payload, 'utf8');
@@ -1467,6 +1470,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       'ONLINE_MODE=TRUE',
       'MOTD=Welcome secret-looking-value',
       'SEED=987654321',
+      ...Object.entries(PLAYER_READ_IMAGE_BASELINE_ENV_V2).map(([key, value]) => `${key}=${value}`),
     ];
     const rawFor = (overrides: Partial<Parameters<typeof makeRuntimeContainerInspect>[0]> = {}) =>
       makeRuntimeContainerInspect({
@@ -1655,6 +1659,55 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       const emitted = JSON.stringify(drift);
       expect(emitted).not.toContain(keyHex);
       expect(emitted).not.toContain('secret-raw-echo');
+    }
+
+    const pinnedDrifts: ReadonlyArray<readonly [string, (raw: ReturnType<typeof rawFor>) => void]> =
+      [
+        ...Object.entries(PLAYER_READ_IMAGE_BASELINE_ENV_V2).flatMap(([key, value]) => [
+          [
+            `baseline env drift ${key}`,
+            (raw: ReturnType<typeof rawFor>) => {
+              const config = raw.Config as Record<string, unknown>;
+              config.Env = (config.Env as string[]).map((entry) =>
+                entry.startsWith(`${key}=`) ? `${key}=${value}-drift` : entry,
+              );
+            },
+          ] as const,
+          [
+            `baseline env missing ${key}`,
+            (raw: ReturnType<typeof rawFor>) => {
+              const config = raw.Config as Record<string, unknown>;
+              config.Env = (config.Env as string[]).filter((entry) => !entry.startsWith(`${key}=`));
+            },
+          ] as const,
+        ]),
+        [
+          'pinned image label drift',
+          (raw: ReturnType<typeof rawFor>) => {
+            const config = raw.Config as Record<string, unknown>;
+            const labels = config.Labels as Record<string, string>;
+            labels['org.opencontainers.image.revision'] = 'drifted';
+          },
+        ],
+        [
+          'extra fixture label',
+          (raw: ReturnType<typeof rawFor>) => {
+            const config = raw.Config as Record<string, unknown>;
+            const labels = config.Labels as Record<string, string>;
+            labels['b21cap.row'] = 'fixture';
+          },
+        ],
+      ];
+    for (const [name, mutate] of pinnedDrifts) {
+      const driftedRaw = rawFor();
+      mutate(driftedRaw);
+      const drift = await runScenario(() => driftedRaw, `${keyHex}\n`);
+      expect(`${name}:${String(drift.error?.reason)}`).toBe(`${name}:unsupported`);
+      expect(drift.execCalls).toBe(0);
+      expect(drift.releases).toHaveLength(0);
+      const emitted = JSON.stringify(drift);
+      expect(emitted).not.toContain(keyHex);
+      expect(emitted).not.toContain('drifted');
     }
 
     const wrongKey = await runScenario(() => baseRaw, `${'9'.repeat(64)}\n`);

@@ -21,10 +21,11 @@ export type PlayerReadOperation =
   | Readonly<{ kind: 'roster.list' }>
   | Readonly<{ kind: 'whitelist.list' }>;
 
-/** 4 KiB core + the exact 5-byte A1 wrapper (`\x1b[0m\n`). */
-export const PLAYER_READ_WRAPPER_BYTES = 5;
+/** 4 KiB core + the observed non-TTY LF terminator (one byte). */
+export const PLAYER_READ_WRAPPER_BYTES = 1;
 export const PLAYER_READ_STDOUT_LIMIT_BYTES =
   PLAYER_REPLY_MAX_STDOUT_BYTES + PLAYER_READ_WRAPPER_BYTES;
+export const PLAYER_READ_GRAMMAR_VERSION = 2 as const;
 /** 64 KiB raw budget including Docker frames. */
 export const PLAYER_READ_RAW_LIMIT_BYTES = PLAYER_REPLY_MAX_RAW_BYTES;
 export const PLAYER_READ_MAX_ENVELOPE_BYTES = 4_096;

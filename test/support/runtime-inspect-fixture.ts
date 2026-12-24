@@ -7,6 +7,19 @@
  * resolved from that reference.
  */
 import { APPROVED_MINECRAFT_IMAGE } from 'src/docker/docker.service';
+import { PINNED_IMAGE_LABELS_V1 } from 'src/player-management/evidence/startup-envelope';
+import { PLAYER_READ_IMAGE_BASELINE_ENV_V2 } from 'src/player-management/player-read-profile';
+
+export const RUNTIME_TEST_BASELINE_ENV = Object.freeze([
+  'EULA=TRUE',
+  'ENABLE_RCON=TRUE',
+  'TYPE=VANILLA',
+  'VERSION=1.21.1',
+  'MEMORY=1024M',
+  'ONLINE_MODE=TRUE',
+  'MOTD=A MinePanel fixture',
+  ...Object.entries(PLAYER_READ_IMAGE_BASELINE_ENV_V2).map(([key, value]) => `${key}=${value}`),
+]);
 
 export type RuntimeInspectRecord = Record<string, unknown>;
 
@@ -78,6 +91,7 @@ export const makeRuntimeContainerInspect = (
       Domainname: '',
       Hostname: options.hostname ?? 'display-hostname',
       Labels: {
+        ...PINNED_IMAGE_LABELS_V1,
         'minepanel.managed': options.managedLabel ?? 'true',
         'minepanel.server-id': options.serverLabel ?? options.serverId,
         ...options.extraLabels,
@@ -98,7 +112,7 @@ export const makeRuntimeContainerInspect = (
         StartPeriod: 120_000_000_000,
         Test: ['CMD-SHELL', 'mc-health'],
       },
-      Env: options.env ?? ['EULA=TRUE', 'SECRET_SHOULD_NOT_LEAK=1'],
+      Env: options.env ?? [...RUNTIME_TEST_BASELINE_ENV],
     },
     State: {
       Status: 'running',
@@ -198,7 +212,7 @@ export const makeRuntimeContainerInspect = (
         Type: 'bind',
         Source: bindSource,
         Destination: '/data',
-        Mode: 'rw',
+        Mode: '',
         RW: true,
         Propagation: 'rprivate',
       },

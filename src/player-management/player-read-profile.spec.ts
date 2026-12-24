@@ -10,6 +10,7 @@ import {
   normalizePortableProfileV2,
   PLAYER_READ_ENV_ALLOWLIST_V2,
   PLAYER_READ_ENV_REQUIRED_V2,
+  PLAYER_READ_IMAGE_BASELINE_ENV_V2,
   PLAYER_READ_PROFILE_FIELDS_V2,
   PLAYER_READ_PROFILE_SCHEMA_V2,
   type PortableProfileV2,
@@ -20,6 +21,10 @@ import {
 const GOLDEN_PROJECTION =
   '["minepanel.player-read-profile.v2","VANILLA","1.21.1","linux/arm64",true,false,false,"en_us","en_US.UTF-8",true,"127.0.0.1",25575,"unpublished","managed-vanilla-v1","vanilla-only-v1","raw-name-only-v1","fixed-local-no-sync-v1","image-plus-managed-v1"]';
 const GOLDEN_DIGEST = '81d59e40864ac3e8252e32ba536638e5bb26d9f8283bc5da3d5ac129a9cd19c2';
+
+const baselineEnv = Object.entries(PLAYER_READ_IMAGE_BASELINE_ENV_V2).map(
+  ([key, value]) => `${key}=${value}`,
+);
 
 const validEnv = [
   'EULA=TRUE',
@@ -36,6 +41,7 @@ const validEnv = [
   'PVP=TRUE',
   'MOTD=Welcome to the server',
   'SEED=123456789',
+  ...baselineEnv,
 ];
 
 describe('portable read-profile v2 digest projection', () => {
@@ -178,8 +184,11 @@ describe('portable read-profile v2 digest projection', () => {
 });
 
 describe('managed-create ENV allowlist v2', () => {
-  it('accepts only the reviewed exact key set and value rules, returning keys without values', () => {
+  it('accepts only the reviewed pinned-image baseline plus exact managed key/value rules, returning keys without values', () => {
     expect(PLAYER_READ_ENV_ALLOWLIST_V2).toContain('ONLINE_MODE');
+    expect(PLAYER_READ_ENV_ALLOWLIST_V2).toEqual(
+      expect.arrayContaining(Object.keys(PLAYER_READ_IMAGE_BASELINE_ENV_V2)),
+    );
     expect(PLAYER_READ_ENV_REQUIRED_V2).toEqual([
       'EULA',
       'ENABLE_RCON',
@@ -187,6 +196,7 @@ describe('managed-create ENV allowlist v2', () => {
       'VERSION',
       'MEMORY',
       'ONLINE_MODE',
+      ...Object.keys(PLAYER_READ_IMAGE_BASELINE_ENV_V2),
     ]);
     const projection = projectPortableEnvV2(validEnv);
     expect(projection).not.toBeNull();
@@ -205,6 +215,14 @@ describe('managed-create ENV allowlist v2', () => {
       validEnv.map((entry) => (entry.startsWith('MEMORY=') ? 'MEMORY=0M' : entry)),
       validEnv.map((entry) => (entry.startsWith('MAX_PLAYERS=') ? 'MAX_PLAYERS=129' : entry)),
       validEnv.map((entry) => (entry.startsWith('EULA=') ? 'EULA=YES' : entry)),
+      ...Object.entries(PLAYER_READ_IMAGE_BASELINE_ENV_V2).flatMap(([key, value]) => [
+        validEnv.filter((entry) => !entry.startsWith(`${key}=`)),
+        validEnv.map((entry) => (entry.startsWith(`${key}=`) ? `${key}=${value}-drifted` : entry)),
+        [...validEnv, `${key}=${value}`],
+        validEnv.map((entry) =>
+          entry.startsWith(`${key}=`) ? `${key.toLowerCase()}=${value}` : entry,
+        ),
+      ]),
       ['EULA=TRUE'],
       [null],
     ]) {

@@ -24,12 +24,14 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { Readable } from 'node:stream';
 import 'reflect-metadata';
 import Dockerode from 'dockerode';
 import postgres from 'postgres';
@@ -49,11 +51,13 @@ const { evaluateRuntimeTarget, parseDockerStartedAtUtcNanos } = await import(
 const {
   projectStartupEnvelopeV1,
   computeStartupEnvelopeDigestV1,
+  PINNED_IMAGE_LABELS_V1,
 } = await import(
   path.join(REPO_ROOT, 'dist/src/player-management/evidence/startup-envelope.js')
 );
 const {
   PLAYER_READ_ENV_ALLOWLIST_V2,
+  PLAYER_READ_IMAGE_BASELINE_ENV_V2,
   computePortableProfileDigestV2,
   freezePortableProfileV2,
   projectPortableEnvV2,
@@ -110,8 +114,9 @@ const GAME_PORT = 25565;
 const RCON_PORT = 25575;
 const SERVER_MOTD = 'A MinePanel isolated fixture';
 const SERVER_MEMORY_MB = 1024;
-const WRAPPER_HEX = '1b5b306d0a';
-const WRAPPER_BYTES = 5;
+const REPLY_TERMINATOR_HEX = '0a';
+const REPLY_TERMINATOR_BYTES = 1;
+const REPLY_GRAMMAR_VERSION = 2;
 const LAUNCHER_LOCALE_DEFAULT = 'en_US.UTF-8';
 
 const ROW_DEFS = {
@@ -141,6 +146,10 @@ const ROW_DEFS = {
   },
 };
 const ALL_ROWS = Object.keys(ROW_DEFS);
+const BOUNDS_DEFS = {
+  'bounds-128': { count: 128, expectParserAccept: true },
+  'bounds-129': { count: 129, expectParserAccept: false },
+};
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -192,7 +201,7 @@ const parseArgs = (argv) => {
     throw new Error('fixture root must live outside the repository');
   }
   for (const row of options.rows) {
-    if (!(row in ROW_DEFS)) throw new Error(`Unknown row: ${row}`);
+    if (!(row in ROW_DEFS) && !(row in BOUNDS_DEFS)) throw new Error(`Unknown row: ${row}`);
   }
   return options;
 };
@@ -435,7 +444,8 @@ const analyzeSeamBlockers = (rawInspect, runtimeEvaluation, expected) => {
       code: `runtime_target_${runtimeEvaluation.reason ?? 'rejected'}`,
       detail: {
         observedMountMode: mount && typeof mount.Mode === 'string' ? mount.Mode : null,
-        requiredMountMode: 'rw',
+        acceptedMountModes: ['', 'rw'],
+        canonicalMountMode: 'rw',
         daemonImageMatchesExpected: rawInspect?.Image === expected.approvedImageId,
         managedLabelOk: rawInspect?.Config?.Labels?.['minepanel.managed'] === 'true',
         serverLabelOk: rawInspect?.Config?.Labels?.['minepanel.server-id'] === expected.serverId,
@@ -447,16 +457,26 @@ const analyzeSeamBlockers = (rawInspect, runtimeEvaluation, expected) => {
   }
   const config = rawInspect?.Config ?? {};
   const labelKeys = config.Labels && typeof config.Labels === 'object' ? Object.keys(config.Labels) : [];
-  const extraLabelKeys = labelKeys.filter(
-    (key) => key !== 'minepanel.managed' && key !== 'minepanel.server-id',
-  );
-  if (extraLabelKeys.length > 0) {
+  const expectedLabelKeys = [
+    ...Object.keys(PINNED_IMAGE_LABELS_V1),
+    'minepanel.managed',
+    'minepanel.server-id',
+  ];
+  const expectedLabelSet = new Set(expectedLabelKeys);
+  const extraLabelKeys = labelKeys.filter((key) => !expectedLabelSet.has(key));
+  const missingLabelKeys = expectedLabelKeys.filter((key) => !labelKeys.includes(key));
+  const changedLabelKeys = Object.entries(PINNED_IMAGE_LABELS_V1)
+    .filter(([key, value]) => config.Labels?.[key] !== value)
+    .map(([key]) => key);
+  if (extraLabelKeys.length > 0 || missingLabelKeys.length > 0 || changedLabelKeys.length > 0) {
     blockers.push({
       code: 'startup_envelope_unexpected_config_labels',
       detail: {
         observedLabelKeys: labelKeys.sort(),
         extraLabelKeys: extraLabelKeys.sort(),
-        requiredLabelKeys: ['minepanel.managed', 'minepanel.server-id'],
+        missingLabelKeys: missingLabelKeys.sort(),
+        changedLabelKeys: changedLabelKeys.sort(),
+        requiredLabelKeys: expectedLabelKeys.sort(),
       },
     });
   }
@@ -464,18 +484,34 @@ const analyzeSeamBlockers = (rawInspect, runtimeEvaluation, expected) => {
   const envKeys = env.map((entry) => entry.split('=', 1)[0]);
   const allowlist = new Set(PLAYER_READ_ENV_ALLOWLIST_V2);
   const outsideAllowlist = envKeys.filter((key) => !allowlist.has(key));
-  if (outsideAllowlist.length > 0) {
+  const missingBaselineEnvKeys = Object.keys(PLAYER_READ_IMAGE_BASELINE_ENV_V2).filter(
+    (key) => !envKeys.includes(key),
+  );
+  const changedBaselineEnvKeys = Object.entries(PLAYER_READ_IMAGE_BASELINE_ENV_V2)
+    .filter(([key, value]) => !env.includes(`${key}=${value}`))
+    .map(([key]) => key);
+  if (
+    outsideAllowlist.length > 0 ||
+    projectPortableEnvV2(env) === null ||
+    missingBaselineEnvKeys.length > 0 ||
+    changedBaselineEnvKeys.length > 0
+  ) {
     blockers.push({
       code: 'startup_envelope_env_allowlist_rejects_image_baseline',
       detail: {
         observedEnvKeys: envKeys.sort(),
         keysOutsideReviewedAllowlist: outsideAllowlist.sort(),
+        missingBaselineEnvKeys: missingBaselineEnvKeys.sort(),
+        changedBaselineEnvKeys: changedBaselineEnvKeys.sort(),
         projectPortableEnvV2Result: projectPortableEnvV2(env) === null ? 'null' : 'ok',
       },
     });
   }
   const mounts = Array.isArray(rawInspect?.Mounts) ? rawInspect.Mounts : [];
-  if (mounts[0] && mounts[0].Mode !== 'rw') {
+  if (
+    mounts[0] &&
+    ((mounts[0].Mode !== '' && mounts[0].Mode !== 'rw') || mounts[0].RW !== true)
+  ) {
     blockers.push({
       code: 'managed_mount_and_envelope_require_mode_rw',
       detail: {
@@ -571,6 +607,14 @@ const readStreamWithTimeout = (stream, timeoutMs) => {
   });
 };
 
+const hasForbiddenReplyCharacter = (text) => {
+  for (const character of text) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0xfeff) return true;
+  }
+  return false;
+};
+
 const captureExec = async (container, operation, expected, context) => {
   const op = { kind: operation };
   const commandLine = playerReadCommandLine(op);
@@ -638,13 +682,21 @@ const captureExec = async (container, operation, expected, context) => {
       strictUtf8 = false;
     }
   }
-  const wrapperPresent =
-    stdout.length >= WRAPPER_BYTES && stdout.subarray(stdout.length - WRAPPER_BYTES).toString('hex') === WRAPPER_HEX;
+  const terminatorPresent =
+    stdout.length >= REPLY_TERMINATOR_BYTES &&
+    stdout.subarray(stdout.length - REPLY_TERMINATOR_BYTES).toString('hex') ===
+      REPLY_TERMINATOR_HEX;
+  const crlfPresent = decodedStdout.endsWith('\r\n');
+  const ansiWrapperPresent = decodedStdout.endsWith('\x1b[0m\n');
   const bomPresent =
     stdout.length >= 3 && stdout[0] === 0xef && stdout[1] === 0xbb && stdout[2] === 0xbf;
-  const coreText = wrapperPresent ? decodedStdout.slice(0, -WRAPPER_BYTES) : null;
+  const coreText = terminatorPresent && !crlfPresent ? decodedStdout.slice(0, -1) : null;
   const coreSingleLine =
-    coreText !== null && coreText.length > 0 && !coreText.includes('\n') && !coreText.includes('\r');
+    coreText !== null &&
+    coreText.length > 0 &&
+    !coreText.includes('\n') &&
+    !coreText.includes('\r') &&
+    !hasForbiddenReplyCharacter(coreText);
   let snapshot = null;
   if (
     parsedOutput &&
@@ -682,7 +734,8 @@ const captureExec = async (container, operation, expected, context) => {
   }
   const expectedNames = expected.names ?? [];
   const redactedStdout = redactNames(decodedStdout, expectedNames);
-  const rawCore = decodedStdout.replace(/\x1b\[0m$/u, '').replace(/\r?\n$/u, '');
+  const rawCore =
+    terminatorPresent && !crlfPresent ? decodedStdout.slice(0, -1) : decodedStdout;
   const rawLineEnding = decodedStdout.endsWith('\r\n') ? 'crlf' : decodedStdout.endsWith('\n') ? 'lf' : 'none';
   const rawTrailingHex = stdout.subarray(Math.max(0, stdout.length - 4)).toString('hex');
   let observedFormat = 'unrecognized';
@@ -748,7 +801,12 @@ const captureExec = async (container, operation, expected, context) => {
       : ['observedAt', 'players'];
   const shippedParserAssertions = {
     parsed: snapshot !== null,
-    wrapperExact: wrapperPresent && decodedStdout.endsWith('\x1b[0m\n'),
+    terminatorExact:
+      terminatorPresent &&
+      decodedStdout.endsWith('\n') &&
+      !crlfPresent &&
+      !ansiWrapperPresent &&
+      !bomPresent,
     noBom: !bomPresent,
     coreSingleLine,
     parsedCount: expected.count === undefined ? parsedCount !== null : parsedCount === expected.count,
@@ -829,10 +887,13 @@ const captureExec = async (container, operation, expected, context) => {
       stderrBytes: parsedOutput ? parsedOutput.stderrBytes : null,
       truncated: parsedOutput ? parsedOutput.truncated : null,
       parserError,
-      wrapper: {
-        hex: WRAPPER_HEX,
-        bytes: WRAPPER_BYTES,
-        present: wrapperPresent,
+      replyGrammarVersion: REPLY_GRAMMAR_VERSION,
+      terminator: {
+        hex: REPLY_TERMINATOR_HEX,
+        bytes: REPLY_TERMINATOR_BYTES,
+        present: terminatorPresent,
+        crlfPresent,
+        ansiWrapperPresent,
         coreBytes: coreText === null ? null : Buffer.byteLength(coreText, 'utf8'),
       },
       bomPresent,
@@ -1476,9 +1537,6 @@ const createGameContainer = async (rowSlug, row, serverId, dataDir, rowBindSourc
     Labels: {
       'minepanel.managed': 'true',
       'minepanel.server-id': serverId,
-      'b21cap.run': runId,
-      'b21cap.row': rowSlug,
-      'b21cap.phase': phaseTag,
     },
     HostConfig: {
       Binds: [`${dataDir}:/data`],
@@ -1656,18 +1714,23 @@ const evaluateRunSeam = async ({
       })
     : { ok: false, reason: 'missing_run_context' };
   const blockers = analyzeSeamBlockers(rawInspect, runtimeEvaluation, expectation);
+  const operationalCaveats = [];
   if (rawInspect?.HostConfig?.Memory === 0 && SERVER_MEMORY_MB > 0) {
-    blockers.push({
+    operationalCaveats.push({
       code: 'daemon_memory_limit_not_applied',
       detail: {
         requestedMemoryBytes: SERVER_MEMORY_MB * 1024 * 1024,
         observedMemoryBytes: rawInspect.HostConfig.Memory,
+        hostNote: 'rpi-torino cmdline cgroup_disable=memory reports HostConfig.Memory=0; shipped seam accepts non-negative memory',
       },
     });
   }
   hmacKey.fill(0);
   return {
     startedAtCanonical: startedAt,
+    runtimeConfigDigest: runtimeEvaluation.ok
+      ? runtimeEvaluation.tuple.effectiveConfigDigest
+      : null,
     runtimeIdentityEvaluation: runtimeEvaluation.ok
       ? { ok: true, effectiveConfigDigest: runtimeEvaluation.tuple.effectiveConfigDigest }
       : { ok: false, reason: runtimeEvaluation.reason },
@@ -1675,6 +1738,7 @@ const evaluateRunSeam = async ({
     startupEnvelopeDigest: envelopeDigest,
     inspectPlayerReadRuntimeResult: proofSeam,
     blockers,
+    operationalCaveats,
     rawInspectSummary: {
       containerId,
       imageId: rawInspect?.Image ?? null,
@@ -1697,6 +1761,101 @@ const evaluateRunSeam = async ({
   };
 };
 
+const runToolChecked = (command, args, options, label) => {
+  const result = spawnSync(command, args, {
+    encoding: 'utf8',
+    timeout: 300_000,
+    ...options,
+  });
+  if (result.error !== undefined || result.status !== 0) {
+    const detail = `${result.stderr ?? ''}${result.stdout ?? ''}`;
+    throw new Error(`${label} failed (${result.status ?? result.error?.message ?? 'unknown'}): ${sanitizeForLog(detail)}`);
+  }
+  return result;
+};
+
+const buildCanaryOverlay = async ({ rowSlug, inputPath }) => {
+  const canaryRoot = path.join(os.homedir(), 'minepanel-work/canary-b2.1');
+  mkdirSync(canaryRoot, { recursive: true, mode: 0o700 });
+  chmodSync(canaryRoot, 0o700);
+  const canaryDir = path.join(canaryRoot, `${runId}-${rowSlug}`);
+  if (existsSync(canaryDir)) throw new Error('canary overlay directory already exists');
+  mkdirSync(canaryDir, { recursive: true, mode: 0o700 });
+  const rsync = runToolChecked(
+    'rsync',
+    [
+      '-a',
+      '--exclude',
+      'node_modules',
+      '--exclude',
+      'dist',
+      '--exclude',
+      '.git',
+      '--exclude',
+      'b21-probe.js',
+      `${REPO_ROOT}/`,
+      `${canaryDir}/`,
+    ],
+    { cwd: REPO_ROOT },
+    'canary copy',
+  );
+  void rsync;
+  symlinkSync(path.join(REPO_ROOT, 'node_modules'), path.join(canaryDir, 'node_modules'), 'dir');
+  const childEnv = { ...process.env };
+  delete childEnv.CI;
+  const generated = runToolChecked(
+    'bun',
+    ['scripts/generate-sealed-enrollment.mjs', '--input', inputPath],
+    { cwd: canaryDir, env: childEnv },
+    'canary enrollment generator',
+  );
+  let generatorOutput;
+  try {
+    generatorOutput = JSON.parse(generated.stdout);
+  } catch {
+    throw new Error('canary generator output was not JSON');
+  }
+  const generatedSourcePath = path.join(
+    canaryDir,
+    'src/player-management/evidence/sealed-enrollment.generated.ts',
+  );
+  const sourceSha256 = sha256File(generatedSourcePath);
+  if (sourceSha256 !== generatorOutput.moduleSha256) {
+    throw new Error('canary generated source hash mismatch');
+  }
+  runToolChecked(
+    path.join(canaryDir, 'node_modules/.bin/nest'),
+    ['build'],
+    { cwd: canaryDir, env: childEnv },
+    'canary nest build',
+  );
+  runToolChecked(
+    'bun',
+    ['scripts/postbuild.mjs'],
+    { cwd: canaryDir, env: childEnv },
+    'canary postbuild',
+  );
+  const generatedDistPath = path.join(
+    canaryDir,
+    'dist/src/player-management/evidence/sealed-enrollment.generated.js',
+  );
+  const registryDistPath = path.join(
+    canaryDir,
+    'dist/src/player-management/evidence/sealed-enrollment.js',
+  );
+  if (!existsSync(generatedDistPath) || !existsSync(registryDistPath)) {
+    throw new Error('canary dist modules missing after build');
+  }
+  return {
+    canaryDir,
+    inputSha256: generatorOutput.inputSha256,
+    generatedSourceSha256: sourceSha256,
+    generatedDistSha256: sha256File(generatedDistPath),
+    registryDistPath,
+    sourceRelative: 'src/player-management/evidence/sealed-enrollment.generated.ts',
+  };
+};
+
 const attemptServiceLane = async ({
   row,
   rowSlug,
@@ -1711,6 +1870,7 @@ const attemptServiceLane = async ({
   fixtureRoot,
   rowBindSource,
   netName,
+  rawInspect,
 }) => {
   const configService = new ConfigService({
     SERVER_PLAYER_MANAGEMENT_ENABLED: 'true',
@@ -1729,21 +1889,6 @@ const attemptServiceLane = async ({
       return 1;
     },
   };
-  const admission = new RconAdmissionService(
-    ownership,
-    {
-      now: monoNow,
-      wallNow,
-      bootStartedAt: 0,
-      lockTimeoutMs: 3000,
-      statementTimeoutMs: 5000,
-      wallDeadlineMs: 4000,
-      allowLegacyUnorderedReserve: false,
-    },
-    serverDb.db,
-  );
-  const proofSource = new DockerPlayerReadProofSource(dockerService, SEALED_ENROLLMENT_REGISTRY);
-  await proofSource.bootstrapStartupKey();
   const { profile, digest } = buildPortableProfile(row, launcherLocale);
   const candidateRecord = {
     provider: PlayerProvider.VANILLA,
@@ -1767,19 +1912,137 @@ const attemptServiceLane = async ({
       profileSchema: 'minepanel.player-read-profile.v2',
     },
   };
+  const expectation = {
+    serverId,
+    containerId,
+    dataBindSource: path.join(rowBindSource, serverId),
+    approvedImageId: imageId,
+  };
+  const runtimeEvaluation = evaluateRuntimeTarget(rawInspect, expectation);
+  if (!runtimeEvaluation.ok) {
+    throw new Error(`service lane runtime target rejected: ${runtimeEvaluation.reason}`);
+  }
+  if (startedAtCanonical === null) throw new Error('service lane startedAt missing');
+  const envelope = projectStartupEnvelopeV1(rawInspect);
+  if (envelope === null) throw new Error('service lane startup envelope projection failed');
+  const enrollmentId = `b21cap-${rowSlug}-candidate`;
+  const enrollmentRevision = 'candidate-r1';
+  const profileRevision = `b21-profile-${rowSlug}-r1`;
+  const operations = [
+    { operation: 'roster.list', evidenceRevision: `b21-cap-${rowSlug}-roster-r1` },
+    { operation: 'whitelist.list', evidenceRevision: `b21-cap-${rowSlug}-whitelist-r1` },
+  ];
+  const hmacKeyHex = crypto.randomBytes(32).toString('hex');
+  const hmacKey = Buffer.from(hmacKeyHex, 'hex');
+  const runContext = {
+    enrollmentId,
+    enrollmentRevision,
+    serverId,
+    containerId,
+    startedAt: startedAtCanonical,
+    imageId,
+  };
+  const startupEnvelopeDigest = computeStartupEnvelopeDigestV1({
+    runContext,
+    envelope,
+    hmacKey,
+  });
+  hmacKey.fill(0);
+  if (startupEnvelopeDigest === null) {
+    throw new Error('service lane startup envelope digest failed');
+  }
+  const approvedAtEpochMs = Date.now() - 60_000;
+  const expiresAtEpochMs = approvedAtEpochMs + 3_600_000;
+  const sealedEnrollmentInput = {
+    schema: 'minepanel.sealed-enrollment.v1',
+    enrollmentId,
+    enrollmentRevision,
+    approvedAtEpochMs,
+    expiresAtEpochMs,
+    serverId,
+    containerId,
+    startedAt: startedAtCanonical,
+    imageId,
+    runtimeConfigDigest: runtimeEvaluation.tuple.effectiveConfigDigest,
+    profileConfigDigest: digest,
+    profileRevision,
+    startupEnvelopeDigest,
+    artifactRuntimeIdentity,
+    provider: 'VANILLA',
+    gameVersion: '1.21.1',
+    platform: 'linux/arm64',
+    onlineMode: row.onlineMode,
+    portableProfile: profile,
+    operations,
+  };
+  const enrollmentInputDir = path.join(fixtureRoot, 'candidate-enrollment');
+  mkdirSync(enrollmentInputDir, { recursive: true, mode: 0o700 });
+  const enrollmentInputPath = path.join(enrollmentInputDir, `${rowSlug}.json`);
+  writePrivateJson(enrollmentInputPath, sealedEnrollmentInput, [
+    { value: players.online.name, caseSensitive: true },
+    { value: players.offline.name, caseSensitive: true },
+  ]);
+  const canary = await buildCanaryOverlay({ rowSlug, inputPath: enrollmentInputPath });
+  const canarySealed = await import(canary.registryDistPath);
+  const canaryRegistry = canarySealed.SEALED_ENROLLMENT_REGISTRY;
+  if (
+    canarySealed.isSealedEnrollmentRegistryEmpty(canaryRegistry) ||
+    canarySealed.sealedEnrollmentHandleCount(canaryRegistry) !== 1
+  ) {
+    throw new Error('private canary sealed-enrollment registry is not exactly one record');
+  }
+  const canaryProofModule = await import(
+    path.join(canary.canaryDir, 'dist/src/player-management/player-read-proof-source.js')
+  );
+  const canaryServiceModule = await import(
+    path.join(canary.canaryDir, 'dist/src/player-management/player-read.service.js')
+  );
+  const canaryKeyModule = await import(
+    path.join(canary.canaryDir, 'dist/src/player-management/evidence/startup-envelope-key.js')
+  );
+  const canaryAdmissionModule = await import(
+    path.join(canary.canaryDir, 'dist/src/servers/rcon-admission.service.js')
+  );
+  const canaryDockerModule = await import(
+    path.join(canary.canaryDir, 'dist/src/docker/docker.service.js')
+  );
+  const canaryDockerService = new canaryDockerModule.DockerService(docker, configService);
+  const admission = new canaryAdmissionModule.RconAdmissionService(
+    ownership,
+    {
+      now: monoNow,
+      wallNow,
+      bootStartedAt: 0,
+      lockTimeoutMs: 3000,
+      statementTimeoutMs: 5000,
+      wallDeadlineMs: 4000,
+      allowLegacyUnorderedReserve: false,
+    },
+    serverDb.db,
+  );
+  const keyProvider = new canaryKeyModule.StdinStartupEnvelopeKeyProvider({
+    input: Readable.from([Buffer.from(`${hmacKeyHex}\n`, 'utf8')]),
+    isTty: false,
+  });
+  const proofSource = new canaryProofModule.DockerPlayerReadProofSource(
+    canaryDockerService,
+    canaryRegistry,
+    keyProvider,
+  );
+  await proofSource.bootstrapStartupKey();
   const policy = await queryCallerPolicySnapshot(serverDb.db, {
     userId: serverDb.adminId,
     serverId,
     modPermission: null,
   });
-  const service = new PlayerReadService(
+  const service = new canaryServiceModule.PlayerReadService(
     configService,
     admission,
     proofSource,
-    dockerService,
+    canaryDockerService,
     serverDb.db,
     [candidateRecord],
-    SEALED_ENROLLMENT_REGISTRY,
+    canaryRegistry,
     { wallNow, monotonicNow: monoNow },
   );
   let serviceAttempt;
@@ -1814,8 +2077,8 @@ const attemptServiceLane = async ({
       ok: false,
       errorName: error?.name ?? 'Error',
       reason: typeof error?.reason === 'string' ? error.reason : null,
-      registryEmpty: isSealedEnrollmentRegistryEmpty(SEALED_ENROLLMENT_REGISTRY),
-      handleCount: sealedEnrollmentHandleCount(SEALED_ENROLLMENT_REGISTRY),
+      registryEmpty: canarySealed.isSealedEnrollmentRegistryEmpty(canaryRegistry),
+      handleCount: canarySealed.sealedEnrollmentHandleCount(canaryRegistry),
     };
   }
   let proofSourceAttempt = null;
@@ -1823,54 +2086,40 @@ const attemptServiceLane = async ({
     const result = await proofSource.inspect(policy.target, 'roster.list', new AbortController().signal);
     proofSourceAttempt = result;
   }
-  const sealedEnrollmentInputPartial = {
-    schema: 'minepanel.sealed-enrollment.v1',
-    enrollmentId: `b21cap-${rowSlug}-candidate`,
-    enrollmentRevision: 'candidate-r1',
-    approvedAtEpochMs: null,
-    expiresAtEpochMs: null,
-    serverId,
-    containerId,
-    startedAt: startedAtCanonical ?? null,
-    imageId,
-    runtimeConfigDigest: null,
-    profileConfigDigest: digest,
-    profileRevision: `b21-profile-${rowSlug}-r1`,
-    startupEnvelopeDigest: null,
-    artifactRuntimeIdentity,
-    provider: 'VANILLA',
-    gameVersion: '1.21.1',
-    platform: 'linux/arm64',
-    onlineMode: row.onlineMode,
-    portableProfile: profile,
-    operations: [
-      { operation: 'roster.list', evidenceRevision: `b21-cap-${rowSlug}-roster-r1` },
-      { operation: 'whitelist.list', evidenceRevision: `b21-cap-${rowSlug}-whitelist-r1` },
-    ],
-    promotionStatus: 'BLOCKED_NOT_GENERATED',
-    unresolvedNote:
-      'runtimeConfigDigest/startupEnvelopeDigest cannot be produced by the shipped seam on a real container until blockers are fixed',
-  };
+  keyProvider.dispose();
   return {
     candidateRecord,
     portableProfileDigest: digest,
+    runtimeConfigDigest: runtimeEvaluation.tuple.effectiveConfigDigest,
+    startupEnvelopeDigest,
+    sealedEnrollmentInput,
+    enrollmentInputPath,
+    canary: {
+      canaryDir: canary.canaryDir,
+      inputSha256: canary.inputSha256,
+      generatedSourceSha256: canary.generatedSourceSha256,
+      generatedDistSha256: canary.generatedDistSha256,
+      sourceRelative: canary.sourceRelative,
+    },
     policySnapshotKind: policy.kind,
     policyRole: policy.kind === 'allowed' ? policy.role : null,
     policyTargetPresent: policy.kind === 'allowed' ? policy.target !== null : false,
     serviceAttempt,
     proofSourceAttempt,
-    sealedEnrollmentRegistryEmpty: isSealedEnrollmentRegistryEmpty(SEALED_ENROLLMENT_REGISTRY),
-    sealedEnrollmentHandleCount: sealedEnrollmentHandleCount(SEALED_ENROLLMENT_REGISTRY),
-    sealedEnrollmentInputPartial,
+    sealedEnrollmentRegistryEmpty: canarySealed.isSealedEnrollmentRegistryEmpty(canaryRegistry),
+    sealedEnrollmentHandleCount: canarySealed.sealedEnrollmentHandleCount(canaryRegistry),
+    normalTrackedRegistryEmpty: isSealedEnrollmentRegistryEmpty(SEALED_ENROLLMENT_REGISTRY),
+    normalTrackedRegistryHandleCount: sealedEnrollmentHandleCount(SEALED_ENROLLMENT_REGISTRY),
   };
 };
 
 const cleanupRemaining = async () => {
   try {
-    const containers = await docker.listContainers({
-      all: true,
-      filters: { label: [`b21cap.run=${runId}`] },
-    });
+    const allContainers = await docker.listContainers({ all: true });
+    const containers = allContainers.filter((entry) =>
+      (entry.Labels ?? {})['b21cap.run'] === runId ||
+      (entry.Names ?? []).some((name) => name.startsWith('/b21cap-')),
+    );
     for (const entry of containers) {
       try {
         await docker.getContainer(entry.Id).remove({ force: true });
@@ -2272,6 +2521,7 @@ const captureRow = async (rowSlug) => {
       fixtureRoot,
       rowBindSource: rowDir,
       netName,
+      rawInspect: rawInspectForService,
     });
     sanitizedEvidence.serviceLaneAssertions = [
       { check: 'realCallerPolicyAllowed', passed: serviceLane.policySnapshotKind === 'allowed' },
@@ -2311,7 +2561,7 @@ const captureRow = async (rowSlug) => {
         operation: entry.capture.operation,
         rawObservationPassed: entry.capture.rawObservationPassed === true,
         parserAssertions: entry.capture.shippedParserAssertions ?? null,
-        observedWrapperPresent: entry.capture.stream?.wrapper?.present ?? null,
+        observedTerminatorPresent: entry.capture.stream?.terminator?.present ?? null,
         observedLineEnding: entry.capture.stream?.lineEnding ?? null,
         observedTrailingHex: entry.capture.stream?.trailingHex ?? null,
         zeroNameStdoutHex:
@@ -2337,13 +2587,14 @@ const captureRow = async (rowSlug) => {
                 .filter((value) => typeof value === 'string'),
             ),
           ].sort(),
-          observedWrapperPresent: [
-            ...new Set(failedParserCaptures.map((entry) => entry.capture.stream?.wrapper?.present)),
+          observedTerminatorPresent: [
+            ...new Set(failedParserCaptures.map((entry) => entry.capture.stream?.terminator?.present)),
           ],
           observedLineEnding: [
             ...new Set(failedParserCaptures.map((entry) => entry.capture.stream?.lineEnding)),
           ],
-          shippedParserRequiresWrapperHex: WRAPPER_HEX,
+          shippedParserReplyGrammarVersion: REPLY_GRAMMAR_VERSION,
+          shippedParserRequiresTerminatorHex: REPLY_TERMINATOR_HEX,
         },
       });
     }
@@ -2363,7 +2614,13 @@ const captureRow = async (rowSlug) => {
     sanitizedEvidence.toolIdentities = toolIdentities;
     sanitizedEvidence.serviceLane = serviceLane;
     sanitizedEvidence.candidateApprovedRecord = serviceLane.candidateRecord;
-    sanitizedEvidence.sealedEnrollmentInputPartial = serviceLane.sealedEnrollmentInputPartial;
+    sanitizedEvidence.sealedEnrollmentInput = serviceLane.sealedEnrollmentInput;
+    sanitizedEvidence.canaryOverlay = serviceLane.canary;
+    sanitizedEvidence.normalTrackedSealedEnrollmentModule = {
+      empty: serviceLane.normalTrackedRegistryEmpty,
+      handleCount: serviceLane.normalTrackedRegistryHandleCount,
+      untouched: true,
+    };
     sanitizedEvidence.elapsedMs = Date.now() - rowStart;
     const allPassed = sanitizedEvidence.captureAssertions.every((entry) => entry.passed);
     sanitizedEvidence.rowNativeObservationPassed = allPassed;
@@ -2383,7 +2640,8 @@ const captureRow = async (rowSlug) => {
         row: rowSlug,
         promotionStatus: sanitizedEvidence.promotionStatus,
         candidateApprovedRecord: serviceLane.candidateRecord,
-        sealedEnrollmentInputPartial: serviceLane.sealedEnrollmentInputPartial,
+        sealedEnrollmentInput: serviceLane.sealedEnrollmentInput,
+        canaryOverlay: serviceLane.canary,
         blockers: sanitizedEvidence.blockers,
       },
       secrets,
@@ -2438,6 +2696,276 @@ const captureRow = async (rowSlug) => {
   }
 };
 
+const boundsNames = (count) => {
+  const names = [];
+  const seen = new Set();
+  for (let index = 0; index < count; index += 1) {
+    let name;
+    if (index % 4 === 0) name = `B${index}`;
+    else if (index % 4 === 1) name = `Bound_${String(index).padStart(2, '0')}`;
+    else if (index % 4 === 2) name = `B21Bounds_${String(index).padStart(6, '0')}`;
+    else name = `W${index}`;
+    if (name.length > 16 || seen.has(name.toLowerCase())) {
+      throw new Error('generated bounds name invalid or duplicate');
+    }
+    seen.add(name.toLowerCase());
+    names.push(name);
+  }
+  return names;
+};
+
+const boundsUuid = (index) =>
+  `00000000-0000-4000-8000-${(index + 1).toString(16).padStart(12, '0')}`;
+
+const captureBoundsRow = async (rowSlug) => {
+  const bounds = BOUNDS_DEFS[rowSlug];
+  const rowStart = Date.now();
+  log(`row ${rowSlug}: start (bounds count=${bounds.count})`);
+  await assertPortFree(GAME_PORT);
+  const row = {
+    onlineMode: true,
+    whiteList: true,
+    enforceWhitelist: true,
+    clientMode: 'online',
+  };
+  const serverId = crypto.randomUUID();
+  const rowDir = path.join(fixtureRoot, rowSlug);
+  const dataDir = path.join(rowDir, serverId);
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const rconPassword = crypto.randomBytes(16).toString('hex');
+  writeFileSync(path.join(dataDir, 'server.properties'), propertiesTemplate(row, rconPassword), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  writeFileSync(path.join(dataDir, 'whitelist.json'), '[]', { encoding: 'utf8', mode: 0o600 });
+  const netName = `b21cap-net-${rowSlug}-${runId.slice(-8)}`;
+  const network = await docker.createNetwork({
+    Name: netName,
+    Driver: 'bridge',
+    Labels: { 'b21cap.run': runId, 'b21cap.row': rowSlug },
+  });
+  const names = boundsNames(bounds.count);
+  let gameContainer = null;
+  let gameContainerId = null;
+  const sanitizedEvidence = {
+    schema: 'minepanel.b2.1.real-capture-bounds.v1',
+    row: rowSlug,
+    captureRunId: runId,
+    sourceSha: gitHead(),
+    runnerSha256,
+    operator: 'hephaestus',
+    reviewer: 'pending-argus-independent-rerun',
+    createdAt: new Date().toISOString(),
+    replyGrammarVersion: REPLY_GRAMMAR_VERSION,
+    bounds: {
+      seededEntries: bounds.count,
+      minNameLength: Math.min(...names.map((name) => name.length)),
+      maxNameLength: Math.max(...names.map((name) => name.length)),
+      expectShippedParserAccept: bounds.expectParserAccept,
+    },
+    fixture: {
+      serverId,
+      rowNetwork: netName,
+      bindSource: dataDir,
+      imageReference: EXPECTED_IMAGE_REF,
+    },
+    phases: [],
+    assertions: [],
+    blockers: [],
+  };
+  const secrets = [
+    rconPassword,
+    ...names.map((name) => ({ value: name, caseSensitive: true })),
+  ];
+  try {
+    const created = await createGameContainer(
+      rowSlug,
+      row,
+      serverId,
+      dataDir,
+      rowDir,
+      netName,
+      rconPassword,
+      'A',
+    );
+    gameContainer = created.container;
+    gameContainerId = gameContainer.id;
+    sanitizedEvidence.fixture.containerId = gameContainerId;
+    sanitizedEvidence.fixture.containerName = created.containerName;
+
+    // Clean world first start (no whitelist entries yet), then stop.
+    const cleanStart = await (async () => {
+      const beforeLogs = await containerLogText(gameContainer);
+      const doneBase = countMatches(beforeLogs, /Done \(/gu);
+      await gameContainer.start();
+      const ready = await waitForServerReady(gameContainer, doneBase, 420_000, rowSlug);
+      const markers = await collectServerLogMarkers(gameContainer);
+      const properties = verifyProperties(dataDir, row);
+      return { ready, markers, properties };
+    })();
+    sanitizedEvidence.phases.push({
+      phase: 'A-clean-world',
+      readyMs: cleanStart.ready.readyMs,
+      serverLogMarkers: cleanStart.markers,
+      propertiesMatchReviewedProfile: cleanStart.properties.allPassed,
+    });
+    await gameContainer.stop({ t: 40 });
+    const stoppedA = await (async () => {
+      const deadline = Date.now() + 30_000;
+      let info = null;
+      while (Date.now() < deadline) {
+        info = await inspectContainer(gameContainer);
+        if (info === null || info.State?.Running !== true) break;
+        await sleep(1000);
+      }
+      return info === null || info.State?.Running !== true;
+    })();
+    sanitizedEvidence.assertions.push({
+      check: 'cleanWorldReadyAndStoppedBeforeSeeding',
+      passed:
+        cleanStart.ready.listProbe?.allPassed === true &&
+        cleanStart.markers.versionLine === true &&
+        cleanStart.markers.listeningLine === true &&
+        cleanStart.markers.rconLine === true &&
+        cleanStart.properties.allPassed === true &&
+        stoppedA === true,
+    });
+
+    // Stopped seeding only: write whitelist.json while container is stopped.
+    const seededWhitelist = names.map((name, index) => ({
+      uuid: boundsUuid(index),
+      name,
+    }));
+    writeFileSync(path.join(dataDir, 'whitelist.json'), JSON.stringify(seededWhitelist), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    sanitizedEvidence.assertions.push({
+      check: 'stoppedSeedingOnly',
+      passed: stoppedA === true,
+    });
+
+    const beforeLogsB = await containerLogText(gameContainer);
+    const doneBaseB = countMatches(beforeLogsB, /Done \(/gu);
+    await gameContainer.start();
+    const readyB = await waitForServerReady(gameContainer, doneBaseB, 420_000, `${rowSlug}-B`);
+    const markersB = await collectServerLogMarkers(gameContainer);
+    const capture = await captureExec(
+      gameContainer,
+      'whitelist.list',
+      { count: bounds.count, names },
+      `${rowSlug}-seeded-whitelist`,
+    );
+    sanitizedEvidence.phases.push({
+      phase: 'B-seeded-whitelist',
+      readyMs: readyB.readyMs,
+      serverLogMarkers: markersB,
+    });
+    sanitizedEvidence.capture = {
+      operation: 'whitelist.list',
+      rawObservationPassed: capture.rawObservationPassed,
+      rawObservation: {
+        format: capture.rawObservation.format,
+        count: capture.rawObservation.count,
+        maxPlayers: capture.rawObservation.maxPlayers,
+        namesRedacted: true,
+        lineEnding: capture.rawObservation.lineEnding,
+        trailingHex: capture.rawObservation.trailingHex,
+      },
+      stream: {
+        rawBytes: capture.stream.rawBytes,
+        payloadBytes: capture.stream.payloadBytes,
+        stdoutBytes: capture.stream.stdoutBytes,
+        stderrBytes: capture.stream.stderrBytes,
+        framingValid: capture.stream.framingValid,
+        frameCount: capture.stream.frameCount,
+        strictUtf8: capture.stream.strictUtf8,
+        bomPresent: capture.stream.bomPresent,
+        replyGrammarVersion: capture.stream.replyGrammarVersion,
+        terminator: capture.stream.terminator,
+        lineEnding: capture.stream.lineEnding,
+        trailingHex: capture.stream.trailingHex,
+      },
+      parsed: {
+        ok: capture.parsed.ok,
+        type: capture.parsed.type,
+        count: capture.parsed.count,
+        maxPlayers: capture.parsed.maxPlayers,
+        namesRedacted: true,
+        expectedNamesMatched: capture.parsed.expectedNamesMatched,
+        response: capture.parsed.response,
+      },
+      shippedParserAssertions: capture.shippedParserAssertions,
+      shippedPathPassed: capture.shippedPathPassed,
+    };
+    sanitizedEvidence.assertions.push(
+      {
+        check: 'nativeCountMatchesSeededEntries',
+        passed: capture.rawObservation.count === bounds.count,
+      },
+      {
+        check: bounds.expectParserAccept
+          ? 'shippedParserAccepts128'
+          : 'shippedParserRejectsOverLimit129',
+        passed: bounds.expectParserAccept
+          ? capture.parsed.ok === true && capture.shippedPathPassed === true
+          : capture.parsed.ok === false,
+      },
+      {
+        check: 'nonTTYGrammarTerminatorOnly',
+        passed:
+          capture.stream.terminator?.present === true &&
+          capture.stream.terminator?.crlfPresent === false &&
+          capture.stream.terminator?.ansiWrapperPresent === false &&
+          capture.stream.lineEnding === 'lf',
+      },
+    );
+    if (!bounds.expectParserAccept) {
+      sanitizedEvidence.assertions.push({
+        check: 'overLimitRawObservationStillCaptured',
+        passed: capture.rawObservationPassed === true,
+      });
+    }
+    const result = {
+      ...sanitizedEvidence,
+      allPassed: sanitizedEvidence.assertions.every((entry) => entry.passed === true),
+      elapsedMs: Date.now() - rowStart,
+    };
+    result.nativeMatrixResult = result.allPassed ? 'PASS' : 'FAIL';
+    writePrivateJson(path.join(evidenceDir, `${rowSlug}.json`), result, secrets);
+    log(
+      `row ${rowSlug}: bounds=${bounds.count} nativeCount=${capture.rawObservation.count} parserAccepted=${capture.parsed.ok} allPassed=${result.allPassed}`,
+    );
+    return result;
+  } finally {
+    try {
+      if (gameContainer !== null) {
+        try {
+          await gameContainer.stop({ t: 10 });
+        } catch {
+          // ignore
+        }
+        try {
+          await gameContainer.remove({ force: true });
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        await network.remove();
+      } catch {
+        // ignore
+      }
+      const cleaned = await cleanupRemaining();
+      log(
+        `row ${rowSlug}: cleanup remainingContainers=${cleaned.remainingRunContainers} remainingNetworks=${cleaned.remainingRunNetworks} portFree=${cleaned.port25565Free}`,
+      );
+    } catch {
+      // best effort
+    }
+  }
+};
+
 const aggregate = () => {
   const rows = [];
   for (const rowSlug of ALL_ROWS) {
@@ -2451,9 +2979,13 @@ const aggregate = () => {
   const blockerCodes = new Set();
   for (const row of rows) {
     candidateRecords.push(row.candidateApprovedRecord);
-    partialInputs.push(row.sealedEnrollmentInputPartial);
+    partialInputs.push(row.sealedEnrollmentInput);
     for (const blocker of row.blockers) blockerCodes.add(blocker.code);
   }
+  const boundsRows = Object.keys(BOUNDS_DEFS)
+    .map((rowSlug) => path.join(evidenceDir, `${rowSlug}.json`))
+    .filter((filePath) => existsSync(filePath))
+    .map((filePath) => JSON.parse(readFileSync(filePath, 'utf8')));
   const summary = {
     schema: 'minepanel.b2.1.real-capture-matrix-report.v1',
     generatedAt: new Date().toISOString(),
@@ -2493,8 +3025,18 @@ const aggregate = () => {
           total + (row.captureAssertions ?? []).filter((assertion) => assertion.passed === true).length,
         0,
       ),
+      boundsRowsCaptured: boundsRows.length,
+      boundsRowsPassed: boundsRows.filter((row) => row.allPassed === true).length,
     },
     blockers: [...blockerCodes].sort(),
+    operationalCaveats: [
+      ...new Map(
+        rows
+          .flatMap((row) => row.runs ?? [])
+          .flatMap((run) => run.seam.operationalCaveats ?? [])
+          .map((caveat) => [caveat.code, caveat]),
+      ).values(),
+    ],
     rows: rows.map((row) => ({
       row: row.row,
       profile: row.profile,
@@ -2506,8 +3048,10 @@ const aggregate = () => {
         phase: run.phase,
         startedAtCanonical: run.containerState.startedAtCanonical,
         runtimeEvaluation: run.seam.runtimeIdentityEvaluation,
+        runtimeConfigDigest: run.seam.runtimeConfigDigest,
         startupEnvelopeDigest: run.seam.startupEnvelopeDigest,
         inspectPlayerReadRuntimeResult: run.seam.inspectPlayerReadRuntimeResult,
+        operationalCaveats: run.seam.operationalCaveats ?? [],
       })),
       blockers: row.blockers.map((blocker) => blocker.code),
       serviceLane: {
@@ -2515,7 +3059,24 @@ const aggregate = () => {
         serviceAttempt: row.serviceLane?.serviceAttempt ?? null,
         proofSourceAttempt: row.serviceLane?.proofSourceAttempt ?? null,
         portableProfileDigest: row.serviceLane?.portableProfileDigest ?? null,
+        canary: row.canaryOverlay ?? null,
       },
+    })),
+    bounds: boundsRows.map((row) => ({
+      row: row.row,
+      bounds: row.bounds,
+      nativeMatrixResult: row.nativeMatrixResult,
+      allPassed: row.allPassed,
+      assertions: row.assertions,
+      capture: row.capture
+        ? {
+            rawObservation: row.capture.rawObservation,
+            terminator: row.capture.stream.terminator,
+            lineEnding: row.capture.stream.lineEnding,
+            parsed: row.capture.parsed,
+            shippedParserAssertions: row.capture.shippedParserAssertions,
+          }
+        : null,
     })),
   };
   writePrivateJson(path.join(fixtureRoot, 'matrix-report.json'), summary, [
@@ -2527,11 +3088,14 @@ const aggregate = () => {
     {
       schema: 'minepanel.b2.1.candidate-capability-records.v1',
       promotionStatus: summary.promotionStatus,
-      note: 'Candidate records only. Not promoted; Argus must independently rerun and review after real seam blockers are fixed.',
+      note: 'Candidate records only. Not promoted; Argus must independently rerun and review before any promotion.',
       blockers: summary.blockers,
       candidateRecords,
-      sealedEnrollmentInputsPartial: partialInputs,
-      sealedEnrollmentInputsGenerated: false,
+      sealedEnrollmentInputs: partialInputs.filter((entry) => entry !== undefined),
+      sealedEnrollmentInputsGenerated: partialInputs.every(
+        (entry) => entry !== undefined && entry !== null,
+      ),
+      noteDetail: 'Candidate inputs only; generation happened in per-row private canary overlays outside the repo; not promoted.',
     },
     [
       { value: players?.online?.name ?? '', caseSensitive: true },
@@ -2573,13 +3137,19 @@ const main = async () => {
       normalModuleEmpty: isSealedEnrollmentRegistryEmpty(SEALED_ENROLLMENT_REGISTRY),
       handleCount: sealedEnrollmentHandleCount(SEALED_ENROLLMENT_REGISTRY),
     },
+    measuredHostLimitation: {
+      code: 'daemon_memory_limit_not_applied',
+      reason: 'rpi-torino kernel cmdline has cgroup_disable=memory; Docker reports HostConfig.Memory=0 despite the 1024MB request',
+      handled: 'shipped runtime target and startup envelope accept the inspected non-negative value 0; no value was faked',
+    },
   };
   writePrivateJson(provenancePath, provenance, [
     { value: players.online.name, caseSensitive: true },
     { value: players.offline.name, caseSensitive: true },
   ]);
   for (const rowSlug of options.rows) {
-    await captureRow(rowSlug);
+    if (rowSlug in BOUNDS_DEFS) await captureBoundsRow(rowSlug);
+    else await captureRow(rowSlug);
   }
   log('capture rows complete');
 };

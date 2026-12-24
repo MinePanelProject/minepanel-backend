@@ -1,5 +1,6 @@
 /* eslint-disable anti-slop/no-chained-type-assertions, anti-slop/no-known-value-widening, anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, anti-slop/require-safety-comment-for-type-assertion */
 
+import { PLAYER_READ_IMAGE_BASELINE_ENV_V2 } from 'src/player-management/player-read-profile';
 import {
   deleteInspectPath,
   makeRuntimeContainerInspect,
@@ -11,6 +12,7 @@ import {
 } from '../../../test/support/runtime-inspect-fixture';
 import {
   computeStartupEnvelopeDigestV1,
+  PINNED_IMAGE_LABELS_V1,
   PLAYER_READ_STARTUP_ENVELOPE_SCHEMA_V1,
   projectStartupEnvelopeV1,
   type StartupEnvelopeDockerV1,
@@ -28,6 +30,10 @@ const RUN_CONTEXT: StartupEnvelopeRunContextV1 = Object.freeze({
   imageId: `sha256:${'a'.repeat(64)}`,
 });
 
+const baselineEnv = Object.entries(PLAYER_READ_IMAGE_BASELINE_ENV_V2).map(
+  ([key, value]) => `${key}=${value}`,
+);
+
 const validEnv = [
   'EULA=TRUE',
   'ENABLE_RCON=TRUE',
@@ -37,6 +43,7 @@ const validEnv = [
   'ONLINE_MODE=TRUE',
   'MOTD=Welcome secret-looking-value',
   'SEED=987654321',
+  ...baselineEnv,
 ];
 
 const EXECUTION: StartupEnvelopeExecutionDefaultsV1 = Object.freeze({
@@ -282,6 +289,7 @@ const liveEnv = [
   'ONLINE_MODE=TRUE',
   'MOTD=Welcome secret-looking-value',
   'SEED=987654321',
+  ...baselineEnv,
 ];
 
 const liveInspect = (overrides: Partial<RuntimeInspectOptions> = {}) =>
@@ -421,6 +429,84 @@ describe('startup envelope projection from live Docker inspect', () => {
     expect(projectStartupEnvelopeV1(liveInspect({ privileged: true }))).not.toBeNull();
     expect(projectStartupEnvelopeV1(null)).toBeNull();
     expect(projectStartupEnvelopeV1({})).toBeNull();
+  });
+
+  it('requires the exact pinned-image baseline env values with one-field drift rejection', () => {
+    for (const [key, value] of Object.entries(PLAYER_READ_IMAGE_BASELINE_ENV_V2)) {
+      const missing = liveEnv.filter((entry) => !entry.startsWith(`${key}=`));
+      expect(projectStartupEnvelopeV1(liveInspect({ env: missing }))).toBeNull();
+      const drifted = liveEnv.map((entry) =>
+        entry.startsWith(`${key}=`) ? `${key}=${value}-drift` : entry,
+      );
+      expect(projectStartupEnvelopeV1(liveInspect({ env: drifted }))).toBeNull();
+      const duplicate = [...liveEnv, `${key}=${value}`];
+      expect(projectStartupEnvelopeV1(liveInspect({ env: duplicate }))).toBeNull();
+    }
+    const extra = [...liveEnv, 'UNREVIEWED_OVERRIDE=TRUE'];
+    expect(projectStartupEnvelopeV1(liveInspect({ env: extra }))).toBeNull();
+  });
+
+  it('accepts the pinned image label baseline exactly and rejects each drift or extra label', () => {
+    const base = liveInspect({});
+    const projected = projectStartupEnvelopeV1(base);
+    expect(projected?.labels).toEqual({
+      'minepanel.managed': 'true',
+      'minepanel.server-id': SERVER_ID,
+    });
+    for (const key of Object.keys(PINNED_IMAGE_LABELS_V1)) {
+      const raw = liveInspect({});
+      delete (raw.Config as Record<string, Record<string, unknown>>).Labels![key];
+      expect(projectStartupEnvelopeV1(raw)).toBeNull();
+      const changed = liveInspect({});
+      (changed.Config as Record<string, Record<string, unknown>>).Labels![key] = 'drifted';
+      expect(projectStartupEnvelopeV1(changed)).toBeNull();
+    }
+    expect(
+      projectStartupEnvelopeV1(liveInspect({ extraLabels: { 'b21cap.row': 'fixture' } })),
+    ).toBeNull();
+    const missingManaged = liveInspect({});
+    delete (missingManaged.Config as Record<string, Record<string, unknown>>).Labels![
+      'minepanel.managed'
+    ];
+    expect(projectStartupEnvelopeV1(missingManaged)).toBeNull();
+  });
+
+  it('canonicalizes Docker 29 empty bind mode and explicit rw to one envelope digest', () => {
+    const observed = liveInspect({});
+    expect(projectStartupEnvelopeV1(observed)?.mounts[0]?.mode).toBe('rw');
+    const explicit = liveInspect({});
+    (explicit.Mounts as Array<Record<string, unknown>>)[0]!.Mode = 'rw';
+    const left = projectStartupEnvelopeV1(observed);
+    const right = projectStartupEnvelopeV1(explicit);
+    expect(left).not.toBeNull();
+    expect(right).not.toBeNull();
+    if (left === null || right === null) return;
+    expect(
+      computeStartupEnvelopeDigestV1({
+        runContext: liveRunContext,
+        envelope: left,
+        hmacKey: validKey(),
+      }),
+    ).toBe(
+      computeStartupEnvelopeDigestV1({
+        runContext: liveRunContext,
+        envelope: right,
+        hmacKey: validKey(),
+      }),
+    );
+    for (const [mode, rw] of [
+      ['', false],
+      ['rw', false],
+      ['ro', true],
+      ['ro', false],
+      ['rwm', true],
+    ] as const) {
+      const raw = liveInspect({});
+      const mount = (raw.Mounts as Array<Record<string, unknown>>)[0]!;
+      mount.Mode = mode;
+      mount.RW = rw;
+      expect(projectStartupEnvelopeV1(raw)).toBeNull();
+    }
   });
 });
 

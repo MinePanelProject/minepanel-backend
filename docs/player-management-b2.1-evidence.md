@@ -25,11 +25,20 @@ Two independent checks are required; absence of either is denial:
    (server/container/player identity, paths, allocated game port, display/strings,
    timestamps, membership, secrets/commitments) are never part of this digest.
    Default normalization is limited to explicitly verified defaults; explicit absent or
-   conflicting values reject. Managed-create ENV validation uses the exact allowlist in
-   `PLAYER_READ_ENV_ALLOWLIST_V2` (`EULA`, `ENABLE_RCON`, `TYPE`, `VERSION`, `MEMORY`
-   required plus `ONLINE_MODE`; optional `MAX_PLAYERS`, `DIFFICULTY`, `MODE`,
-   `VIEW_DISTANCE`, `ALLOW_FLIGHT`, `PVP`, `MOTD`, `SEED`), rejecting duplicates, case
-   aliases, unreviewed overrides and value-rule violations without retaining raw values.
+   conflicting values reject. Managed-create ENV validation uses the exact reviewed
+   allowlist in `PLAYER_READ_ENV_ALLOWLIST_V2`: the pinned image baseline
+   `PLAYER_READ_IMAGE_BASELINE_ENV_V2` (`GID=1000`, `JAVA_HOME=/opt/java/openjdk`,
+   `JAVA_VERSION=jdk-25.0.4+7`, `LANG=en_US.UTF-8`, `LANGUAGE=en_US:en`,
+   `LC_ALL=en_US.UTF-8`,
+   `PATH=/opt/java/openjdk/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/bin`,
+   `UID=1000`) plus exact managed-create keys (`EULA`, `ENABLE_RCON`, `TYPE`, `VERSION`,
+   `MEMORY`, `ONLINE_MODE` required; `MAX_PLAYERS`, `DIFFICULTY`, `MODE`,
+   `VIEW_DISTANCE`, `ALLOW_FLIGHT`, `PVP`, `MOTD`, `SEED` optional with shipped rules).
+   Missing baseline keys, drift of any baseline value, duplicates, case aliases,
+   unreviewed overrides and value-rule violations reject without retaining raw values.
+   Non-TTY `rcon-cli` reply grammar v2 requires one final LF terminator and rejects
+   missing/CRLF/extra-line/ANSI/control/BOM bytes, invalid UTF-8 and oversized cores;
+   the 4 KiB core and 64 KiB raw bounds remain.
 2. Reviewed per-run sealed enrollment (`minepanel.sealed-enrollment.v1`): immutable
    enrollment ID/revision, UTC integer epoch-ms `[approvedAt, expiresAt)` window (maximum
    24 h), full server UUID/container ID, canonical nanosecond `StartedAt`, daemon image ID,
@@ -116,6 +125,15 @@ All existing B1 run/artifact/config/mode/revision/bind-source/DB/receipt/slot ru
 envelope (entrypoint/cmd, working directory, user/tty/stdin, exact managed labels,
 binds/mounts, network/port mappings, resource limits, restart policy, log type,
 privilege/capabilities/security options and the full HostConfig execution contract).
+Raw labels must be exactly the 9 immutable pinned-image `org.opencontainers.image.*`
+label key/values plus `minepanel.managed=true` and `minepanel.server-id`; missing, extra
+or changed labels reject, and only the two managed labels enter the envelope projection.
+Docker 29.9.3 / API 1.56 reports a writable bind from `HostConfig.Binds` with
+`Mode: ""` and `RW: true`; the runtime target and startup envelope accept that observed
+form and the explicit fixture `Mode: "rw"`, canonicalize both to `rw` in tuples/digests,
+and reject read-only or other modes. `Config.Env` must satisfy the reviewed pinned-image
+baseline plus managed-create allowlist above; each allowed env value is committed by
+keyed HMAC.
 The typed execution projection and HMAC commitment cover every observed Docker 29
 HostConfig field: exact allowlist of the real inspected baseline with `Runtime` (`runc`),
 `PidMode`/`IpcMode`/`UTSMode`/`UsernsMode`/`CgroupnsMode`/`CgroupParent`, `Init`,
@@ -175,13 +193,15 @@ controller in B2.1.
 ## Verification
 
 Unit and PostgreSQL e2e tests cover golden v2 digest/drift/exclusions/default-vs-explicit/env
-allowlist, mixed/ambiguous/swapped/forged/foreign-registry/copied captures and fabricated
+allowlist including one-field drift and missing/duplicate/case-alias rejection for every
+pinned-image baseline env key, mixed/ambiguous/swapped/forged/foreign-registry/copied captures and fabricated
 handles, expiry boundary cases (a)-(d) including zero ExecCreate/ExecStart before start,
 withheld snapshot after start/reply and expiry exactly between the post-reply check and the
 synchronous release sink, clock regression/invalid samples/latching, synchronous release
 ordering and sink-failure/unknown-hold settlement, startup-envelope projection from a
-full real Docker 29 inspect baseline and one-field drift for every runtime/namespace/
-device/network/exec prerequisite, HMAC commitment determinism/secret/non-leakage,
+full real Docker 29 inspect baseline (pinned image labels/env, observed empty bind Mode,
+one-field drift for every runtime/namespace/device/network/exec/label/baseline-env
+prerequisite), HMAC commitment determinism/secret/non-leakage,
 one-shot bootstrap key
 provider (empty build no read, TTY/missing/malformed/oversized/timeout rejection), the real
 production boundary (DockerService + proof adapter + key provider) for correct/wrong/missing

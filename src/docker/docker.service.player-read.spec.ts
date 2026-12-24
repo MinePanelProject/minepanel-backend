@@ -25,7 +25,7 @@ const target = {
   localContainerId: 'a'.repeat(64),
 };
 
-const WRAPPER = '\x1b[0m\n';
+const WRAPPER = '\n';
 
 const frame = (type: number, payload: Buffer | string): Buffer => {
   const body = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');

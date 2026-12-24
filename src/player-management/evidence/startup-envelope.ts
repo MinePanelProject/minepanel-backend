@@ -350,6 +350,28 @@ const DEFAULT_READONLY_PATHS = Object.freeze([
 
 const MOUNT_KEYS = ['type', 'source', 'destination', 'mode', 'rw'] as const;
 const LABEL_KEYS = ['minepanel.managed', 'minepanel.server-id'] as const;
+
+/**
+ * Exact immutable labels baked into the pinned image config
+ * (`itzg/minecraft-server:2026.8.2@sha256:efa878...b31d2ce4`, linux/arm64).
+ * Docker merges them into every container `Config.Labels`; the envelope
+ * accepts only this exact baseline plus the two managed labels and never
+ * copies unrelated label values into portable evidence.
+ */
+export const PINNED_IMAGE_LABELS_V1 = Object.freeze({
+  'org.opencontainers.image.authors': 'Geoff Bourne <itzgeoff@gmail.com>',
+  'org.opencontainers.image.created': '2026-08-23T14:04:22.056Z',
+  'org.opencontainers.image.description':
+    'Docker image that provides a Minecraft Server for Java Edition that automatically installs/upgrades versions, modloaders, modpacks and more at startup',
+  'org.opencontainers.image.licenses': 'Apache-2.0',
+  'org.opencontainers.image.revision': 'f61f72196b54523271a7763a92f4298152b67528',
+  'org.opencontainers.image.source': 'https://github.com/itzg/docker-minecraft-server',
+  'org.opencontainers.image.title': 'docker-minecraft-server',
+  'org.opencontainers.image.url': 'https://github.com/itzg/docker-minecraft-server',
+  'org.opencontainers.image.version': '2026.8.2',
+});
+const RAW_LABEL_KEYS = [...Object.keys(PINNED_IMAGE_LABELS_V1), ...LABEL_KEYS] as const;
+const MOUNT_MODES = new Set(['', 'rw']);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const CONTAINER_ID_PATTERN = /^[0-9a-f]{64}$/u;
 const IMAGE_ID_PATTERN = /^sha256:[0-9a-f]{64}$/u;
@@ -843,10 +865,13 @@ export const projectStartupEnvelopeV1 = (rawInspect: unknown): StartupEnvelopeDo
   if (typeof config.WorkingDir !== 'string' || typeof config.User !== 'string') return null;
   if (typeof config.Tty !== 'boolean' || typeof config.OpenStdin !== 'boolean') return null;
   const labels = config.Labels;
-  if (!isRecord(labels) || !hasExactKeys(labels, LABEL_KEYS)) return null;
+  if (!isRecord(labels) || !hasExactKeys(labels, RAW_LABEL_KEYS)) return null;
+  for (const [key, value] of Object.entries(PINNED_IMAGE_LABELS_V1)) {
+    if (labels[key] !== value) return null;
+  }
   const managed = labels['minepanel.managed'];
   const serverId = labels['minepanel.server-id'];
-  if (typeof managed !== 'string' || typeof serverId !== 'string') return null;
+  if (managed !== 'true' || typeof serverId !== 'string') return null;
   if (!isStringArray(host.Binds)) return null;
   if (!Array.isArray(mountsRaw)) return null;
   const mounts: StartupEnvelopeMountV1[] = [];
@@ -865,7 +890,8 @@ export const projectStartupEnvelopeV1 = (rawInspect: unknown): StartupEnvelopeDo
     ) {
       return null;
     }
-    mounts.push({ type: 'bind', source, destination, mode, rw });
+    if (!MOUNT_MODES.has(mode) || rw !== true) return null;
+    mounts.push({ type: 'bind', source, destination, mode: 'rw', rw: true });
   }
   const networkMode = host.NetworkMode;
   if (typeof networkMode !== 'string' || networkMode.length === 0) return null;

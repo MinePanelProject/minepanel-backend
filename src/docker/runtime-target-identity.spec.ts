@@ -190,6 +190,39 @@ describe('runtime target identity', () => {
     }
   });
 
+  it('accepts the observed Docker 29 empty bind Mode and explicit rw with one canonical digest', () => {
+    const observed = inspect();
+    const observedMount = (observed.Mounts as Array<Record<string, unknown>>)[0];
+    expect(observedMount?.Mode).toBe('');
+    expect(observedMount?.RW).toBe(true);
+    const fromObserved = evaluateRuntimeTarget(observed, expectation());
+    expect(fromObserved.ok).toBe(true);
+    if (!fromObserved.ok) return;
+    expect(fromObserved.tuple.dataMountMode).toBe('rw');
+    const explicit = inspect();
+    (explicit.Mounts as Array<Record<string, unknown>>)[0]!.Mode = 'rw';
+    const fromExplicit = evaluateRuntimeTarget(explicit, expectation());
+    expect(fromExplicit.ok).toBe(true);
+    if (!fromExplicit.ok) return;
+    expect(fromExplicit.tuple).toEqual(fromObserved.tuple);
+    for (const mode of ['ro', 'rwm', 'z', 'rprivate']) {
+      const drifted = inspect();
+      (drifted.Mounts as Array<Record<string, unknown>>)[0]!.Mode = mode;
+      expect(evaluateRuntimeTarget(drifted, expectation())).toEqual({
+        ok: false,
+        reason: 'target_changed',
+      });
+    }
+    const readOnly = inspect();
+    const mount = (readOnly.Mounts as Array<Record<string, unknown>>)[0]!;
+    mount.Mode = '';
+    mount.RW = false;
+    expect(evaluateRuntimeTarget(readOnly, expectation())).toEqual({
+      ok: false,
+      reason: 'target_changed',
+    });
+  });
+
   it('validates supplied tuples strictly', () => {
     const tuple = evaluatedTuple();
     expect(isRuntimeTargetTuple({ ...tuple })).toBe(true);

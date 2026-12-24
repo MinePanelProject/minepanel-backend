@@ -201,22 +201,35 @@ export type ParsedPlayerReply =
   | { type: 'noOp' }
   | { type: 'rejected'; reason: 'PLAYER_UNRESOLVED' };
 
+export const PLAYER_REPLY_GRAMMAR_VERSION = 2;
+/** Non-TTY `rcon-cli` stdout ends with one LF; no ANSI reset is emitted. */
+export const PLAYER_REPLY_TERMINATOR = '\n';
+const hasForbiddenReplyCharacter = (text: string): boolean => {
+  for (const character of text) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0xfeff) return true;
+  }
+  return false;
+};
+
 export const stripRconCliWrapper = (raw: Uint8Array): string => {
   if (raw.byteLength > PLAYER_REPLY_MAX_RAW_BYTES) throw new PlayerReplyError('RAW_TOO_LARGE');
-  const decoded = new TextDecoder('utf-8', { fatal: true });
+  const decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   let text: string;
   try {
     text = decoded.decode(raw);
   } catch {
     throw new PlayerReplyError('INVALID_UTF8');
   }
-  if (!text.endsWith('\x1b[0m\n')) throw new PlayerReplyError('MALFORMED');
-  const core = text.slice(0, -5);
+  if (!text.endsWith(PLAYER_REPLY_TERMINATOR)) throw new PlayerReplyError('MALFORMED');
+  const core = text.slice(0, -1);
   if (Buffer.byteLength(core, 'utf8') > PLAYER_REPLY_MAX_STDOUT_BYTES) {
     throw new PlayerReplyError('STDOUT_TOO_LARGE');
   }
-  if (core.length === 0 || core.includes('\n') || core.includes('\r'))
+  if (core.length === 0 || core.includes('\n') || core.includes('\r')) {
     throw new PlayerReplyError('MALFORMED');
+  }
+  if (hasForbiddenReplyCharacter(core)) throw new PlayerReplyError('MALFORMED');
   return core;
 };
 

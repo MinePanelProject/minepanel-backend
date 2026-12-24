@@ -19,6 +19,8 @@ import {
   matchApprovedEvidence,
   mayExecuteOperation,
   OPERATION_METADATA,
+  PLAYER_REPLY_GRAMMAR_VERSION,
+  PLAYER_REPLY_TERMINATOR,
   type PlayerOperation,
   PlayerProvider,
   PlayerReplyError,
@@ -42,6 +44,7 @@ const fixture = JSON.parse(
   readFileSync(resolve(__dirname, 'fixtures/player-management-v1.json'), 'utf8'),
 ) as {
   version: number;
+  grammarVersion: number;
   producerProof: string;
   replyWrapperSuffix: string;
   cases: FixtureCase[];
@@ -96,14 +99,20 @@ describe('operation model and exhaustive serializer', () => {
 });
 
 describe('strict response grammar/parser fixture', () => {
-  it('parses every fixture case and wrapper terminator', () => {
-    expect(fixture.version).toBe(1);
+  it('parses every fixture case with the pinned non-TTY LF terminator', () => {
+    expect(fixture.version).toBe(2);
+    expect(fixture.grammarVersion).toBe(PLAYER_REPLY_GRAMMAR_VERSION);
+    expect(fixture.replyWrapperSuffix).toBe(PLAYER_REPLY_TERMINATOR);
+    expect(PLAYER_REPLY_TERMINATOR).toBe('\n');
     expect(fixture.producerProof).toContain('fixture-pending');
     for (const item of fixture.cases) {
       expect(() => parsePlayerReply(item.operation, bytes(item.stdout))).toThrow(PlayerReplyError);
       expect(
         parsePlayerReply(item.operation, bytes(`${item.stdout}${fixture.replyWrapperSuffix}`)),
       ).toEqual(item.result);
+      expect(() => parsePlayerReply(item.operation, bytes(`${item.stdout}\x1b[0m\n`))).toThrow(
+        PlayerReplyError,
+      );
       const metadata = OPERATION_METADATA[item.operation.kind];
       expect(metadata.fixturePending).toBe(true);
       expect(metadata.replyProvisional).toBe(item.provisional === true);
@@ -136,23 +145,46 @@ describe('strict response grammar/parser fixture', () => {
     ];
     for (const [operation, stdout] of malformed) {
       expect(() => parsePlayerReply(operation, bytes(stdout))).toThrow(PlayerReplyError);
+      expect(() => parsePlayerReply(operation, bytes(`${stdout}\n`))).toThrow(PlayerReplyError);
       expect(() => parsePlayerReply(operation, bytes(`${stdout}\x1b[0m\n`))).toThrow(
         PlayerReplyError,
       );
     }
   });
 
-  it('rejects invalid UTF-8, oversized stdout/raw and non-complete payloads', () => {
-    expect(() => parsePlayerReply({ kind: 'roster.list' }, Uint8Array.from([0xff, 0xfe]))).toThrow(
-      PlayerReplyError,
-    );
+  it('rejects invalid UTF-8, BOM, CRLF, controls, ANSI, oversized stdout/raw and non-complete payloads', () => {
+    const roster: PlayerOperation = { kind: 'roster.list' };
+    const valid = 'There are 0 of a max of 20 players online: ';
+    expect(parsePlayerReply(roster, bytes(`${valid}\n`))).toEqual({
+      type: 'roster',
+      count: 0,
+      maxPlayers: 20,
+      players: [],
+    });
+    expect(() => parsePlayerReply(roster, Uint8Array.from([0xff, 0xfe]))).toThrow(PlayerReplyError);
+    for (const bad of [
+      bytes(`\ufeff${valid}\n`),
+      bytes(`${valid}\r\n`),
+      bytes(`${valid}\n\n`),
+      bytes(`\x1b[0m${valid}\n`),
+      bytes(`${valid}\t\n`),
+      bytes(`${valid}\x1b[0m\n`),
+      bytes(valid),
+      bytes('\n'),
+      Buffer.from([0xef, 0xbb, 0xbf, ...Buffer.from(`${valid}\n`, 'utf8')]),
+    ]) {
+      expect(() => parsePlayerReply(roster, bad)).toThrow(PlayerReplyError);
+    }
     expect(() =>
       parsePlayerReply({ kind: 'whitelist.add', name: 'Alice' }, bytes('x'.repeat(4097))),
     ).toThrow(PlayerReplyError);
     expect(() =>
+      parsePlayerReply({ kind: 'whitelist.add', name: 'Alice' }, bytes(`${'x'.repeat(4096)}\n`)),
+    ).toThrow(PlayerReplyError);
+    expect(() =>
       parsePlayerReply({ kind: 'whitelist.add', name: 'Alice' }, bytes('x'.repeat(65537))),
     ).toThrow(PlayerReplyError);
-    expect(() => parsePlayerReply({ kind: 'roster.list' }, bytes(''))).toThrow(PlayerReplyError);
+    expect(() => parsePlayerReply(roster, bytes(''))).toThrow(PlayerReplyError);
   });
 });
 

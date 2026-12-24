@@ -202,10 +202,29 @@ export const normalizePortableProfileV2 = (
 };
 
 /**
- * Reviewed managed-create ENV allowlist (design §2.1). The pinned image/launcher
- * baseline and `DockerService.buildEnv` are the only reviewed sources; keys not
- * in this exact case-sensitive set (including case aliases, duplicates and
- * unreviewed overrides) reject. No value is retained by this projection.
+ * Reviewed immutable baseline emitted by the pinned image
+ * `itzg/minecraft-server:2026.8.2@sha256:efa878...b31d2ce4` (Docker 29.9.3,
+ * linux/arm64) and flattened into container `Config.Env` behind the managed
+ * create keys. The image's own `EULA=`, `TYPE=VANILLA` and `VERSION=LATEST`
+ * entries are superseded by the managed-create overrides below.
+ */
+export const PLAYER_READ_IMAGE_BASELINE_ENV_V2 = Object.freeze({
+  GID: '1000',
+  JAVA_HOME: '/opt/java/openjdk',
+  JAVA_VERSION: 'jdk-25.0.4+7',
+  LANG: 'en_US.UTF-8',
+  LANGUAGE: 'en_US:en',
+  LC_ALL: 'en_US.UTF-8',
+  PATH: '/opt/java/openjdk/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+  UID: '1000',
+});
+
+/**
+ * Reviewed managed-create ENV allowlist (design §2.1): pinned immutable image
+ * baseline keys plus exact managed-create keys. `DockerService.buildEnv` is
+ * the only managed source; keys not in this exact case-sensitive set
+ * (including case aliases, duplicates and unreviewed overrides) reject. No
+ * value is retained by this projection.
  */
 export const PLAYER_READ_ENV_ALLOWLIST_V2 = [
   'EULA',
@@ -222,6 +241,7 @@ export const PLAYER_READ_ENV_ALLOWLIST_V2 = [
   'PVP',
   'MOTD',
   'SEED',
+  ...Object.keys(PLAYER_READ_IMAGE_BASELINE_ENV_V2),
 ] as const;
 
 export const PLAYER_READ_ENV_REQUIRED_V2 = [
@@ -231,6 +251,7 @@ export const PLAYER_READ_ENV_REQUIRED_V2 = [
   'VERSION',
   'MEMORY',
   'ONLINE_MODE',
+  ...Object.keys(PLAYER_READ_IMAGE_BASELINE_ENV_V2),
 ] as const;
 
 const ENV_KEYS = new Set<string>(PLAYER_READ_ENV_ALLOWLIST_V2);
@@ -249,6 +270,12 @@ const validSafeText = (value: string): boolean =>
   !value.includes('\u0000');
 
 const validEnvValue = (key: string, value: string): boolean => {
+  if (Object.hasOwn(PLAYER_READ_IMAGE_BASELINE_ENV_V2, key)) {
+    return (
+      PLAYER_READ_IMAGE_BASELINE_ENV_V2[key as keyof typeof PLAYER_READ_IMAGE_BASELINE_ENV_V2] ===
+      value
+    );
+  }
   switch (key) {
     case 'EULA':
       return value === 'TRUE';
