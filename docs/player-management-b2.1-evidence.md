@@ -1,14 +1,21 @@
 # Player Management Item 11 B2.1 — producer evidence seam and sealed enrollment
 
-Status: `INCOMPLETE` (review-fixed code scaffolding; flag-off internal seam; no public
-route/controller, no capability, no Swagger/`/api/info` field, no write/journal/migration).
-B2.1 is **not acceptance-complete** and must not be advanced to B2.2 or claimed merged:
-it remains incomplete pending the licensed real Vanilla 1.21.1 producer capture and an
-independent rerun/review, with no evidence promoted and no acceptance claim. Default flags
-remain `SERVER_PLAYER_MANAGEMENT_ENABLED=false` and
-`SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED=false`. `APPROVED_CAPABILITY_EVIDENCE` remains
-empty and the normal build embeds an empty frozen sealed-enrollment input, so production
-reads remain unsupported with zero inspect/exec.
+Status: B2.1 internal evidence seam complete (flag-off; private seam only).
+Verified code `2e00d01a6f3504de2fb4753bfcee6224ceac37ca`; reviewed real-producer
+evidence promoted in `999296103ca25bdd3b21fd412d9eacc5fdb8bed1`. Argus independent final review and
+rerun PASS (0 blocking / 0 major / 0 minor; report
+`workspaces/argus/minepanel-item11-B2.1-final-review-20261224.md`).
+`APPROVED_CAPABILITY_EVIDENCE` now holds exactly the four reviewed Vanilla 1.21.1
+records (online/offline x whitelist disabled/enabled; `roster.list` and
+`whitelist.list`), and `matchApprovedEvidence` recognizes those exact profiles for this
+private seam. `CAPABILITY_REGISTRY` remains public provisional/synthetic: no capability
+is advertised or executable, and default flags remain
+`SERVER_PLAYER_MANAGEMENT_ENABLED=false` and
+`SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED=false`. The tracked normal sealed-enrollment
+module remains empty/frozen with zero handles and unchanged build/check gate hashes;
+production wiring stays unsupported with zero inspect/exec. No public route/controller,
+capability, Swagger/`/api/info` field, B2.2, write/journal/migration or flag enablement
+is included. B2.1 closure does not authorize merge/push or public enablement.
 
 ## Trust model and cross-checks
 
@@ -211,20 +218,45 @@ tests with multiple factory-like export names and exact production export surfac
 generator CI/containment tests, and existing B1 Phase 1/2 admission/lifecycle/
 ownership true-boundary suites on PG16 and PG17.
 
-## Real Vanilla 1.21.1 fixture blocker (2026-12-23)
+## B2.1 closure record (2026-12-24)
 
-No raw real-producer capture was promoted and no production enrollment/evidence record was
-fabricated. `rpi-torino` has Docker 29.9.3 (aarch64), 7.6 GiB RAM and 174 GiB free space, but
-the controlled capture matrix requires a licensed Java 1.21.1 client and a Microsoft account
-for authenticated online-mode join/leave cases; neither the client nor account credentials
-are available to this session (and credentials must never be automated or shared). Per the
-adopted design, the affected online/offline profile rows remain pending rather than
-substituted synthetically: `APPROVED_CAPABILITY_EVIDENCE` stays empty, the normal sealed
-enrollment module stays empty/frozen, and no public route/capability is exposed. B2.1
-therefore remains incomplete with no acceptance claim until a later reviewed capture with a
-scheduled trusted operator/account populates evidence and emits a private canary overlay
-using the procedure above; no public route, controller, capability, Swagger/`/api/info`
-field, write/journal, migration or flag enable is included in this branch.
+- Real capture and review: the licensed Vanilla 1.21.1 producer matrix was captured on
+  `rpi-torino` at verified code `2e00d01a6f3504de2fb4753bfcee6224ceac37ca`, with Argus
+  independent final review and rerun PASS (0 blocking / 0 major / 0 minor; report
+  `workspaces/argus/minepanel-item11-B2.1-final-review-20261224.md`). Matrix 4/4 rows,
+  50/50 assertions, 36/36 exec captures accepted, 4/4 service lane complete, bounds 2/2
+  (`bounds-128` accepted, `bounds-129` rejected), blockers `[]`.
+- Promoted evidence: `APPROVED_CAPABILITY_EVIDENCE` in `999296103ca25bdd3b21fd412d9eacc5fdb8bed1` contains
+  exactly four deeply frozen `ApprovedCapabilityRecord` objects for provider VANILLA,
+  version `1.21.1`, level `PILOT_VERIFIED`, operations `roster.list` and `whitelist.list`,
+  source `REAL_PRODUCER_FIXTURE`, exact per-profile proof fingerprints covering
+  online/offline x whitelist disabled/enabled. No synthetic record was added, no
+  operation was broadened, and `matchApprovedEvidence` recognizes exactly these reviewed
+  profiles for the private seam. `CAPABILITY_REGISTRY` remains public
+  provisional/synthetic; no capability becomes advertised/executable.
+- Scope floor: flags remain off (`SERVER_PLAYER_MANAGEMENT_ENABLED=false`,
+  `SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED=false`), the normal tracked sealed-enrollment
+  module remains empty/frozen with 0 handles and its recorded source/dist hashes unchanged,
+  and no public route/controller/capability/Swagger/`/api/info` field, B2.2, write/journal,
+  migration or flag enablement is included. Item 11 remains `IMPLEMENTED`, not publicly
+  verified; B2.1 closure does not imply merge/push or enablement.
+- Gates on `999296103ca25bdd3b21fd412d9eacc5fdb8bed1`: `bun run typecheck`,
+  `bun run lint:ci` (including `check:sealed-enrollment`), `bun run build`,
+  `bun run check:sealed-enrollment` and `bun run test:ci` (109 suites / 1,429 tests) passed;
+  focused `player-management.e2e-spec.ts` + `player-management-read.e2e-spec.ts` passed on
+  PG16 and PG17 (21/21 each).
+
+### Accepted memory-limit operational caveat
+
+`HostConfig.Memory=0` is the real observed value on `rpi-torino` because its kernel
+cmdline contains `cgroup_disable=memory`; the requested 1024 MB limit was not applied.
+The evidence records and bound digests keep the observed `0` truthfully, the seam accepts
+the non-negative observed value without fabrication, and no boot/kernel change or fake
+value was made. The owner accepted this as a documented operational caveat for this
+flag-off B2.1 seam only: no 1024 MB limit is claimed or enforced. Any future enablement or
+another host that requires memory-limit enforcement needs its own verified capture,
+because the observed runtime/effective config participates in the enrollment/config
+digests.
 
 ## Real capture seam verification (2026-12-24)
 
@@ -255,11 +287,14 @@ for every row, and the shipped service lane completed 4/4 with a real per-row
 private canary enrollment (each canary overlay built outside the repo from a
 reviewed candidate input; 4 candidate inputs and `ApprovedCapabilityRecord` data in
 `candidate-enrollment/` and `candidate-approved-capability.json`). The tracked
-normal sealed-enrollment module remains empty/frozen (0 handles); nothing was
-promoted into `APPROVED_CAPABILITY_EVIDENCE`. `HostConfig.Memory == 0` on
-`rpi-torino` (kernel `cgroup_disable=memory`) is recorded as an operational caveat;
-the shipped seam accepts the real non-negative 0 without fabrication. Remaining
-gates: execute the harness's `bounds-128`/`bounds-129` stopped-seeded boundary rows
-(implemented but not run in this pass), independent Argus rerun/review, and owner
-decision on the memory caveat; B2.1 remains INCOMPLETE, not merged, with flags
-false and no public route.
+normal sealed-enrollment module remains empty/frozen (0 handles). The four reviewed
+records were promoted into `APPROVED_CAPABILITY_EVIDENCE` in
+`999296103ca25bdd3b21fd412d9eacc5fdb8bed1` (private seam only; public registry unchanged; flags off;
+no public route/capability/B2.2). The `bounds-128`/`bounds-129` stopped-seeded rows were
+then run and passed 2/2 (128 accepted, 129 rejected without prefix fallback); the
+sanitized artifact copy now carries the updated 4-row `matrix-report.json` (bounds 2/2,
+blockers `[]`, sole caveat `daemon_memory_limit_not_applied`), `provenance.json`, both
+bounds evidence files and `run-bounds.log`/`run-final-matrix.log`. Argus's independent
+rerun matched 4/4 matrix rows, 2/2 bounds, 50/50 assertions, 36/36 accepted exec captures
+and 4/4 service lane; the memory caveat is accepted for flag-off B2.1 with the
+future-enablement capture requirement recorded above.
