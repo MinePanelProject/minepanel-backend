@@ -1,12 +1,14 @@
-# Player Management Item 11 B2.2 — premerge evidence (Stage 1 + Stage 2 + Stage 3)
+# Player Management Item 11 B2.2 — premerge evidence (Stages 1–7c + full 3×3 gate)
 
-Status: premerge branch evidence only; not merged, not pushed, not enabled.
-Base `09d0573`; Stage 1 `67fbae4`; Stage 2 `b2c412a`; Stage 3 commit recorded in the handoff.
-Stage 5 Argus P1 policy-age/proof-order fix: see the Stage 5 section below and the handoff.
-Both flags remain default `false` (`SERVER_PLAYER_MANAGEMENT_ENABLED=false`,
-`SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED=false`). No public enablement claim; Pi capacity
-gate, whitelist grant inventory, real producer/canary run, Argus re-review and merge
-remain pending.
+Status: premerge branch evidence; full 3×3 Pi capacity gate PASS reviewed by Argus
+(`workspaces/argus/minepanel-item11-B2.2-full-gate-review-20261224.md`, READY TO
+MERGE flag-off); not yet merged or pushed. Base `09d0573`; Stage 1 `67fbae4`;
+Stage 2 `b2c412a`; Stage 3 `a2c0b5e`; Stage 5 fix `e758077`; Stage 7a docs
+`8b517b6`; Stage 7c docs `c369c28`; full-gate run `20261224T191256Z-f20246` on
+Pi. Both flags remain default `false` (`SERVER_PLAYER_MANAGEMENT_ENABLED=false`,
+`SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED=false`). No public enablement claim;
+Pi capacity gate PASSed under owner decision `af0f6ea`; merge/push and final
+canonical docs reconciliation remain pending.
 
 ## Contract (current implementation, B2.2)
 
@@ -383,11 +385,70 @@ to `workspaces/hephaestus/item11-b2.2-stage7c/run-20261224T183627Z-096aa0/`.
   helper token removed, no harness/stale fixture processes left; worktree clean
   at `8b517b6` before the docs commit.
 
+### Full 3×3 capacity gate `20261224T191256Z-f20246` (PASSed, flag-off)
+
+Executed on `rpi-torino` with driver `b22-capacity-gate.mjs` SHA-256
+`23607a6f6c12ae4e94b68b28409cc00074ab58307223f5bc08241db79d6ef79d` and preload
+`supervisor-preload.cjs` SHA-256 `0a3b61d2e0716cd70a67293b80cea1bbe875f4023d03d28c45a1d15e2fa76f95`,
+`--mode full --samples 3 --sample-seconds 600 --warmup-seconds 61 --allow-other-head`
+(HEAD `c369c28388ad0ba39a0e6ae77c6924dfd7086739`, docs-only commit over code
+`e758077`/`8b517b6`; `--allow-other-head` used because the driver pins code HEAD
+`8b517b6`). Run duration 5221.5 s, six arms off/on pair-alternating, exit 0,
+`blockers=[]`. Evidence workspace copy:
+`workspaces/hephaestus/b2.2-capacity-gate-20261224-stage7c-full/`; Pi original
+`~/minepanel-work/fixtures/b2.2-capacity-gate/runs/20261224T191256Z-f20246/evidence/`.
+
+- All six arms booted the same canary dist (tree SHA-256 `5a7cdf35cc6ba0edcbdc2d4c9eb5673994c2a1a847fa79ec35d0e0e6c9bc2a03`,
+  unchanged during/after each arm); normal-vs-canary differs only in generated
+  `sealed-enrollment.generated.js(.map)`; off flag false/404, on flag true/200.
+- Core API p95: off median 52.756 ms, on median 55.121 ms, +4.48% (<10%). Per-core
+  CPU max delta +3.29 pp (<10 pp).
+- Owner-decision GC-stabilized steady-state RSS: off medians
+  [193.32, 205.88, 196.80], on [190.77, 200.84, 190.50] MiB; mean delta −4.63 MiB,
+  max arm delta −5.04 MiB (<64). All 12 forced-GC invokes recorded
+  `hasGc=true, rounds=2`, gaps 5.04–5.08 s with timestamps.
+- Raw RSS: on mean 229.76 vs off 216.30 MiB = +13.46 MiB mean; on peak 268.41 vs
+  off peak 267.41 MiB = +1.0 MiB peak (<64, raw visible; `maxDeltaMiB:1` is
+  max(on peak)−max(off peak), P2 naming only). Operational envelope 6794.61 MiB.
+- WAL write delta −13236 B; unexpected status/validation failures 0; contention
+  workload failures 0; unsafe starts/holds/drains 0; fenceObserved 0; busy
+  lane×subtype cross-tab and coverage pass; slow-reply overlap pass (on-arm
+  windows; off N/A 404); quiescence failures 0; auth 11/11.
+- §5 contention/coverage: six window types seen, missing []/holes []; per arm 154
+  player requests (52 online, 102 whitelist); totals console 180, telemetry 120,
+  lifecycle stop/start 60, backup 12, slow-reply applied 29. P2: summary's
+  `maxListRequests/onePrincipalRequests/twoPrincipalsRequests` counters are
+  hardcoded zero although actual category counts prove the windows ran.
+- Auxiliary `rssLeakGuard` (warm-up-end post-GC vs arm-end steady median, 16 MiB)
+  flagged only off arms: off-2 +26.47 MiB, off-3 +16.25 MiB; off-1 +13.18 and all
+  on arms passed. Off arms are 404-only, never execute `PlayerReadService`, raw
+  means are lower than on arms, and the guard compares a single warm-up sample
+  against a 30 s median (asymmetric by construction). Argus verified this is a
+  harness false positive, not a B2.2 leak; binding GC steady delta is −4.63 MiB
+  and clean prolonged `096aa0` showed flat RSS (trough last−first −0.41 MiB). No
+  full-gate rerun required; optional future driver hardening symmetric guard +
+  derived counters.
+- Cleanup: remaining run containers/networks/volumes 0, ports 25565/25575 free,
+  data/backups roots and helper token removed, worktree/config hashes unchanged,
+  host flags unset before/after, all arm backends exited. Pre-existing Pi
+  containers listed in `hostAfterCleanup` (`fb2-pg`, `files-e2e-pg`, `pt-e2e-pg`,
+  `minepanel-e-e2e-pg`, `minepanel-c-e2e-pg`, patchdeck services) are unrelated
+  and predate this run.
+
+### Argus full-gate review
+
+`workspaces/argus/minepanel-item11-B2.2-full-gate-review-20261224.md` —
+**PASS / READY TO MERGE** flag-off under owner decision `af0f6ea` and design §5;
+all numbers independently recomputed; `rssLeakGuard` off-arm failures documented
+as auxiliary harness asymmetry; no 3×3 rerun required; no blocking issue before
+merge/push; flags remain default false and no enablement. P2 notes only (raw
+`maxDelta` naming, hardcoded zero contention counters, incomplete pre-final
+`report.partial.json`).
+
 ### Pending
 
-Full 3x3 600 s capacity gate not run in Stage 7c (not concurrent with the
-prolonged run); estimate ~80-90 min on rpi-torino. Command:
-`ssh rpi-torino 'export PATH="$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/.local/node/bin:$HOME/.local/bin:$PATH"; cd ~/minepanel-work/fixtures/b2.2-capacity-gate && bun b22-capacity-gate.mjs --mode full --samples 3 --sample-seconds 600 --warmup-seconds 61'`.
-Still pending: full gate run with final driver/preload SHA, Argus review, Aether
-merge/push; no ROADMAP/SPEC/roadmap.json merge status change; flags remain default
-off on host/.env and no enablement.
+Aether merge/push of `feat/player-management-b2.2` and canonical docs
+reconciliation (`SPEC.md`, `ROADMAP.md`, `roadmap.json`); B1 Phase 1 deployment
+gate for enabled console/telemetry, public read-route enablement (flags remain
+off), memory-limit-enforced future capture and C/D writes remain open; no
+enablement.
