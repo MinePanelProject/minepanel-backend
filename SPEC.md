@@ -866,7 +866,7 @@ and 23 h admission. Authority detector, PENDING seal, drain/health gauge/runbook
 and real-Docker/Pi gates remain pending: keep it off. See
 `docs/scheduled-tasks.md`.
 
-### 17.2.8 Player management — owner decisions 2026-12-23 `[IMPLEMENTED Slice A1 + B1 Phase 1 + B1 Phase 2 internal (flag-off); B1 Phase 2 public/C/D pending]`
+### 17.2.8 Player management — owner decisions 2026-12-23 `[IMPLEMENTED Slice A1 + B1 Phase 1 + B1 Phase 2 + B2.1 internal (flag-off); B2.2 public reads/C/D pending]`
 
 `SERVER_PLAYER_MANAGEMENT_ENABLED=false` and `SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED=false` gate item 11.
 The owner adopted the following product and security direction; it supersedes Vanilla-only pilot
@@ -937,10 +937,20 @@ boot/ingress off matcher for the dedicated `/api/servers/:id/player-management` 
 bodyless `Cache-Control: no-store` 404 before body parsers/guards/DB/Docker, neighbor routes
 unaffected). No
 public route/controller/handler, capability advertisement, `/api/info` field, Swagger surface,
-`playerManagementWrites` change, write path, journal or migration exists; the production proof
+`playerManagementWrites` change, write path, journal or migration exists. The production proof
 adapter and empty approved-evidence registry keep every read unsupported until trusted real-producer
-evidence lands with the separate public read routes and enable gates. Phase 1's deployment gate for
-enabled console/telemetry hosts remains open.
+evidence lands; Phase 1's deployment gate for enabled console/telemetry hosts remains open.
+
+B2 read-routes design is adopted (`plans/minepanel-phase3-player-management-b2-read-routes-design-20261223.md`,
+Argus recheck **ADOPT** 0 P0/0 P1/1 P2; B2.1 implements the v2 profile/evidence v2 label and closes
+the label clarification). B2.1 trusted real-producer evidence seam is merged at `1a9bdc8` (promotion
+`9992961`, closure docs `d487ad6`): normal builds keep the tracked sealed-enrollment module empty
+and frozen, `APPROVED_CAPABILITY_EVIDENCE` holds four reviewed Vanilla 1.21.1 records for
+`roster.list`/`whitelist.list`, and both flags remain false. B2.2 is limited to the exact two public
+GET routes (`/api/servers/:id/player-management/online` and `/whitelist`), consuming that bounded
+private read adapter behind the same flags; whitelist remains ADMIN-only pending inventory/sign-off,
+no write/journal/migration exists, and the pre-merge Pi capacity gate plus real-canary review
+remain required. The B2.2 implementation is not yet merged or enabled.
 
 ### 17.3 Platform foundations — constraints
 
