@@ -2,9 +2,10 @@
 
 Status: premerge branch evidence only; not merged, not pushed, not enabled.
 Base `09d0573`; Stage 1 `67fbae4`; Stage 2 `b2c412a`; Stage 3 commit recorded in the handoff.
+Stage 5 Argus P1 policy-age/proof-order fix: see the Stage 5 section below and the handoff.
 Both flags remain default `false` (`SERVER_PLAYER_MANAGEMENT_ENABLED=false`,
 `SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED=false`). No public enablement claim; Pi capacity
-gate, whitelist grant inventory, real producer/canary run, Argus Stage 3 recheck and merge
+gate, whitelist grant inventory, real producer/canary run, Argus re-review and merge
 remain pending.
 
 ## Contract (current implementation, B2.2)
@@ -65,6 +66,57 @@ query, paging, raw commands, writes, status, journal or mutation routes.
   Docker call. B1 capacity holds remain 429 without a reliable `Retry-After`.
 - Tunables live in `src/player-management/player-read-budget.ts` and must be re-reviewed
   with Pi capacity measurement.
+
+## Stage 5 — Argus P1 policy-age / proof-order fix (local branch only)
+
+Argus advisory `workspaces/argus/minepanel-item11-B2.2-policy-age-advisory-20261224.md`
+ruled the previous order a genuine P1 deviation from B2 design §2.3 line 55, boundary (a)
+line 61 and §5 line 151: there was no proof after reserve and before `ExecCreate`, and the
+fresh pre-start proof ran after `confirmBeforeStart` inside the final 250 ms policy-age
+window. The Pi capacity smoke hit `stale_authorization` once in 12 normal reads with
+`policyAgeMs 316.926 > 250` (confirm ACK + ~255 ms proof + final inspect).
+
+Implemented Argus option C with the existing three proofs (no fourth inspect):
+
+- Under-ticket proof: the previously pre-reserve live proof is relocated after reserve and
+  post-reserve enrollment validation, before `executePlayerRead`/`ExecCreate`. It runs the
+  fresh proof plus binding, approved-evidence and enrollment checks; any failure or expiry
+  calls `cancelUnused` on the ticket with zero `ExecCreate`/`ExecStart`/Docker execution.
+  Policy query, sealed enrollment capture and cheap candidate selection stay before reserve.
+- Pre-start proof first: `beforeStart` now runs the fresh pre-start proof and
+  binding/approved-evidence/enrollment checks, then `confirmBeforeStart` policy/commit,
+  then post-confirm enrollment validation and `handoff`. The Docker last runtime inspect
+  and synchronous `assertStartAllowed` still gate `exec.start`. Policy age now excludes
+  the pre-start proof and includes only the confirm ACK and final runtime inspect; the
+  observed trace implies ~102 ms.
+- The post-reply proof, release checks, receipts, unknown-outcome hold, clock latch and
+  expiry behavior are unchanged. The 250 ms limit was not tuned and no proof was skipped,
+  faked or synthesized.
+- Expected smoke-blocker outcome: resolved (pre-start proof latency is outside the policy
+  window); the full Pi capacity gate has not been re-run and remains pending for Aether
+  after re-review. No ROADMAP/SPEC/roadmap.json change and no capacity-pass claim.
+
+### Stage 5 verification (Pi, disposable PG16/PG17, cleaned)
+
+- `bun run typecheck` — PASS (exit 0).
+- `bun run lint:ci` — PASS (exit 0; typecheck + oxlint + biome + sealed gate).
+- `bun run build` — PASS (exit 0; postbuild rewrote 0/208; sealed hashes match).
+- `bun run check:sealed-enrollment` — PASS (`source c16300ce...e96ed`, `dist 8b20b493...f67c`).
+- `bun run check:deployment` — PASS (`deployment/release contract ok`).
+- `bun run test:ci` — PASS: **112 suites / 1468 tests** (includes the updated
+  `player-read.service.spec.ts`: under-ticket proof order, reserve+`cancelUnused` and zero
+  Docker on first-proof failure/expiry, pre-start drift before confirm/handoff, stalled
+  under-ticket/pre-start proofs).
+- Focused **PG16** and **PG17**:
+  `PLAYER_MANAGEMENT_CADDY_E2E=1 bunx jest --config ./test/jest-e2e.json --runInBand
+  test/player-management.e2e-spec.ts test/player-management-read.e2e-spec.ts
+  test/player-management-caddy.e2e-spec.ts` — PASS **3 suites / 44 tests** on each PG
+  version, against disposable migrated `postgres:16-alpine`/`postgres:17-alpine`
+  containers on 127.0.0.1:15443/15444. Includes the real-admission e2e regression where
+  the pre-start proof advances the monotonic clock by 251 ms before confirm and
+  `assertStartAllowed` passes with no `stale_authorization`, and exact pre-exec.start-gate
+  expiry with zero starts. Both containers were stopped/removed after the runs; no temp
+  env or artifacts left. The ~60-minute capacity full gate was intentionally not run.
 
 ## Verification actually run (Stage 3 merge evidence, Pi, disposable PG16/PG17, flags off on host)
 
@@ -128,8 +180,8 @@ sentinel `DATABASE_URL`, loopback `TEST_DATABASE_URL`). Full/focused e2e runs se
   `docker rm` in this pass; no env files were written.
 
 Remaining gates (explicitly NOT satisfied): Pi capacity measurement (three 10-minute
-arms, p95/RSS/WAL/start-age gates), `mod_permissions` whitelist inventory/disposition,
-real producer/canary run with reviewed sealed enrollment, Argus recheck of Stage 3
+arms, p95/RSS/WAL/start-age gates, including the re-run after the Stage 5 proof-order fix), `mod_permissions` whitelist inventory/disposition,
+real producer/canary run with reviewed sealed enrollment, Argus re-review of Stage 3/Stage 5
 fixes, and Aether merge/push plus ROADMAP/SPEC closure. The real-Caddy collision
 matrix is opt-in (`describeIfCaddy` skips in plain `bun run test:e2e`), so it must be
 run explicitly with `PLAYER_MANAGEMENT_CADDY_E2E=1 bunx jest --config

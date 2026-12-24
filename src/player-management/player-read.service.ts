@@ -291,20 +291,6 @@ export class PlayerReadService {
       if (!captured.ok) throw new PlayerReadError(captured.reason);
       const enrollment = captured.capture;
 
-      const bound = await this.inspectProof(expectedTarget, kind, signal, invocationDeadline);
-      if (!bound.ok) throw new PlayerReadError(this.mapProofFailure(bound.reason));
-      const proof = bound.proof;
-      this.assertBoundProof(proof, expectedTarget, kind, expectedBindSource, enrollment);
-      this.assertApprovedEvidence(proof, kind, enrollment);
-      if (signal.aborted) throw new PlayerReadError('unavailable');
-      const preReserveEnrollment = validateSealedEnrollmentCapture(
-        this.sealedRegistry,
-        enrollment,
-        this.wallNow(),
-        this.monotonicNow(),
-      );
-      if (!preReserveEnrollment.ok) throw new PlayerReadError(preReserveEnrollment.reason);
-
       let outcome: RconReservationOutcome;
       try {
         outcome = await this.raceSignal(
@@ -357,9 +343,51 @@ export class PlayerReadService {
         leaseResolved = true;
         throw new PlayerReadError(postReserveEnrollment.reason);
       }
+      // First fresh live proof under the reserved ticket and before any Docker
+      // work (ExecCreate): failure/expiry releases the unused ticket with zero
+      // Docker execution. Total proofs per invocation stay three: this
+      // under-ticket proof, the fresh pre-start proof and the post-reply proof.
+      const bound = await this.inspectProof(expectedTarget, kind, signal, invocationDeadline);
+      if (!bound.ok) throw new PlayerReadError(this.mapProofFailure(bound.reason));
+      const proof = bound.proof;
+      this.assertBoundProof(proof, expectedTarget, kind, expectedBindSource, enrollment);
+      this.assertApprovedEvidence(proof, kind, enrollment);
+      if (signal.aborted) throw new PlayerReadError('unavailable');
+      const underTicketEnrollment = validateSealedEnrollmentCapture(
+        this.sealedRegistry,
+        enrollment,
+        this.wallNow(),
+        this.monotonicNow(),
+      );
+      if (!underTicketEnrollment.ok) throw new PlayerReadError(underTicketEnrollment.reason);
 
       const beforeStart = async (): Promise<void> => {
         if (signal.aborted) throw new PlayerReadError('unavailable');
+        // Fresh player evidence first, outside the policy-age window: any
+        // missing proof or drift in run/artifact/config/mode/revision/
+        // enrollment denies before confirmation and handoff.
+        const fresh = await this.inspectProof(expectedTarget, kind, signal, invocationDeadline);
+        if (!fresh.ok) throw new PlayerReadError(this.mapProofFailure(fresh.reason));
+        this.assertBoundProof(fresh.proof, expectedTarget, kind, expectedBindSource, enrollment);
+        this.assertApprovedEvidence(fresh.proof, kind, enrollment);
+        if (!this.sameBoundProof(proof, fresh.proof)) {
+          throw new PlayerReadError(
+            this.enrollmentFieldsMatch(proof, fresh.proof)
+              ? 'target_changed'
+              : 'enrollment_mismatch',
+          );
+        }
+        const freshEnrollment = validateSealedEnrollmentCapture(
+          this.sealedRegistry,
+          enrollment,
+          this.wallNow(),
+          this.monotonicNow(),
+        );
+        if (!freshEnrollment.ok) throw new PlayerReadError(freshEnrollment.reason);
+        if (signal.aborted) throw new PlayerReadError('unavailable');
+        // Ordered policy/commit confirmation runs after the pre-start proof so
+        // the final policy-age window excludes proof latency and includes only
+        // the confirmation ACK and the final runtime inspect.
         try {
           await this.raceSignal(
             this.admission.confirmBeforeStart(activeLease, (tx, locked) =>
@@ -383,27 +411,6 @@ export class PlayerReadService {
           this.monotonicNow(),
         );
         if (!confirmEnrollment.ok) throw new PlayerReadError(confirmEnrollment.reason);
-        // Fresh player evidence immediately before start: any missing proof or
-        // drift in run/artifact/config/mode/revision/enrollment denies handoff.
-        const fresh = await this.inspectProof(expectedTarget, kind, signal, invocationDeadline);
-        if (!fresh.ok) throw new PlayerReadError(this.mapProofFailure(fresh.reason));
-        this.assertBoundProof(fresh.proof, expectedTarget, kind, expectedBindSource, enrollment);
-        this.assertApprovedEvidence(fresh.proof, kind, enrollment);
-        if (!this.sameBoundProof(proof, fresh.proof)) {
-          throw new PlayerReadError(
-            this.enrollmentFieldsMatch(proof, fresh.proof)
-              ? 'target_changed'
-              : 'enrollment_mismatch',
-          );
-        }
-        const freshEnrollment = validateSealedEnrollmentCapture(
-          this.sealedRegistry,
-          enrollment,
-          this.wallNow(),
-          this.monotonicNow(),
-        );
-        if (!freshEnrollment.ok) throw new PlayerReadError(freshEnrollment.reason);
-        if (signal.aborted) throw new PlayerReadError('unavailable');
         try {
           this.admission.handoff(activeLease);
           handoffSucceeded = true;
