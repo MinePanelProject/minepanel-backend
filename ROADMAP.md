@@ -239,7 +239,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 12 | Microsoft Minecraft account linking | `SPECIFIED` (scope only) | No design, code or enable gate |
 | 13 | Offline player UUID linking | `SPECIFIED` (scope only) | No design, code or enable gate |
 | 14 | Plugin and mod management | `SPECIFIED` (scope only) | No design, code or enable gate |
-| 15 | Notifications | `IMPLEMENTED` (in-app A) | In-app inbox behind `SERVER_NOTIFICATIONS_ENABLED=false`; SMTP/webhook/delivery pending |
+| 15 | Notifications | `IMPLEMENTED` (in-app A; owner decisions adopted 2026-12-24; B/C/D pending) | In-app inbox behind `SERVER_NOTIFICATIONS_ENABLED=false`; design adopted, proceeding B (SMTP) → C (HTTPS webhook) → D (enable evidence) flag-off with independent reviews; no external channel enabled; SMTP/webhook/delivery worker pending |
 
 **Implementation note (2026-12-20):** Console broker, read-only log streaming and stopped-server
 backups are implemented, covered by unit/e2e and trusted real-Docker smokes, and remain off by
@@ -402,7 +402,28 @@ Open decisions and accepted engineering items that constrain this phase are list
   flag-off (`workspaces/argus/minepanel-item11-B2.2-full-gate-review-20261224.md`).
   Enable gates remain open: B1 Phase 1 enabled console/telemetry deployment,
   public route enablement, memory-limit-enforced future capture, C/D writes.
-- **Item 15 notifications:** in-app A only; SMTP, webhook and delivery worker remain.
+- **Item 15 notifications:** in-app A only, flag-off; owner decisions adopted 2026-12-24
+  (`plans/minepanel-phase3-notifications-design-20261221.md` §9.1; `SPEC.md` §17.2.6).
+  Approve sequential B (SMTP) → C (HTTPS webhook) → D (enable evidence) with independent
+  reviews; A remains flag-off and each external channel has an independent enable gate.
+  Audience restrictions confirmed; no dedicated guaranteed-security-alert channel now.
+  Retention confirmed (30-day inbox, 14-day delivery evidence, 1 h intake horizon,
+  capped/suppressed floods, no per-read audit); backend owns automatic cleanup and restore
+  replay protections, deployment operator owns DB backups, restore safety verified by
+  dedicated tests. Authenticated preferences opt-out is sufficient; no public RFC 8058
+  endpoint in this phase. SMTP provider-agnostic/operator-configurable via deployment
+  files/secrets, no project-central SMTP service; pilot uses approved public relays only;
+  private relays require separate design/security review; real relay choice/provisioning
+  before enablement. Webhook receiver, HMAC secrets, firewall, receiver retention and key
+  rotation are deployment-operator responsibilities; no project-central dependency.
+  Delivery semantics: no retry after ambiguous effects, no replay, no manual resend/requeue,
+  never promise exactly-once. Pilot caps/performance values are baseline, not permanent
+  limits; failed performance gates keep the channel disabled and trigger analysis/optimize/
+  redesign before changing limits. Email verification requirements confirmed; configuration
+  via deployment files/secrets only, no admin config/test-send UI in this phase. No external
+  channel may be enabled without verifiable evidence, real relay/receiver tests and explicit
+  owner approval. Lifecycle `SPECIFIED → IMPLEMENTED → VERIFIED → OPERATIONAL → CLOSED`;
+  implementation completion does not authorize activation. B (SMTP) remains pending.
 - **Committed backend outside Phase 3:** API keys, outbound webhooks, external integrations and
   system-event consumers (§7.1) are committed backend scope; complete them or obtain an explicit
   owner scope change before the backend-complete audit.

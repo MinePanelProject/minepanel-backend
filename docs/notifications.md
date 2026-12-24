@@ -1,8 +1,11 @@
 # Notifications — in-app increment A
-
-Status: implemented behind `SERVER_NOTIFICATIONS_ENABLED=false`. In-app inbox only;
-no SMTP, webhook, transport/contact/egress code, delivery worker, PWA or
-scheduler item-9 dispatch exists. Owner decisions in design §9 remain pending.
+Status: implemented behind `SERVER_NOTIFICATIONS_ENABLED=false`; design adopted
+2026-12-24 with owner decisions in `plans/minepanel-phase3-notifications-design-20261221.md`
+§9.1. In-app inbox only; no SMTP, webhook, transport/contact/egress code, delivery
+worker, PWA or scheduler item-9 dispatch exists. Proceed sequentially B (SMTP) → C
+(HTTPS webhook) → D (enable evidence) with independent reviews, all off until their
+own enable gates and explicit owner approval; no admin config/test-send UI. No
+external channel is enabled.
 
 ## Scope
 
@@ -43,7 +46,10 @@ external I/O or network call exists in this increment, and no notification path
 gates lifecycle, auth, backup, restore or scheduler.
 
 ## Pending before SMTP/webhook
-
-Verified email/contact revisions, SMTP/HTTPS transport and fake-peer evidence,
-egress pinning/firewall ownership, delivery queue/reaper, public one-click
-unsubscribe policy, capacity/Pi measurements, and design §9 owner decisions.
+Owner decisions adopted 2026-12-24: sequential B (SMTP) → C (HTTPS webhook) → D (enable
+evidence), independent reviews, per-channel enable gates, no admin config/test-send UI.
+Verified email/contact revisions, SMTP/HTTPS transport and fake-peer evidence, egress
+pinning/firewall ownership, delivery queue/reaper, authenticated-preferences opt-out
+(no public RFC 8058 in this phase), capacity/Pi measurements and real relay/receiver
+enable evidence remain pending. No external channel may be enabled without verifiable
+evidence, real relay/receiver tests and explicit owner approval.
