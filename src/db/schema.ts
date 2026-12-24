@@ -975,6 +975,7 @@ export const notificationControl = pgTable(
     leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
     lastPollAt: timestamp('last_poll_at', { withTimezone: true }),
     emailActivationXid: xid8('email_activation_xid'),
+    emailActivationRevision: text('email_activation_revision'),
     deliveryOwner: text('delivery_owner'),
     deliveryGeneration: bigint('delivery_generation', { mode: 'number' }).default(0).notNull(),
     deliveryLeaseExpiresAt: timestamp('delivery_lease_expires_at', { withTimezone: true }),

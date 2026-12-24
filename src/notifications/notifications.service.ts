@@ -23,10 +23,15 @@ import {
   servers,
   users,
 } from 'src/db/schema';
+import type { PutPreferencesDto } from './dto/notifications.dto';
 import { normalizeMailbox } from './email-address';
 import { readNotificationsConfig } from './notification-config';
-import { digestCode, normalizeCode, NotificationDeliveryService, verificationPepper } from './notification-delivery.service';
-import type { PutPreferencesDto } from './dto/notifications.dto';
+import {
+  digestCode,
+  NotificationDeliveryService,
+  normalizeCode,
+  verificationPepper,
+} from './notification-delivery.service';
 
 export interface NotificationPrincipal {
   id: string;
@@ -353,11 +358,8 @@ export class NotificationsService {
     const emailEnabled = dto.emailEnabled ?? false;
     const wantsEmail = emailEnabled || dto.rules.some((rule) => rule.email === true);
     if (wantsEmail && !emailOn) throw new BadRequestException();
-    if (
-      dto.rules.some(
-        (rule) => rule.email === true && (!dto.inAppEnabled || !rule.inApp),
-      )
-    ) {
+    if (emailEnabled && !dto.inAppEnabled) throw new BadRequestException();
+    if (dto.rules.some((rule) => rule.email === true && (!dto.inAppEnabled || !rule.inApp))) {
       throw new BadRequestException();
     }
     const seen = new Set<string>();
@@ -492,6 +494,10 @@ export class NotificationsService {
           WHERE user_id = ${user.id}
         `);
       }
+      await tx.execute(sql`
+        UPDATE notification_email_challenges SET closed_at = clock_timestamp()
+        WHERE user_id = ${user.id} AND closed_at IS NULL
+      `);
       await this.audit.record(
         {
           actor: userActor(user.id),
@@ -520,6 +526,14 @@ export class NotificationsService {
       const utcDay = new Date(epoch * 1000).toISOString().slice(0, 10);
       const window = Math.floor(epoch / 900);
       const dayExpires = Date.parse(`${utcDay}T00:00:00.000Z`) + 2 * 86_400_000;
+      const [capacity] = await tx.execute<{ outstanding: number; tracked: number }>(sql`
+        SELECT count(*) FILTER (WHERE state IN ('QUEUED','RETRY_WAIT','CLAIMED','INTENT'))::int AS outstanding,
+               count(*)::int AS tracked
+        FROM notification_deliveries
+      `);
+      if ((capacity?.outstanding ?? 0) >= 128 || (capacity?.tracked ?? 0) >= 5600) {
+        throw new HttpException('Too Many Requests', HttpStatus.TOO_MANY_REQUESTS);
+      }
       const buckets = [
         {
           key: `verify:user:${user.id}:15m:${window}`,
@@ -621,8 +635,7 @@ export class NotificationsService {
         'hex',
       );
       const stored = Buffer.from(challenge.code_digest, 'hex');
-      const matches =
-        expected.length === stored.length && crypto.timingSafeEqual(expected, stored);
+      const matches = expected.length === stored.length && crypto.timingSafeEqual(expected, stored);
       if (!matches) {
         await recordFailure();
         return 'invalid';

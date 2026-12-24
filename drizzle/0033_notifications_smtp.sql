@@ -65,6 +65,7 @@ CREATE TABLE "notification_rate_buckets" (
 );
 --> statement-breakpoint
 ALTER TABLE "notification_control" ADD COLUMN "email_activation_xid" "xid8";--> statement-breakpoint
+ALTER TABLE "notification_control" ADD COLUMN "email_activation_revision" text;--> statement-breakpoint
 ALTER TABLE "notification_control" ADD COLUMN "delivery_owner" text;--> statement-breakpoint
 ALTER TABLE "notification_control" ADD COLUMN "delivery_generation" bigint DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE "notification_control" ADD COLUMN "delivery_lease_expires_at" timestamp with time zone;--> statement-breakpoint

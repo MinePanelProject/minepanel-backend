@@ -1,7 +1,7 @@
 import {
-  SMTP_MESSAGE_MAX_BYTES,
   buildNotificationMessage,
   buildVerificationMessage,
+  SMTP_MESSAGE_MAX_BYTES,
 } from './smtp-message';
 
 describe('fixed SMTP message rendering', () => {

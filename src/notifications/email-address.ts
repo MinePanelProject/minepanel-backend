@@ -1,15 +1,28 @@
+import { z } from 'zod';
+
+const MAILBOX_INPUT = z.string();
 const LOCAL_PART = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$/u;
 const DOMAIN_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/u;
+
+export const hasForbiddenControl = (value: string): boolean => {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+};
 
 /**
  * Validates one plain mailbox (no display name, address list, CR/LF or
  * control characters) and returns the canonical lowercase-domain form.
  */
-export const normalizeMailbox = (value: unknown): string | null => {
-  if (typeof value !== 'string') return null;
-  if (value.length === 0 || value.length > 254) return null;
-  if (/[\s\u0000-\u001f\u007f]/u.test(value)) return null;
-  const parts = value.split('@');
+export const normalizeMailbox = (value: string | null | undefined): string | null => {
+  const parsed = MAILBOX_INPUT.safeParse(value);
+  if (!parsed.success) return null;
+  const mailbox = parsed.data;
+  if (mailbox.length === 0 || mailbox.length > 254) return null;
+  if (hasForbiddenControl(mailbox) || /\s/u.test(mailbox)) return null;
+  const parts = mailbox.split('@');
   if (parts.length !== 2) return null;
   const [local, domain] = parts;
   if (local === undefined || domain === undefined) return null;

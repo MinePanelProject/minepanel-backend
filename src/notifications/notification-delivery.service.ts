@@ -5,6 +5,7 @@ import {
   Logger,
   type OnApplicationBootstrap,
   type OnModuleDestroy,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { eq, sql } from 'drizzle-orm';
@@ -13,11 +14,14 @@ import { notificationControl } from 'src/db/schema';
 import { normalizeMailbox } from './email-address';
 import {
   type NotificationsConfig,
-  type SmtpRelayConfig,
   readNotificationsConfig,
+  type SmtpRelayConfig,
 } from './notification-config';
 import { buildNotificationMessage, buildVerificationMessage } from './smtp-message';
-import { type SmtpOutcome, sendSmtp } from './smtp-transport';
+import { type SmtpOutcome, type SmtpSendRequest, sendSmtp } from './smtp-transport';
+
+export const NOTIFICATIONS_SMTP_SEND = 'NOTIFICATIONS_SMTP_SEND';
+export type SmtpSender = (request: SmtpSendRequest) => Promise<SmtpOutcome>;
 
 const CLAIM_LEASE_SECONDS = 30;
 const DEADLINE_MS = 10_000;
@@ -142,6 +146,9 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly configService: ConfigService,
+    @Optional()
+    @Inject(NOTIFICATIONS_SMTP_SEND)
+    private readonly transport: SmtpSender = sendSmtp,
   ) {}
 
   private loadConfig(): NotificationsConfig {
@@ -223,6 +230,9 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
   }
 
   private async claimNext(): Promise<ClaimedDelivery | null> {
+    const effective = this.effective();
+    if (effective === null) return null;
+    const relay = effective.relay;
     return this.db.transaction(async (tx) => {
       const [control] = await tx
         .select()
@@ -230,8 +240,9 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         .where(eq(notificationControl.id, 'singleton'))
         .for('update');
       if (control === undefined) return null;
-      const [clock] = await tx.execute<{ now: string; xid: string }>(sql`
-        SELECT clock_timestamp()::text AS now, pg_current_xact_id()::text AS xid
+      const [clock] = await tx.execute<{ now: string; xid: string; epoch: string }>(sql`
+        SELECT clock_timestamp()::text AS now, pg_current_xact_id()::text AS xid,
+               extract(epoch from clock_timestamp())::bigint::text AS epoch
       `);
       const now = new Date(clock?.now ?? 0);
       const slotLive =
@@ -240,12 +251,17 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         control.deliveryLeaseExpiresAt !== null &&
         control.deliveryLeaseExpiresAt.getTime() > now.getTime();
       if (slotLive) return null;
-      const floor = control.emailActivationXid ?? clock?.xid ?? null;
+      const floorStale =
+        control.emailActivationXid === null || control.emailActivationRevision !== relay.revision;
+      const floor = floorStale ? (clock?.xid ?? null) : control.emailActivationXid;
+      if (floor === null) return null;
+      const epoch = Number(clock?.epoch ?? Math.floor(now.getTime() / 1000));
       const slotGeneration = control.deliveryGeneration + 1;
       await tx
         .update(notificationControl)
         .set({
-          emailActivationXid: control.emailActivationXid ?? sql`${floor}::xid8`,
+          emailActivationXid: sql`${floor}::xid8`,
+          emailActivationRevision: relay.revision,
           deliveryOwner: this.owner,
           deliveryGeneration: slotGeneration,
           deliveryLeaseExpiresAt: sql`clock_timestamp() + interval '${sql.raw(String(CLAIM_LEASE_SECONDS))} seconds'`,
@@ -253,10 +269,10 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         })
         .where(eq(notificationControl.id, 'singleton'));
 
-      const ordinary = await tx.execute<{ id: string }>(sql`
-        SELECT d.id FROM notification_deliveries d
+      const ordinary = await tx.execute<{ id: string; user_id: string | null }>(sql`
+        SELECT d.id, i.user_id FROM notification_deliveries d
         JOIN notification_inbox i ON i.id = d.inbox_id
-        JOIN system_events se ON se.id = i.source_event_id
+        JOIN system_events se ON se.id = i.source_event_id::text
         WHERE d.state IN ('QUEUED','RETRY_WAIT')
           AND d.target_kind = 'NOTIFICATION'
           AND d.ready_at <= clock_timestamp()
@@ -266,8 +282,9 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         ORDER BY d.ready_at, d.id
         LIMIT 1
       `);
-      const verification = await tx.execute<{ id: string }>(sql`
-        SELECT d.id FROM notification_deliveries d
+      const verification = await tx.execute<{ id: string; user_id: string | null }>(sql`
+        SELECT d.id, ch.user_id FROM notification_deliveries d
+        JOIN notification_email_challenges ch ON ch.id = d.challenge_id
         WHERE d.state IN ('QUEUED','RETRY_WAIT')
           AND d.target_kind = 'VERIFICATION'
           AND d.challenge_id IS NOT NULL
@@ -279,12 +296,25 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
       const ordinaryId = ordinary[0]?.id ?? null;
       const verificationId = verification[0]?.id ?? null;
       let candidate: string | null = null;
+      let candidateUser: string | null = null;
       if (ordinaryId !== null && verificationId !== null) {
-        candidate = control.deliveryStarts % 4 === 3 ? verificationId : ordinaryId;
-      } else {
-        candidate = ordinaryId ?? verificationId;
+        const useVerification = control.deliveryStarts % 4 === 3;
+        candidate = useVerification ? verificationId : ordinaryId;
+        candidateUser = useVerification
+          ? (verification[0]?.user_id ?? null)
+          : (ordinary[0]?.user_id ?? null);
+      } else if (ordinaryId !== null) {
+        candidate = ordinaryId;
+        candidateUser = ordinary[0]?.user_id ?? null;
+      } else if (verificationId !== null) {
+        candidate = verificationId;
+        candidateUser = verification[0]?.user_id ?? null;
       }
-      if (candidate === null) {
+      if (candidate === null || candidateUser === null) {
+        await this.releaseSlot(tx, slotGeneration);
+        return null;
+      }
+      if (!(await this.admitDispatch(tx, candidateUser, epoch))) {
         await this.releaseSlot(tx, slotGeneration);
         return null;
       }
@@ -427,7 +457,35 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
       state = 'SUPPRESSED';
       reason = 'contact_expired';
     }
-    const finishedAt = state === 'SUPPRESSED' ? new Date() : null;
+    if (state === 'QUEUED') {
+      const [epochRow] = await tx.execute<{ epoch: string }>(sql`
+        SELECT extract(epoch from clock_timestamp())::bigint::text AS epoch
+      `);
+      const epoch = Number(epochRow?.epoch ?? Math.floor(Date.now() / 1000));
+      const utcDay = new Date(epoch * 1000).toISOString().slice(0, 10);
+      const dayExpires = new Date(Date.parse(`${utcDay}T00:00:00.000Z`) + 2 * 86_400_000);
+      const [outstanding] = await tx.execute<{ count: number }>(sql`
+        SELECT count(*)::int AS count FROM notification_deliveries
+        WHERE state IN ('QUEUED','RETRY_WAIT','CLAIMED','INTENT')
+      `);
+      const [tracked] = await tx.execute<{ count: number }>(sql`
+        SELECT count(*)::int AS count FROM notification_deliveries
+      `);
+      if ((outstanding?.count ?? 0) >= 128 || (tracked?.count ?? 0) >= 5600) return;
+      const userOk = await this.admitBucket(
+        tx,
+        `deliver:user:${input.userId}:day:${utcDay}`,
+        20,
+        dayExpires,
+      );
+      const deployOk =
+        userOk && (await this.admitBucket(tx, `deliver:deploy:day:${utcDay}`, 400, dayExpires));
+      if (!deployOk) {
+        state = 'SUPPRESSED';
+        reason = 'capacity_suppressed';
+      }
+    }
+    const finishedAt = state === 'SUPPRESSED' ? new Date().toISOString() : null;
     await tx.execute(sql`
       INSERT INTO notification_deliveries (
         channel, target_kind, inbox_id, config_revision, preference_version, contact_revision,
@@ -435,7 +493,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
       ) VALUES (
         'email', 'NOTIFICATION', ${input.inboxId}, ${effective.relay.revision}, ${row.prefs_version},
         ${row.email_revision}, ${state}, ${reason}, clock_timestamp(),
-        ${expiresAt.toISOString()}::timestamptz, ${finishedAt}
+        ${expiresAt.toISOString()}::timestamptz, ${finishedAt}::timestamptz
       )
       ON CONFLICT DO NOTHING
     `);
@@ -465,6 +523,38 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     `);
   }
 
+  private async admitBucket(tx: Tx, key: string, limit: number, expiresAt: Date): Promise<boolean> {
+    const rows = await tx.execute<{ count: number }>(sql`
+      INSERT INTO notification_rate_buckets (bucket_key, count, expires_at, updated_at)
+      VALUES (${key}, 1, ${expiresAt.toISOString()}::timestamptz, clock_timestamp())
+      ON CONFLICT (bucket_key) DO UPDATE SET
+        count = CASE WHEN notification_rate_buckets.expires_at <= clock_timestamp() THEN 1
+                     ELSE notification_rate_buckets.count + 1 END,
+        expires_at = GREATEST(notification_rate_buckets.expires_at, ${expiresAt.toISOString()}::timestamptz),
+        updated_at = clock_timestamp()
+      WHERE notification_rate_buckets.expires_at <= clock_timestamp()
+         OR notification_rate_buckets.count < ${limit}
+      RETURNING count
+    `);
+    return rows.length > 0;
+  }
+
+  private async admitDispatch(tx: Tx, userId: string, epoch: number): Promise<boolean> {
+    const minute = Math.floor(epoch / 60);
+    const utcDay = new Date(epoch * 1000).toISOString().slice(0, 10);
+    const minuteExpires = new Date((minute + 1) * 60_000);
+    const dayExpires = new Date(Date.parse(`${utcDay}T00:00:00.000Z`) + 2 * 86_400_000);
+    const checks = [
+      { key: `dispatch:deploy:min:${minute}`, limit: 12, expiresAt: minuteExpires },
+      { key: `dispatch:user:${userId}:min:${minute}`, limit: 3, expiresAt: minuteExpires },
+      { key: `attempts:day:${utcDay}`, limit: 1200, expiresAt: dayExpires },
+    ];
+    for (const check of checks) {
+      if (!(await this.admitBucket(tx, check.key, check.limit, check.expiresAt))) return false;
+    }
+    return true;
+  }
+
   private async releaseSlot(tx: Tx, generation: number): Promise<void> {
     await tx.execute(sql`
       UPDATE notification_control
@@ -473,7 +563,11 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     `);
   }
 
-  private async assess(tx: Tx, deliveryId: string): Promise<Verdict> {
+  private async assess(
+    tx: Tx,
+    deliveryId: string,
+    mode: 'prepare' | 'intent' = 'prepare',
+  ): Promise<Verdict> {
     const rows = await tx.execute<AssessmentRow>(sql`
       SELECT
         d.id, d.target_kind, d.inbox_id, d.challenge_id, d.state AS factory_state,
@@ -505,7 +599,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
       FROM notification_deliveries d
       CROSS JOIN notification_control c
       LEFT JOIN notification_inbox i ON i.id = d.inbox_id
-      LEFT JOIN system_events se ON se.id = i.source_event_id
+      LEFT JOIN system_events se ON se.id = i.source_event_id::text
       LEFT JOIN notification_email_challenges ch ON ch.id = d.challenge_id
       LEFT JOIN LATERAL (
         SELECT COALESCE(i.user_id, ch.user_id) AS id
@@ -557,7 +651,11 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
 
     if (delivery.targetKind === 'NOTIFICATION') {
       if (row.inbox_id === null || row.inbox_live !== true) {
-        return { ok: false, state: row.inbox_id === null ? 'SUPPRESSED' : 'EXPIRED', reason: 'detached' };
+        return {
+          ok: false,
+          state: row.inbox_id === null ? 'SUPPRESSED' : 'EXPIRED',
+          reason: 'detached',
+        };
       }
       if (row.event_xid === null || row.event_after_floor !== true) {
         return { ok: false, state: 'SUPPRESSED', reason: 'floor' };
@@ -593,6 +691,12 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         const visible = await this.visibleFor(tx, row);
         if (!visible) return { ok: false, state: 'SUPPRESSED', reason: 'visibility_lost' };
       }
+      if (mode === 'intent') {
+        return {
+          ok: true,
+          snapshot: { delivery, to, relay, message: Buffer.alloc(0), verification: null },
+        };
+      }
       const message = buildNotificationMessage({
         deliveryId: delivery.id,
         from: relay.from,
@@ -617,6 +721,19 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     if (row.challenge_digest_present === true) {
       // A previous attempt already committed a digest; never regenerate or reuse it here.
       return { ok: false, state: 'SUPPRESSED', reason: 'digest_committed' };
+    }
+    if (mode === 'intent') {
+      return {
+        ok: true,
+        snapshot: {
+          delivery,
+          to,
+          relay,
+          message: Buffer.alloc(0),
+          // The committed digest and message come from the prepare snapshot, never regenerated here.
+          verification: { challengeId: row.challenge_id, digest: '' },
+        },
+      };
     }
     const code = generateCode();
     const digest = digestCode(this.secret(), row.challenge_id, code);
@@ -669,10 +786,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     return verificationPepper(this.configService.get<string>('JWT_SECRET') ?? '');
   }
 
-  private async prepare(
-    claimed: ClaimedDelivery,
-    relay: SmtpRelayConfig,
-  ): Promise<Verdict> {
+  private async prepare(claimed: ClaimedDelivery, relay: SmtpRelayConfig): Promise<Verdict> {
     const verdict = await this.db.transaction(async (tx) => this.assess(tx, claimed.id));
     if (verdict.ok && verdict.snapshot.relay.revision !== relay.revision) {
       return { ok: false, state: 'SUPPRESSED', reason: 'config_changed' };
@@ -682,9 +796,16 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
 
   private async commitIntent(snapshot: PreparedDelivery): Promise<boolean> {
     return this.db.transaction(async (tx) => {
-      const verdict = await this.assess(tx, snapshot.delivery.id);
+      const verdict = await this.assess(tx, snapshot.delivery.id, 'intent');
       if (!verdict.ok) return false;
       if (verdict.snapshot.to !== snapshot.to) return false;
+      if (verdict.snapshot.delivery.configRevision !== snapshot.delivery.configRevision)
+        return false;
+      if (verdict.snapshot.delivery.contactRevision !== snapshot.delivery.contactRevision) {
+        return false;
+      }
+      if ((verdict.snapshot.verification === null) !== (snapshot.verification === null))
+        return false;
       if (
         verdict.snapshot.verification !== null &&
         snapshot.verification !== null &&
@@ -723,7 +844,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     const controller = new AbortController();
     this.abort = controller;
     try {
-      return await sendSmtp({
+      return await this.transport({
         host: snapshot.relay.host,
         port: snapshot.relay.port,
         implicitTls: snapshot.relay.implicitTls,
@@ -785,7 +906,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         return;
       }
       const state = outcome.status === 'UNKNOWN' ? 'UNKNOWN' : 'FAILED';
-      const reason = typeof outcome.reason === 'string' ? outcome.reason : null;
+      const reason: string = outcome.reason;
       await tx.execute(sql`
         UPDATE notification_deliveries
         SET state = ${state}, safe_reason = ${reason}, finished_at = clock_timestamp(),
@@ -945,9 +1066,7 @@ export const formatCode = (code: string): string =>
   `${code.slice(0, 4)}-${code.slice(4, 8)}-${code.slice(8, 12)}`;
 
 export const normalizeCode = (value: string): string =>
-  value
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/gu, '');
+  value.toUpperCase().replace(/[^A-Z0-9]/gu, '');
 
 export const verificationPepper = (jwtSecret: string): Buffer =>
   crypto.createHmac('sha256', jwtSecret).update('notification-email-verification:v1').digest();

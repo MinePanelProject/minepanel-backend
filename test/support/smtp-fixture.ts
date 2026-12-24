@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import net from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
@@ -61,9 +61,12 @@ const freshTranscript = (): SmtpTranscript => ({
   plaintextAuthSeen: false,
 });
 
-export const makeSelfSignedCert = (
-  names: string[],
-): { keyPem: string; certPem: string } => {
+export interface SmtpCertPair {
+  keyPem: string;
+  certPem: string;
+}
+
+export const makeSelfSignedCert = (names: string[]): SmtpCertPair => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smtp-fixture-cert-'));
   try {
     const keyPath = path.join(dir, 'key.pem');
@@ -107,13 +110,19 @@ export const startSmtpFixture = async (options: SmtpFixtureOptions): Promise<Smt
   const mode = options.mode ?? 'accept';
   const certNames = options.certNames ?? ['relay.test.invalid'];
   const { keyPem, certPem } = makeSelfSignedCert(certNames);
+  const secureContext = tls.createSecureContext({
+    key: keyPem,
+    cert: certPem,
+    minVersion: 'TLSv1.2',
+  });
   let transcript = freshTranscript();
   let tlsServer: tls.Server | null = null;
+  const openSockets = new Set<net.Socket>();
 
   const session = (initialSocket: net.Socket, initiallySecure: boolean, greet = true): void => {
     transcript.connections += 1;
-    let socket: net.Socket = initialSocket;
-    let secure = initiallySecure;
+    const socket: net.Socket = initialSocket;
+    const secure = initiallySecure;
     let buffer = '';
     let inData = false;
     let dataLines: string[] = [];
@@ -125,6 +134,8 @@ export const startSmtpFixture = async (options: SmtpFixtureOptions): Promise<Smt
     };
 
     const attach = (target: net.Socket): void => {
+      openSockets.add(target);
+      target.on('close', () => openSockets.delete(target));
       target.on('data', onData);
       target.on('error', () => undefined);
     };
@@ -132,7 +143,12 @@ export const startSmtpFixture = async (options: SmtpFixtureOptions): Promise<Smt
     const upgrade = (): void => {
       socket.removeListener('data', onData);
       buffer = '';
-      tlsServer?.emit('connection', socket);
+      setImmediate(() => {
+        socket.pause();
+        const secured = new tls.TLSSocket(socket, { isServer: true, secureContext });
+        secured.on('error', () => undefined);
+        secured.once('secure', () => secureHandler(secured));
+      });
     };
 
     const authMatches = (user: string | null, pass: string | null): boolean => {
@@ -240,9 +256,6 @@ export const startSmtpFixture = async (options: SmtpFixtureOptions): Promise<Smt
     };
 
     function onData(chunk: Buffer): void {
-      if (secure && transcript.tlsVersion === null) {
-        transcript.tlsVersion = (socket as tls.TLSSocket).getProtocol?.() ?? null;
-      }
       buffer += chunk.toString('utf8');
       let index = buffer.indexOf('\r\n');
       while (index >= 0) {
@@ -284,10 +297,10 @@ export const startSmtpFixture = async (options: SmtpFixtureOptions): Promise<Smt
   };
 
   const secureHandler = (socket: tls.TLSSocket): void => {
-    transcript.tlsVersion = socket.getProtocol?.() ?? null;
-    // SAFETY: Node exposes the SNI name on server-side TLSSocket.
-    const servername = (socket as unknown as { servername?: unknown }).servername;
-    transcript.sni = typeof servername === 'string' ? servername : null;
+    transcript.tlsVersion = socket.getProtocol();
+    // Node's server-side TLSSocket exposes the negotiated SNI name as servername.
+    const servername = socket.servername;
+    transcript.sni = servername === false || servername === null ? null : servername;
     session(socket, true, options.implicitTls);
   };
   tlsServer = tls.createServer(
@@ -302,8 +315,8 @@ export const startSmtpFixture = async (options: SmtpFixtureOptions): Promise<Smt
     : net.createServer((socket) => session(socket, false));
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-  const address = server.address();
-  const port = typeof address === 'object' && address !== null ? address.port : 0;
+  // SAFETY: the fixture server just bound a TCP port on 127.0.0.1, so address() is AddressInfo.
+  const port = (server.address() as AddressInfo).port;
   return {
     port,
     certPem,
@@ -317,6 +330,7 @@ export const startSmtpFixture = async (options: SmtpFixtureOptions): Promise<Smt
     },
     close: () =>
       new Promise<void>((resolve) => {
+        for (const socket of openSockets) socket.destroy();
         server.close(() => resolve());
       }),
   };

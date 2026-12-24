@@ -73,6 +73,15 @@ describe('envSchema', () => {
       FS_RESTORE_HOST_PROOF_DIR: '',
       FS_RESTORE_WORKER_IMAGE: '',
       MC_DATA_PATH_HOST: '/host/mc-data',
+      NOTIFICATIONS_SMTP_HOST: '',
+      NOTIFICATIONS_SMTP_PORT: '',
+      NOTIFICATIONS_SMTP_FROM: '',
+      NOTIFICATIONS_SMTP_ALLOWED_IPS: '',
+      NOTIFICATIONS_SMTP_USERNAME: '',
+      NOTIFICATIONS_SMTP_PASSWORD_FILE: '',
+      NOTIFICATIONS_SMTP_CA_FILE: '',
+      NOTIFICATIONS_SMTP_CONFIG_REVISION: '',
+      NOTIFICATIONS_PUBLIC_URL: '',
     };
     expect(Object.keys(parseEnv(allProvided)).sort()).toEqual([...CONSUMED_ENV_KEYS].sort());
   });

@@ -6,16 +6,21 @@ import { normalizeMailbox } from './email-address';
 import {
   isPublicIp,
   parseAllowedIps,
-  parseNotificationsFlag,
   parseIpRange,
+  parseNotificationsFlag,
   readNotificationsConfig,
 } from './notification-config';
 
 const makeConfig = (values: Record<string, string | undefined>): ConfigService =>
   // SAFETY: ConfigService.get only reads the provided map in this unit test.
-  ({ get: (key: string) => values[key] }) as unknown as ConfigService;
+  ({ get: (key: string) => values[key] }) as ConfigService;
 
-const withSecretFile = (content: string, mode: number): { file: string; dir: string } => {
+interface SecretFileFixture {
+  file: string;
+  dir: string;
+}
+
+const withSecretFile = (content: string, mode: number): SecretFileFixture => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notif-config-'));
   const file = path.join(dir, 'smtp-password');
   fs.writeFileSync(file, content, { mode });
@@ -23,7 +28,7 @@ const withSecretFile = (content: string, mode: number): { file: string; dir: str
   return { file, dir };
 };
 
-const validEnv = (passwordFile: string): Record<string, string> => ({
+const validEnv = (passwordFile: string) => ({
   SERVER_NOTIFICATIONS_ENABLED: 'true',
   SERVER_NOTIFICATIONS_SMTP_ENABLED: 'true',
   NOTIFICATIONS_SMTP_HOST: 'relay.example.com',
@@ -72,9 +77,7 @@ describe('notification flags and static SMTP configuration', () => {
       expect(config.smtp?.from).toBe('notify@example.com');
       expect(config.smtp?.username).toBe('relay-user');
       expect(config.smtp?.password).toBe('s3cret-pass');
-      expect(config.smtp?.allowedIps).toEqual([
-        { address: '8.8.8.8', prefix: 32, family: 4 },
-      ]);
+      expect(config.smtp?.allowedIps).toEqual([{ address: '8.8.8.8', prefix: 32, family: 4 }]);
       expect(config.smtp?.preferencesUrl).toBe(
         'https://panel.example.com/notifications/preferences',
       );
@@ -139,7 +142,10 @@ describe('notification flags and static SMTP configuration', () => {
 
   it('reports an invalid SMTP feature flag separately', () => {
     const config = readNotificationsConfig(
-      makeConfig({ SERVER_NOTIFICATIONS_ENABLED: 'true', SERVER_NOTIFICATIONS_SMTP_ENABLED: 'yes' }),
+      makeConfig({
+        SERVER_NOTIFICATIONS_ENABLED: 'true',
+        SERVER_NOTIFICATIONS_SMTP_ENABLED: 'yes',
+      }),
     );
     expect(config.smtpInvalidFlag).toBe(true);
     expect(config.email).toBe(false);

@@ -305,7 +305,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(33);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(34);
     await expect(serversTableExists(databaseUrl)).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'audit_log')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'server_backups')).resolves.toBe(true);
@@ -324,6 +324,41 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(tableExists(databaseUrl, 'notification_inbox')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'scheduler_runs')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'notification_control')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'notification_email_contacts')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'notification_email_challenges')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'notification_deliveries')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'notification_rate_buckets')).resolves.toBe(true);
+    await expect(columnExists(databaseUrl, 'users', 'email_revision')).resolves.toBe(true);
+    await expect(
+      columnExists(databaseUrl, 'notification_preferences', 'email_enabled'),
+    ).resolves.toBe(true);
+    await expect(
+      columnExists(databaseUrl, 'notification_control', 'email_activation_xid'),
+    ).resolves.toBe(true);
+    await expect(
+      columnExists(databaseUrl, 'notification_control', 'email_activation_revision'),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'notification_deliveries',
+        'notification_deliveries_state_check',
+      ),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'notification_email_challenges',
+        'notification_email_challenges_state_check',
+      ),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'notification_rules',
+        'notification_rules_email_in_app_check',
+      ),
+    ).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'server_file_operations')).resolves.toBe(true);
     await expect(
       columnExists(databaseUrl, 'player_collection_state', 'stats_coverage_since'),
@@ -434,7 +469,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(33);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(34);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -446,7 +481,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       runProductionMigrations(databaseUrl, realMigrationsFolder),
     ]);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(33);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(34);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -476,7 +511,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(countRefreshTokens(databaseUrl)).resolves.toBe(1);
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(33);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(34);
     await expect(readServerAccessType(databaseUrl, serverId)).resolves.toBe('OPEN');
     await expect(hasAccessTypeEnum(databaseUrl)).resolves.toBe(true);
     await expect(hasServerAccessCheck(databaseUrl)).resolves.toBe(true);
@@ -487,6 +522,115 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(hasModPermissionEnumValue(databaseUrl, 'SERVER_CONSOLE_READ')).resolves.toBe(true);
     // 0004 deletes every legacy row: the migrated database holds no sessions
     await expect(countRefreshTokens(databaseUrl)).resolves.toBe(0);
+  });
+
+  it('upgrades a pre-SMTP database additively and bumps user email_revision only on change', async () => {
+    const databaseUrl = await createBlankDatabase('smtp_upgrade');
+    const journal = await readJournal();
+    const preSmtpEntries = journal.entries.filter((entry) => !entry.tag.startsWith('0033_'));
+    const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-smtp-'));
+    tempFolders.push(folder);
+    await fs.mkdir(path.join(folder, 'meta'));
+    await fs.writeFile(
+      path.join(folder, 'meta', '_journal.json'),
+      JSON.stringify({ version: '7', dialect: 'postgresql', entries: preSmtpEntries }),
+      'utf8',
+    );
+    for (const entry of preSmtpEntries) {
+      await fs.copyFile(
+        path.join(realMigrationsFolder, `${entry.tag}.sql`),
+        path.join(folder, `${entry.tag}.sql`),
+      );
+    }
+    await runProductionMigrations(databaseUrl, folder);
+
+    const userId = crypto.randomUUID();
+    const username = `smtp-legacy-${crypto.randomUUID().slice(0, 8)}`;
+    await withDatabaseConnection(databaseUrl, async (sql) => {
+      await sql`
+        INSERT INTO users (id, email, username, role, status)
+        VALUES (${userId}, 'legacy@example.com', ${username}, 'USER', 'ACTIVE')
+      `;
+      await sql`
+        INSERT INTO notification_preferences (user_id, version, in_app_enabled)
+        VALUES (${userId}, 3, true)
+      `;
+      await sql`
+        INSERT INTO notification_rules (user_id, topic, scope_key, in_app)
+        VALUES (${userId}, 'ACCOUNT_SECURITY', 'self', true)
+      `;
+    });
+
+    await runProductionMigrations(databaseUrl, realMigrationsFolder);
+
+    await withDatabaseConnection(databaseUrl, async (sql) => {
+      const [user] = await sql<{ email: string; email_revision: number }[]>`
+        SELECT email, email_revision FROM users WHERE id = ${userId}
+      `;
+      expect(user).toEqual({ email: 'legacy@example.com', email_revision: 1 });
+      const [prefs] = await sql<{ version: number; email_enabled: boolean }[]>`
+        SELECT version, email_enabled FROM notification_preferences WHERE user_id = ${userId}
+      `;
+      expect(prefs).toEqual({ version: 3, email_enabled: false });
+      const [rule] = await sql<{ in_app: boolean; email: boolean }[]>`
+        SELECT in_app, email FROM notification_rules
+        WHERE user_id = ${userId} AND topic = 'ACCOUNT_SECURITY'
+      `;
+      expect(rule).toEqual({ in_app: true, email: false });
+      const [control] = await sql<
+        {
+          email_activation_xid: string | null;
+          email_activation_revision: string | null;
+          delivery_generation: string;
+          delivery_starts: number;
+        }[]
+      >`
+        SELECT email_activation_xid::text, email_activation_revision,
+               delivery_generation::text, delivery_starts
+        FROM notification_control WHERE id = 'singleton'
+      `;
+      expect(control).toEqual({
+        email_activation_xid: null,
+        email_activation_revision: null,
+        delivery_generation: '0',
+        delivery_starts: 0,
+      });
+
+      await sql`UPDATE users SET email = 'changed@example.com' WHERE id = ${userId}`;
+      const [changed] = await sql<{ email_revision: number }[]>`
+        SELECT email_revision FROM users WHERE id = ${userId}
+      `;
+      expect(changed?.email_revision).toBe(2);
+      await sql`UPDATE users SET email = 'changed@example.com' WHERE id = ${userId}`;
+      await sql`UPDATE users SET username = ${`${username}-renamed`} WHERE id = ${userId}`;
+      const [same] = await sql<{ email_revision: number }[]>`
+        SELECT email_revision FROM users WHERE id = ${userId}
+      `;
+      expect(same?.email_revision).toBe(2);
+      await sql`UPDATE users SET email = 'legacy@example.com' WHERE id = ${userId}`;
+      const [reverted] = await sql<{ email_revision: number }[]>`
+        SELECT email_revision FROM users WHERE id = ${userId}
+      `;
+      expect(reverted?.email_revision).toBe(3);
+
+      await expect(sql`
+        INSERT INTO notification_deliveries (
+          channel, target_kind, config_revision, preference_version, contact_revision,
+          state, expires_at
+        ) VALUES (
+          'email', 'NOTIFICATION', 'r1', 3, 3, 'BOGUS',
+          clock_timestamp() + interval '1 hour'
+        )
+      `).rejects.toMatchObject({ code: '23514' });
+      await expect(sql`
+        INSERT INTO notification_email_challenges (user_id, email_revision, failures, expires_at)
+        VALUES (${userId}, 3, 6, clock_timestamp() + interval '15 minutes')
+      `).rejects.toMatchObject({ code: '23514' });
+      await expect(sql`
+        INSERT INTO notification_rules (user_id, topic, scope_key, in_app, email)
+        VALUES (${userId}, 'SERVER_LIFECYCLE', 'server:00000000-0000-0000-0000-000000000000', false, true)
+      `).rejects.toMatchObject({ code: '23514' });
+    });
   });
 
   it('0005 fails loudly on username case-collisions instead of merging users (D-10)', async () => {

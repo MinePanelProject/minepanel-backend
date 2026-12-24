@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import type { ConfigService } from '@nestjs/config';
-import { normalizeMailbox } from './email-address';
+import { hasForbiddenControl, normalizeMailbox } from './email-address';
 
 export const NOTIFICATIONS_ENABLED_ENV = 'SERVER_NOTIFICATIONS_ENABLED';
 export const NOTIFICATIONS_SMTP_ENABLED_ENV = 'SERVER_NOTIFICATIONS_SMTP_ENABLED';
@@ -52,7 +52,9 @@ export const parseNotificationsFlag = (value: string | undefined) => {
 
 const HOSTNAME_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
 const REVISION = /^[A-Za-z0-9._-]{1,64}$/u;
-const USERNAME = /^[^\s\u0000-\u001f\u007f]{1,255}$/u;
+
+const isSafeUsername = (value: string): boolean =>
+  value.length >= 1 && value.length <= 255 && !hasForbiddenControl(value) && !/\s/u.test(value);
 
 export const isCanonicalHostname = (value: string): boolean => {
   if (value.length === 0 || value.length > 253) return false;
@@ -100,7 +102,7 @@ const ipv4InRange = (value: number, base: string, prefix: number): boolean => {
   if (baseValue === null) return false;
   if (prefix === 0) return true;
   const mask = prefix === 32 ? 0xffffffff : (~((1 << (32 - prefix)) - 1) & 0xffffffff) >>> 0;
-  return ((value & mask) >>> 0) === ((baseValue & mask) >>> 0);
+  return (value & mask) >>> 0 === (baseValue & mask) >>> 0;
 };
 
 /** Globally routable unicast IPv4 only; blocks private, loopback, link-local/metadata, CGNAT, documentation, multicast and reserved ranges. */
@@ -221,7 +223,7 @@ const readSecretFile = (filePath: string): { value: string } | { error: string }
   try {
     const content = fs.readFileSync(filePath, 'utf8').replace(/\r?\n$/u, '');
     if (content.length === 0 || content.length > 1024) return { error: 'file content is invalid' };
-    if (/[\r\n\u0000]/u.test(content)) return { error: 'file content is invalid' };
+    if (hasForbiddenControl(content)) return { error: 'file content is invalid' };
     return { value: content };
   } catch {
     return { error: 'file is not readable' };
@@ -243,7 +245,10 @@ const parsePublicUrl = (raw: string | undefined): string | null => {
   return parsed.origin;
 };
 
-const parseSmtpConfig = (configService: ConfigService, warnings: string[]): SmtpRelayConfig | null => {
+const parseSmtpConfig = (
+  configService: ConfigService,
+  warnings: string[],
+): SmtpRelayConfig | null => {
   const rawHost = configService.get<string>(SMTP_HOST_ENV)?.trim() ?? '';
   if (!isCanonicalHostname(rawHost)) {
     warnings.push('notification SMTP host is not a canonical public DNS name; email disabled');
@@ -271,7 +276,7 @@ const parseSmtpConfig = (configService: ConfigService, warnings: string[]): Smtp
   let username: string | null = null;
   let password: string | null = null;
   if (usernameRaw !== '' || passwordFile !== '') {
-    if (usernameRaw === '' || passwordFile === '' || !USERNAME.test(usernameRaw)) {
+    if (usernameRaw === '' || passwordFile === '' || !isSafeUsername(usernameRaw)) {
       warnings.push('notification SMTP credentials are incomplete; email disabled');
       return null;
     }
@@ -325,7 +330,9 @@ const parseSmtpConfig = (configService: ConfigService, warnings: string[]): Smtp
 
 export const readNotificationsConfig = (configService: ConfigService): NotificationsConfig => {
   const flag = parseNotificationsFlag(configService.get<string>(NOTIFICATIONS_ENABLED_ENV));
-  const smtpFlag = parseNotificationsFlag(configService.get<string>(NOTIFICATIONS_SMTP_ENABLED_ENV));
+  const smtpFlag = parseNotificationsFlag(
+    configService.get<string>(NOTIFICATIONS_SMTP_ENABLED_ENV),
+  );
   const warnings: string[] = [];
   let smtp: SmtpRelayConfig | null = null;
   if (flag.enabled && smtpFlag.enabled) {

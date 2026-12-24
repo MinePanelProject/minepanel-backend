@@ -1,6 +1,6 @@
-import net from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import { sendSmtp } from '../src/notifications/smtp-transport';
-import { startSmtpFixture, type SmtpFixture } from './support/smtp-fixture';
+import { type SmtpFixture, startSmtpFixture } from './support/smtp-fixture';
 
 const LOOPBACK = [{ address: '127.0.0.1', prefix: 32, family: 4 as const }];
 const MESSAGE = Buffer.from(
@@ -168,8 +168,8 @@ describe('SMTP transport over real TLS sockets to a controlled fake peer', () =>
       silentSockets.push(socket);
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-    const address = server.address();
-    const port = typeof address === 'object' && address !== null ? address.port : 0;
+    // SAFETY: the test server just bound a TCP port on 127.0.0.1, so address() is AddressInfo.
+    const port = (server.address() as AddressInfo).port;
     try {
       const outcome = await sendSmtp({
         host: 'relay.test.invalid',

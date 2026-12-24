@@ -1,6 +1,7 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import tls from 'node:tls';
+import { z } from 'zod';
 import type { IpRange } from './notification-config';
 
 export type SmtpFailureReason =
@@ -67,6 +68,14 @@ class SmtpTransportError extends Error {
 
 const DEFAULT_DEADLINE_MS = 10_000;
 
+const SOCKET_ERROR_CODE = z.object({ code: z.string() });
+
+const isCertificateError = (error: Error): boolean => {
+  const parsed = SOCKET_ERROR_CODE.safeParse(error);
+  if (!parsed.success) return false;
+  return /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|ERR_TLS_CERT/u.test(parsed.data.code);
+};
+
 const ipv4ToInt = (address: string): number | null => {
   const parts = address.split('.');
   if (parts.length !== 4) return null;
@@ -85,7 +94,7 @@ const ipv4InRange = (address: string, base: string, prefix: number): boolean => 
   const baseValue = ipv4ToInt(base);
   if (value === null || baseValue === null) return false;
   const mask = prefix === 32 ? 0xffffffff : (~((1 << (32 - prefix)) - 1) & 0xffffffff) >>> 0;
-  return ((value & mask) >>> 0) === ((baseValue & mask) >>> 0);
+  return (value & mask) >>> 0 === (baseValue & mask) >>> 0;
 };
 
 const parseIpv6Groups = (address: string): number[] | null => {
@@ -191,10 +200,10 @@ class SmtpReader {
 
   private push(chunk: Buffer): void {
     this.buffer = Buffer.concat([this.buffer, chunk]);
-    const text = this.buffer.toString('utf8');
-    let offset = text.indexOf('\n');
+    let offset = this.buffer.indexOf(0x0a);
     while (offset >= 0) {
-      const line = text.slice(0, offset).replace(/\r$/u, '');
+      const line = this.buffer.subarray(0, offset).toString('utf8').replace(/\r$/u, '');
+      this.buffer = Buffer.from(this.buffer.subarray(offset + 1));
       this.lines.push(line);
       if (/^\d{3}(?: |$)/u.test(line)) {
         const reply = this.consumeReply();
@@ -206,9 +215,7 @@ class SmtpReader {
           this.pending.push(reply);
         }
       }
-      const rest = text.slice(offset + 1);
-      this.buffer = Buffer.from(rest, 'utf8');
-      offset = rest.indexOf('\n');
+      offset = this.buffer.indexOf(0x0a);
     }
   }
 
@@ -242,7 +249,9 @@ const writeAll = (socket: net.Socket, data: string | Buffer): Promise<void> =>
 const dotStuff = (message: Buffer): Buffer => {
   const text = message.toString('utf8');
   const normalized = text.endsWith('\r\n') ? text.slice(0, -2) : text;
-  const stuffed = normalized.split('\r\n').map((line) => (line.startsWith('.') ? `.${line}` : line));
+  const stuffed = normalized
+    .split('\r\n')
+    .map((line) => (line.startsWith('.') ? `.${line}` : line));
   return Buffer.from(`${stuffed.join('\r\n')}\r\n.\r\n`, 'utf8');
 };
 
@@ -295,10 +304,7 @@ const PERMANENT_REASONS = new Set<SmtpFailureReason>([
   'data_rejected',
 ]);
 
-export const classifyFailure = (
-  reason: SmtpFailureReason,
-  bytesAdmitted: boolean,
-): SmtpOutcome => {
+export const classifyFailure = (reason: SmtpFailureReason, bytesAdmitted: boolean): SmtpOutcome => {
   if (bytesAdmitted) return { status: 'UNKNOWN', reason: 'data_ambiguous' };
   if (PERMANENT_REASONS.has(reason)) return { status: 'FAILED', reason };
   return { status: 'RETRY', reason };
@@ -333,11 +339,11 @@ export const sendSmtp = async (request: SmtpSendRequest): Promise<SmtpOutcome> =
       try {
         socket = await connectSocket(candidate.address, request);
         break;
-      } catch {
-        connectError = 'connect_failed';
+      } catch (error) {
+        connectError = error instanceof SmtpTransportError ? error.reason : 'connect_failed';
       }
     }
-    if (socket === null) return { status: 'RETRY', reason: connectError };
+    if (socket === null) return classifyFailure(connectError, false);
     sockets.push(socket);
 
     let reader = new SmtpReader(socket);
@@ -475,18 +481,17 @@ const connectSocket = (address: string, request: SmtpSendRequest): Promise<net.S
         }
         resolve(socket);
       });
-      socket.once('error', (error: Error & { code?: string }) => {
+      socket.once('error', (error: Error) => {
         socket.destroy();
-        const certificateError =
-          typeof error.code === 'string' &&
-          /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|ERR_TLS_CERT/u.test(error.code);
-        reject(new SmtpTransportError(certificateError ? 'tls_certificate' : 'tls_failed'));
+        reject(
+          new SmtpTransportError(isCertificateError(error) ? 'tls_certificate' : 'tls_failed'),
+        );
       });
       return;
     }
     const socket = net.connect({ host: address, port: request.port });
     socket.once('connect', () => resolve(socket));
-    socket.once('error', (error: Error & { code?: string }) => {
+    socket.once('error', () => {
       socket.destroy();
       reject(new SmtpTransportError('connect_failed'));
     });
@@ -509,11 +514,8 @@ const upgradeTls = (socket: net.Socket, request: SmtpSendRequest): Promise<tls.T
       }
       resolve(secured);
     });
-    secured.once('error', (error: Error & { code?: string }) => {
+    secured.once('error', (error: Error) => {
       secured.destroy();
-      const certificateError =
-        typeof error.code === 'string' &&
-        /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|ERR_TLS_CERT/u.test(error.code);
-      reject(new SmtpTransportError(certificateError ? 'tls_certificate' : 'tls_failed'));
+      reject(new SmtpTransportError(isCertificateError(error) ? 'tls_certificate' : 'tls_failed'));
     });
   });

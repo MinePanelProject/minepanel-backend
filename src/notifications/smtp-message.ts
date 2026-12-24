@@ -1,8 +1,10 @@
+import { hasForbiddenControl } from './email-address';
+
 export const SMTP_MESSAGE_MAX_BYTES = 4096;
 
 const CRLF = '\r\n';
 
-const OUTCOME_TEXT: Record<string, string> = {
+const OUTCOME_TEXT = {
   RUNNING: 'started and is running',
   STOPPED: 'stopped',
   ERROR: 'entered an error state',
@@ -17,28 +19,34 @@ const OUTCOME_TEXT: Record<string, string> = {
   ADMIN_RESET: 'was reset by an administrator',
   PASSWORD_CHANGED: 'was changed',
   CHANGED: 'changed',
-};
+} satisfies Record<string, string>;
 
-const TOPIC_SUBJECT: Record<string, string> = {
+const TOPIC_SUBJECT = {
   SERVER_LIFECYCLE: 'MinePanel server status update',
   BACKUP_RESTORE: 'MinePanel backup or restore update',
   SCHEDULER_OUTCOMES: 'MinePanel scheduled task update',
   ACCOUNT_SECURITY: 'MinePanel account security notice',
-};
+} satisfies Record<string, string>;
 
-const TOPIC_INTRO: Record<string, string> = {
+const TOPIC_INTRO = {
   SERVER_LIFECYCLE: 'A server you subscribed to reported a status change',
   BACKUP_RESTORE: 'A backup or restore you subscribed to reported an update',
   SCHEDULER_OUTCOMES: 'A scheduled task you subscribed to reported an outcome',
   ACCOUNT_SECURITY: 'Your account reported a security change',
-};
+} satisfies Record<string, string>;
+
+const lookupText = <T extends Record<string, string>>(
+  table: T,
+  key: string,
+  fallback: string,
+): string => (Object.hasOwn(table, key) ? table[key] : fallback);
 
 const FOOTER =
   'You receive this email because you enabled email notifications in MinePanel. ' +
   'Open your notification preferences to review or turn them off.';
 
 export const assertSingleLine = (value: string, label: string): string => {
-  if (value.length === 0 || /[\r\n\u0000]/u.test(value)) {
+  if (value.length === 0 || hasForbiddenControl(value)) {
     throw new Error(`invalid ${label}`);
   }
   return value;
@@ -87,11 +95,15 @@ export interface NotificationMessageInput {
 }
 
 export const buildNotificationMessage = (input: NotificationMessageInput): Buffer => {
-  const topic = Object.prototype.hasOwnProperty.call(TOPIC_SUBJECT, input.topic) ? input.topic : '';
-  const subject = TOPIC_SUBJECT[topic] ?? 'MinePanel notification';
-  const intro = TOPIC_INTRO[topic] ?? 'A subscribed resource reported an update';
-  const outcomeText =
-    OUTCOME_TEXT[input.outcome] ?? 'changed to an unrecognised but bounded state';
+  const knownTopic = Object.hasOwn(TOPIC_SUBJECT, input.topic);
+  const topic = knownTopic ? input.topic : '';
+  const subject = lookupText(TOPIC_SUBJECT, topic, 'MinePanel notification');
+  const intro = lookupText(TOPIC_INTRO, topic, 'A subscribed resource reported an update');
+  const outcomeText = lookupText(
+    OUTCOME_TEXT,
+    input.outcome,
+    'changed to an unrecognised but bounded state',
+  );
   const lines = [
     'Hello,',
     '',

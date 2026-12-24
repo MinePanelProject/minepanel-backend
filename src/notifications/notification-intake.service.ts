@@ -99,7 +99,9 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
   }
 
   private async intake(): Promise<boolean> {
-    if (!this.emailEnabled) this.emailEnabled = readNotificationsConfig(this.configService).email;
+    const config = readNotificationsConfig(this.configService);
+    this.emailEnabled = config.email;
+    const emailRevision = config.email ? (config.smtp?.revision ?? null) : null;
     return this.db.transaction(async (tx) => {
       const [control] = await tx
         .select()
@@ -111,6 +113,9 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
         SELECT pg_current_xact_id()::text AS floor, clock_timestamp()::text AS now
       `);
       const activationXid = control.activationXid ?? clock?.floor ?? null;
+      const emailFloorStale =
+        emailRevision !== null &&
+        (control.emailActivationXid === null || control.emailActivationRevision !== emailRevision);
       const leaseLive =
         control.leaseExpiresAt !== null &&
         new Date(clock?.now ?? 0).getTime() <= control.leaseExpiresAt.getTime();
@@ -123,6 +128,13 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
           leaderGeneration: sameOwner ? control.leaderGeneration : control.leaderGeneration + 1,
           leaseExpiresAt: sql`clock_timestamp() + interval '30 seconds'`,
           activationXid: control.activationXid ?? sql`${activationXid}::xid8`,
+          emailActivationXid:
+            emailRevision === null
+              ? control.emailActivationXid
+              : emailFloorStale
+                ? sql`${clock?.floor ?? '0'}::xid8`
+                : control.emailActivationXid,
+          emailActivationRevision: emailRevision ?? control.emailActivationRevision,
           updatedAt: sql`clock_timestamp()`,
         })
         .where(eq(notificationControl.id, 'singleton'));
