@@ -371,6 +371,17 @@ Open decisions and accepted engineering items that constrain this phase are list
   or another host requiring memory-limit enforcement needs its own verified capture. Gates:
   typecheck, lint:ci (including sealed-enrollment gate), build, check:sealed-enrollment,
   test:ci (109 suites / 1,429 tests), focused PG16/PG17 player-management e2e (21/21 each).
+- **Item 11 B2.2 capacity-gate methodology (owner decision 2026-12-24):** premerge Pi gate uses
+  the Argus GC-stabilized steady-state RSS metric (same canary/build, 3 off + 3 on arms, 600 s
+  samples, identical warm-up; post-quiescence `Bun.gc(true)` twice 5 s apart, wait 30 s, sample
+  `VmRSS` every 5 s for 30 s, median steady-state RSS; on−off delta; 64 MiB limit unchanged).
+  Raw sample-window min/mean/max and before/after-GC RSS remain mandatory and are evaluated
+  separately against the container operational memory budget; raw exceedance stays visible.
+  Verify no progressive growth during prolonged load without forced GC before closing the gate.
+  All §5 contention arms (console + telemetry + lifecycle/backup and lifecycle baseline) run
+  exclusively on the isolated Pi canary; temporary enablement there is not approval of the B1
+  Phase 1 deployment gate, original configuration is restored after tests, and all acceptance
+  criteria remain unchanged.
 - **Item 15 notifications:** in-app A only; SMTP, webhook and delivery worker remain.
 - **Committed backend outside Phase 3:** API keys, outbound webhooks, external integrations and
   system-event consumers (§7.1) are committed backend scope; complete them or obtain an explicit

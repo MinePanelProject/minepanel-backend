@@ -952,6 +952,18 @@ private read adapter behind the same flags; whitelist remains ADMIN-only pending
 no write/journal/migration exists, and the pre-merge Pi capacity gate plus real-canary review
 remain required. The B2.2 implementation is not yet merged or enabled.
 
+Owner decision 2026-12-24 (B2.2 capacity-gate methodology): the premerge Pi capacity gate uses a
+GC-stabilized steady-state RSS metric per the Argus protocol (same canary/build, 3 off + 3 on arms,
+600 s samples, existing warm-up identical both arms; after arm quiescence run `Bun.gc(true)` twice
+5 s apart, wait 30 s, sample `VmRSS` every 5 s for 30 s, value = median steady-state RSS; delta on
+minus off; 64 MiB limit unchanged). Raw sample-window min/mean/max and before/after-GC RSS remain
+mandatory and are evaluated separately against the container operational memory budget; raw
+exceedance stays visible. Before closing the gate, verify no progressive growth during prolonged
+load without forced GC. All §5 contention arms (console + telemetry + lifecycle/backup and the
+lifecycle baseline) run exclusively on the isolated Pi canary; temporary enablement there is not
+approval of the B1 Phase 1 deployment gate, the original configuration is restored after tests,
+and all acceptance criteria remain unchanged.
+
 ### 17.3 Platform foundations — constraints
 
 The audit log MUST be append-only: application code never updates or deletes an entry. The system-event model MUST be framework-neutral — a service emits it without an HTTP request in flight, and it MUST NOT expose NestJS or HTTP types to consumers. API keys, webhooks and external integrations MUST NOT gate core Minecraft management.
