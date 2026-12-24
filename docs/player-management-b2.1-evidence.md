@@ -15,7 +15,8 @@ is advertised or executable, and default flags remain
 module remains empty/frozen with zero handles and unchanged build/check gate hashes;
 production wiring stays unsupported with zero inspect/exec. No public route/controller,
 capability, Swagger/`/api/info` field, B2.2, write/journal/migration or flag enablement
-is included. B2.1 closure does not authorize merge/push or public enablement.
+is included. B2.1 is merged into `master` at `1a9bdc8` (promotion
+`9992961`); the merge does not authorize public enablement.
 
 ## Trust model and cross-checks
 
@@ -239,7 +240,8 @@ ownership true-boundary suites on PG16 and PG17.
   module remains empty/frozen with 0 handles and its recorded source/dist hashes unchanged,
   and no public route/controller/capability/Swagger/`/api/info` field, B2.2, write/journal,
   migration or flag enablement is included. Item 11 remains `IMPLEMENTED`, not publicly
-  verified; B2.1 closure does not imply merge/push or enablement.
+  verified; B2.1 is merged into `master` at `1a9bdc8`, and the merge does not enable any
+  public capability.
 - Gates on `999296103ca25bdd3b21fd412d9eacc5fdb8bed1`: `bun run typecheck`,
   `bun run lint:ci` (including `check:sealed-enrollment`), `bun run build`,
   `bun run check:sealed-enrollment` and `bun run test:ci` (109 suites / 1,429 tests) passed;
@@ -260,8 +262,8 @@ digests.
 
 ## Real capture seam verification (2026-12-24)
 
-Code seam fixes committed at `798f12b2ccefcd60f1199f00bd9da0969bba0c8c` (not
-pushed) were verified against the pinned image `itzg/minecraft-server:2026.8.2`
+Code seam fixes committed at `798f12b2ccefcd60f1199f00bd9da0969bba0c8c` (merged
+into `master` via `1a9bdc8`) were verified against the pinned image `itzg/minecraft-server:2026.8.2`
 (`sha256:efa878...b31d2ce4`) on Docker 29.9.3 / API 1.56 (linux/arm64), Java
 `jdk-25.0.4+7`, real headless PrismLauncher 12.0.0 Vanilla 1.21.1 client and
 disposable PG16 authorities. Verified producer facts: `Mounts[0].Mode == ""` with
