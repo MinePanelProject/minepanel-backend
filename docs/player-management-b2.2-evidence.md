@@ -242,3 +242,152 @@ Actual Stage 7a verification (candidate code `e758077`):
   rerun with updated driver SHA, Argus review, Aether merge/push. No
   ROADMAP/SPEC/roadmap.json merge-status change; no B2.1 evidence change; flags
   remain default off and no host enablement.
+
+## Stage 7c — Argus Stage 7a blockers + clean prolonged verification (local branch only)
+
+Date 2026-12-24. Argus advisory
+`workspaces/argus/minepanel-item11-B2.2-stage7a-advisory-20261224.md` addressed
+in driver/preload outside the repo (`rpi-torino:~/minepanel-work/fixtures/b2.2-capacity-gate/`).
+Final hashes: `b22-capacity-gate.mjs` SHA-256
+`23607a6f6c12ae4e94b68b28409cc00074ab58307223f5bc08241db79d6ef79d`;
+`supervisor-preload.cjs` SHA-256
+`0a3b61d2e0716cd70a67293b80cea1bbe875f4023d03d28c45a1d15e2fa76f95`.
+Workspace copies in `workspaces/hephaestus/item11-b2.2-stage7c/`. Candidate code
+HEAD `8b517b6fdf1a074523c1e947d0366776b7e8bb54`; no repo source change; only
+this docs file committed on the branch (no push, no merge, no enablement).
+
+### Driver/preload changes (Argus blockers)
+
+1. Both off/on arms boot the SAME canary dist: off arm flag `SERVER_PLAYER_MANAGEMENT_ENABLED=false`,
+   on arm `true`; both spawn `canaryDir/dist/src/main.js` with `PM_DIST_ROOT=canaryDir/dist`.
+   Per-arm dist tree SHA-256 (runtime files, excluding non-runtime tsc `.tsbuildinfo`)
+   computed before/after each arm and must equal the canary build hash; off still
+   returns bodyless 404, on 200. Normal worktree build is comparison only and is
+   never booted; its dist differs from canary only in
+   `src/player-management/evidence/sealed-enrollment.generated.js` and `.js.map`
+   (624 files each) proving no other normal-vs-canary build difference.
+2. Strict GC evidence: preload emits `gc_done` with actual `hasGc`, `rounds`,
+   `roundTimestamps`, `startedAt`, `finishedAt`, `gapMs`; driver requires
+   `hasGc===true && rounds===2` with two round timestamps >=4 s apart per invoke
+   (warm-up-end and arm-end) and fails otherwise. On-arm disclosure recorded:
+   quiescence probe is a real player online read (200) immediately before SIGUSR2;
+   its allocations are included in before-GC RSS (off-arm probe is 404).
+   Operational memory envelope is labeled an invented host envelope (host MemTotal
+   minus 1024 MiB game allocation), not a container/cgroup budget; raw 64 MiB delta
+   exceedance is computed and visible (not hardcoded false); the 64 MiB gate limit
+   applies to the GC-stabilized steady-state metric.
+3. Busy 409 sub-typing lane-aware: trace records lane x busy subtype cross-tab
+   (`deniedBusyByLane`) and `playerReadKind`; `playerRead` safe busy
+   (`same_target_slot`/`pending_admission_cap`) is matched per arm and category to
+   player 409s (`player_online` = `roster.list`, `player_whitelist` = `whitelist.list`);
+   console/telemetry `same_target_slot` never masks missing playerRead trace;
+   all-lane safe total is informational only and not compared to player 409s;
+   any `fenceObserved!==null` fails unconditionally (`fenceObservedCount`).
+4. Slow-reply windows require an observed overlapping/contended request, not just
+   `applied>0`: after the first request enters `DockerService.executePlayerRead`
+   (detected via trace `docker_execute_read_start`, slot held and admission tx
+   committed), a second same-target player read is fired mid-delay so it contends
+   on the held slot; request-level overlap/contention plus trace interval overlap
+   with a denied `admission_reserve` are required per on-arm slow window. Off-arm
+   (flag false) player endpoints return 404 before PlayerReadService/DockerService,
+   so off-arm slow windows are explicitly recorded as not applicable (expected 404).
+   Fault injection label/scope retained: synthetic delay at executePlayerRead
+   return via `PM_SLOW_REPLY_MS` + SIGUSR1, not a real Minecraft slow reply, no
+   upstream RCON slow-reply/deadline/drain coverage claimed.
+5. Child-env-only temporary enablement proof recorded before/after arms: worktree
+   HEAD/status/diff clean and unchanged, tracked compose/env-example hashes
+   unchanged, no worktree/fixture `.env`, driver process flag env off/unset, all
+   arm backend children exited; temporary flags never written to host/.env and
+   restored on child exit. Also quiescence wait now keys off last sample request
+   completion +62 s so the shared 60 s host budget/Nest throttle is clean before
+   the probe.
+6. Prolonged `--mode prolonged`: preload samples `process.memoryUsage()`
+   (heapUsed/heapTotal/external/arrayBuffers/rss) at 1 s and `bun:jsc.heapStats()`
+   at 5 s, observation only, no forced GC; driver performs cycle-based analysis
+   from inferred GC drops (heapUsed >=0.5 MiB, VmRSS >=5 MiB), excludes GC events
+   in the last 60 s (sample-end GC), computes cycles >=4 with post-GC trough minima
+   and cycle peaks, trough/peak slopes, monotonic trough-rise and unbounded-peaks
+   block rules, request-count-normalized slopes (MiB per 1000 requests), explicit
+   request counts/rates, and auth check (child-env `JWT_EXPIRES_IN=2h`; 401 count
+   in sample and last 120 s, invalid counts, quiescence probe). Modal blockers fail
+   the run visibly; prolonged never claims a gate pass.
+
+### Smoke `20261224T182541Z-e692a3` (shortened timings, never gate pass)
+
+Command: `bun b22-capacity-gate.mjs --mode smoke --sample-seconds 20 --warmup-seconds 0 --gc-wait-seconds 2 --gc-sample-seconds 5 --gc-sample-interval-seconds 1 --slow-reply-ms 400`.
+Duration 582.4 s, exit 0, blockers []. Assertions verified:
+- Same canary dist both arms tree SHA-256
+  `32db5a6fa795231840a1f94fef68151ef527de31694a3af87e6677fc694baa92` (624 files,
+  unchanged during each arm); off flag false, on flag true; off probe 404, on probe
+  200; build comparison only generated enrollment module differs.
+- Strict GC evidence both arms/invokes: `hasGc=true`, `rounds=2`, gap ~5.05 s,
+  timestamps recorded; warm-up-end and arm-end evidence present.
+- Busy lane-aware: on arm playerRead `same_target_slot=6` matched per category
+  (`player_online` roster.list 4/4, `player_whitelist` whitelist.list 2/2), console
+  `same_target_slot=1` informational only, `fenceObservedTotal=0`;
+  `busySubtypeCoverage.exceeded=false`, `busySubtypeLaneCrossTab.exceeded=false`.
+- Slow overlap: on-arm window 5 overlapping contended pairs and 6 trace overlaps
+  (5 playerRead same_target_slot, 1 console same_target_slot);
+  `slowReplyOverlap.exceeded=false`; off-arm window recorded N/A (expected 404).
+- Config/worktree proof equal true; all arm backends exited; all arms same canary
+  dist; no b22cap containers/networks/volumes; ports 25565/25575 free; data/backups
+  roots and helper token removed.
+- `failedThresholds=[coreApiP95, perCoreCpuDelta, rssLeakGuard]` in this shortened
+  smoke only (warmup 0, sample 20 s, GC wait 2 s/sample 5 s); smoke is never a gate
+  pass claim. Evidence copied to workspace `smoke-summary-stage7c.json`,
+  `smoke-report-stage7c.json`, `smoke-stage7c-20261224b.log`.
+
+### Clean prolonged `20261224T183627Z-096aa0` (1200 s, no forced GC, 2 h auth TTL)
+
+Command: `bun b22-capacity-gate.mjs --mode prolonged --sample-seconds 1200 --warmup-seconds 61`.
+Duration 1627.5 s, exit 0, blockers [], `gatePassClaimed=false`; child env
+`JWT_EXPIRES_IN=2h` (7200 s) covers warmup 61 s + sample 1200 s. Evidence copied
+to `workspaces/hephaestus/item11-b2.2-stage7c/run-20261224T183627Z-096aa0/`.
+- Auth/tail check clean: sample statuses 200=325, 409=17, 429=76, 401=0; last 120 s
+  30 requests (200=23, 409=1, 429=6), 401=0; playerInvalid=0, coreInvalid=0;
+  quiescence probe 200 valid; `authClean=true`.
+- Memstats: 1197 sample-window 1 s records; `explicitBunGcMarkerCount=0`;
+  heapUsed min/mean/max 88.55/136.91/205.40 MiB (slope +0.270 MiB/min),
+  heapTotal 35.76/38.05/43.77 MiB, external 51.41/114.23/174.96 MiB,
+  arrayBuffers 16.01/18.91/27.76 MiB; 21 inferred heapUsed GC drops.
+- Requests: 418 total in sample, 20.9/min (player 304 total: 211 200, 76 429,
+  17 409; core 114 total: 114 200; 15.2 player/min, 5.7 core/min).
+- Raw RSS 5 s series: min/mean/max 215.32/255.22/309.52 MiB; half-growth +6.94 MiB;
+  linear slope +0.475 MiB/min.
+- HeapUsed cycles (1 s): 19 cycles; troughs
+  [92.38,110.38,141.9,141.35,101.62,102.74,107,102.93,101.5,106.23,99.79,99.05,124.97,131.55,108.68,98.05,98.37,145.28,142.07] MiB;
+  peaks [122.48,205.4,170.28,169.85,128.08,137.44,129.45,133.56,132.82,134.19,132.56,165.49,160.83,162.7,133.35,134.27,186.98,181.53,174.24] MiB;
+  trough slope +0.904 MiB/min (43.2536 MiB/1000 requests), peak slope +0.896
+  MiB/min, trough last-first +49.69 MiB (non-monotonic), peak last-first +51.76 MiB;
+  monotonicTroughRise=false, unboundedPeaks=false; 2 sample-end GC events excluded
+  at t=1151.5 s and 1193.6 s.
+- VmRSS cycles (1 s): 20 cycles; troughs
+  [270.98,266.46,256.06,224.62,226.4,229.89,226.77,238.02,226.6,231.1,226.95,224.49,253.74,257.81,243.66,233.76,225.61,225.09,271.09,270.57] MiB;
+  peaks [290.28,287.19,256.06,243.62,251.54,246.46,248.88,249.93,250.44,251.23,249.63,277.26,279.63,279.63,243.66,250.89,250.59,295.88,298.83,291.72] MiB;
+  trough slope +0.575 MiB/min (27.512 MiB/1000 requests), peak slope +1.587
+  MiB/min, trough last-first -0.41 MiB, peak last-first +1.44 MiB;
+  monotonicTroughRise=false, unboundedPeaks=false; 2 sample-end GC events excluded
+  at t=1151.3 s and 1194.4 s.
+- Driver conclusion: "No progressive growth suspected over prolonged
+  no-forced-GC load: 19 heapUsed cycles / 20 VmRSS cycles (>=4); post-GC trough
+  slope 0.904 MiB/min heapUsed and 0.575 MiB/min VmRSS, normalized
+  43.2536/27.512 MiB per 1000 requests; no monotonic trough rise, no unbounded
+  peaks, sample-end GC excluded, auth clean (no 401 tail). Diagnostic only, not a
+  gate pass."
+- Honest caveat: heapUsed trough slope 0.904 MiB/min is below but near the 1.0
+  MiB/min block rule and trough last-first is +49.69 MiB (non-monotonic, spread
+  92.38-145.28 MiB); RSS trough slope is +0.575 MiB/min with last-first -0.41 MiB.
+  Treat as diagnostic clean-but-review-required, not a leak clearance or gate pass.
+- Cleanup: `remainingRunContainers=0`, `remainingRunNetworks=0`,
+  `remainingRunVolumes=0`, ports 25565/25575 free, data/backups/tmp roots removed,
+  helper token removed, no harness/stale fixture processes left; worktree clean
+  at `8b517b6` before the docs commit.
+
+### Pending
+
+Full 3x3 600 s capacity gate not run in Stage 7c (not concurrent with the
+prolonged run); estimate ~80-90 min on rpi-torino. Command:
+`ssh rpi-torino 'export PATH="$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/.local/node/bin:$HOME/.local/bin:$PATH"; cd ~/minepanel-work/fixtures/b2.2-capacity-gate && bun b22-capacity-gate.mjs --mode full --samples 3 --sample-seconds 600 --warmup-seconds 61'`.
+Still pending: full gate run with final driver/preload SHA, Argus review, Aether
+merge/push; no ROADMAP/SPEC/roadmap.json merge status change; flags remain default
+off on host/.env and no enablement.
