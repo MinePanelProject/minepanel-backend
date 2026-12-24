@@ -1,5 +1,6 @@
 /* eslint-disable anti-slop/no-chained-type-assertions, anti-slop/no-known-value-widening, anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, anti-slop/require-safety-comment-for-type-assertion */
 
+import { createSealedEnrollmentRegistryForTests } from '../../../test/support/enrollment-registry-fixture';
 import {
   FIXTURE_APPROVED_AT_MS,
   makeSealedEnrollmentInput,
@@ -8,7 +9,6 @@ import {
 import * as sealedEnrollmentModule from './sealed-enrollment';
 import {
   captureSealedEnrollment,
-  createSealedEnrollmentRegistryForTests,
   isSealedEnrollmentRegistryEmpty,
   listSealedEnrollmentHandles,
   parseSealedEnrollmentInputV1,
@@ -198,14 +198,37 @@ describe('sealed enrollment validation and registry', () => {
     expect(sealedEnrollmentHandleCount(twoRuns)).toBe(2);
   });
 
-  it('keeps the registry factory test-only and unexported under its production name', () => {
+  it('keeps the production module mint-free and keeps the test factory test-only', () => {
+    const exported = Object.keys(sealedEnrollmentModule).sort();
+    const factoryLike =
+      /(?:create|build|mint|make|new|construct|forge|spawn|produce|instantiate|hydrate|load|factory).*(?:enrollment|registry)|(?:enrollment|registry).*(?:factory|creator|builder|constructor|mint|create|build|make)|forTests|forTest/iu;
+    expect(exported).toEqual([
+      'SEALED_ENROLLMENT_GENERATED_MODULE_SCHEMA',
+      'SEALED_ENROLLMENT_REGISTRY',
+      'SEALED_ENROLLMENT_SCHEMA_V1',
+      'captureSealedEnrollment',
+      'findSealedEnrollmentHandlesForTarget',
+      'isSealedEnrollmentRegistryEmpty',
+      'listSealedEnrollmentHandles',
+      'parseSealedEnrollmentInputV1',
+      'readSealedEnrollment',
+      'sameSealedEnrollmentCapture',
+      'sealedEnrollmentHandleCount',
+      'validateSealedEnrollmentCapture',
+    ]);
+    expect(exported.filter((name) => factoryLike.test(name))).toEqual([]);
     expect(Object.hasOwn(sealedEnrollmentModule, 'createSealedEnrollmentRegistry')).toBe(false);
+    expect(Object.hasOwn(sealedEnrollmentModule, 'createSealedEnrollmentRegistryForTests')).toBe(
+      false,
+    );
     const original = process.env.NODE_ENV;
     process.env.NODE_ENV = 'production';
     try {
       expect(() => createSealedEnrollmentRegistryForTests([])).toThrow(
         'Sealed enrollment registry factory is test-only',
       );
+      expect(isSealedEnrollmentRegistryEmpty(SEALED_ENROLLMENT_REGISTRY)).toBe(true);
+      expect(sealedEnrollmentHandleCount(SEALED_ENROLLMENT_REGISTRY)).toBe(0);
     } finally {
       if (original === undefined) delete process.env.NODE_ENV;
       else process.env.NODE_ENV = original;

@@ -120,7 +120,32 @@ interface RegistryState {
   readonly empty: boolean;
 }
 
-const registryStates = new WeakMap<object, RegistryState>();
+/**
+ * Registry state lookup. Production keeps one module-private WeakMap, so no
+ * other module can read or register authority. Under Jest (NODE_ENV=test only)
+ * isolated module copies used to mint fixture registries share this per-registry
+ * WeakMap; every registry still owns its private records/clock/capture maps and
+ * membership remains per registry object, never module-global handle authority.
+ */
+const REGISTRY_STATES_KEY = Symbol.for(
+  'minepanel.player-read.sealed-enrollment.registry-states.v1',
+);
+type RegistryStates = WeakMap<object, RegistryState>;
+const resolveRegistryStates = (): RegistryStates => {
+  if (process.env.NODE_ENV !== 'test') return new WeakMap<object, RegistryState>();
+  const host = globalThis as typeof globalThis & { [REGISTRY_STATES_KEY]?: RegistryStates };
+  const existing = host[REGISTRY_STATES_KEY];
+  if (existing !== undefined) return existing;
+  const created: RegistryStates = new WeakMap<object, RegistryState>();
+  Object.defineProperty(host, REGISTRY_STATES_KEY, {
+    value: created,
+    configurable: true,
+    enumerable: false,
+    writable: false,
+  });
+  return created;
+};
+const registryStates = resolveRegistryStates();
 
 const INPUT_KEYS = [
   'schema',
@@ -383,19 +408,6 @@ const buildSealedEnrollmentRegistry = (inputs: unknown): SealedEnrollmentRegistr
 
 export const SEALED_ENROLLMENT_REGISTRY: SealedEnrollmentRegistry =
   buildSealedEnrollmentRegistry(SEALED_ENROLLMENT_INPUTS);
-
-/**
- * Test-only registry factory. Production code must use the singleton loaded
- * from the generated build input; there is no runtime/env/DB factory export.
- */
-export const createSealedEnrollmentRegistryForTests = (
-  inputs: unknown,
-): SealedEnrollmentRegistry => {
-  if (process.env.NODE_ENV !== 'test') {
-    throw new Error('Sealed enrollment registry factory is test-only');
-  }
-  return buildSealedEnrollmentRegistry(inputs);
-};
 
 export const SEALED_ENROLLMENT_GENERATED_MODULE_SCHEMA = SEALED_ENROLLMENT_GENERATED_SCHEMA;
 

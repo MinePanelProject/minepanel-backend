@@ -23,6 +23,22 @@ const SOURCE_RELATIVE = 'src/player-management/evidence/sealed-enrollment.genera
 const DIST_RELATIVE = 'dist/src/player-management/evidence/sealed-enrollment.generated.js';
 const REGISTRY_RELATIVE = 'src/player-management/evidence/sealed-enrollment.ts';
 const EXPECTED_EXPORTS = ['SEALED_ENROLLMENT_GENERATED_SCHEMA', 'SEALED_ENROLLMENT_INPUTS'];
+const EXPECTED_REGISTRY_EXPORTS = [
+  'SEALED_ENROLLMENT_GENERATED_MODULE_SCHEMA',
+  'SEALED_ENROLLMENT_REGISTRY',
+  'SEALED_ENROLLMENT_SCHEMA_V1',
+  'captureSealedEnrollment',
+  'findSealedEnrollmentHandlesForTarget',
+  'isSealedEnrollmentRegistryEmpty',
+  'listSealedEnrollmentHandles',
+  'parseSealedEnrollmentInputV1',
+  'readSealedEnrollment',
+  'sameSealedEnrollmentCapture',
+  'sealedEnrollmentHandleCount',
+  'validateSealedEnrollmentCapture',
+];
+const FACTORY_LIKE_EXPORT =
+  /(?:create|build|mint|make|new|construct|forge|spawn|produce|instantiate|hydrate|load|factory).*(?:enrollment|registry)|(?:enrollment|registry).*(?:factory|creator|builder|constructor|mint|create|build|make)|forTests|forTest/iu;
 
 const fail = (message) => {
   process.stderr.write(`sealed-enrollment gate failed: ${message}\n`);
@@ -154,8 +170,26 @@ const assertRegistryEmpty = async (root) => {
   } catch {
     fail('sealed-enrollment registry module could not be loaded');
   }
-  if (Object.hasOwn(loaded, 'createSealedEnrollmentRegistry')) {
-    fail('production sealed-enrollment module exports a registry factory');
+  const registryExports = Object.keys(loaded).sort();
+  const factoryExports = registryExports.filter((name) => FACTORY_LIKE_EXPORT.test(name));
+  if (factoryExports.length > 0) {
+    fail(`production sealed-enrollment module exports a registry factory: ${factoryExports.join(', ')}`);
+  }
+  const unexpectedExports = registryExports.filter(
+    (name) => !EXPECTED_REGISTRY_EXPORTS.includes(name),
+  );
+  if (unexpectedExports.length > 0) {
+    fail(
+      `production sealed-enrollment module exports unexpected symbols: ${unexpectedExports.join(', ')}`,
+    );
+  }
+  const missingExports = EXPECTED_REGISTRY_EXPORTS.filter(
+    (name) => !registryExports.includes(name),
+  );
+  if (missingExports.length > 0) {
+    fail(
+      `production sealed-enrollment module is missing expected exports: ${missingExports.join(', ')}`,
+    );
   }
   if (
     typeof loaded.isSealedEnrollmentRegistryEmpty !== 'function' ||

@@ -1,11 +1,11 @@
 /* eslint-disable anti-slop/no-chained-type-assertions, anti-slop/no-known-value-widening, anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, anti-slop/require-safety-comment-for-type-assertion */
 import type { ServerTargetTuple } from 'src/servers/target-identity';
+import { createSealedEnrollmentRegistryForTests } from '../../test/support/enrollment-registry-fixture';
 import {
   makeEnrollmentBoundProof,
   makeSealedEnrollmentInput,
   makeSealedRegistryFor,
 } from '../../test/support/player-read-enrollment-fixture';
-import { createSealedEnrollmentRegistryForTests } from './evidence/sealed-enrollment';
 import type { StartupEnvelopeKeyProvider } from './evidence/startup-envelope-key';
 import { DockerPlayerReadProofSource } from './player-read-proof-source';
 

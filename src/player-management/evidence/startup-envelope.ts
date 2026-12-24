@@ -31,6 +31,69 @@ export interface StartupEnvelopeMountV1 {
   readonly rw: boolean;
 }
 
+export interface StartupEnvelopeExecutionDefaultsV1 {
+  readonly runtime: 'runc';
+  readonly pidMode: '';
+  readonly ipcMode: 'private';
+  readonly utsMode: '';
+  readonly usernsMode: '';
+  readonly cgroupnsMode: 'private';
+  readonly cgroupParent: '';
+  readonly cgroup: '';
+  readonly isolation: '';
+  readonly init: false;
+  readonly readonlyRootfs: false;
+  readonly autoRemove: false;
+  readonly publishAllPorts: false;
+  readonly containerIdFile: '';
+  readonly consoleSize: readonly [0, 0];
+  readonly maskedPaths: readonly string[];
+  readonly readonlyPaths: readonly string[];
+  readonly devices: readonly string[];
+  readonly deviceRequests: readonly string[];
+  readonly deviceCgroupRules: readonly string[];
+  readonly groupAdd: readonly string[];
+  readonly extraHosts: readonly string[];
+  readonly dns: readonly string[];
+  readonly dnsOptions: readonly string[];
+  readonly dnsSearch: readonly string[];
+  readonly ulimits: readonly string[];
+  readonly sysctls: readonly (readonly [string, string])[];
+  readonly links: readonly string[];
+  readonly volumesFrom: readonly string[];
+  readonly oomKillDisable: false;
+  readonly oomScoreAdj: 0;
+  readonly shmSize: 67108864;
+  readonly memoryReservation: 0;
+  readonly memorySwap: -1;
+  readonly memorySwappiness: null;
+  readonly blkioWeight: 0;
+  readonly blkioWeightDevice: readonly string[];
+  readonly blkioDeviceReadBps: readonly string[];
+  readonly blkioDeviceWriteBps: readonly string[];
+  readonly blkioDeviceReadIOps: readonly string[];
+  readonly blkioDeviceWriteIOps: readonly string[];
+  readonly cpuShares: 0;
+  readonly cpuPeriod: 0;
+  readonly cpuQuota: 0;
+  readonly cpuRealtimePeriod: 0;
+  readonly cpuRealtimeRuntime: 0;
+  readonly cpuCount: 0;
+  readonly cpuPercent: 0;
+  readonly cpusetCpus: '';
+  readonly cpusetMems: '';
+  readonly ioMaximumBandwidth: 0;
+  readonly ioMaximumIOps: 0;
+  readonly logConfigConfig: readonly (readonly [string, string])[];
+  readonly restartMaximumRetryCount: 0;
+  readonly tmpfs: readonly (readonly [string, string])[];
+  readonly storageOpt: readonly (readonly [string, string])[];
+  readonly annotations: readonly (readonly [string, string])[];
+  readonly kernelMemory: 0;
+  readonly kernelMemoryTcp: 0;
+  readonly mounts: readonly string[];
+}
+
 export interface StartupEnvelopeDockerV1 {
   readonly entrypoint: readonly string[] | null;
   readonly cmd: readonly string[] | null;
@@ -52,6 +115,7 @@ export interface StartupEnvelopeDockerV1 {
   readonly securityOpt: readonly string[];
   readonly restartPolicyName: string;
   readonly logType: string;
+  readonly execution: StartupEnvelopeExecutionDefaultsV1;
   readonly env: readonly string[];
 }
 
@@ -91,8 +155,198 @@ const ENVELOPE_KEYS = [
   'securityOpt',
   'restartPolicyName',
   'logType',
+  'execution',
   'env',
 ] as const;
+
+const EXECUTION_KEYS = [
+  'runtime',
+  'pidMode',
+  'ipcMode',
+  'utsMode',
+  'usernsMode',
+  'cgroupnsMode',
+  'cgroupParent',
+  'cgroup',
+  'isolation',
+  'init',
+  'readonlyRootfs',
+  'autoRemove',
+  'publishAllPorts',
+  'containerIdFile',
+  'consoleSize',
+  'maskedPaths',
+  'readonlyPaths',
+  'devices',
+  'deviceRequests',
+  'deviceCgroupRules',
+  'groupAdd',
+  'extraHosts',
+  'dns',
+  'dnsOptions',
+  'dnsSearch',
+  'ulimits',
+  'sysctls',
+  'links',
+  'volumesFrom',
+  'oomKillDisable',
+  'oomScoreAdj',
+  'shmSize',
+  'memoryReservation',
+  'memorySwap',
+  'memorySwappiness',
+  'blkioWeight',
+  'blkioWeightDevice',
+  'blkioDeviceReadBps',
+  'blkioDeviceWriteBps',
+  'blkioDeviceReadIOps',
+  'blkioDeviceWriteIOps',
+  'cpuShares',
+  'cpuPeriod',
+  'cpuQuota',
+  'cpuRealtimePeriod',
+  'cpuRealtimeRuntime',
+  'cpuCount',
+  'cpuPercent',
+  'cpusetCpus',
+  'cpusetMems',
+  'ioMaximumBandwidth',
+  'ioMaximumIOps',
+  'logConfigConfig',
+  'restartMaximumRetryCount',
+  'tmpfs',
+  'storageOpt',
+  'annotations',
+  'kernelMemory',
+  'kernelMemoryTcp',
+  'mounts',
+] as const;
+
+const REQUIRED_HOST_KEYS = [
+  'AutoRemove',
+  'Binds',
+  'BlkioDeviceReadBps',
+  'BlkioDeviceReadIOps',
+  'BlkioDeviceWriteBps',
+  'BlkioDeviceWriteIOps',
+  'BlkioWeight',
+  'BlkioWeightDevice',
+  'CapAdd',
+  'CapDrop',
+  'Cgroup',
+  'CgroupParent',
+  'CgroupnsMode',
+  'ConsoleSize',
+  'ContainerIDFile',
+  'CpuCount',
+  'CpuPercent',
+  'CpuPeriod',
+  'CpuQuota',
+  'CpuRealtimePeriod',
+  'CpuRealtimeRuntime',
+  'CpuShares',
+  'CpusetCpus',
+  'CpusetMems',
+  'DeviceCgroupRules',
+  'DeviceRequests',
+  'Devices',
+  'Dns',
+  'DnsOptions',
+  'DnsSearch',
+  'ExtraHosts',
+  'GroupAdd',
+  'IOMaximumBandwidth',
+  'IOMaximumIOps',
+  'IpcMode',
+  'Isolation',
+  'Links',
+  'LogConfig',
+  'MaskedPaths',
+  'Memory',
+  'MemoryReservation',
+  'MemorySwap',
+  'MemorySwappiness',
+  'NanoCpus',
+  'NetworkMode',
+  'OomKillDisable',
+  'OomScoreAdj',
+  'PidMode',
+  'PidsLimit',
+  'PortBindings',
+  'Privileged',
+  'PublishAllPorts',
+  'ReadonlyPaths',
+  'ReadonlyRootfs',
+  'RestartPolicy',
+  'Runtime',
+  'SecurityOpt',
+  'ShmSize',
+  'UTSMode',
+  'Ulimits',
+  'UsernsMode',
+  'VolumeDriver',
+  'VolumesFrom',
+] as const;
+
+const OPTIONAL_HOST_KEYS = [
+  'Annotations',
+  'Init',
+  'KernelMemory',
+  'KernelMemoryTCP',
+  'Mounts',
+  'StorageOpt',
+  'Sysctls',
+  'Tmpfs',
+] as const;
+
+const ALLOWED_HOST_KEYS = new Set<string>([...REQUIRED_HOST_KEYS, ...OPTIONAL_HOST_KEYS]);
+
+const CONFIG_ALLOWED_KEYS = new Set<string>([
+  'ArgsEscaped',
+  'AttachStderr',
+  'AttachStdin',
+  'AttachStdout',
+  'Cmd',
+  'Domainname',
+  'Entrypoint',
+  'Env',
+  'ExposedPorts',
+  'Healthcheck',
+  'Hostname',
+  'Image',
+  'Labels',
+  'OnBuild',
+  'OpenStdin',
+  'StdinOnce',
+  'StopSignal',
+  'Tty',
+  'User',
+  'Volumes',
+  'WorkingDir',
+]);
+
+const DEFAULT_MASKED_PATHS = Object.freeze([
+  '/proc/acpi',
+  '/proc/asound',
+  '/proc/interrupts',
+  '/proc/kcore',
+  '/proc/keys',
+  '/proc/latency_stats',
+  '/proc/sched_debug',
+  '/proc/scsi',
+  '/proc/timer_list',
+  '/proc/timer_stats',
+  '/sys/devices/virtual/powercap',
+  '/sys/firmware',
+] as const);
+
+const DEFAULT_READONLY_PATHS = Object.freeze([
+  '/proc/bus',
+  '/proc/fs',
+  '/proc/irq',
+  '/proc/sys',
+  '/proc/sysrq-trigger',
+] as const);
 
 const MOUNT_KEYS = ['type', 'source', 'destination', 'mode', 'rw'] as const;
 const LABEL_KEYS = ['minepanel.managed', 'minepanel.server-id'] as const;
@@ -118,6 +372,104 @@ const isStringArrayOrNull = (value: unknown): value is string[] | null =>
 
 const isNonNegativeInteger = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+const isNullOrEmptyArray = (value: unknown): boolean =>
+  value === null || (Array.isArray(value) && value.length === 0);
+
+const isAbsentNullOrEmptyRecord = (value: unknown): boolean =>
+  value === undefined || value === null || (isRecord(value) && Object.keys(value).length === 0);
+
+const isOptionalInteger = (value: unknown, expected: number): boolean =>
+  value === undefined || value === null || value === expected;
+
+const sameStringArray = (value: unknown, expected: readonly string[]): boolean =>
+  Array.isArray(value) &&
+  value.length === expected.length &&
+  expected.every((entry, index) => value[index] === entry);
+
+const validExecution = (value: unknown): value is StartupEnvelopeExecutionDefaultsV1 => {
+  if (!isRecord(value) || !hasExactKeys(value, EXECUTION_KEYS)) return false;
+  if (
+    value.runtime !== 'runc' ||
+    value.pidMode !== '' ||
+    value.ipcMode !== 'private' ||
+    value.utsMode !== '' ||
+    value.usernsMode !== '' ||
+    value.cgroupnsMode !== 'private' ||
+    value.cgroupParent !== '' ||
+    value.cgroup !== '' ||
+    value.isolation !== '' ||
+    value.init !== false ||
+    value.readonlyRootfs !== false ||
+    value.autoRemove !== false ||
+    value.publishAllPorts !== false ||
+    value.containerIdFile !== '' ||
+    value.oomKillDisable !== false ||
+    value.oomScoreAdj !== 0 ||
+    value.shmSize !== 67108864 ||
+    value.memoryReservation !== 0 ||
+    value.memorySwap !== -1 ||
+    value.memorySwappiness !== null ||
+    value.blkioWeight !== 0 ||
+    value.cpuShares !== 0 ||
+    value.cpuPeriod !== 0 ||
+    value.cpuQuota !== 0 ||
+    value.cpuRealtimePeriod !== 0 ||
+    value.cpuRealtimeRuntime !== 0 ||
+    value.cpuCount !== 0 ||
+    value.cpuPercent !== 0 ||
+    value.cpusetCpus !== '' ||
+    value.cpusetMems !== '' ||
+    value.ioMaximumBandwidth !== 0 ||
+    value.ioMaximumIOps !== 0 ||
+    value.restartMaximumRetryCount !== 0 ||
+    value.kernelMemory !== 0 ||
+    value.kernelMemoryTcp !== 0
+  ) {
+    return false;
+  }
+  if (
+    !Array.isArray(value.consoleSize) ||
+    value.consoleSize.length !== 2 ||
+    value.consoleSize[0] !== 0 ||
+    value.consoleSize[1] !== 0
+  ) {
+    return false;
+  }
+  if (
+    !sameStringArray(value.maskedPaths, DEFAULT_MASKED_PATHS) ||
+    !sameStringArray(value.readonlyPaths, DEFAULT_READONLY_PATHS)
+  ) {
+    return false;
+  }
+  for (const key of [
+    'devices',
+    'deviceRequests',
+    'deviceCgroupRules',
+    'groupAdd',
+    'extraHosts',
+    'dns',
+    'dnsOptions',
+    'dnsSearch',
+    'ulimits',
+    'sysctls',
+    'links',
+    'volumesFrom',
+    'blkioWeightDevice',
+    'blkioDeviceReadBps',
+    'blkioDeviceWriteBps',
+    'blkioDeviceReadIOps',
+    'blkioDeviceWriteIOps',
+    'logConfigConfig',
+    'tmpfs',
+    'storageOpt',
+    'annotations',
+    'mounts',
+  ] as const) {
+    if (!isStringArray(value[key]) || value[key].length !== 0) return false;
+  }
+  return true;
+};
 
 const validRunContext = (value: unknown): value is StartupEnvelopeRunContextV1 => {
   if (!isRecord(value) || !hasExactKeys(value, RUN_CONTEXT_KEYS)) return false;
@@ -217,6 +569,7 @@ const validEnvelope = (
     return false;
   }
   if (typeof value.logType !== 'string' || value.logType.length === 0) return false;
+  if (!validExecution(value.execution)) return false;
   if (!Array.isArray(value.env)) return false;
   return projectPortableEnvV2(value.env) !== null;
 };
@@ -280,6 +633,196 @@ const projectPortBindings = (
   return entries;
 };
 
+const projectExecutionDefaults = (
+  host: Record<string, unknown>,
+): StartupEnvelopeExecutionDefaultsV1 | null => {
+  if (!REQUIRED_HOST_KEYS.every((key) => Object.hasOwn(host, key))) return null;
+  if (!Object.keys(host).every((key) => ALLOWED_HOST_KEYS.has(key))) return null;
+  if (
+    host.AutoRemove !== false ||
+    !isNullOrEmptyArray(host.BlkioDeviceReadBps) ||
+    !isNullOrEmptyArray(host.BlkioDeviceReadIOps) ||
+    !isNullOrEmptyArray(host.BlkioDeviceWriteBps) ||
+    !isNullOrEmptyArray(host.BlkioDeviceWriteIOps) ||
+    host.BlkioWeight !== 0 ||
+    !isNullOrEmptyArray(host.BlkioWeightDevice) ||
+    host.Cgroup !== '' ||
+    host.CgroupParent !== '' ||
+    host.CgroupnsMode !== 'private' ||
+    !Array.isArray(host.ConsoleSize) ||
+    host.ConsoleSize.length !== 2 ||
+    host.ConsoleSize[0] !== 0 ||
+    host.ConsoleSize[1] !== 0 ||
+    host.ContainerIDFile !== '' ||
+    host.CpuCount !== 0 ||
+    host.CpuPercent !== 0 ||
+    host.CpuPeriod !== 0 ||
+    host.CpuQuota !== 0 ||
+    host.CpuRealtimePeriod !== 0 ||
+    host.CpuRealtimeRuntime !== 0 ||
+    host.CpuShares !== 0 ||
+    host.CpusetCpus !== '' ||
+    host.CpusetMems !== '' ||
+    !isNullOrEmptyArray(host.DeviceCgroupRules) ||
+    !isNullOrEmptyArray(host.DeviceRequests) ||
+    !isNullOrEmptyArray(host.Devices) ||
+    !isNullOrEmptyArray(host.Dns) ||
+    !isNullOrEmptyArray(host.DnsOptions) ||
+    !isNullOrEmptyArray(host.DnsSearch) ||
+    !isNullOrEmptyArray(host.ExtraHosts) ||
+    !isNullOrEmptyArray(host.GroupAdd) ||
+    host.IOMaximumBandwidth !== 0 ||
+    host.IOMaximumIOps !== 0 ||
+    host.IpcMode !== 'private' ||
+    host.Isolation !== '' ||
+    !isNullOrEmptyArray(host.Links) ||
+    !sameStringArray(host.MaskedPaths, DEFAULT_MASKED_PATHS) ||
+    host.MemoryReservation !== 0 ||
+    host.MemorySwap !== -1 ||
+    host.MemorySwappiness !== null ||
+    (host.OomKillDisable !== false && host.OomKillDisable !== null) ||
+    host.OomScoreAdj !== 0 ||
+    host.PidMode !== '' ||
+    host.PublishAllPorts !== false ||
+    !sameStringArray(host.ReadonlyPaths, DEFAULT_READONLY_PATHS) ||
+    host.ReadonlyRootfs !== false ||
+    host.Runtime !== 'runc' ||
+    host.ShmSize !== 67108864 ||
+    host.UTSMode !== '' ||
+    !isNullOrEmptyArray(host.Ulimits) ||
+    host.UsernsMode !== '' ||
+    host.VolumeDriver !== '' ||
+    !isNullOrEmptyArray(host.VolumesFrom) ||
+    !isAbsentNullOrEmptyRecord(host.Annotations) ||
+    !(host.Init === undefined || host.Init === null || host.Init === false) ||
+    !isOptionalInteger(host.KernelMemory, 0) ||
+    !isOptionalInteger(host.KernelMemoryTCP, 0) ||
+    !(host.Mounts === undefined || isNullOrEmptyArray(host.Mounts)) ||
+    !isAbsentNullOrEmptyRecord(host.StorageOpt) ||
+    !isAbsentNullOrEmptyRecord(host.Sysctls) ||
+    !isAbsentNullOrEmptyRecord(host.Tmpfs)
+  ) {
+    return null;
+  }
+  const logConfig = host.LogConfig;
+  if (
+    !isRecord(logConfig) ||
+    !hasExactKeys(logConfig, ['Type', 'Config']) ||
+    typeof logConfig.Type !== 'string' ||
+    logConfig.Type.length === 0 ||
+    !isRecord(logConfig.Config) ||
+    Object.keys(logConfig.Config).length !== 0
+  ) {
+    return null;
+  }
+  const restartPolicy = host.RestartPolicy;
+  if (
+    !isRecord(restartPolicy) ||
+    !hasExactKeys(restartPolicy, ['Name', 'MaximumRetryCount']) ||
+    typeof restartPolicy.Name !== 'string' ||
+    restartPolicy.Name.length === 0 ||
+    restartPolicy.MaximumRetryCount !== 0
+  ) {
+    return null;
+  }
+  return {
+    runtime: 'runc',
+    pidMode: '',
+    ipcMode: 'private',
+    utsMode: '',
+    usernsMode: '',
+    cgroupnsMode: 'private',
+    cgroupParent: '',
+    cgroup: '',
+    isolation: '',
+    init: false,
+    readonlyRootfs: false,
+    autoRemove: false,
+    publishAllPorts: false,
+    containerIdFile: '',
+    consoleSize: [0, 0],
+    maskedPaths: [...DEFAULT_MASKED_PATHS],
+    readonlyPaths: [...DEFAULT_READONLY_PATHS],
+    devices: [],
+    deviceRequests: [],
+    deviceCgroupRules: [],
+    groupAdd: [],
+    extraHosts: [],
+    dns: [],
+    dnsOptions: [],
+    dnsSearch: [],
+    ulimits: [],
+    sysctls: [],
+    links: [],
+    volumesFrom: [],
+    oomKillDisable: false,
+    oomScoreAdj: 0,
+    shmSize: 67108864,
+    memoryReservation: 0,
+    memorySwap: -1,
+    memorySwappiness: null,
+    blkioWeight: 0,
+    blkioWeightDevice: [],
+    blkioDeviceReadBps: [],
+    blkioDeviceWriteBps: [],
+    blkioDeviceReadIOps: [],
+    blkioDeviceWriteIOps: [],
+    cpuShares: 0,
+    cpuPeriod: 0,
+    cpuQuota: 0,
+    cpuRealtimePeriod: 0,
+    cpuRealtimeRuntime: 0,
+    cpuCount: 0,
+    cpuPercent: 0,
+    cpusetCpus: '',
+    cpusetMems: '',
+    ioMaximumBandwidth: 0,
+    ioMaximumIOps: 0,
+    logConfigConfig: [],
+    restartMaximumRetryCount: 0,
+    tmpfs: [],
+    storageOpt: [],
+    annotations: [],
+    kernelMemory: 0,
+    kernelMemoryTcp: 0,
+    mounts: [],
+  };
+};
+
+const validConfigExtensions = (config: Record<string, unknown>): boolean => {
+  if (!Object.keys(config).every((key) => CONFIG_ALLOWED_KEYS.has(key))) return false;
+  if (Object.hasOwn(config, 'ArgsEscaped') && config.ArgsEscaped !== false) return false;
+  for (const key of ['AttachStderr', 'AttachStdin', 'AttachStdout', 'StdinOnce'] as const) {
+    if (Object.hasOwn(config, key) && config[key] !== false) return false;
+  }
+  if (Object.hasOwn(config, 'Domainname') && config.Domainname !== '') return false;
+  if (
+    Object.hasOwn(config, 'OnBuild') &&
+    !(config.OnBuild === null || (Array.isArray(config.OnBuild) && config.OnBuild.length === 0))
+  ) {
+    return false;
+  }
+  if (Object.hasOwn(config, 'Volumes') && config.Volumes !== null) {
+    if (!isRecord(config.Volumes)) return false;
+    for (const destination of Object.keys(config.Volumes)) {
+      const spec = config.Volumes[destination];
+      if (destination !== '/data' || !isRecord(spec) || Object.keys(spec).length !== 0) {
+        return false;
+      }
+    }
+  }
+  if (Object.hasOwn(config, 'ExposedPorts') && config.ExposedPorts !== null) {
+    if (!isRecord(config.ExposedPorts)) return false;
+    for (const port of Object.keys(config.ExposedPorts)) {
+      const spec = config.ExposedPorts[port];
+      if (port !== '25565/tcp' || !isRecord(spec) || Object.keys(spec).length !== 0) {
+        return false;
+      }
+    }
+  }
+  return true;
+};
+
 /**
  * Strictly projects a raw Docker inspect into the player-read startup
  * envelope. Only the fixed envelope fields are read and unexpected label
@@ -293,6 +836,9 @@ export const projectStartupEnvelopeV1 = (rawInspect: unknown): StartupEnvelopeDo
   const host = rawInspect.HostConfig;
   const mountsRaw = rawInspect.Mounts;
   if (!isRecord(config) || !isRecord(host)) return null;
+  if (!validConfigExtensions(config)) return null;
+  const execution = projectExecutionDefaults(host);
+  if (execution === null) return null;
   if (!isStringArrayOrNull(config.Entrypoint) || !isStringArrayOrNull(config.Cmd)) return null;
   if (typeof config.WorkingDir !== 'string' || typeof config.User !== 'string') return null;
   if (typeof config.Tty !== 'boolean' || typeof config.OpenStdin !== 'boolean') return null;
@@ -380,6 +926,7 @@ export const projectStartupEnvelopeV1 = (rawInspect: unknown): StartupEnvelopeDo
     securityOpt,
     restartPolicyName: restartPolicy.Name,
     logType: logConfig.Type,
+    execution,
     env: [...env],
   };
 };
@@ -448,6 +995,68 @@ export const computeStartupEnvelopeDigestV1 = (input: unknown): string | null =>
       securityOpt: [...envelope.securityOpt],
       restartPolicyName: envelope.restartPolicyName,
       logType: envelope.logType,
+      execution: {
+        runtime: envelope.execution.runtime,
+        pidMode: envelope.execution.pidMode,
+        ipcMode: envelope.execution.ipcMode,
+        utsMode: envelope.execution.utsMode,
+        usernsMode: envelope.execution.usernsMode,
+        cgroupnsMode: envelope.execution.cgroupnsMode,
+        cgroupParent: envelope.execution.cgroupParent,
+        cgroup: envelope.execution.cgroup,
+        isolation: envelope.execution.isolation,
+        init: envelope.execution.init,
+        readonlyRootfs: envelope.execution.readonlyRootfs,
+        autoRemove: envelope.execution.autoRemove,
+        publishAllPorts: envelope.execution.publishAllPorts,
+        containerIdFile: envelope.execution.containerIdFile,
+        consoleSize: [envelope.execution.consoleSize[0], envelope.execution.consoleSize[1]],
+        maskedPaths: [...envelope.execution.maskedPaths],
+        readonlyPaths: [...envelope.execution.readonlyPaths],
+        devices: [...envelope.execution.devices],
+        deviceRequests: [...envelope.execution.deviceRequests],
+        deviceCgroupRules: [...envelope.execution.deviceCgroupRules],
+        groupAdd: [...envelope.execution.groupAdd],
+        extraHosts: [...envelope.execution.extraHosts],
+        dns: [...envelope.execution.dns],
+        dnsOptions: [...envelope.execution.dnsOptions],
+        dnsSearch: [...envelope.execution.dnsSearch],
+        ulimits: [...envelope.execution.ulimits],
+        sysctls: envelope.execution.sysctls.map(([key, value]) => [key, value]),
+        links: [...envelope.execution.links],
+        volumesFrom: [...envelope.execution.volumesFrom],
+        oomKillDisable: envelope.execution.oomKillDisable,
+        oomScoreAdj: envelope.execution.oomScoreAdj,
+        shmSize: envelope.execution.shmSize,
+        memoryReservation: envelope.execution.memoryReservation,
+        memorySwap: envelope.execution.memorySwap,
+        memorySwappiness: envelope.execution.memorySwappiness,
+        blkioWeight: envelope.execution.blkioWeight,
+        blkioWeightDevice: [...envelope.execution.blkioWeightDevice],
+        blkioDeviceReadBps: [...envelope.execution.blkioDeviceReadBps],
+        blkioDeviceWriteBps: [...envelope.execution.blkioDeviceWriteBps],
+        blkioDeviceReadIOps: [...envelope.execution.blkioDeviceReadIOps],
+        blkioDeviceWriteIOps: [...envelope.execution.blkioDeviceWriteIOps],
+        cpuShares: envelope.execution.cpuShares,
+        cpuPeriod: envelope.execution.cpuPeriod,
+        cpuQuota: envelope.execution.cpuQuota,
+        cpuRealtimePeriod: envelope.execution.cpuRealtimePeriod,
+        cpuRealtimeRuntime: envelope.execution.cpuRealtimeRuntime,
+        cpuCount: envelope.execution.cpuCount,
+        cpuPercent: envelope.execution.cpuPercent,
+        cpusetCpus: envelope.execution.cpusetCpus,
+        cpusetMems: envelope.execution.cpusetMems,
+        ioMaximumBandwidth: envelope.execution.ioMaximumBandwidth,
+        ioMaximumIOps: envelope.execution.ioMaximumIOps,
+        logConfigConfig: envelope.execution.logConfigConfig.map(([key, value]) => [key, value]),
+        restartMaximumRetryCount: envelope.execution.restartMaximumRetryCount,
+        tmpfs: envelope.execution.tmpfs.map(([key, value]) => [key, value]),
+        storageOpt: envelope.execution.storageOpt.map(([key, value]) => [key, value]),
+        annotations: envelope.execution.annotations.map(([key, value]) => [key, value]),
+        kernelMemory: envelope.execution.kernelMemory,
+        kernelMemoryTcp: envelope.execution.kernelMemoryTcp,
+        mounts: [...envelope.execution.mounts],
+      },
       env: envCommitments,
     },
   };

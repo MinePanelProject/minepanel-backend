@@ -71,9 +71,13 @@ All existing B1 run/artifact/config/mode/revision/bind-source/DB/receipt/slot ru
   registry, drops invalid/ambiguous duplicates, and keeps per-enrollment clock
   high-water/fault latching in memory. Capture validation and admission are bound to the
   application registry that minted the capture; copied captures, foreign-registry
-  captures and fabricated handles fail closed. The registry factory is test-only
-  (`createSealedEnrollmentRegistryForTests`, guarded by `NODE_ENV=test`) and production
-  keeps no `createSealedEnrollmentRegistry` export. Environment, database, Docker labels,
+  captures and fabricated handles fail closed. Production exports no registry factory
+  under any name; the test-only registry helper lives in
+  `test/support/enrollment-registry-fixture.ts` (outside the production build), reloads the
+  loader in isolation with a mocked generated input module and uses the test-mode-only
+  shared per-registry state lookup. The seal gate asserts the loaded production module's
+  exact closed export surface, rejects any factory-like/unexpected export and proves the
+  loaded registry remains empty with zero handles. Environment, database, Docker labels,
   mounts, workspace files and request input never populate or widen the registry.
 - Reviewed canary overlay procedure (second clean export only, never normal CI):
   1. Review and sanitize one `sealed-enrollment.v1` JSON input containing only the closed
@@ -108,15 +112,25 @@ All existing B1 run/artifact/config/mode/revision/bind-source/DB/receipt/slot ru
 ## Startup-envelope commitment
 
 `src/player-management/evidence/startup-envelope.ts` implements
-`minepanel.player-read-startup.v1`: fixed-order run context plus Docker envelope
-(entrypoint/cmd, working directory, user/tty/stdin, exact managed labels, binds/mounts,
-network/port mappings, resource limits, restart policy, log type, privilege/capabilities/
-security options and exact env key set). Each allowed env value (and any allowed
-secret-bearing field) is represented only by HMAC-SHA-256 under a dedicated random 256-bit
-per-run key over the canonical JSON array of schema tag, domain, run context, field/key and
-exact raw value; the projection is hashed with SHA-256. Wrong/missing key, unexpected
-fields or allowlist violations return null. Raw env values/RCON secrets are never returned,
-stored in enrollment/evidence, logged or emitted in artifacts.
+`minepanel.player-read-startup.v1`: fixed-order run context plus the complete Docker
+envelope (entrypoint/cmd, working directory, user/tty/stdin, exact managed labels,
+binds/mounts, network/port mappings, resource limits, restart policy, log type,
+privilege/capabilities/security options and the full HostConfig execution contract).
+The typed execution projection and HMAC commitment cover every observed Docker 29
+HostConfig field: exact allowlist of the real inspected baseline with `Runtime` (`runc`),
+`PidMode`/`IpcMode`/`UTSMode`/`UsernsMode`/`CgroupnsMode`/`CgroupParent`, `Init`,
+`ReadonlyRootfs`, devices/device-requests/device-cgroup-rules, group-add/extra-hosts,
+DNS/DNS-options/DNS-search, ulimits, sysctls, OOM settings, masked/readonly paths, tmpfs,
+storage-opt, annotations, console size, all CPU/memory/block-I/O limit fields, shm size,
+log-config options and restart retry count normalized or rejected as non-default; any
+unexpected or missing HostConfig/Config field, unknown mount/volume/port shape or
+exec-affecting override returns null instead of being ignored. Each allowed env value
+(and any allowed secret-bearing field) is represented only by HMAC-SHA-256 under a
+dedicated random 256-bit per-run key over the canonical JSON array of schema tag, domain,
+run context, field/key and exact raw value; the projection is hashed with SHA-256.
+Wrong/missing key, unexpected fields or allowlist violations return null. Raw env
+values/RCON secrets are never returned, stored in enrollment/evidence, logged or emitted
+in artifacts.
 
 The commitment is live in the production boundary: `DockerPlayerReadProofSource` requires
 the bootstrapped key and calls `DockerService.inspectPlayerReadRuntime`, which inspects the
@@ -165,13 +179,16 @@ allowlist, mixed/ambiguous/swapped/forged/foreign-registry/copied captures and f
 handles, expiry boundary cases (a)-(d) including zero ExecCreate/ExecStart before start,
 withheld snapshot after start/reply and expiry exactly between the post-reply check and the
 synchronous release sink, clock regression/invalid samples/latching, synchronous release
-ordering and sink-failure/unknown-hold settlement, startup-envelope projection from real
-Docker inspect and HMAC commitment determinism/secret/non-leakage, one-shot bootstrap key
+ordering and sink-failure/unknown-hold settlement, startup-envelope projection from a
+full real Docker 29 inspect baseline and one-field drift for every runtime/namespace/
+device/network/exec prerequisite, HMAC commitment determinism/secret/non-leakage,
+one-shot bootstrap key
 provider (empty build no read, TTY/missing/malformed/oversized/timeout rejection), the real
 production boundary (DockerService + proof adapter + key provider) for correct/wrong/missing
 key and changed secret/field/run with zero exec, normal-build empty/override/flag-on
 unsupported/no-inspect/no-exec, exact seal-gate hash/loaded-value/working-tree contamination
-tests, generator CI/containment tests, and existing B1 Phase 1/2 admission/lifecycle/
+tests with multiple factory-like export names and exact production export surface,
+generator CI/containment tests, and existing B1 Phase 1/2 admission/lifecycle/
 ownership true-boundary suites on PG16 and PG17.
 
 ## Real Vanilla 1.21.1 fixture blocker (2026-12-23)

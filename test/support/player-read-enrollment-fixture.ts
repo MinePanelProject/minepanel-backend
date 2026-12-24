@@ -8,7 +8,6 @@
 import type { RuntimeTargetTuple } from 'src/docker/runtime-target-identity';
 import type { SealedEnrollmentHandle } from 'src/player-management/evidence/sealed-enrollment';
 import {
-  createSealedEnrollmentRegistryForTests,
   listSealedEnrollmentHandles,
   SEALED_ENROLLMENT_SCHEMA_V1,
   type SealedEnrollmentInputV1,
@@ -26,6 +25,7 @@ import {
   computePortableProfileDigestV2,
   type PortableProfileV2,
 } from 'src/player-management/player-read-profile';
+import { createSealedEnrollmentRegistryForTests } from './enrollment-registry-fixture';
 
 export const FIXTURE_RUNTIME_CONFIG_DIGEST = 'b'.repeat(64);
 export const FIXTURE_STARTUP_ENVELOPE_DIGEST = 'e'.repeat(64);

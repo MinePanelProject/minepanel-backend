@@ -180,15 +180,47 @@ describe('sealed-enrollment build gate (exact hashes and loaded values)', () => 
     expect(modifiedResult.stderr).toContain('modified, staged or untracked');
   });
 
-  it('fails when the production registry exports a factory or loads a nonempty enrollment', () => {
-    const factory = makeFixture();
+  it('fails when the production registry exports any factory or loads a nonempty enrollment', () => {
+    for (const factoryName of [
+      'createSealedEnrollmentRegistry',
+      'createSealedEnrollmentRegistryForTests',
+      'buildRegistry',
+      'mintSealedEnrollment',
+      'makeEnrollmentRegistry',
+      'registryFactory',
+      'loadEnrollmentRegistryForTests',
+    ]) {
+      const factory = makeFixture();
+      writeFileSync(
+        path.join(factory, REGISTRY_REL),
+        `${readFileSync(path.join(factory, REGISTRY_REL), 'utf8')}\nexport const ${factoryName} = () => null;\n`,
+      );
+      const factoryResult = runGate(factory);
+      expect(`${factoryName}:${String(factoryResult.status === 0)}`).toBe(`${factoryName}:false`);
+      expect(factoryResult.stderr).toContain('exports a registry factory');
+      expect(factoryResult.stderr).toContain(factoryName);
+    }
+
+    const extraExport = makeFixture();
     writeFileSync(
-      path.join(factory, REGISTRY_REL),
-      `${readFileSync(path.join(factory, REGISTRY_REL), 'utf8')}\nexport const createSealedEnrollmentRegistry = () => null;\n`,
+      path.join(extraExport, REGISTRY_REL),
+      `${readFileSync(path.join(extraExport, REGISTRY_REL), 'utf8')}\nexport const extraExport = 1;\n`,
     );
-    const factoryResult = runGate(factory);
-    expect(factoryResult.status).not.toBe(0);
-    expect(factoryResult.stderr).toContain('exports a registry factory');
+    const extraExportResult = runGate(extraExport);
+    expect(extraExportResult.status).not.toBe(0);
+    expect(extraExportResult.stderr).toContain('exports unexpected symbols');
+
+    const missingExport = makeFixture();
+    writeFileSync(
+      path.join(missingExport, REGISTRY_REL),
+      readFileSync(path.join(missingExport, REGISTRY_REL), 'utf8').replace(
+        'export const sameSealedEnrollmentCapture =',
+        'const sameSealedEnrollmentCapture =',
+      ),
+    );
+    const missingExportResult = runGate(missingExport);
+    expect(missingExportResult.status).not.toBe(0);
+    expect(missingExportResult.stderr).toContain('missing expected exports');
 
     const nonemptyRegistry = makeFixture();
     const input = makeSealedEnrollmentInput({

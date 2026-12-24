@@ -71,6 +71,7 @@ import {
   RUNTIME_TEST_STARTED_AT,
   RUNTIME_TEST_STARTED_AT_CANONICAL,
   runtimeBindSource,
+  setInspectPath,
 } from './support/runtime-inspect-fixture';
 import { assertSafeTestDatabase } from './test-database';
 
@@ -1597,6 +1598,64 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     );
     expect(changedField.error?.reason).toBe('enrollment_mismatch');
     expect(changedField.execCalls).toBe(0);
+
+    const executionDrifts: ReadonlyArray<
+      readonly [string, (raw: ReturnType<typeof rawFor>) => void]
+    > = [
+      ['runtime', (raw) => setInspectPath(raw, ['HostConfig', 'Runtime'], 'kata-runtime')],
+      ['pid mode', (raw) => setInspectPath(raw, ['HostConfig', 'PidMode'], 'host')],
+      ['ipc mode', (raw) => setInspectPath(raw, ['HostConfig', 'IpcMode'], 'host')],
+      ['uts mode', (raw) => setInspectPath(raw, ['HostConfig', 'UTSMode'], 'host')],
+      ['user namespace', (raw) => setInspectPath(raw, ['HostConfig', 'UsernsMode'], 'host')],
+      ['cgroup namespace', (raw) => setInspectPath(raw, ['HostConfig', 'CgroupnsMode'], 'host')],
+      ['cgroup parent', (raw) => setInspectPath(raw, ['HostConfig', 'CgroupParent'], '/other')],
+      ['init', (raw) => setInspectPath(raw, ['HostConfig', 'Init'], true)],
+      [
+        'devices',
+        (raw) => setInspectPath(raw, ['HostConfig', 'Devices'], [{ PathOnHost: '/dev/x' }]),
+      ],
+      [
+        'device requests',
+        (raw) => setInspectPath(raw, ['HostConfig', 'DeviceRequests'], [{ Driver: 'nvidia' }]),
+      ],
+      ['extra hosts', (raw) => setInspectPath(raw, ['HostConfig', 'ExtraHosts'], ['evil:1.2.3.4'])],
+      ['dns', (raw) => setInspectPath(raw, ['HostConfig', 'Dns'], ['8.8.8.8'])],
+      ['group add', (raw) => setInspectPath(raw, ['HostConfig', 'GroupAdd'], ['root'])],
+      ['ulimits', (raw) => setInspectPath(raw, ['HostConfig', 'Ulimits'], [{ Name: 'nofile' }])],
+      [
+        'sysctls',
+        (raw) => setInspectPath(raw, ['HostConfig', 'Sysctls'], { 'net.ipv4.ip_forward': '1' }),
+      ],
+      ['oom score', (raw) => setInspectPath(raw, ['HostConfig', 'OomScoreAdj'], 100)],
+      ['oom kill disable', (raw) => setInspectPath(raw, ['HostConfig', 'OomKillDisable'], true)],
+      ['readonly rootfs', (raw) => setInspectPath(raw, ['HostConfig', 'ReadonlyRootfs'], true)],
+      [
+        'unexpected host field',
+        (raw) => setInspectPath(raw, ['HostConfig', 'SecretField'], 'secret-raw-echo'),
+      ],
+      [
+        'unexpected config field',
+        (raw) => setInspectPath(raw, ['Config', 'SecretOverride'], 'secret-raw-echo'),
+      ],
+      [
+        'log config options',
+        (raw) =>
+          setInspectPath(raw, ['HostConfig', 'LogConfig', 'Config'], {
+            'max-size': 'secret-raw-echo',
+          }),
+      ],
+    ];
+    for (const [name, mutate] of executionDrifts) {
+      const driftedRaw = rawFor();
+      mutate(driftedRaw);
+      const drift = await runScenario(() => driftedRaw, `${keyHex}\n`);
+      expect(`${name}:${String(drift.error?.reason)}`).toBe(`${name}:unsupported`);
+      expect(drift.execCalls).toBe(0);
+      expect(drift.releases).toHaveLength(0);
+      const emitted = JSON.stringify(drift);
+      expect(emitted).not.toContain(keyHex);
+      expect(emitted).not.toContain('secret-raw-echo');
+    }
 
     const wrongKey = await runScenario(() => baseRaw, `${'9'.repeat(64)}\n`);
     expect(wrongKey.error?.reason).toBe('enrollment_mismatch');

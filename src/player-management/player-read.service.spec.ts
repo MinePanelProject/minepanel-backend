@@ -11,6 +11,7 @@ import {
   RconStartDeniedError,
   RconTargetBusyError,
 } from 'src/servers/rcon-admission.service';
+import { createSealedEnrollmentRegistryForTests } from '../../test/support/enrollment-registry-fixture';
 import {
   type EnrollmentFixtureOptions,
   FIXTURE_APPROVED_AT_MS,
@@ -20,7 +21,6 @@ import {
   makeSealedRegistryFor,
 } from '../../test/support/player-read-enrollment-fixture';
 import {
-  createSealedEnrollmentRegistryForTests,
   type SealedEnrollmentHandle,
   type SealedEnrollmentInputV1,
   type SealedEnrollmentRegistry,
