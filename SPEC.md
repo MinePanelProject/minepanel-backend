@@ -866,7 +866,7 @@ and 23 h admission. Authority detector, PENDING seal, drain/health gauge/runbook
 and real-Docker/Pi gates remain pending: keep it off. See
 `docs/scheduled-tasks.md`.
 
-### 17.2.8 Player management — owner decisions 2026-12-23 `[IMPLEMENTED Slice A1 + B1 Phase 1 + B1 Phase 2 + B2.1 internal (flag-off); B2.2 public reads/C/D pending]`
+### 17.2.8 Player management — owner decisions 2026-12-23 `[IMPLEMENTED Slice A1 + B1 Phase 1 + B1 Phase 2 + B2.1 internal + B2.2 public reads (flag-off); enablement/C/D pending]`
 
 `SERVER_PLAYER_MANAGEMENT_ENABLED=false` and `SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED=false` gate item 11.
 The owner adopted the following product and security direction; it supersedes Vanilla-only pilot
@@ -949,8 +949,14 @@ and frozen, `APPROVED_CAPABILITY_EVIDENCE` holds four reviewed Vanilla 1.21.1 re
 `roster.list`/`whitelist.list`, and both flags remain false. B2.2 is limited to the exact two public
 GET routes (`/api/servers/:id/player-management/online` and `/whitelist`), consuming that bounded
 private read adapter behind the same flags; whitelist remains ADMIN-only pending inventory/sign-off,
-no write/journal/migration exists, and the pre-merge Pi capacity gate plus real-canary review
-remain required. The B2.2 implementation is not yet merged or enabled.
+no write/journal/migration exists. B2.2 is merged flag-off at `50f7f7211297ff8adeab8bb570a9e0d675a5edb7`
+(stages `67fbae4`/`b2c412a`/`a2c0b5e`/`e758077`, evidence docs `133484c`): full 3×3 Pi capacity gate
+`20261224T191256Z-f20246` PASSed under owner decision `af0f6ea` (GC steady RSS −4.63 MiB mean / −5.04
+max arm vs 64 MiB, raw +13.46 MiB mean / +1 peak, core p95 +4.48%, CPU +3.29 pp, contention/coverage/
+auth clean; auxiliary off-arm `rssLeakGuard` false positive documented) and Argus review PASS / READY TO
+MERGE flag-off (`workspaces/argus/minepanel-item11-B2.2-full-gate-review-20261224.md`). Both flags
+remain false, no enablement is claimed; B1 Phase 1 deployment gate for enabled console/telemetry,
+public read-route enablement, memory-limit-enforced future capture and C/D writes remain open.
 
 Owner decision 2026-12-24 (B2.2 capacity-gate methodology): the premerge Pi capacity gate uses a
 GC-stabilized steady-state RSS metric per the Argus protocol (same canary/build, 3 off + 3 on arms,

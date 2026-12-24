@@ -1,14 +1,14 @@
 # Player Management Item 11 B2.2 — premerge evidence (Stages 1–7c + full 3×3 gate)
 
-Status: premerge branch evidence; full 3×3 Pi capacity gate PASS reviewed by Argus
+Status: merged flag-off into `master` at `50f7f7211297ff8adeab8bb570a9e0d675a5edb7`;
+full 3×3 Pi capacity gate PASS reviewed by Argus
 (`workspaces/argus/minepanel-item11-B2.2-full-gate-review-20261224.md`, READY TO
-MERGE flag-off); not yet merged or pushed. Base `09d0573`; Stage 1 `67fbae4`;
+MERGE flag-off); pushed with the following docs closure commit. Base `09d0573`; Stage 1 `67fbae4`;
 Stage 2 `b2c412a`; Stage 3 `a2c0b5e`; Stage 5 fix `e758077`; Stage 7a docs
 `8b517b6`; Stage 7c docs `c369c28`; full-gate run `20261224T191256Z-f20246` on
-Pi. Both flags remain default `false` (`SERVER_PLAYER_MANAGEMENT_ENABLED=false`,
+Pi; branch evidence docs commit `133484c`. Both flags remain default `false` (`SERVER_PLAYER_MANAGEMENT_ENABLED=false`,
 `SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED=false`). No public enablement claim;
-Pi capacity gate PASSed under owner decision `af0f6ea`; merge/push and final
-canonical docs reconciliation remain pending.
+Pi capacity gate PASSed under owner decision `af0f6ea`.
 
 ## Contract (current implementation, B2.2)
 
@@ -447,8 +447,7 @@ merge/push; flags remain default false and no enablement. P2 notes only (raw
 
 ### Pending
 
-Aether merge/push of `feat/player-management-b2.2` and canonical docs
-reconciliation (`SPEC.md`, `ROADMAP.md`, `roadmap.json`); B1 Phase 1 deployment
-gate for enabled console/telemetry, public read-route enablement (flags remain
-off), memory-limit-enforced future capture and C/D writes remain open; no
-enablement.
+Merged at `50f7f72`; canonical docs reconciliation in the following docs commit.
+B1 Phase 1 deployment gate for enabled console/telemetry, public read-route
+enablement (flags remain off), memory-limit-enforced future capture and C/D
+writes remain open; no enablement.
