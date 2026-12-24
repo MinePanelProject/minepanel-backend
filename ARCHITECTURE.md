@@ -105,7 +105,10 @@ runs before `helmet`/`cookieParser`/validation: flag off/invalid makes every pat
 uniform bodyless `Cache-Control: no-store` 404; when on it admits only the exact raw canonical
 `/api/servers/<uuid>/player-management/{online,whitelist}` GET and valid OPTIONS preflight, returns fixed
 ingress 400/403 envelopes, applies route-scoped no-store/CORS (bypassing global CORS only for that
-subtree), and never rewrites aliases. Admitted GETs then pass the existing global guard order
+subtree), and never rewrites aliases. Nest's global body parser remains installed; rejected requests
+never reach it and admitted GETs carry zero-byte framing, so the parser receives no bytes. Ingress 400
+envelopes intentionally have no route CORS (wrong-shape/pre-guard 400); canonical route CORS is only on
+recognized GETs and allowed-origin errors. Admitted GETs then pass the existing global guard order
 (`JwtAuthGuard` → `RolesGuard` → `PermissionsGuard` → `ThrottlerGuard`) to the narrow
 `PlayerReadController`; a controller-scoped `PlayerReadHttpFilter` normalizes guard/controller/service
 errors for those two handlers, and `PlayerReadBudget` charges a shared bounded principal/host monotone
