@@ -146,6 +146,36 @@ export const runtimeDriftCases = (
         ],
       ),
     ],
+    [
+      'dataMountMode empty readonly',
+      set(
+        ['Mounts'],
+        [
+          {
+            Type: 'bind',
+            Source: context.bindSource,
+            Destination: '/data',
+            Mode: '',
+            RW: false,
+          },
+        ],
+      ),
+    ],
+    [
+      'dataMountMode other writable',
+      set(
+        ['Mounts'],
+        [
+          {
+            Type: 'bind',
+            Source: context.bindSource,
+            Destination: '/data',
+            Mode: 'rwm',
+            RW: true,
+          },
+        ],
+      ),
+    ],
     ['startedAt', set(['State', 'StartedAt'], '2026-01-02T00:00:00.000Z')],
   ];
 };

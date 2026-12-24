@@ -18,6 +18,12 @@ import postgres from 'postgres';
 import type { DrizzleDB } from 'src/db/db.module';
 import * as schema from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
+import type { SealedEnrollmentRegistry } from 'src/player-management/evidence/sealed-enrollment';
+import {
+  computeStartupEnvelopeDigestV1,
+  projectStartupEnvelopeV1,
+} from 'src/player-management/evidence/startup-envelope';
+import { StdinStartupEnvelopeKeyProvider } from 'src/player-management/evidence/startup-envelope-key';
 import {
   type ApprovedCapabilityRecord,
   CapabilityLevel,
@@ -31,9 +37,14 @@ import {
   PlayerReadError,
   type PlayerReadKind,
   type PlayerReadOperation,
+  type PlayerReadPreparedResponse,
   type PlayerReadProofResult,
   type PlayerReadProofSource,
 } from 'src/player-management/player-read.types';
+import {
+  computePortableProfileDigestV2,
+  PLAYER_READ_IMAGE_BASELINE_ENV_V2,
+} from 'src/player-management/player-read-profile';
 import { DockerPlayerReadProofSource } from 'src/player-management/player-read-proof-source';
 import {
   type FenceTx,
@@ -50,18 +61,28 @@ import {
 } from 'src/servers/rcon-admission.service';
 import type { ServerTargetTuple } from 'src/servers/target-identity';
 import {
+  type EnrollmentFixtureOptions,
+  FIXTURE_APPROVED_AT_MS,
+  makeEnrollmentBoundProof,
+  makePortableProfileV2,
+  makeSealedEnrollmentInput,
+  makeSealedRegistryFor,
+} from './support/player-read-enrollment-fixture';
+import {
   makeRuntimeContainerInspect,
   RUNTIME_TEST_IMAGE_ID,
   RUNTIME_TEST_STARTED_AT,
   RUNTIME_TEST_STARTED_AT_CANONICAL,
   runtimeBindSource,
+  setInspectPath,
 } from './support/runtime-inspect-fixture';
 import { assertSafeTestDatabase } from './test-database';
 
 jest.setTimeout(40_000);
 
 const CONFIG_DIGEST = 'c'.repeat(64);
-const WRAPPER = '\x1b[0m\n';
+const BASE_WALL = FIXTURE_APPROVED_AT_MS + 1_000;
+const WRAPPER = '\n';
 
 const frame = (type: number, payload: string): Buffer => {
   const body = Buffer.from(payload, 'utf8');
@@ -92,14 +113,21 @@ const makeStream = (chunks: Buffer[], end = true): PassThrough => {
   return stream;
 };
 
+const portableDigestFor = (onlineMode: boolean): string => {
+  const digest = computePortableProfileDigestV2(makePortableProfileV2({ onlineMode }));
+  if (digest === null) throw new Error('e2e portable profile fixture invalid');
+  return digest;
+};
+
 const profileProof = (onlineMode: boolean): ProviderRuntimeProof => ({
   artifactIdentity: RUNTIME_TEST_IMAGE_ID,
   runtimeIdentity: 'vanilla-1.21.1',
-  configDigest: CONFIG_DIGEST,
+  configDigest: portableDigestFor(onlineMode),
   mode: onlineMode ? 'ONLINE' : 'OFFLINE',
   provenance: 'MANAGED_CONTAINER',
   modifiedOrOverridden: false,
-  evidenceVersion: 1,
+  evidenceVersion: 2,
+  profileSchema: 'minepanel.player-read-profile.v2',
 });
 
 const approvedFor = (onlineMode: boolean): ApprovedCapabilityRecord => ({
@@ -111,44 +139,48 @@ const approvedFor = (onlineMode: boolean): ApprovedCapabilityRecord => ({
     source: 'REAL_PRODUCER_FIXTURE',
     realProducerProof: true,
     reference: 'e2e-fixture-vanilla-1.21.1',
-    fixtureVersion: 1,
+    fixtureVersion: 2,
   },
   proof: profileProof(onlineMode),
 });
 
-const proofFor = (server: schema.Server, kind: PlayerReadKind): BoundReadProof => {
-  const containerId = server.containerId ?? '';
-  const onlineMode = server.onlineMode === true;
-  return {
+interface EnrollmentFixture {
+  readonly input: ReturnType<typeof makeSealedEnrollmentInput>;
+  readonly registry: SealedEnrollmentRegistry;
+  readonly handle: ReturnType<typeof makeSealedRegistryFor>['handle'];
+}
+
+const enrollmentForServer = (
+  server: schema.Server,
+  overrides?: Partial<EnrollmentFixtureOptions>,
+): EnrollmentFixture => {
+  const input = makeSealedEnrollmentInput({
     serverId: server.id,
-    containerId,
-    kind,
-    runIdentity: RUNTIME_TEST_STARTED_AT_CANONICAL,
-    runtime: {
-      containerId,
-      managedLabel: 'true',
-      serverLabel: server.id,
-      running: true,
-      paused: false,
-      restarting: false,
-      imageId: RUNTIME_TEST_IMAGE_ID,
-      effectiveConfigDigest: CONFIG_DIGEST,
-      dataMountKind: 'bind',
-      dataMountDestination: '/data',
-      dataMountSource: runtimeBindSource(server.id),
-      dataMountMode: 'rw',
-      startedAt: RUNTIME_TEST_STARTED_AT_CANONICAL,
-    },
-    provider: PlayerProvider.VANILLA,
-    version: '1.21.1',
-    profile: {
-      provider: PlayerProvider.VANILLA,
-      version: '1.21.1',
-      proof: profileProof(onlineMode),
-    },
-    evidenceRevision: 'e2e-fixture-revision-1',
-  };
+    containerId: server.containerId ?? '',
+    startedAt: RUNTIME_TEST_STARTED_AT_CANONICAL,
+    imageId: RUNTIME_TEST_IMAGE_ID,
+    onlineMode: server.onlineMode === true,
+    runtimeConfigDigest: CONFIG_DIGEST,
+    artifactRuntimeIdentity: 'vanilla-1.21.1',
+    approvedAtEpochMs: FIXTURE_APPROVED_AT_MS,
+    expiresAtEpochMs: FIXTURE_APPROVED_AT_MS + 600_000,
+    ...overrides,
+  });
+  const { registry, handle } = makeSealedRegistryFor(input);
+  return { input, registry, handle };
 };
+
+const proofFor = (
+  server: schema.Server,
+  kind: PlayerReadKind,
+  enrollment: EnrollmentFixture,
+): BoundReadProof =>
+  makeEnrollmentBoundProof({
+    input: enrollment.input,
+    handle: enrollment.handle,
+    kind,
+    bindSource: runtimeBindSource(server.id),
+  });
 
 const makeOwnership = () => {
   let epoch: number | null = 1;
@@ -177,6 +209,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
   let modId: string;
   let nextPort = 27_000;
   let monotonicNow = performance.now();
+  let wallNow = BASE_WALL;
   const trackedServers: string[] = [];
 
   let inspectImpl: (containerId: string) => Promise<unknown>;
@@ -226,6 +259,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       ownership,
       {
         now: () => monotonicNow,
+        wallNow: () => wallNow,
         bootStartedAt: 0,
         lockTimeoutMs: 3_000,
         statementTimeoutMs: 5_000,
@@ -302,16 +336,18 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       target: ServerTargetTuple,
       kind: PlayerReadKind,
     ) => Promise<void> | void,
-  ): PlayerReadProofSource & { inspect: jest.Mock } => {
+    enrollmentOverride?: EnrollmentFixture,
+  ): PlayerReadProofSource & { inspect: jest.Mock; enrollment: EnrollmentFixture } => {
+    const enrollment = enrollmentOverride ?? enrollmentForServer(server);
     let calls = 0;
     const inspect = jest.fn(
       async (target: ServerTargetTuple, kind: PlayerReadKind): Promise<PlayerReadProofResult> => {
         calls += 1;
         await onInspect?.(calls, target, kind);
-        return { ok: true, proof: proofFor(server, kind) };
+        return { ok: true, proof: proofFor(server, kind, enrollment) };
       },
     );
-    return { inspect };
+    return { inspect, enrollment };
   };
 
   const serviceFor = (input: {
@@ -319,15 +355,26 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     proofSource: PlayerReadProofSource;
     docker?: DockerService;
     approved?: readonly ApprovedCapabilityRecord[];
-  }): PlayerReadService =>
-    new PlayerReadService(
+    enrollment?: EnrollmentFixture;
+  }): PlayerReadService => {
+    const sourceEnrollment = (
+      input.proofSource as PlayerReadProofSource & { enrollment?: EnrollmentFixture }
+    ).enrollment;
+    const enrollment = input.enrollment ?? sourceEnrollment;
+    if (enrollment === undefined) {
+      throw new Error('e2e service requires a sealed enrollment fixture');
+    }
+    return new PlayerReadService(
       new ConfigService({ SERVER_PLAYER_MANAGEMENT_ENABLED: 'true' }),
       input.admission,
       input.proofSource,
       input.docker ?? dockerFor(),
       db as unknown as DrizzleDB,
       input.approved ?? [approvedFor(true), approvedFor(false)],
+      enrollment.registry,
+      { wallNow: () => wallNow, monotonicNow: () => monotonicNow },
     );
+  };
 
   const caller = (userId: string, expiresAt: number = Date.now() + 600_000) => ({
     userId,
@@ -335,6 +382,40 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
   });
   const roster: PlayerReadOperation = { kind: 'roster.list' };
   const whitelist: PlayerReadOperation = { kind: 'whitelist.list' };
+
+  type ReleasedRead = PlayerReadPreparedResponse & {
+    readonly type: 'roster' | 'whitelist';
+    readonly observedAt: Date;
+  };
+
+  const runRead = async (
+    service: PlayerReadService,
+    principal: { userId: string; accessExpiresAtEpochMs?: number },
+    serverId: string,
+    operation: PlayerReadOperation,
+    extraOptions?: { signal?: AbortSignal },
+  ): Promise<ReleasedRead> => {
+    const releases: PlayerReadPreparedResponse[] = [];
+    await service.executePlayerRead(principal, serverId, operation, {
+      ...extraOptions,
+      release: (prepared) => {
+        releases.push(prepared);
+      },
+    });
+    if (releases.length !== 1) throw new Error('expected exactly one release');
+    const released = releases[0];
+    if (released === undefined) throw new Error('expected release');
+    const parsed = JSON.parse(released.body) as {
+      observedAt?: unknown;
+      [key: string]: unknown;
+    };
+    return {
+      ...released,
+      ...parsed,
+      type: operation.kind === 'roster.list' ? 'roster' : 'whitelist',
+      observedAt: new Date(String(parsed.observedAt)),
+    };
+  };
 
   const rejection = async (promise: Promise<unknown>): Promise<PlayerReadError> => {
     const error = await promise.then(
@@ -374,6 +455,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
 
   beforeEach(() => {
     monotonicNow = RCON_BOOT_BARRIER_MS;
+    wallNow = BASE_WALL;
     inspectImpl = () => Promise.resolve({});
     execImpl = () => Promise.resolve({});
   });
@@ -418,7 +500,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       .select()
       .from(schema.auditLog)
       .where(eq(schema.auditLog.targetId, server.id));
-    const result = await service.executePlayerRead(caller(adminId), server.id, roster);
+    const result = await runRead(service, caller(adminId), server.id, roster);
     expect(result).toMatchObject({
       type: 'roster',
       count: 2,
@@ -435,9 +517,10 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       .where(eq(schema.auditLog.targetId, server.id));
     expect(auditAfter).toHaveLength(auditBefore.length);
     // Slot released by the terminal receipt: an immediate second read succeeds.
-    await expect(
-      service.executePlayerRead(caller(adminId), server.id, roster),
-    ).resolves.toMatchObject({ type: 'roster', count: 2 });
+    await expect(runRead(service, caller(adminId), server.id, roster)).resolves.toMatchObject({
+      type: 'roster',
+      count: 2,
+    });
   });
 
   it('applies ADMIN-only whitelist and MOD SERVER_PLAYER_ROSTER_READ ordering', async () => {
@@ -450,9 +533,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       approved: [approvedFor(true)],
     });
 
-    await expect(
-      service.executePlayerRead(caller(adminId), server.id, whitelist),
-    ).resolves.toMatchObject({
+    await expect(runRead(service, caller(adminId), server.id, whitelist)).resolves.toMatchObject({
       type: 'whitelist',
       players: [{ name: 'Alice' }],
     });
@@ -464,12 +545,12 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       execCalls += 1;
       return before(options, containerId);
     };
-    expect(
-      (await rejection(service.executePlayerRead(caller(modId), server.id, roster))).reason,
-    ).toBe('forbidden');
-    expect(
-      (await rejection(service.executePlayerRead(caller(modId), server.id, whitelist))).reason,
-    ).toBe('forbidden');
+    expect((await rejection(runRead(service, caller(modId), server.id, roster))).reason).toBe(
+      'forbidden',
+    );
+    expect((await rejection(runRead(service, caller(modId), server.id, whitelist))).reason).toBe(
+      'forbidden',
+    );
 
     // Roster grant admits MOD roster reads only; whitelist stays ADMIN-only.
     await db.insert(schema.modPermissions).values({
@@ -478,15 +559,13 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       serverId: server.id,
     });
     execImpl = execFor(rosterReply(['Alice']));
-    await expect(
-      service.executePlayerRead(caller(modId), server.id, roster),
-    ).resolves.toMatchObject({
+    await expect(runRead(service, caller(modId), server.id, roster)).resolves.toMatchObject({
       type: 'roster',
       count: 1,
     });
-    expect(
-      (await rejection(service.executePlayerRead(caller(modId), server.id, whitelist))).reason,
-    ).toBe('forbidden');
+    expect((await rejection(runRead(service, caller(modId), server.id, whitelist))).reason).toBe(
+      'forbidden',
+    );
     expect(execCalls).toBe(0);
 
     // WHITELIST_MANAGEMENT never implies the new read permission or ADMIN-only whitelist.
@@ -496,12 +575,12 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       permission: 'WHITELIST_MANAGEMENT',
       serverId: server.id,
     });
-    expect(
-      (await rejection(service.executePlayerRead(caller(modId), server.id, roster))).reason,
-    ).toBe('forbidden');
-    expect(
-      (await rejection(service.executePlayerRead(caller(modId), server.id, whitelist))).reason,
-    ).toBe('forbidden');
+    expect((await rejection(runRead(service, caller(modId), server.id, roster))).reason).toBe(
+      'forbidden',
+    );
+    expect((await rejection(runRead(service, caller(modId), server.id, whitelist))).reason).toBe(
+      'forbidden',
+    );
   });
 
   it('fails closed for hidden, stopped and expired callers without touching Docker', async () => {
@@ -517,9 +596,9 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource: fixtureProofSource(hidden),
       approved: [approvedFor(true)],
     });
-    expect(
-      (await rejection(hiddenService.executePlayerRead(caller(modId), hidden.id, roster))).reason,
-    ).toBe('not_found');
+    expect((await rejection(runRead(hiddenService, caller(modId), hidden.id, roster))).reason).toBe(
+      'not_found',
+    );
     const stopped = await insertServer({ status: 'STOPPED' });
     inspectImpl = defaultInspectFor(stopped);
     const stoppedService = serviceFor({
@@ -528,13 +607,12 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       approved: [approvedFor(true)],
     });
     expect(
-      (await rejection(stoppedService.executePlayerRead(caller(adminId), stopped.id, roster)))
-        .reason,
+      (await rejection(runRead(stoppedService, caller(adminId), stopped.id, roster))).reason,
     ).toBe('target_unavailable');
     expect(
       (
         await rejection(
-          stoppedService.executePlayerRead(caller(adminId, Date.now() - 1), stopped.id, roster),
+          runRead(stoppedService, caller(adminId, Date.now() - 1), stopped.id, roster),
         )
       ).reason,
     ).toBe('session_expired');
@@ -556,7 +634,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
         proofSource,
         approved: [approvedFor(true)],
       });
-      const denied = await rejection(tight.executePlayerRead(caller(adminId), server.id, roster));
+      const denied = await rejection(runRead(tight, caller(adminId), server.id, roster));
       expect(denied.reason).toBe('busy');
 
       const waiting = serviceFor({
@@ -564,7 +642,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
         proofSource,
         approved: [approvedFor(true)],
       });
-      const pending = waiting.executePlayerRead(caller(adminId), server.id, roster);
+      const pending = runRead(waiting, caller(adminId), server.id, roster);
       const waitForWaiter = async (): Promise<void> => {
         const deadline = Date.now() + 5_000;
         for (;;) {
@@ -624,9 +702,9 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource,
       approved: [approvedFor(true)],
     });
-    expect(
-      (await rejection(fenced.executePlayerRead(caller(adminId), server.id, roster))).reason,
-    ).toBe('busy');
+    expect((await rejection(runRead(fenced, caller(adminId), server.id, roster))).reason).toBe(
+      'busy',
+    );
     await db.delete(schema.serverBackups).where(eq(schema.serverBackups.id, backup[0]!.id));
 
     const bootHeld = new RconAdmissionService(
@@ -639,9 +717,9 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource,
       approved: [approvedFor(true)],
     });
-    expect(
-      (await rejection(bootService.executePlayerRead(caller(adminId), server.id, roster))).reason,
-    ).toBe('unavailable');
+    expect((await rejection(runRead(bootService, caller(adminId), server.id, roster))).reason).toBe(
+      'unavailable',
+    );
 
     const shuttingDown = admissionFor();
     const shutdownService = serviceFor({
@@ -651,8 +729,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     });
     shuttingDown.beginShutdown();
     expect(
-      (await rejection(shutdownService.executePlayerRead(caller(adminId), server.id, roster)))
-        .reason,
+      (await rejection(runRead(shutdownService, caller(adminId), server.id, roster))).reason,
     ).toBe('unavailable');
 
     const ownership = makeOwnership();
@@ -668,9 +745,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       if (inspections === 2) ownership.lose();
       return defaultInspectFor(server)();
     };
-    const denied = await rejection(
-      ownerService.executePlayerRead(caller(adminId), server.id, roster),
-    );
+    const denied = await rejection(runRead(ownerService, caller(adminId), server.id, roster));
     expect(denied.reason).toBe('unavailable');
     expect(started.count).toBe(0);
     expect(execCalls).toBe(1);
@@ -697,13 +772,11 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource: fixtureProofSource(server),
       approved: [approvedFor(true)],
     });
-    const first = service.executePlayerRead(caller(adminId), server.id, roster);
+    const first = runRead(service, caller(adminId), server.id, roster);
     await started.promise;
     // The first read is inside exec.start holding the sole playerRead slot.
     try {
-      const sameServer = await rejection(
-        service.executePlayerRead(caller(adminId), server.id, roster),
-      );
+      const sameServer = await rejection(runRead(service, caller(adminId), server.id, roster));
       expect(sameServer.reason).toBe('busy');
     } finally {
       held.write(rosterReply(['Alice']));
@@ -745,11 +818,10 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource: fixtureProofSource(otherServer),
       approved: [approvedFor(true)],
     });
-    const holding = firstService.executePlayerRead(caller(adminId), firstServer.id, roster);
+    const holding = runRead(firstService, caller(adminId), firstServer.id, roster);
     await firstStarted.promise;
     expect(
-      (await rejection(secondService.executePlayerRead(caller(adminId), otherServer.id, roster)))
-        .reason,
+      (await rejection(runRead(secondService, caller(adminId), otherServer.id, roster))).reason,
     ).toBe('capacity');
     hold2.write(rosterReply([]));
     hold2.end();
@@ -769,7 +841,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource: fixtureProofSource(server),
       approved: [approvedFor(true)],
     });
-    const pending = service.executePlayerRead(caller(adminId), server.id, roster);
+    const pending = runRead(service, caller(adminId), server.id, roster);
     await started.promise;
     let outcome: 'committed' | 'busy' = 'committed';
     try {
@@ -824,13 +896,11 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource: fixtureProofSource(server),
       approved: [approvedFor(true)],
     });
-    const failed = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+    const failed = await rejection(runRead(service, caller(adminId), server.id, roster));
     expect(failed.reason).toBe('unavailable');
     expect(starts).toBe(1);
     // The unknown-outcome hold keeps the slot charged: no second start or retry.
-    const contended = await rejection(
-      service.executePlayerRead(caller(adminId), server.id, roster),
-    );
+    const contended = await rejection(runRead(service, caller(adminId), server.id, roster));
     expect(contended.reason).toBe('busy');
     expect(starts).toBe(1);
     expect(execCalls).toBe(1);
@@ -852,9 +922,9 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       }),
       approved: [approvedFor(true)],
     });
-    expect(
-      (await rejection(drifting.executePlayerRead(caller(adminId), server.id, roster))).reason,
-    ).toBe('target_changed');
+    expect((await rejection(runRead(drifting, caller(adminId), server.id, roster))).reason).toBe(
+      'target_changed',
+    );
 
     const displayOnly = await insertServer();
     inspectImpl = defaultInspectFor(displayOnly);
@@ -871,9 +941,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       }),
       approved: [approvedFor(true)],
     });
-    await expect(
-      display.executePlayerRead(caller(adminId), displayOnly.id, roster),
-    ).resolves.toMatchObject({
+    await expect(runRead(display, caller(adminId), displayOnly.id, roster)).resolves.toMatchObject({
       type: 'roster',
       count: 1,
     });
@@ -897,7 +965,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       proofSource: fixtureProofSource(server),
       approved: [approvedFor(true)],
     });
-    const withheld = await rejection(service.executePlayerRead(caller(modId), server.id, roster));
+    const withheld = await rejection(runRead(service, caller(modId), server.id, roster));
     expect(withheld.reason).toBe('forbidden');
     expect(JSON.stringify(withheld)).not.toContain('Alice');
     expect(withheld.message).toBe('Player read rejected: forbidden');
@@ -927,7 +995,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
         approved: [approvedFor(true)],
       });
       const expired = await rejection(
-        expiringService.executePlayerRead(caller(adminId, epochNow + 1_000), expiring.id, roster),
+        runRead(expiringService, caller(adminId, epochNow + 1_000), expiring.id, roster),
       );
       expect(expired.reason).toBe('session_expired');
       expect(starts).toBe(0);
@@ -957,14 +1025,12 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       admission: initialAdmission,
       proofSource: stalledInitial,
       approved: [approvedFor(true)],
+      enrollment: enrollmentForServer(initialServer),
     });
     const callerAbort = new AbortController();
-    const stalledPending = initialService.executePlayerRead(
-      caller(adminId),
-      initialServer.id,
-      roster,
-      { signal: callerAbort.signal },
-    );
+    const stalledPending = runRead(initialService, caller(adminId), initialServer.id, roster, {
+      signal: callerAbort.signal,
+    });
     const waitForInspect = async (mock: jest.Mock): Promise<void> => {
       const deadline = Date.now() + 5_000;
       while (mock.mock.calls.length === 0) {
@@ -983,7 +1049,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       approved: [approvedFor(true)],
     });
     await expect(
-      initialOkService.executePlayerRead(caller(adminId), initialServer.id, roster),
+      runRead(initialOkService, caller(adminId), initialServer.id, roster),
     ).resolves.toMatchObject({ type: 'roster', count: 1 });
 
     // Shutdown during the initial proof aborts the inspection without reserving.
@@ -1001,8 +1067,10 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       admission: shutdownAdmission,
       proofSource: shutdownInitial,
       approved: [approvedFor(true)],
+      enrollment: enrollmentForServer(shutdownServer),
     });
-    const shutdownInitialPending = shutdownInitialService.executePlayerRead(
+    const shutdownInitialPending = runRead(
+      shutdownInitialService,
       caller(adminId),
       shutdownServer.id,
       roster,
@@ -1024,6 +1092,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
         },
       })(options);
     const beforeAdmission = admissionFor();
+    const beforeEnrollment = enrollmentForServer(beforeServer);
     let beforeCalls = 0;
     let beforeSignal: AbortSignal | undefined;
     const beforeProof: PlayerReadProofSource = {
@@ -1034,7 +1103,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
             beforeSignal = signal;
             return new Promise<PlayerReadProofResult>(() => undefined);
           }
-          return { ok: true as const, proof: proofFor(beforeServer, kind) };
+          return { ok: true as const, proof: proofFor(beforeServer, kind, beforeEnrollment) };
         },
       ),
     };
@@ -1042,8 +1111,9 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       admission: beforeAdmission,
       proofSource: beforeProof,
       approved: [approvedFor(true)],
+      enrollment: beforeEnrollment,
     });
-    const beforePending = beforeService.executePlayerRead(caller(adminId), beforeServer.id, roster);
+    const beforePending = runRead(beforeService, caller(adminId), beforeServer.id, roster);
     const deadline = Date.now() + 5_000;
     while (beforeCalls < 2) {
       if (Date.now() > deadline) throw new Error('expected beforeStart proof');
@@ -1077,7 +1147,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     await blocker`LOCK TABLE users IN ACCESS EXCLUSIVE MODE`;
     const blockedStart = Date.now();
     try {
-      const denied = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+      const denied = await rejection(runRead(service, caller(adminId), server.id, roster));
       expect(denied.reason).toBe('unavailable');
     } finally {
       await blocker`ROLLBACK`;
@@ -1085,9 +1155,10 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     }
     expect(Date.now() - blockedStart).toBeLessThan(4_000);
     expect(execCalls).toBe(0);
-    await expect(
-      service.executePlayerRead(caller(adminId), server.id, roster),
-    ).resolves.toMatchObject({ type: 'roster', count: 1 });
+    await expect(runRead(service, caller(adminId), server.id, roster)).resolves.toMatchObject({
+      type: 'roster',
+      count: 1,
+    });
     expect(execCalls).toBe(1);
 
     // After-reply policy recheck blocked while the slot is held: timeout withholds
@@ -1112,7 +1183,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     });
     try {
       const withheld = await rejection(
-        replyService.executePlayerRead(caller(adminId), replyServer.id, roster),
+        runRead(replyService, caller(adminId), replyServer.id, roster),
       );
       expect(withheld.reason).toBe('unavailable');
       expect(JSON.stringify(withheld)).not.toContain('Alice');
@@ -1125,7 +1196,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     await expect(replyAdmission.drainUntil(monotonicNow + 1_000)).resolves.toBe(true);
     execImpl = execFor(rosterReply(['Alice']));
     await expect(
-      replyService.executePlayerRead(caller(adminId), replyServer.id, roster),
+      runRead(replyService, caller(adminId), replyServer.id, roster),
     ).resolves.toMatchObject({ type: 'roster', count: 1 });
   });
 
@@ -1150,6 +1221,7 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     ];
     for (const mutate of mutations) {
       const server = await insertServer();
+      const enrollment = enrollmentForServer(server);
       inspectImpl = defaultInspectFor(server);
       let execCalls = 0;
       execImpl = (options) => {
@@ -1159,27 +1231,29 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       const proofSource: PlayerReadProofSource = {
         inspect: jest.fn(async (_target: ServerTargetTuple, kind: PlayerReadKind) => ({
           ok: true as const,
-          proof: mutate(proofFor(server, kind)),
+          proof: mutate(proofFor(server, kind, enrollment)),
         })),
       };
       const service = serviceFor({
         admission: admissionFor(),
         proofSource,
         approved: [approvedFor(true)],
+        enrollment,
       });
-      const error = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+      const error = await rejection(runRead(service, caller(adminId), server.id, roster));
       expect(error.reason).toBe('target_changed');
       expect(execCalls).toBe(0);
     }
 
     // After-reply mismatch withholds the snapshot and still releases the slot.
     const server = await insertServer();
+    const enrollment = enrollmentForServer(server);
     inspectImpl = defaultInspectFor(server);
     let proofCalls = 0;
     const afterSource: PlayerReadProofSource = {
       inspect: jest.fn(async (_target: ServerTargetTuple, kind: PlayerReadKind) => {
         proofCalls += 1;
-        const base = proofFor(server, kind);
+        const base = proofFor(server, kind, enrollment);
         const proof =
           proofCalls === 3
             ? {
@@ -1196,8 +1270,9 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       admission,
       proofSource: afterSource,
       approved: [approvedFor(true)],
+      enrollment,
     });
-    const withheld = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+    const withheld = await rejection(runRead(service, caller(adminId), server.id, roster));
     expect(withheld.reason).toBe('target_changed');
     expect(JSON.stringify(withheld)).not.toContain('Alice');
     await expect(admission.drainUntil(monotonicNow + 1_000)).resolves.toBe(true);
@@ -1205,9 +1280,499 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
     // Slot is free after the withheld proof rejection.
     proofCalls = 10;
     execImpl = execFor(rosterReply(['Alice']));
+    await expect(runRead(service, caller(adminId), server.id, roster)).resolves.toMatchObject({
+      type: 'roster',
+      count: 1,
+    });
+  });
+
+  it('enforces sealed enrollment expiry at exact boundaries, gate, after reply and clock faults', async () => {
+    // Just before both wall and derived monotonic cuts succeeds.
+    const beforeCuts = await insertServer();
+    inspectImpl = defaultInspectFor(beforeCuts);
+    const beforeEnrollment = enrollmentForServer(beforeCuts, {
+      expiresAtEpochMs: FIXTURE_APPROVED_AT_MS + 600_000,
+    });
+    wallNow = beforeEnrollment.input.expiresAtEpochMs - 1;
+    execImpl = execFor(rosterReply([]));
+    const beforeService = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(beforeCuts, undefined, beforeEnrollment),
+      approved: [approvedFor(true)],
+    });
     await expect(
-      service.executePlayerRead(caller(adminId), server.id, roster),
-    ).resolves.toMatchObject({ type: 'roster', count: 1 });
+      runRead(beforeService, caller(adminId), beforeCuts.id, roster),
+    ).resolves.toMatchObject({ type: 'roster', count: 0 });
+
+    // Exact wall equality denies before proof/reserve with zero Docker work.
+    const exactWall = await insertServer();
+    inspectImpl = defaultInspectFor(exactWall);
+    const exactWallEnrollment = enrollmentForServer(exactWall, {
+      expiresAtEpochMs: BASE_WALL + 5_000,
+    });
+    wallNow = exactWallEnrollment.input.expiresAtEpochMs;
+    let exactExecCalls = 0;
+    execImpl = (options) => {
+      exactExecCalls += 1;
+      return execFor(rosterReply([]))(options);
+    };
+    const exactWallService = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(exactWall, undefined, exactWallEnrollment),
+      approved: [approvedFor(true)],
+      enrollment: exactWallEnrollment,
+    });
+    expect(
+      (await rejection(runRead(exactWallService, caller(adminId), exactWall.id, roster))).reason,
+    ).toBe('enrollment_expired');
+    expect(exactExecCalls).toBe(0);
+
+    // Exact monotonic cut equality denies before reserve with zero exec.
+    const exactMono = await insertServer();
+    inspectImpl = defaultInspectFor(exactMono);
+    const exactMonoEnrollment = enrollmentForServer(exactMono, {
+      expiresAtEpochMs: BASE_WALL + 50_000,
+    });
+    wallNow = exactMonoEnrollment.input.expiresAtEpochMs - 10_000;
+    monotonicNow = RCON_BOOT_BARRIER_MS;
+    const monoCut = monotonicNow + 10_000;
+    let monoExecCalls = 0;
+    execImpl = (options) => {
+      monoExecCalls += 1;
+      return execFor(rosterReply([]))(options);
+    };
+    const exactMonoService = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(
+        exactMono,
+        async (call) => {
+          if (call === 1) monotonicNow = monoCut;
+        },
+        exactMonoEnrollment,
+      ),
+      approved: [approvedFor(true)],
+      enrollment: exactMonoEnrollment,
+    });
+    expect(
+      (await rejection(runRead(exactMonoService, caller(adminId), exactMono.id, roster))).reason,
+    ).toBe('enrollment_expired');
+    expect(monoExecCalls).toBe(0);
+
+    // Exact immediate pre-exec.start gate (after valid pre-start proof and Docker inspect).
+    const gated = await insertServer();
+    inspectImpl = defaultInspectFor(gated);
+    wallNow = BASE_WALL;
+    monotonicNow = RCON_BOOT_BARRIER_MS;
+    const gatedEnrollment = enrollmentForServer(gated, {
+      expiresAtEpochMs: BASE_WALL + 5_000,
+    });
+    let starts = 0;
+    execImpl = (options) =>
+      execFor(rosterReply(['Alice']), {
+        onStart: () => {
+          starts += 1;
+        },
+      })(options);
+    const gatedAdmission = admissionFor();
+    const gatedService = serviceFor({
+      admission: gatedAdmission,
+      proofSource: fixtureProofSource(
+        gated,
+        async (call) => {
+          if (call === 2) wallNow = gatedEnrollment.input.expiresAtEpochMs;
+        },
+        gatedEnrollment,
+      ),
+      approved: [approvedFor(true)],
+      enrollment: gatedEnrollment,
+    });
+    const gatedError = await rejection(runRead(gatedService, caller(adminId), gated.id, roster));
+    expect(gatedError.reason).toBe('enrollment_expired');
+    expect(starts).toBe(0);
+    expect(JSON.stringify(gatedError)).not.toContain('Alice');
+    await expect(gatedAdmission.drainUntil(monotonicNow + 1_000)).resolves.toBe(true);
+
+    // Expiry between start and reply withholds the snapshot and preserves the receipt.
+    const afterReply = await insertServer();
+    inspectImpl = defaultInspectFor(afterReply);
+    wallNow = BASE_WALL;
+    monotonicNow = RCON_BOOT_BARRIER_MS;
+    const replyEnrollment = enrollmentForServer(afterReply, {
+      expiresAtEpochMs: BASE_WALL + 5_000,
+    });
+    let replyStarts = 0;
+    execImpl = (options) =>
+      execFor(rosterReply(['Alice']), {
+        onStart: () => {
+          replyStarts += 1;
+        },
+      })(options);
+    const replyAdmission = admissionFor();
+    const replyService = serviceFor({
+      admission: replyAdmission,
+      proofSource: fixtureProofSource(
+        afterReply,
+        async (call) => {
+          if (call === 3) wallNow = replyEnrollment.input.expiresAtEpochMs;
+        },
+        replyEnrollment,
+      ),
+      approved: [approvedFor(true)],
+      enrollment: replyEnrollment,
+    });
+    const withheld = await rejection(runRead(replyService, caller(adminId), afterReply.id, roster));
+    expect(withheld.reason).toBe('enrollment_expired');
+    expect(replyStarts).toBe(1);
+    expect(JSON.stringify(withheld)).not.toContain('Alice');
+    await expect(replyAdmission.drainUntil(monotonicNow + 1_000)).resolves.toBe(true);
+
+    // Clock regression and invalid samples fail closed as untrusted time.
+    const regression = await insertServer();
+    inspectImpl = defaultInspectFor(regression);
+    wallNow = BASE_WALL;
+    monotonicNow = RCON_BOOT_BARRIER_MS;
+    const regressionService = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(regression, async (call) => {
+        if (call === 1) monotonicNow = RCON_BOOT_BARRIER_MS - 1;
+      }),
+      approved: [approvedFor(true)],
+    });
+    expect(
+      (await rejection(runRead(regressionService, caller(adminId), regression.id, roster))).reason,
+    ).toBe('enrollment_clock_untrusted');
+
+    const invalidClock = await insertServer();
+    inspectImpl = defaultInspectFor(invalidClock);
+    wallNow = Number.NaN;
+    monotonicNow = RCON_BOOT_BARRIER_MS;
+    const invalidService = serviceFor({
+      admission: admissionFor(),
+      proofSource: fixtureProofSource(invalidClock),
+      approved: [approvedFor(true)],
+    });
+    expect(
+      (await rejection(runRead(invalidService, caller(adminId), invalidClock.id, roster))).reason,
+    ).toBe('enrollment_clock_untrusted');
+  });
+
+  it('enforces the live startup-envelope projection and one-shot key at the production boundary', async () => {
+    wallNow = BASE_WALL;
+    monotonicNow = RCON_BOOT_BARRIER_MS;
+    const server = await insertServer();
+    const containerId = server.containerId ?? '';
+    const liveEnv = [
+      'EULA=TRUE',
+      'ENABLE_RCON=TRUE',
+      'TYPE=VANILLA',
+      'VERSION=1.21.1',
+      'MEMORY=1024M',
+      'ONLINE_MODE=TRUE',
+      'MOTD=Welcome secret-looking-value',
+      'SEED=987654321',
+      ...Object.entries(PLAYER_READ_IMAGE_BASELINE_ENV_V2).map(([key, value]) => `${key}=${value}`),
+    ];
+    const rawFor = (overrides: Partial<Parameters<typeof makeRuntimeContainerInspect>[0]> = {}) =>
+      makeRuntimeContainerInspect({
+        serverId: server.id,
+        containerId,
+        startedAt: RUNTIME_TEST_STARTED_AT,
+        env: liveEnv,
+        ...overrides,
+      });
+    const baseRaw = rawFor();
+    inspectImpl = async () => baseRaw;
+    const baseDocker = dockerFor();
+    const baseInspect = await baseDocker.inspectRuntimeTarget(server.id, containerId);
+    if (!baseInspect.ok) throw new Error('base runtime inspect failed');
+    const keyHex = '7'.repeat(64);
+    const keyBytes = Buffer.from(keyHex, 'hex');
+    const runContext = {
+      enrollmentId: 'fixture-enrollment-1',
+      enrollmentRevision: 'enrollment-rev-1',
+      serverId: server.id,
+      containerId,
+      startedAt: RUNTIME_TEST_STARTED_AT_CANONICAL,
+      imageId: RUNTIME_TEST_IMAGE_ID,
+    };
+    const baseEnvelope = projectStartupEnvelopeV1(baseRaw);
+    if (baseEnvelope === null) throw new Error('base envelope projection failed');
+    const startupDigest = computeStartupEnvelopeDigestV1({
+      runContext,
+      envelope: baseEnvelope,
+      hmacKey: keyBytes,
+    });
+    if (startupDigest === null) throw new Error('base startup digest failed');
+    const input = makeSealedEnrollmentInput({
+      serverId: server.id,
+      containerId,
+      startedAt: RUNTIME_TEST_STARTED_AT_CANONICAL,
+      imageId: RUNTIME_TEST_IMAGE_ID,
+      runtimeConfigDigest: baseInspect.tuple.effectiveConfigDigest,
+      startupEnvelopeDigest: startupDigest,
+      onlineMode: server.onlineMode === true,
+      artifactRuntimeIdentity: 'vanilla-1.21.1',
+    });
+
+    const runScenario = async (
+      inspectRaw: () => unknown,
+      keyInput: string | null,
+    ): Promise<{
+      error: PlayerReadError | null;
+      releases: PlayerReadPreparedResponse[];
+      execCalls: number;
+      inspectCalls: number;
+    }> => {
+      let inspectCalls = 0;
+      inspectImpl = async () => {
+        inspectCalls += 1;
+        return inspectRaw();
+      };
+      let execCalls = 0;
+      execImpl = (options) => {
+        execCalls += 1;
+        return execFor(rosterReply(['Alice']))(options);
+      };
+      const docker = dockerFor();
+      const { registry } = makeSealedRegistryFor(input);
+      const stream = new PassThrough();
+      if (keyInput !== null) stream.write(keyInput);
+      stream.end();
+      const keyProvider = new StdinStartupEnvelopeKeyProvider({ input: stream, isTty: false });
+      const proofSource = new DockerPlayerReadProofSource(docker, registry, keyProvider);
+      await proofSource.bootstrapStartupKey();
+      const service = new PlayerReadService(
+        new ConfigService({ SERVER_PLAYER_MANAGEMENT_ENABLED: 'true' }),
+        admissionFor(),
+        proofSource,
+        docker,
+        db as unknown as DrizzleDB,
+        [approvedFor(true)],
+        registry,
+        { wallNow: () => wallNow, monotonicNow: () => monotonicNow },
+      );
+      const releases: PlayerReadPreparedResponse[] = [];
+      const error = (await service
+        .executePlayerRead(caller(adminId), server.id, roster, {
+          release: (prepared) => {
+            releases.push(prepared);
+          },
+        })
+        .then(
+          () => null,
+          (caught: unknown) => caught,
+        )) as PlayerReadError | null;
+      return { error, releases, execCalls, inspectCalls };
+    };
+
+    const ok = await runScenario(() => baseRaw, `${keyHex}\n`);
+    expect(ok.error).toBeNull();
+    expect(ok.execCalls).toBe(1);
+    expect(ok.releases).toHaveLength(1);
+    expect(JSON.parse(ok.releases[0]?.body ?? '{}')).toMatchObject({
+      players: [{ name: 'Alice' }],
+    });
+    expect(JSON.stringify(ok)).not.toContain(keyHex);
+    expect(JSON.stringify(ok)).not.toContain('secret-looking-value');
+
+    const changedSecret = await runScenario(
+      () =>
+        rawFor({
+          env: liveEnv.map((entry) =>
+            entry.startsWith('MOTD=') ? 'MOTD=changed-secret-value' : entry,
+          ),
+        }),
+      `${keyHex}\n`,
+    );
+    expect(changedSecret.error?.reason).toBe('enrollment_mismatch');
+    expect(changedSecret.execCalls).toBe(0);
+    expect(changedSecret.releases).toHaveLength(0);
+
+    const unexpectedEnv = await runScenario(
+      () => rawFor({ env: [...liveEnv, 'RCON_PASSWORD=secret'] }),
+      `${keyHex}\n`,
+    );
+    expect(unexpectedEnv.error?.reason).toBe('unsupported');
+    expect(unexpectedEnv.execCalls).toBe(0);
+    expect(unexpectedEnv.releases).toHaveLength(0);
+
+    const changedField = await runScenario(
+      () => rawFor({ entrypoint: ['/changed-entrypoint.sh'] }),
+      `${keyHex}\n`,
+    );
+    expect(changedField.error?.reason).toBe('enrollment_mismatch');
+    expect(changedField.execCalls).toBe(0);
+
+    const executionDrifts: ReadonlyArray<
+      readonly [string, (raw: ReturnType<typeof rawFor>) => void]
+    > = [
+      ['runtime', (raw) => setInspectPath(raw, ['HostConfig', 'Runtime'], 'kata-runtime')],
+      ['pid mode', (raw) => setInspectPath(raw, ['HostConfig', 'PidMode'], 'host')],
+      ['ipc mode', (raw) => setInspectPath(raw, ['HostConfig', 'IpcMode'], 'host')],
+      ['uts mode', (raw) => setInspectPath(raw, ['HostConfig', 'UTSMode'], 'host')],
+      ['user namespace', (raw) => setInspectPath(raw, ['HostConfig', 'UsernsMode'], 'host')],
+      ['cgroup namespace', (raw) => setInspectPath(raw, ['HostConfig', 'CgroupnsMode'], 'host')],
+      ['cgroup parent', (raw) => setInspectPath(raw, ['HostConfig', 'CgroupParent'], '/other')],
+      ['init', (raw) => setInspectPath(raw, ['HostConfig', 'Init'], true)],
+      [
+        'devices',
+        (raw) => setInspectPath(raw, ['HostConfig', 'Devices'], [{ PathOnHost: '/dev/x' }]),
+      ],
+      [
+        'device requests',
+        (raw) => setInspectPath(raw, ['HostConfig', 'DeviceRequests'], [{ Driver: 'nvidia' }]),
+      ],
+      ['extra hosts', (raw) => setInspectPath(raw, ['HostConfig', 'ExtraHosts'], ['evil:1.2.3.4'])],
+      ['dns', (raw) => setInspectPath(raw, ['HostConfig', 'Dns'], ['8.8.8.8'])],
+      ['group add', (raw) => setInspectPath(raw, ['HostConfig', 'GroupAdd'], ['root'])],
+      ['ulimits', (raw) => setInspectPath(raw, ['HostConfig', 'Ulimits'], [{ Name: 'nofile' }])],
+      [
+        'sysctls',
+        (raw) => setInspectPath(raw, ['HostConfig', 'Sysctls'], { 'net.ipv4.ip_forward': '1' }),
+      ],
+      ['oom score', (raw) => setInspectPath(raw, ['HostConfig', 'OomScoreAdj'], 100)],
+      ['oom kill disable', (raw) => setInspectPath(raw, ['HostConfig', 'OomKillDisable'], true)],
+      ['readonly rootfs', (raw) => setInspectPath(raw, ['HostConfig', 'ReadonlyRootfs'], true)],
+      [
+        'unexpected host field',
+        (raw) => setInspectPath(raw, ['HostConfig', 'SecretField'], 'secret-raw-echo'),
+      ],
+      [
+        'unexpected config field',
+        (raw) => setInspectPath(raw, ['Config', 'SecretOverride'], 'secret-raw-echo'),
+      ],
+      [
+        'log config options',
+        (raw) =>
+          setInspectPath(raw, ['HostConfig', 'LogConfig', 'Config'], {
+            'max-size': 'secret-raw-echo',
+          }),
+      ],
+    ];
+    for (const [name, mutate] of executionDrifts) {
+      const driftedRaw = rawFor();
+      mutate(driftedRaw);
+      const drift = await runScenario(() => driftedRaw, `${keyHex}\n`);
+      expect(`${name}:${String(drift.error?.reason)}`).toBe(`${name}:unsupported`);
+      expect(drift.execCalls).toBe(0);
+      expect(drift.releases).toHaveLength(0);
+      const emitted = JSON.stringify(drift);
+      expect(emitted).not.toContain(keyHex);
+      expect(emitted).not.toContain('secret-raw-echo');
+    }
+
+    const pinnedDrifts: ReadonlyArray<readonly [string, (raw: ReturnType<typeof rawFor>) => void]> =
+      [
+        ...Object.entries(PLAYER_READ_IMAGE_BASELINE_ENV_V2).flatMap(([key, value]) => [
+          [
+            `baseline env drift ${key}`,
+            (raw: ReturnType<typeof rawFor>) => {
+              const config = raw.Config as Record<string, unknown>;
+              config.Env = (config.Env as string[]).map((entry) =>
+                entry.startsWith(`${key}=`) ? `${key}=${value}-drift` : entry,
+              );
+            },
+          ] as const,
+          [
+            `baseline env missing ${key}`,
+            (raw: ReturnType<typeof rawFor>) => {
+              const config = raw.Config as Record<string, unknown>;
+              config.Env = (config.Env as string[]).filter((entry) => !entry.startsWith(`${key}=`));
+            },
+          ] as const,
+        ]),
+        [
+          'pinned image label drift',
+          (raw: ReturnType<typeof rawFor>) => {
+            const config = raw.Config as Record<string, unknown>;
+            const labels = config.Labels as Record<string, string>;
+            labels['org.opencontainers.image.revision'] = 'drifted';
+          },
+        ],
+        [
+          'extra fixture label',
+          (raw: ReturnType<typeof rawFor>) => {
+            const config = raw.Config as Record<string, unknown>;
+            const labels = config.Labels as Record<string, string>;
+            labels['b21cap.row'] = 'fixture';
+          },
+        ],
+      ];
+    for (const [name, mutate] of pinnedDrifts) {
+      const driftedRaw = rawFor();
+      mutate(driftedRaw);
+      const drift = await runScenario(() => driftedRaw, `${keyHex}\n`);
+      expect(`${name}:${String(drift.error?.reason)}`).toBe(`${name}:unsupported`);
+      expect(drift.execCalls).toBe(0);
+      expect(drift.releases).toHaveLength(0);
+      const emitted = JSON.stringify(drift);
+      expect(emitted).not.toContain(keyHex);
+      expect(emitted).not.toContain('drifted');
+    }
+
+    const wrongKey = await runScenario(() => baseRaw, `${'9'.repeat(64)}\n`);
+    expect(wrongKey.error?.reason).toBe('enrollment_mismatch');
+    expect(wrongKey.execCalls).toBe(0);
+    expect(wrongKey.releases).toHaveLength(0);
+
+    const missingKey = await runScenario(() => baseRaw, null);
+    expect(missingKey.error?.reason).toBe('unsupported');
+    expect(missingKey.execCalls).toBe(0);
+    expect(missingKey.inspectCalls).toBe(0);
+    expect(missingKey.releases).toHaveLength(0);
+
+    const runDrift = await runScenario(
+      () => rawFor({ startedAt: '2026-02-02T00:00:00.000Z' }),
+      `${keyHex}\n`,
+    );
+    expect(runDrift.error?.reason).toBe('target_changed');
+    expect(runDrift.execCalls).toBe(0);
+    expect(runDrift.releases).toHaveLength(0);
+  });
+
+  it('releases only through the synchronous sink and settles safely when the sink fails', async () => {
+    const server = await insertServer();
+    inspectImpl = defaultInspectFor(server);
+    execImpl = execFor(rosterReply(['Alice']));
+    const admission = admissionFor();
+    const service = serviceFor({
+      admission,
+      proofSource: fixtureProofSource(server),
+      approved: [approvedFor(true)],
+    });
+    const finishSpy = jest.spyOn(admission, 'finish');
+    const releases: PlayerReadPreparedResponse[] = [];
+    await service.executePlayerRead(caller(adminId), server.id, roster, {
+      release: (prepared) => {
+        expect(finishSpy).not.toHaveBeenCalled();
+        releases.push(prepared);
+      },
+    });
+    expect(releases).toHaveLength(1);
+    expect(finishSpy).toHaveBeenCalledTimes(1);
+    finishSpy.mockRestore();
+
+    const failingServer = await insertServer();
+    inspectImpl = defaultInspectFor(failingServer);
+    execImpl = execFor(rosterReply(['Bob']));
+    const failingAdmission = admissionFor();
+    const failingService = serviceFor({
+      admission: failingAdmission,
+      proofSource: fixtureProofSource(failingServer),
+      approved: [approvedFor(true)],
+    });
+    const failed = (await failingService
+      .executePlayerRead(caller(adminId), failingServer.id, roster, {
+        release: () => {
+          throw new Error('sink write failure');
+        },
+      })
+      .then(
+        () => null,
+        (caught: unknown) => caught,
+      )) as PlayerReadError | null;
+    expect(failed?.reason).toBe('unavailable');
+    await expect(failingAdmission.drainUntil(monotonicNow + 1_000)).resolves.toBe(true);
   });
 
   it('keeps the production proof adapter unsupported with zero exec in shipped wiring', async () => {
@@ -1227,9 +1792,36 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       db as unknown as DrizzleDB,
       [approvedFor(true)],
     );
-    const error = await rejection(service.executePlayerRead(caller(adminId), server.id, roster));
+    const error = await rejection(runRead(service, caller(adminId), server.id, roster));
     expect(error.reason).toBe('unsupported');
     expect(execCalls).toBe(0);
+
+    // Normal build + env overrides + main flag true still never admits or execs.
+    process.env.SERVER_PLAYER_MANAGEMENT_ENABLED = 'true';
+    process.env.SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED = 'true';
+    process.env.PLAYER_READ_SEALED_ENROLLMENT = JSON.stringify(enrollmentForServer(server).input);
+    try {
+      const overrideProofSource = fixtureProofSource(server);
+      const overrideService = new PlayerReadService(
+        new ConfigService({ SERVER_PLAYER_MANAGEMENT_ENABLED: 'true' }),
+        admission,
+        overrideProofSource,
+        dockerFor(),
+        db as unknown as DrizzleDB,
+        [approvedFor(true)],
+      );
+      const overridden = await rejection(
+        runRead(overrideService, caller(adminId), server.id, roster),
+      );
+      expect(overridden.reason).toBe('unsupported');
+      expect(overrideProofSource.inspect).not.toHaveBeenCalled();
+      expect(execCalls).toBe(0);
+    } finally {
+      delete process.env.SERVER_PLAYER_MANAGEMENT_ENABLED;
+      delete process.env.SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED;
+      delete process.env.PLAYER_READ_SEALED_ENROLLMENT;
+    }
+
     // Shipped construction without fixture evidence also never admits.
     const shipped = new PlayerReadService(
       new ConfigService({ SERVER_PLAYER_MANAGEMENT_ENABLED: 'true' }),
@@ -1239,9 +1831,9 @@ describe('B1 Phase 2 internal player read lane (PostgreSQL e2e)', () => {
       db as unknown as DrizzleDB,
       [],
     );
-    expect(
-      (await rejection(shipped.executePlayerRead(caller(adminId), server.id, roster))).reason,
-    ).toBe('unsupported');
+    expect((await rejection(runRead(shipped, caller(adminId), server.id, roster))).reason).toBe(
+      'unsupported',
+    );
     expect(execCalls).toBe(0);
     expect(PLAYER_READ_APPROVED_EVIDENCE).toBeDefined();
   });

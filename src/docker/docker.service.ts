@@ -36,6 +36,11 @@ import {
 } from 'src/console/console-output';
 import type { Server } from 'src/db/schema';
 import {
+  computeStartupEnvelopeDigestV1,
+  projectStartupEnvelopeV1,
+  type StartupEnvelopeRunContextV1,
+} from 'src/player-management/evidence/startup-envelope';
+import {
   PLAYER_READ_RAW_LIMIT_BYTES,
   PLAYER_READ_STDOUT_LIMIT_BYTES,
   type PlayerReadOperation,
@@ -384,6 +389,21 @@ type RconExecResult =
 export type RuntimeTargetInspectResult =
   | Readonly<{ ok: true; tuple: RuntimeTargetTuple }>
   | Readonly<{ ok: false; reason: 'target_changed' | 'unsupported' | 'unavailable' }>;
+
+export interface PlayerReadRuntimeInspectInput {
+  readonly serverId: string;
+  readonly containerId: string;
+  readonly runContext: StartupEnvelopeRunContextV1;
+  readonly startupEnvelopeDigest: string;
+  readonly hmacKey: Uint8Array | null;
+}
+
+export type PlayerReadRuntimeInspectResult =
+  | Readonly<{ ok: true; tuple: RuntimeTargetTuple }>
+  | Readonly<{
+      ok: false;
+      reason: 'target_changed' | 'unsupported' | 'unavailable' | 'enrollment_mismatch';
+    }>;
 
 const CANONICAL_IMAGE_ID = /^sha256:[0-9a-f]{64}$/u;
 
@@ -849,11 +869,13 @@ export class DockerService {
     } catch (error) {
       const reason: ConsoleFailureReason =
         error instanceof ConsoleStartGateError
-          ? error.reason === 'session_expired'
-            ? 'session_expired'
-            : error.reason === 'stale_authorization'
-              ? 'authorization_stale'
-              : 'authorization_unavailable'
+          ? error.reason === 'stale_authorization'
+            ? 'authorization_stale'
+            : error.reason === 'session_expired'
+              ? 'session_expired'
+              : error.reason === 'unavailable'
+                ? 'authorization_unavailable'
+                : error.reason
           : 'authorization_unavailable';
       return {
         ok: false,
@@ -1051,6 +1073,76 @@ export class DockerService {
     } catch {
       return { ok: false, reason: 'unavailable' };
     }
+  }
+
+  /**
+   * Live player-read runtime proof inspection (B2 design §2.2/§2.3). Reads the
+   * exact managed runtime tuple and projects the player-only startup envelope
+   * from the same inspect in memory, recomputing the keyed HMAC/SHA-256
+   * commitment and comparing it to the sealed enrollment digest. Only typed
+   * results leave this method; raw inspect, env values and key material are
+   * never returned, stored or logged.
+   */
+  async inspectPlayerReadRuntime(
+    input: PlayerReadRuntimeInspectInput,
+    signal?: AbortSignal,
+  ): Promise<PlayerReadRuntimeInspectResult> {
+    const effectiveSignal = signal ?? new AbortController().signal;
+    const { serverId, containerId, runContext, startupEnvelopeDigest, hmacKey } = input;
+    if (runContext.serverId !== serverId || runContext.containerId !== containerId) {
+      return { ok: false, reason: 'enrollment_mismatch' };
+    }
+    if (
+      hmacKey === null ||
+      !(hmacKey instanceof Uint8Array) ||
+      hmacKey.length !== 32 ||
+      !/^[0-9a-f]{64}$/u.test(startupEnvelopeDigest)
+    ) {
+      return { ok: false, reason: 'unsupported' };
+    }
+    let expectation: RuntimeTargetExpectation;
+    try {
+      const resolved = await this.buildRuntimeExpectation(serverId, containerId, effectiveSignal);
+      if (!resolved.ok) return { ok: false, reason: 'unsupported' };
+      expectation = resolved.expectation;
+    } catch {
+      return { ok: false, reason: 'unavailable' };
+    }
+    let raw: unknown;
+    let tuple: RuntimeTargetTuple;
+    try {
+      const container = this.docker.getContainer(containerId);
+      raw = await this.awaitWithTransportSignal(
+        container.inspect({ abortSignal: effectiveSignal }),
+        effectiveSignal,
+      );
+      const evaluated = evaluateRuntimeTarget(raw, expectation);
+      if (!evaluated.ok) {
+        return {
+          ok: false,
+          reason: evaluated.reason === 'image_unapproved' ? 'unsupported' : 'target_changed',
+        };
+      }
+      tuple = evaluated.tuple;
+    } catch {
+      return { ok: false, reason: 'unavailable' };
+    }
+    if (tuple.serverLabel !== runContext.serverId || tuple.containerId !== runContext.containerId) {
+      return { ok: false, reason: 'target_changed' };
+    }
+    if (tuple.startedAt !== runContext.startedAt || tuple.imageId !== runContext.imageId) {
+      return { ok: false, reason: 'target_changed' };
+    }
+    const envelope = projectStartupEnvelopeV1(raw);
+    if (envelope === null) return { ok: false, reason: 'unsupported' };
+    const digest = computeStartupEnvelopeDigestV1({
+      runContext,
+      envelope,
+      hmacKey,
+    });
+    if (digest === null) return { ok: false, reason: 'unsupported' };
+    if (digest !== startupEnvelopeDigest) return { ok: false, reason: 'enrollment_mismatch' };
+    return { ok: true, tuple };
   }
 
   async openManagedLogStream(

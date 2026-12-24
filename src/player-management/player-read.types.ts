@@ -2,6 +2,7 @@
 import type { RuntimeTargetTuple } from 'src/docker/runtime-target-identity';
 import type { ExecutionReceipt, ExecutionTicket } from 'src/servers/execution-receipt';
 import type { ServerTargetTuple } from 'src/servers/target-identity';
+import type { SealedEnrollmentHandle } from './evidence/sealed-enrollment';
 import {
   PLAYER_REPLY_MAX_RAW_BYTES,
   PLAYER_REPLY_MAX_STDOUT_BYTES,
@@ -20,10 +21,11 @@ export type PlayerReadOperation =
   | Readonly<{ kind: 'roster.list' }>
   | Readonly<{ kind: 'whitelist.list' }>;
 
-/** 4 KiB core + the exact 5-byte A1 wrapper (`\x1b[0m\n`). */
-export const PLAYER_READ_WRAPPER_BYTES = 5;
+/** 4 KiB core + the observed non-TTY LF terminator (one byte). */
+export const PLAYER_READ_WRAPPER_BYTES = 1;
 export const PLAYER_READ_STDOUT_LIMIT_BYTES =
   PLAYER_REPLY_MAX_STDOUT_BYTES + PLAYER_READ_WRAPPER_BYTES;
+export const PLAYER_READ_GRAMMAR_VERSION = 2 as const;
 /** 64 KiB raw budget including Docker frames. */
 export const PLAYER_READ_RAW_LIMIT_BYTES = PLAYER_REPLY_MAX_RAW_BYTES;
 export const PLAYER_READ_MAX_ENVELOPE_BYTES = 4_096;
@@ -64,9 +66,21 @@ export interface BoundReadProof {
   readonly version: string;
   readonly profile: ProviderProfile;
   readonly evidenceRevision: string;
+  readonly profileRevision: string;
+  readonly startupEnvelopeDigest: string;
+  readonly enrollmentHandle: SealedEnrollmentHandle;
+  readonly enrollmentId: string;
+  readonly enrollmentRevision: string;
+  readonly enrollmentExpiresAtEpochMs: number;
 }
 
-export type PlayerReadProofFailureReason = 'target_changed' | 'unsupported' | 'unavailable';
+export type PlayerReadProofFailureReason =
+  | 'target_changed'
+  | 'unsupported'
+  | 'unavailable'
+  | 'enrollment_expired'
+  | 'enrollment_mismatch'
+  | 'enrollment_clock_untrusted';
 
 export type PlayerReadProofResult =
   | Readonly<{ ok: true; proof: BoundReadProof }>
@@ -90,6 +104,91 @@ export type PlayerReadSnapshot =
 
 export type PlayerReadResult = PlayerReadSnapshot;
 
+/**
+ * Size-checked response prepared inside the held read ticket. The body is the
+ * exact serialized JSON object without the internal snapshot discriminant; the
+ * synchronous release sink declared by the trusted controller receives only
+ * this prepared, bounded response while the ticket is still held.
+ */
+export interface PlayerReadPreparedResponse {
+  readonly kind: PlayerReadKind;
+  readonly body: string;
+  readonly byteLength: number;
+}
+
+/** Trusted synchronous controller/harness sink; must not await or defer. */
+export type PlayerReadReleaseSink = (response: PlayerReadPreparedResponse) => void;
+
+const RESPONSE_NAME_PATTERN = /^[A-Za-z0-9_]{1,16}$/u;
+
+const validResponseNames = (
+  players: readonly { readonly name: string }[],
+  cap: number,
+): boolean => {
+  if (!Array.isArray(players) || players.length > cap) return false;
+  const seen = new Set<string>();
+  for (const player of players) {
+    if (typeof player?.name !== 'string' || !RESPONSE_NAME_PATTERN.test(player.name)) {
+      return false;
+    }
+    const folded = player.name.toLowerCase();
+    if (seen.has(folded)) return false;
+    seen.add(folded);
+  }
+  return true;
+};
+
+/**
+ * Prepares and size-checks the exact public response body under the held
+ * ticket. Allowlists fields explicitly (omits internal `type`), serializes
+ * once and rejects >4096 UTF-8 bytes or any malformed snapshot/observedAt.
+ */
+export const preparePlayerReadResponse = (
+  snapshot: PlayerReadSnapshot | null | undefined,
+): PlayerReadPreparedResponse | null => {
+  if (snapshot === null || snapshot === undefined || typeof snapshot !== 'object') return null;
+  const observedAt = snapshot.observedAt;
+  if (!(observedAt instanceof Date) || !Number.isFinite(observedAt.getTime())) return null;
+  const observedAtIso = observedAt.toISOString();
+  if (typeof observedAtIso !== 'string') return null;
+  if (Array.isArray(snapshot.players) === false) return null;
+  if (snapshot.type === 'roster') {
+    const { count, maxPlayers } = snapshot;
+    if (
+      !Number.isSafeInteger(count) ||
+      !Number.isSafeInteger(maxPlayers) ||
+      count < 0 ||
+      maxPlayers < 1 ||
+      maxPlayers > 128 ||
+      count !== snapshot.players.length ||
+      count > maxPlayers
+    ) {
+      return null;
+    }
+    if (!validResponseNames(snapshot.players, 128)) return null;
+    const body = JSON.stringify({
+      count,
+      maxPlayers,
+      players: snapshot.players.map((player) => ({ name: player.name })),
+      observedAt: observedAtIso,
+    });
+    const byteLength = Buffer.byteLength(body, 'utf8');
+    if (byteLength > PLAYER_READ_MAX_ENVELOPE_BYTES) return null;
+    return Object.freeze({ kind: 'roster.list' as const, body, byteLength });
+  }
+  if (snapshot.type === 'whitelist') {
+    if (!validResponseNames(snapshot.players, 128)) return null;
+    const body = JSON.stringify({
+      players: snapshot.players.map((player) => ({ name: player.name })),
+      observedAt: observedAtIso,
+    });
+    const byteLength = Buffer.byteLength(body, 'utf8');
+    if (byteLength > PLAYER_READ_MAX_ENVELOPE_BYTES) return null;
+    return Object.freeze({ kind: 'whitelist.list' as const, body, byteLength });
+  }
+  return null;
+};
+
 export type PlayerReadFailureReason =
   | 'target_changed'
   | 'daemon_unavailable'
@@ -100,7 +199,10 @@ export type PlayerReadFailureReason =
   | 'unsupported'
   | 'authorization_stale'
   | 'authorization_unavailable'
-  | 'session_expired';
+  | 'session_expired'
+  | 'enrollment_expired'
+  | 'enrollment_mismatch'
+  | 'enrollment_clock_untrusted';
 
 export type PlayerReadFailurePhase = 'not_started' | 'unknown' | 'finished';
 
@@ -144,7 +246,10 @@ export type PlayerReadErrorReason =
   | 'unsupported'
   | 'unavailable'
   | 'timeout'
-  | 'malformed';
+  | 'malformed'
+  | 'enrollment_expired'
+  | 'enrollment_mismatch'
+  | 'enrollment_clock_untrusted';
 
 /** Typed read rejection; the message carries only the reason code, never data. */
 export class PlayerReadError extends Error {

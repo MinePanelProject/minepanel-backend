@@ -10,6 +10,12 @@ import {
 } from 'src/console/console.errors';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { type Server, servers } from 'src/db/schema';
+import {
+  type SealedEnrollmentCapture,
+  type SealedEnrollmentRegistry,
+  sameSealedEnrollmentCapture,
+  validateSealedEnrollmentCapture,
+} from 'src/player-management/evidence/sealed-enrollment';
 import { isCallerCredentialExpired } from './caller-policy';
 import {
   type ExecutionReceipt,
@@ -61,6 +67,8 @@ export const RCON_ADMISSION_OPTIONS = Symbol('RCON_ADMISSION_OPTIONS');
 
 export interface RconAdmissionOptions {
   readonly now?: () => number;
+  /** Trusted UTC wall clock for sealed-enrollment windows (test-injectable). */
+  readonly wallNow?: () => number;
   readonly bootStartedAt?: number;
   readonly testedDrainBoundMs?: number;
   /** Bounded overrides (test-only); production defaults are the exported constants. */
@@ -82,7 +90,10 @@ export type RconReservationDenialReason =
   | 'busy'
   | 'capacity'
   | 'unavailable'
-  | 'target_unavailable';
+  | 'target_unavailable'
+  | 'enrollment_expired'
+  | 'enrollment_mismatch'
+  | 'enrollment_clock_untrusted';
 
 export interface RconReservationRequest {
   readonly lane: RconAdmissionLane;
@@ -91,6 +102,10 @@ export interface RconReservationRequest {
   readonly signal?: AbortSignal;
   /** Absolute monotonic deadline for the admitted transport. */
   readonly deadline?: number;
+  /** Player-read only: validated sealed enrollment capture with expiry cut. */
+  readonly sealedEnrollment?: SealedEnrollmentCapture;
+  /** Player-read only: the application registry that minted the capture. */
+  readonly sealedEnrollmentRegistry?: SealedEnrollmentRegistry;
 }
 
 export type RconPolicyRecheck = (tx: FenceTx, lockedServer: Server) => Promise<void>;
@@ -146,7 +161,13 @@ export class RconHandoffError extends Error {
   }
 }
 
-export type RconStartConfirmationFailure = 'target_missing' | 'invalid' | 'unavailable';
+export type RconStartConfirmationFailure =
+  | 'target_missing'
+  | 'invalid'
+  | 'unavailable'
+  | 'enrollment_expired'
+  | 'enrollment_mismatch'
+  | 'enrollment_clock_untrusted';
 
 /** Foreground start confirmation did not produce an acknowledged commit. */
 export class RconStartConfirmationError extends Error {
@@ -156,7 +177,13 @@ export class RconStartConfirmationError extends Error {
   }
 }
 
-export type RconStartDeniedReason = 'stale_authorization' | 'session_expired' | 'unavailable';
+export type RconStartDeniedReason =
+  | 'stale_authorization'
+  | 'session_expired'
+  | 'unavailable'
+  | 'enrollment_expired'
+  | 'enrollment_mismatch'
+  | 'enrollment_clock_untrusted';
 
 /** Synchronous start-edge denial before transport invokes exec.start. */
 export class RconStartDeniedError extends Error {
@@ -213,6 +240,8 @@ interface SlotRecord {
   deadline: number;
   confirming?: boolean;
   startConfirmation?: { readonly policyObservedAt: number };
+  readEnrollment?: SealedEnrollmentCapture;
+  readEnrollmentRegistry?: SealedEnrollmentRegistry;
 }
 
 interface ReservationInvocation {
@@ -223,6 +252,8 @@ interface ReservationInvocation {
   readonly deadline: number;
   readonly wallDeadline: number;
   readonly requestSignal?: AbortSignal;
+  readonly readEnrollment?: SealedEnrollmentCapture;
+  readonly readEnrollmentRegistry?: SealedEnrollmentRegistry;
   readonly controller: AbortController;
   revoked: boolean;
   callbackLive: boolean;
@@ -273,6 +304,7 @@ export class RconAdmissionService implements OnModuleDestroy {
   private readonly reservationRecords = new WeakMap<object, SlotRecord>();
   private readonly drainWaiters = new Set<() => void>();
   private readonly monotonicNow: () => number;
+  private readonly wallNow: () => number;
   private readonly provisionedAfterBoot = new Set<string>();
   private readonly lockTimeoutMs: number;
   private readonly statementTimeoutMs: number;
@@ -297,6 +329,7 @@ export class RconAdmissionService implements OnModuleDestroy {
   ) {
     this.allowLegacyUnorderedReserve = options?.allowLegacyUnorderedReserve ?? false;
     this.monotonicNow = options?.now ?? (() => performance.now());
+    this.wallNow = options?.wallNow ?? (() => Date.now());
     const bootStartedAt = options?.bootStartedAt ?? this.monotonicNow();
     const barrierMs = Math.max(
       RCON_BOOT_BARRIER_MIN_MS,
@@ -519,6 +552,21 @@ export class RconAdmissionService implements OnModuleDestroy {
     if (record.controller.signal.aborted || reservation.signal.aborted) {
       throw new RconStartConfirmationError('unavailable');
     }
+    if (record.lane === 'playerRead') {
+      if (record.readEnrollment === undefined) {
+        throw new RconStartConfirmationError('enrollment_mismatch');
+      }
+      if (record.readEnrollmentRegistry === undefined) {
+        throw new RconStartConfirmationError('enrollment_mismatch');
+      }
+      const enrollment = validateSealedEnrollmentCapture(
+        record.readEnrollmentRegistry,
+        record.readEnrollment,
+        this.wallNow(),
+        this.monotonicNow(),
+      );
+      if (!enrollment.ok) throw new RconStartConfirmationError(enrollment.reason);
+    }
     const startedAt = this.monotonicNow();
     if (startedAt >= record.deadline) throw new RconStartConfirmationError('unavailable');
     const wallDeadline = startedAt + this.wallDeadlineMs;
@@ -585,6 +633,21 @@ export class RconAdmissionService implements OnModuleDestroy {
     ) {
       throw new RconStartConfirmationError('unavailable');
     }
+    if (record.lane === 'playerRead') {
+      if (record.readEnrollment === undefined) {
+        throw new RconStartConfirmationError('enrollment_mismatch');
+      }
+      if (record.readEnrollmentRegistry === undefined) {
+        throw new RconStartConfirmationError('enrollment_mismatch');
+      }
+      const enrollment = validateSealedEnrollmentCapture(
+        record.readEnrollmentRegistry,
+        record.readEnrollment,
+        this.wallNow(),
+        this.monotonicNow(),
+      );
+      if (!enrollment.ok) throw new RconStartConfirmationError(enrollment.reason);
+    }
     record.startConfirmation = { policyObservedAt: raced.value };
   }
 
@@ -599,6 +662,7 @@ export class RconAdmissionService implements OnModuleDestroy {
   assertStartAllowed(
     reservation: RconReservation,
     accessExpiresAtEpochMs: number | undefined | null,
+    sealedEnrollment?: SealedEnrollmentCapture,
   ): void {
     const record = this.reservationRecords.get(reservation);
     const confirmation = record?.startConfirmation;
@@ -622,6 +686,26 @@ export class RconAdmissionService implements OnModuleDestroy {
       reservation.signal.aborted
     ) {
       throw new RconStartDeniedError('unavailable');
+    }
+    if (record.lane === 'playerRead') {
+      if (sealedEnrollment === undefined || record.readEnrollment === undefined) {
+        throw new RconStartDeniedError('unavailable');
+      }
+      if (!sameSealedEnrollmentCapture(record.readEnrollment, sealedEnrollment)) {
+        throw new RconStartDeniedError('enrollment_mismatch');
+      }
+      if (record.readEnrollmentRegistry === undefined) {
+        throw new RconStartDeniedError('enrollment_mismatch');
+      }
+      const enrollment = validateSealedEnrollmentCapture(
+        record.readEnrollmentRegistry,
+        sealedEnrollment,
+        this.wallNow(),
+        this.monotonicNow(),
+      );
+      if (!enrollment.ok) throw new RconStartDeniedError(enrollment.reason);
+    } else if (sealedEnrollment !== undefined) {
+      throw new RconStartDeniedError('enrollment_mismatch');
     }
     const now = this.monotonicNow();
     if (now >= record.deadline) throw new RconStartDeniedError('unavailable');
@@ -740,6 +824,35 @@ export class RconAdmissionService implements OnModuleDestroy {
     }
     if (this.isBootHeld(request.serverId)) return { granted: false, reason: 'unavailable' };
     if (request.signal?.aborted === true) return { granted: false, reason: 'unavailable' };
+    if (request.lane === 'playerRead') {
+      if (
+        request.sealedEnrollment === undefined ||
+        request.sealedEnrollmentRegistry === undefined
+      ) {
+        return { granted: false, reason: 'unavailable' };
+      }
+      const enrollment = validateSealedEnrollmentCapture(
+        request.sealedEnrollmentRegistry,
+        request.sealedEnrollment,
+        this.wallNow(),
+        this.monotonicNow(),
+      );
+      if (!enrollment.ok) return { granted: false, reason: enrollment.reason };
+      if (
+        request.sealedEnrollment.serverId !== request.serverId ||
+        request.sealedEnrollment.containerId !== expectedTarget.containerId ||
+        request.sealedEnrollment.provider !== expectedTarget.provider ||
+        request.sealedEnrollment.gameVersion !== expectedTarget.version ||
+        request.sealedEnrollment.onlineMode !== expectedTarget.onlineMode
+      ) {
+        return { granted: false, reason: 'enrollment_mismatch' };
+      }
+    } else if (
+      request.sealedEnrollment !== undefined ||
+      request.sealedEnrollmentRegistry !== undefined
+    ) {
+      return { granted: false, reason: 'unavailable' };
+    }
 
     const startedAt = this.monotonicNow();
     if (request.deadline !== undefined && startedAt >= request.deadline) {
@@ -777,6 +890,8 @@ export class RconAdmissionService implements OnModuleDestroy {
       deadline: transportDeadline,
       wallDeadline,
       requestSignal: request.signal,
+      readEnrollment: request.sealedEnrollment,
+      readEnrollmentRegistry: request.sealedEnrollmentRegistry,
       controller: new AbortController(),
       revoked: false,
       callbackLive: false,
@@ -1029,6 +1144,8 @@ export class RconAdmissionService implements OnModuleDestroy {
     readonly deadline: number;
     readonly provisional: boolean;
     readonly state: SlotState;
+    readonly readEnrollment?: SealedEnrollmentCapture;
+    readonly readEnrollmentRegistry?: SealedEnrollmentRegistry;
   }): SlotRecord {
     // SAFETY: ticket is assigned immediately below before the record is stored or exposed.
     const record = {
@@ -1046,6 +1163,8 @@ export class RconAdmissionService implements OnModuleDestroy {
       lastReceiptSequence: 0,
       controller: input.controller,
       deadline: input.deadline,
+      readEnrollment: input.readEnrollment,
+      readEnrollmentRegistry: input.readEnrollmentRegistry,
     } as unknown as SlotRecord;
     const ticket = Object.freeze({
       lane: record.lane,
@@ -1185,6 +1304,21 @@ export class RconAdmissionService implements OnModuleDestroy {
     if (invocation.requestSignal?.aborted === true || invocation.controller.signal.aborted) {
       return 'unavailable';
     }
+    if (invocation.lane === 'playerRead') {
+      if (
+        invocation.readEnrollment === undefined ||
+        invocation.readEnrollmentRegistry === undefined
+      ) {
+        return 'unavailable';
+      }
+      const enrollment = validateSealedEnrollmentCapture(
+        invocation.readEnrollmentRegistry,
+        invocation.readEnrollment,
+        this.wallNow(),
+        this.monotonicNow(),
+      );
+      if (!enrollment.ok) return enrollment.reason;
+    }
     const now = this.monotonicNow();
     if (now >= invocation.deadline || now >= invocation.wallDeadline) return 'unavailable';
     if (this.activeSlots.has(invocation.serverId)) return 'busy';
@@ -1211,6 +1345,8 @@ export class RconAdmissionService implements OnModuleDestroy {
       deadline: invocation.deadline,
       provisional: true,
       state: 'PROVISIONAL',
+      readEnrollment: invocation.readEnrollment,
+      readEnrollmentRegistry: invocation.readEnrollmentRegistry,
     });
     invocation.record = record;
     this.activeSlots.set(invocation.serverId, record);
@@ -1225,6 +1361,21 @@ export class RconAdmissionService implements OnModuleDestroy {
     if (this.isBootHeld(invocation.serverId)) return 'unavailable';
     if (invocation.requestSignal?.aborted === true || invocation.controller.signal.aborted) {
       return 'unavailable';
+    }
+    if (invocation.lane === 'playerRead') {
+      if (
+        invocation.readEnrollment === undefined ||
+        invocation.readEnrollmentRegistry === undefined
+      ) {
+        return 'unavailable';
+      }
+      const enrollment = validateSealedEnrollmentCapture(
+        invocation.readEnrollmentRegistry,
+        invocation.readEnrollment,
+        this.wallNow(),
+        this.monotonicNow(),
+      );
+      if (!enrollment.ok) return enrollment.reason;
     }
     const now = this.monotonicNow();
     if (now >= invocation.deadline || now >= invocation.wallDeadline) return 'unavailable';

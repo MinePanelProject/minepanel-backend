@@ -25,7 +25,10 @@ export type ConsoleFailureReason =
   | 'invalid_stream'
   | 'authorization_stale'
   | 'authorization_unavailable'
-  | 'session_expired';
+  | 'session_expired'
+  | 'enrollment_expired'
+  | 'enrollment_mismatch'
+  | 'enrollment_clock_untrusted';
 
 export type ConsoleFailurePhase = 'not_started' | 'unknown' | 'finished';
 

@@ -19,6 +19,7 @@ const requiredScripts = [
   'test',
   'test:ci',
   'test:e2e',
+  'check:sealed-enrollment',
   'db:migrate',
 ];
 

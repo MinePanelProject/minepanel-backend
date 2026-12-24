@@ -1,8 +1,9 @@
 {
-  "version": 1,
+  "version": 2,
+  "grammarVersion": 2,
   "profile": "vanilla-1.21.1-pilot",
   "producerProof": "fixture-pending-real-vanilla-1.21.1",
-  "replyWrapperSuffix": "\u001b[0m\n",
+  "replyWrapperSuffix": "\n",
   "cases": [
     {
       "operation": {

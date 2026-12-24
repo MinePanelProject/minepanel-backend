@@ -7,6 +7,19 @@
  * resolved from that reference.
  */
 import { APPROVED_MINECRAFT_IMAGE } from 'src/docker/docker.service';
+import { PINNED_IMAGE_LABELS_V1 } from 'src/player-management/evidence/startup-envelope';
+import { PLAYER_READ_IMAGE_BASELINE_ENV_V2 } from 'src/player-management/player-read-profile';
+
+export const RUNTIME_TEST_BASELINE_ENV = Object.freeze([
+  'EULA=TRUE',
+  'ENABLE_RCON=TRUE',
+  'TYPE=VANILLA',
+  'VERSION=1.21.1',
+  'MEMORY=1024M',
+  'ONLINE_MODE=TRUE',
+  'MOTD=A MinePanel fixture',
+  ...Object.entries(PLAYER_READ_IMAGE_BASELINE_ENV_V2).map(([key, value]) => `${key}=${value}`),
+]);
 
 export type RuntimeInspectRecord = Record<string, unknown>;
 
@@ -46,6 +59,10 @@ export interface RuntimeInspectOptions {
   readonly restartPolicyName?: string;
   readonly portBindings?: Record<string, unknown> | null;
   readonly logType?: string;
+  readonly env?: string[];
+  readonly capAdd?: string[] | null;
+  readonly capDrop?: string[] | null;
+  readonly securityOpt?: string[] | null;
   readonly extraLabels?: Record<string, string>;
   readonly name?: string;
   readonly hostname?: string;
@@ -66,21 +83,36 @@ export const makeRuntimeContainerInspect = (
     Image: options.imageId ?? RUNTIME_TEST_IMAGE_ID,
     RestartCount: options.restartCount ?? 0,
     Config: {
+      AttachStderr: false,
+      AttachStdin: false,
+      AttachStdout: false,
       // declared reference only: never proof of artifact identity
       Image: options.imageRef ?? RUNTIME_TEST_IMAGE_REF,
+      Domainname: '',
       Hostname: options.hostname ?? 'display-hostname',
       Labels: {
+        ...PINNED_IMAGE_LABELS_V1,
         'minepanel.managed': options.managedLabel ?? 'true',
         'minepanel.server-id': options.serverLabel ?? options.serverId,
         ...options.extraLabels,
       },
       Tty: options.tty ?? false,
       OpenStdin: options.openStdin ?? false,
+      StdinOnce: false,
       User: options.user ?? '',
       WorkingDir: options.workingDir ?? '',
       Entrypoint: options.entrypoint === undefined ? ['/entrypoint.sh'] : options.entrypoint,
       Cmd: options.cmd === undefined ? null : options.cmd,
-      Env: ['EULA=TRUE', 'SECRET_SHOULD_NOT_LEAK=1'],
+      ExposedPorts: { '25565/tcp': {} },
+      StopSignal: 'SIGTERM',
+      Volumes: { '/data': {} },
+      Healthcheck: {
+        Interval: 30_000_000_000,
+        Retries: 2,
+        StartPeriod: 120_000_000_000,
+        Test: ['CMD-SHELL', 'mc-health'],
+      },
+      Env: options.env ?? [...RUNTIME_TEST_BASELINE_ENV],
     },
     State: {
       Status: 'running',
@@ -93,25 +125,94 @@ export const makeRuntimeContainerInspect = (
       ExitCode: 0,
     },
     HostConfig: {
+      AutoRemove: false,
       Binds: options.binds ?? [`${bindSource}:/data`],
+      BlkioDeviceReadBps: null,
+      BlkioDeviceReadIOps: null,
+      BlkioDeviceWriteBps: null,
+      BlkioDeviceWriteIOps: null,
+      BlkioWeight: 0,
+      BlkioWeightDevice: null,
+      CapAdd: options.capAdd === undefined ? null : options.capAdd,
+      CapDrop: options.capDrop === undefined ? null : options.capDrop,
+      Cgroup: '',
+      CgroupParent: '',
+      CgroupnsMode: 'private',
+      ConsoleSize: [0, 0],
+      ContainerIDFile: '',
+      CpuCount: 0,
+      CpuPercent: 0,
+      CpuPeriod: 0,
+      CpuQuota: 0,
+      CpuRealtimePeriod: 0,
+      CpuRealtimeRuntime: 0,
+      CpuShares: 0,
+      CpusetCpus: '',
+      CpusetMems: '',
+      DeviceCgroupRules: null,
+      DeviceRequests: null,
+      Devices: null,
+      Dns: null,
+      DnsOptions: null,
+      DnsSearch: null,
+      ExtraHosts: null,
+      GroupAdd: null,
+      IOMaximumBandwidth: 0,
+      IOMaximumIOps: 0,
+      IpcMode: 'private',
+      Isolation: '',
+      Links: null,
+      LogConfig: { Config: {}, Type: options.logType ?? 'json-file' },
+      MaskedPaths: [
+        '/proc/acpi',
+        '/proc/asound',
+        '/proc/interrupts',
+        '/proc/kcore',
+        '/proc/keys',
+        '/proc/latency_stats',
+        '/proc/sched_debug',
+        '/proc/scsi',
+        '/proc/timer_list',
+        '/proc/timer_stats',
+        '/sys/devices/virtual/powercap',
+        '/sys/firmware',
+      ],
       Memory: options.memory ?? 1024 * 1024 * 1024,
+      MemoryReservation: 0,
+      MemorySwap: -1,
+      MemorySwappiness: null,
       NanoCpus: options.nanoCpus ?? 2_000_000_000,
-      PidsLimit: options.pidsLimit ?? 512,
-      Privileged: options.privileged ?? false,
-      ReadonlyRootfs: options.readonlyRootfs ?? false,
       NetworkMode: options.networkMode ?? 'minepanel_network',
-      RestartPolicy: { Name: options.restartPolicyName ?? 'unless-stopped' },
+      OomKillDisable: false,
+      OomScoreAdj: 0,
+      PidMode: '',
+      PidsLimit: options.pidsLimit ?? 512,
       PortBindings: options.portBindings ?? {
         '25565/tcp': [{ HostIp: '', HostPort: '25565' }],
       },
-      LogConfig: { Type: options.logType ?? 'json-file' },
+      Privileged: options.privileged ?? false,
+      PublishAllPorts: false,
+      ReadonlyPaths: ['/proc/bus', '/proc/fs', '/proc/irq', '/proc/sys', '/proc/sysrq-trigger'],
+      ReadonlyRootfs: options.readonlyRootfs ?? false,
+      RestartPolicy: {
+        Name: options.restartPolicyName ?? 'unless-stopped',
+        MaximumRetryCount: 0,
+      },
+      Runtime: 'runc',
+      SecurityOpt: options.securityOpt === undefined ? null : options.securityOpt,
+      ShmSize: 67108864,
+      UTSMode: '',
+      Ulimits: null,
+      UsernsMode: '',
+      VolumeDriver: '',
+      VolumesFrom: null,
     },
     Mounts: options.mounts ?? [
       {
         Type: 'bind',
         Source: bindSource,
         Destination: '/data',
-        Mode: 'rw',
+        Mode: '',
         RW: true,
         Propagation: 'rprivate',
       },

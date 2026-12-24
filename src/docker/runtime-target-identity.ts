@@ -221,9 +221,10 @@ interface ManagedMountProjection {
 
 /**
  * Exact single-mount allow-list: the only accepted container mount is the
- * managed data bind (`expectedSource:/data`, rw). Unrelated extra binds,
- * volumes or duplicate mounts fail closed. Returns the canonical projection
- * used in the effective-config identity.
+ * managed data bind (`expectedSource:/data`, writable). Docker 29.9.3 / API
+ * 1.56 reports a writable bind from `HostConfig.Binds` with `Mode: ""` and
+ * `RW: true`; fixtures may also use the explicit `Mode: "rw"`. Both are
+ * canonicalized to `rw`; any other mode, read-only flag or mount fails closed.
  */
 const managedMount = (
   bindsRaw: unknown,
@@ -242,7 +243,7 @@ const managedMount = (
     typeof Source !== 'string' ||
     Source !== expectedSource ||
     Destination !== '/data' ||
-    Mode !== 'rw' ||
+    (Mode !== '' && Mode !== 'rw') ||
     RW !== true
   ) {
     return null;
