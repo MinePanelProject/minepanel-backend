@@ -4,6 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { resolvePanelVersion } from './common/panel-version';
 import { readFilesystemConfig } from './filesystem/filesystem-config';
+import { readNotificationsConfig } from './notifications/notification-config';
 import { readPlayerManagementConfig } from './player-management/player-management.config';
 
 export const resolveSwaggerEnabled = (
@@ -68,6 +69,18 @@ export const filterDocumentForPlayerManagement = (
   }
 };
 
+export const filterDocumentForNotifications = (
+  document: { paths: Record<string, object | undefined> },
+  config: { enabled: boolean; email: boolean },
+): void => {
+  for (const filePath of Object.keys(document.paths)) {
+    const lower = filePath.toLowerCase();
+    if (!/\/notifications(?:\/|$)/u.test(lower)) continue;
+    const isEmail = /\/notifications\/email(?:\/|$)/u.test(lower);
+    if (!config.enabled || (isEmail && !config.email)) delete document.paths[filePath];
+  }
+};
+
 export const setupSwagger = (
   app: INestApplication,
   configService: ConfigService,
@@ -94,5 +107,6 @@ export const setupSwagger = (
   const document = SwaggerModule.createDocument(app, config);
   filterDocumentForFilesystem(document, readFilesystemConfig(configService));
   filterDocumentForPlayerManagement(document, playerManagement);
+  filterDocumentForNotifications(document, readNotificationsConfig(configService));
   SwaggerModule.setup('docs', app, document);
 };

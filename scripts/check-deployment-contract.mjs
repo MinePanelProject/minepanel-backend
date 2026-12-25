@@ -34,6 +34,10 @@ required(compose, 'image: ${MINEPANEL_IMAGE:-ghcr.io/minepanelproject/minepanel-
 required(compose, 'pull_policy: missing', 'compose pull policy');
 required(compose, 'MINECRAFT_IMAGE:?Set MINECRAFT_IMAGE', 'minecraft image override');
 required(compose, 'SERVER_PLAYER_TELEMETRY_ENABLED: ${SERVER_PLAYER_TELEMETRY_ENABLED:-false}', 'player telemetry flag passthrough');
+required(compose, 'SERVER_NOTIFICATIONS_ENABLED: ${SERVER_NOTIFICATIONS_ENABLED:-false}', 'notifications flag passthrough');
+required(compose, 'SERVER_NOTIFICATIONS_SMTP_ENABLED: ${SERVER_NOTIFICATIONS_SMTP_ENABLED:-false}', 'notifications SMTP flag passthrough');
+required(compose, 'NOTIFICATIONS_SMTP_PASSWORD_FILE: ${NOTIFICATIONS_SMTP_PASSWORD_FILE:-}', 'notifications SMTP secret-file passthrough');
+forbidden(compose, 'NOTIFICATIONS_SMTP_PASSWORD:', 'notifications SMTP raw password');
 required(compose, 'MINEPANEL_IMAGE', 'compose override');
 required(compose, 'cap_drop:', 'compose cap_drop');
 required(compose, 'read_only: true', 'compose read_only');

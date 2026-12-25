@@ -34,6 +34,7 @@ const isStringValue = (value: string | null | undefined): value is string =>
 const makeUser = (overrides: Partial<User> = {}): User => ({
   id: 'user-1',
   email: 'admin@example.com',
+  emailRevision: 1,
   username: 'admin',
   passwordHash: '$2b$10$abcdefghijklmnopqrstuv',
   googleId: null,

@@ -478,6 +478,14 @@ export async function applyRuntimeGrants(
     await sql.unsafe(
       `GRANT EXECUTE ON FUNCTION public.minepanel_append_only_guard() TO ${appIdent}`,
     );
+    const emailRevisionFn = await sql<{ proc: string | null }[]>`
+      SELECT to_regprocedure('public.minepanel_users_email_revision_bump()')::text AS proc
+    `;
+    if (emailRevisionFn[0]?.proc !== null && emailRevisionFn[0]?.proc !== undefined) {
+      await sql.unsafe(
+        `GRANT EXECUTE ON FUNCTION public.minepanel_users_email_revision_bump() TO ${appIdent}`,
+      );
+    }
 
     for (const table of [
       'notification_control',
@@ -485,6 +493,10 @@ export async function applyRuntimeGrants(
       'notification_rules',
       'notification_inbox',
       'notification_dedupe',
+      'notification_email_contacts',
+      'notification_email_challenges',
+      'notification_deliveries',
+      'notification_rate_buckets',
     ]) {
       const rows = await sql<{ relation: string | null }[]>`
         SELECT to_regclass(${`public.${table}`})::text AS relation

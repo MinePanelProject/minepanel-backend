@@ -20,6 +20,8 @@ import {
   servers,
   users,
 } from 'src/db/schema';
+import { readNotificationsConfig } from './notification-config';
+import { NotificationDeliveryService } from './notification-delivery.service';
 import { mapSystemEvent } from './notification-taxonomy';
 
 const IDLE_MS = 5_000;
@@ -45,14 +47,18 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
   private stopping = false;
   private running = false;
   private cleanupNext = 0;
+  private emailEnabled = false;
 
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly configService: ConfigService,
+    private readonly delivery: NotificationDeliveryService,
   ) {}
 
   onApplicationBootstrap(): void {
-    if (this.configService.get<string>('SERVER_NOTIFICATIONS_ENABLED') !== 'true') return;
+    const config = readNotificationsConfig(this.configService);
+    if (!config.enabled) return;
+    this.emailEnabled = config.email;
     this.schedule(0);
   }
 
@@ -93,6 +99,9 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
   }
 
   private async intake(): Promise<boolean> {
+    const config = readNotificationsConfig(this.configService);
+    this.emailEnabled = config.email;
+    const emailRevision = config.email ? (config.smtp?.revision ?? null) : null;
     return this.db.transaction(async (tx) => {
       const [control] = await tx
         .select()
@@ -104,6 +113,9 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
         SELECT pg_current_xact_id()::text AS floor, clock_timestamp()::text AS now
       `);
       const activationXid = control.activationXid ?? clock?.floor ?? null;
+      const emailFloorStale =
+        emailRevision !== null &&
+        (control.emailActivationXid === null || control.emailActivationRevision !== emailRevision);
       const leaseLive =
         control.leaseExpiresAt !== null &&
         new Date(clock?.now ?? 0).getTime() <= control.leaseExpiresAt.getTime();
@@ -116,6 +128,13 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
           leaderGeneration: sameOwner ? control.leaderGeneration : control.leaderGeneration + 1,
           leaseExpiresAt: sql`clock_timestamp() + interval '30 seconds'`,
           activationXid: control.activationXid ?? sql`${activationXid}::xid8`,
+          emailActivationXid:
+            emailRevision === null
+              ? control.emailActivationXid
+              : emailFloorStale
+                ? sql`${clock?.floor ?? '0'}::xid8`
+                : control.emailActivationXid,
+          emailActivationRevision: emailRevision ?? control.emailActivationRevision,
           updatedAt: sql`clock_timestamp()`,
         })
         .where(eq(notificationControl.id, 'singleton'));
@@ -181,7 +200,7 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
             .onConflictDoNothing()
             .returning({ key: notificationDedupe.dedupeKey });
           if (dedupe === undefined) continue;
-          await tx
+          const insertedInbox = await tx
             .insert(notificationInbox)
             .values({
               userId,
@@ -195,7 +214,19 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
               coalesceUntil: mapped.coalesceUntil,
               expiresAt: new Date(mapped.occurredAt.getTime() + INBOX_TTL_MS),
             })
-            .onConflictDoNothing();
+            .onConflictDoNothing()
+            .returning({ id: notificationInbox.id });
+          const inboxId = insertedInbox[0]?.id;
+          if (inboxId !== undefined && this.emailEnabled) {
+            await this.delivery.enqueueForInbox(tx, {
+              inboxId,
+              userId,
+              topic: mapped.topic,
+              serverId,
+              occurredAt: mapped.occurredAt,
+              eventXid: row.xid,
+            });
+          }
         }
         last = row;
       }

@@ -232,6 +232,13 @@
       "when": 1798172800000,
       "tag": "0032_player_management_permissions",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1798172900000,
+      "tag": "0033_notifications_smtp",
+      "breakpoints": true
     }
   ]
 }

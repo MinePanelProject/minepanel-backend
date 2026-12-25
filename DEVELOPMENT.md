@@ -80,6 +80,7 @@ for Compose only, are in `SPEC.md` §13.2 and `.env.example`.
 | e2e tests | `bun run test:e2e` |
 | Generate a migration | `bun db:generate` |
 | Apply migrations | `bun db:migrate` (`MIGRATION_DATABASE_URL ?? DATABASE_URL`) |
+| Notifications maintenance (flags off) | `bun run notifications:maintenance` (`DATABASE_URL` required; reap/expire/cleanup only) |
 | Push schema (development) | `bun db:push` |
 | Drizzle Studio | `bun db:studio` |
 | Package-script contract | `bun run check:scripts` |

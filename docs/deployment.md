@@ -347,6 +347,38 @@ rm -rf -- "$target"
 
 > Never share `docker compose config` output: Compose interpolation renders `DATABASE_URL`, `POSTGRES_PASSWORD`, `JWT_SECRET`, and `ENCRYPTION_KEY` values into the expanded configuration. Redact secrets before posting any config output.
 
+### Notifications email (SMTP, default off)
+
+Increment B adds an SMTP email channel behind `SERVER_NOTIFICATIONS_SMTP_ENABLED=false` and the
+existing `SERVER_NOTIFICATIONS_ENABLED=false` (both exact `true`/`false`, boot-only; invalid values
+disable with a static warning). Webhook/HTTPS is not implemented in B and `capabilities.webhook`
+stays `false`. Full behaviour, caps, retention and maintenance are in
+[`docs/notifications.md`](./notifications.md).
+
+Relay configuration is static deployment config: `NOTIFICATIONS_SMTP_HOST` (canonical public DNS
+name), `NOTIFICATIONS_SMTP_PORT` (`465` implicit TLS or `587` mandatory STARTTLS),
+`NOTIFICATIONS_SMTP_FROM`, `NOTIFICATIONS_SMTP_ALLOWED_IPS` (public unicast relay IPs/prefixes),
+optional `NOTIFICATIONS_SMTP_USERNAME` plus `NOTIFICATIONS_SMTP_PASSWORD_FILE` (0600 regular file),
+optional `NOTIFICATIONS_SMTP_CA_FILE`, `NOTIFICATIONS_SMTP_CONFIG_REVISION` and
+`NOTIFICATIONS_PUBLIC_URL` (bare `https://` origin). Compose passes these variables with
+off/empty defaults to the backend only; secret files are not baked into Compose, flags or the DB
+and must be mounted read-only for the app UID (absent/unreadable files disable email only).
+Changing `NOTIFICATIONS_SMTP_CONFIG_REVISION` rotates the email activation floor and invalidates
+old queued jobs; rotate it after a restore and restart with all workers quiesced. There is no
+admin config/test-send UI or API.
+
+While SMTP or the whole notifications feature is off, no background worker runs; the operator
+must run the bounded owner-invoked maintenance path at least daily while retained notification
+data exists (including after downgrading):
+
+```bash
+DATABASE_URL=postgresql://... bun run notifications:maintenance
+```
+
+It only reaps/expires/cleans notification tables and never claims or sends. Do not enable SMTP
+without the item-15 enable evidence, a real relay test and explicit owner approval; keep both
+flags false.
+
 ### Player management flags (Slice A/B)
 
 | Variable | Default | Values | Notes |

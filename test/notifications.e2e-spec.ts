@@ -196,7 +196,7 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
       const response = await request(offApp.getHttpServer()).get(path).set('Cookie', cookie);
       expect(response.status).toBe(404);
       expect(response.headers['cache-control']).toBe('no-store');
-      expect(response.body).toEqual({ statusCode: 404, error: 'NOT_FOUND', message: 'Not Found' });
+      expect(response.text ?? '').toBe('');
     }
   });
 

@@ -57,6 +57,7 @@ const makeQueryChain = (rows: RefreshTokenRow[], limitedUsers: User[]) =>
 const makeUser = (overrides: Partial<User> = {}): User => ({
   id: 'user-1',
   email: 'user@example.com',
+  emailRevision: 1,
   username: 'player',
   passwordHash: '$2b$04$.hAwu01MXvO.Y2rlKQI93.BGBLL6tcSTyKvOADxkbxFY8QBnt5x86',
   googleId: null,

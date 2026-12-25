@@ -259,6 +259,21 @@ const envFields = {
     })
     .default('false')
     .catch('false'),
+  SERVER_NOTIFICATIONS_SMTP_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'SERVER_NOTIFICATIONS_SMTP_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
+  NOTIFICATIONS_SMTP_HOST: z.string().optional(),
+  NOTIFICATIONS_SMTP_PORT: z.string().optional(),
+  NOTIFICATIONS_SMTP_FROM: z.string().optional(),
+  NOTIFICATIONS_SMTP_ALLOWED_IPS: z.string().optional(),
+  NOTIFICATIONS_SMTP_USERNAME: z.string().optional(),
+  NOTIFICATIONS_SMTP_PASSWORD_FILE: z.string().optional(),
+  NOTIFICATIONS_SMTP_CA_FILE: z.string().optional(),
+  NOTIFICATIONS_SMTP_CONFIG_REVISION: z.string().optional(),
+  NOTIFICATIONS_PUBLIC_URL: z.string().optional(),
   SERVER_PLAYER_MANAGEMENT_ENABLED: z
     .enum(['true', 'false'], {
       message: 'SERVER_PLAYER_MANAGEMENT_ENABLED must be exactly "true" or "false"',
@@ -362,6 +377,16 @@ export const CONSUMED_ENV_KEYS = [
   'SERVER_PLAYER_MANAGEMENT_ENABLED',
   'SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED',
   'SERVER_NOTIFICATIONS_ENABLED',
+  'SERVER_NOTIFICATIONS_SMTP_ENABLED',
+  'NOTIFICATIONS_SMTP_HOST',
+  'NOTIFICATIONS_SMTP_PORT',
+  'NOTIFICATIONS_SMTP_FROM',
+  'NOTIFICATIONS_SMTP_ALLOWED_IPS',
+  'NOTIFICATIONS_SMTP_USERNAME',
+  'NOTIFICATIONS_SMTP_PASSWORD_FILE',
+  'NOTIFICATIONS_SMTP_CA_FILE',
+  'NOTIFICATIONS_SMTP_CONFIG_REVISION',
+  'NOTIFICATIONS_PUBLIC_URL',
   'FS_BACKUP_PATH_HOST',
   'FS_RESTORE_STAGE_PATH_HOST',
   'FS_RESTORE_STAGE_ROOT',

@@ -16,6 +16,7 @@ import {
 import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import {
+  EmailVerificationConfirmDto,
   ListNotificationsQueryDto,
   MarkReadDto,
   PutPreferencesDto,
@@ -101,6 +102,29 @@ export class NotificationsController {
   ) {
     this.noStore(res);
     await this.service.unsubscribe(this.principal(req), dto.channel);
+  }
+
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  @Post('email/verification')
+  @HttpCode(HttpStatus.ACCEPTED)
+  async requestEmailVerification(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Pick<Response, 'setHeader'>,
+  ) {
+    this.noStore(res);
+    await this.service.requestEmailVerification(this.principal(req));
+  }
+
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @Post('email/verification/confirm')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async confirmEmailVerification(
+    @Body() dto: EmailVerificationConfirmDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Pick<Response, 'setHeader'>,
+  ) {
+    this.noStore(res);
+    await this.service.confirmEmailVerification(this.principal(req), dto.code);
   }
 
   @Throttle({ default: { limit: 10, ttl: 60_000 } })

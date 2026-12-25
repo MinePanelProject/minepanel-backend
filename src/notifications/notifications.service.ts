@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   BadRequestException,
   HttpException,
+  HttpStatus,
   Inject,
   Injectable,
   NotFoundException,
@@ -14,6 +15,7 @@ import { AuditService } from 'src/audit/audit.service';
 import { AUDIT_ACTIONS, AUDIT_TARGET_TYPES, userActor } from 'src/audit/audit-actions';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import {
+  notificationEmailContacts,
   notificationInbox,
   notificationPreferences,
   notificationRules,
@@ -22,6 +24,14 @@ import {
   users,
 } from 'src/db/schema';
 import type { PutPreferencesDto } from './dto/notifications.dto';
+import { normalizeMailbox } from './email-address';
+import { readNotificationsConfig } from './notification-config';
+import {
+  digestCode,
+  NotificationDeliveryService,
+  normalizeCode,
+  verificationPepper,
+} from './notification-delivery.service';
 
 export interface NotificationPrincipal {
   id: string;
@@ -44,7 +54,12 @@ export class NotificationsService {
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
     private readonly configService: ConfigService,
     private readonly audit: AuditService,
+    private readonly delivery: NotificationDeliveryService,
   ) {}
+
+  private emailEffective(): boolean {
+    return readNotificationsConfig(this.configService).email;
+  }
 
   private async freshUser(principal: NotificationPrincipal) {
     const [row] = await this.db
@@ -53,6 +68,8 @@ export class NotificationsService {
         role: users.role,
         status: users.status,
         mustChangePassword: users.mustChangePassword,
+        email: users.email,
+        emailRevision: users.emailRevision,
       })
       .from(users)
       .where(eq(users.id, principal.id))
@@ -252,9 +269,12 @@ export class NotificationsService {
   async preferences(principal: NotificationPrincipal): Promise<{
     version: number;
     inAppEnabled: boolean;
-    rules: Array<{ topic: string; serverId: string | null; inApp: boolean }>;
+    emailEnabled: boolean;
+    emailReadiness: 'unverified' | 'verified' | 'unavailable';
+    rules: Array<{ topic: string; serverId: string | null; inApp: boolean; email: boolean }>;
   }> {
     const user = await this.freshUser(principal);
+    const emailOn = this.emailEffective();
     const [prefs] = await this.db
       .select()
       .from(notificationPreferences)
@@ -265,10 +285,32 @@ export class NotificationsService {
         topic: notificationRules.topic,
         serverId: notificationRules.serverId,
         inApp: notificationRules.inApp,
+        email: notificationRules.email,
       })
       .from(notificationRules)
       .where(eq(notificationRules.userId, user.id));
-    const rules: Array<{ topic: string; serverId: string | null; inApp: boolean }> = [];
+    let emailReadiness: 'unverified' | 'verified' | 'unavailable' = 'unavailable';
+    if (emailOn) {
+      emailReadiness = 'unverified';
+      const [contact] = await this.db
+        .select({ emailRevision: notificationEmailContacts.emailRevision })
+        .from(notificationEmailContacts)
+        .where(
+          and(
+            eq(notificationEmailContacts.userId, user.id),
+            eq(notificationEmailContacts.emailRevision, user.emailRevision),
+            gt(notificationEmailContacts.expiresAt, new Date()),
+          ),
+        )
+        .limit(1);
+      if (contact !== undefined) emailReadiness = 'verified';
+    }
+    const rules: Array<{
+      topic: string;
+      serverId: string | null;
+      inApp: boolean;
+      email: boolean;
+    }> = [];
     for (const rule of allRules) {
       if (
         (rule.topic === 'BACKUP_RESTORE' || rule.topic === 'SCHEDULER_OUTCOMES') &&
@@ -276,8 +318,9 @@ export class NotificationsService {
       ) {
         continue;
       }
+      const entry = { ...rule, email: emailOn && rule.email };
       if (rule.serverId === null || user.role === 'ADMIN') {
-        rules.push(rule);
+        rules.push(entry);
         continue;
       }
       const [visible] = await this.db
@@ -290,11 +333,13 @@ export class NotificationsService {
           ),
         )
         .limit(1);
-      if (visible !== undefined) rules.push(rule);
+      if (visible !== undefined) rules.push(entry);
     }
     return {
       version: prefs?.version ?? 0,
       inAppEnabled: prefs?.inAppEnabled ?? false,
+      emailEnabled: emailOn && (prefs?.emailEnabled ?? false),
+      emailReadiness,
       rules,
     };
   }
@@ -307,6 +352,14 @@ export class NotificationsService {
     const user = await this.freshUser(principal);
     if (ifMatch === undefined) throw new HttpException('Precondition Required', 428);
     if (!dto.inAppEnabled && dto.rules.some((rule) => rule.inApp)) {
+      throw new BadRequestException();
+    }
+    const emailOn = this.emailEffective();
+    const emailEnabled = dto.emailEnabled ?? false;
+    const wantsEmail = emailEnabled || dto.rules.some((rule) => rule.email === true);
+    if (wantsEmail && !emailOn) throw new BadRequestException();
+    if (emailEnabled && !dto.inAppEnabled) throw new BadRequestException();
+    if (dto.rules.some((rule) => rule.email === true && (!dto.inAppEnabled || !rule.inApp))) {
       throw new BadRequestException();
     }
     const seen = new Set<string>();
@@ -356,13 +409,20 @@ export class NotificationsService {
       }
       const [updated] = await tx
         .insert(notificationPreferences)
-        .values({ userId: user.id, version: current + 1, inAppEnabled: dto.inAppEnabled })
+        .values({
+          userId: user.id,
+          version: current + 1,
+          inAppEnabled: dto.inAppEnabled,
+          emailEnabled,
+        })
         .onConflictDoUpdate({
           target: notificationPreferences.userId,
           set: {
             version: current + 1,
             inAppEnabled: dto.inAppEnabled,
+            emailEnabled,
             startXid: sql`pg_current_xact_id()`,
+            emailStartXid: sql`pg_current_xact_id()`,
           },
         })
         .returning();
@@ -375,6 +435,7 @@ export class NotificationsService {
             scopeKey: rule.topic === 'ACCOUNT_SECURITY' ? 'self' : `server:${rule.serverId ?? ''}`,
             serverId: rule.serverId ?? null,
             inApp: rule.inApp,
+            email: rule.email ?? false,
           })),
         );
       }
@@ -384,7 +445,11 @@ export class NotificationsService {
           action: AUDIT_ACTIONS.notificationPreferencesChanged,
           targetType: AUDIT_TARGET_TYPES.user,
           targetId: user.id,
-          metadata: { version: updated?.version ?? current + 1, rules: dto.rules.length },
+          metadata: {
+            version: updated?.version ?? current + 1,
+            rules: dto.rules.length,
+            emailEnabled,
+          },
         },
         tx,
       );
@@ -394,16 +459,45 @@ export class NotificationsService {
 
   async unsubscribe(principal: NotificationPrincipal, channel: string): Promise<void> {
     const user = await this.freshUser(principal);
-    if (!['inApp', 'all'].includes(channel)) throw new BadRequestException();
+    if (!['inApp', 'email', 'all'].includes(channel)) throw new BadRequestException();
     await this.db.transaction(async (tx) => {
-      await tx
-        .insert(notificationPreferences)
-        .values({ userId: user.id, inAppEnabled: false })
-        .onConflictDoUpdate({
-          target: notificationPreferences.userId,
-          set: { inAppEnabled: false, version: sql`${notificationPreferences.version} + 1` },
-        });
-      await tx.delete(notificationRules).where(eq(notificationRules.userId, user.id));
+      if (channel === 'inApp' || channel === 'all') {
+        await tx
+          .insert(notificationPreferences)
+          .values({ userId: user.id, inAppEnabled: false, emailEnabled: false })
+          .onConflictDoUpdate({
+            target: notificationPreferences.userId,
+            set: {
+              inAppEnabled: false,
+              emailEnabled: false,
+              version: sql`${notificationPreferences.version} + 1`,
+              startXid: sql`pg_current_xact_id()`,
+              emailStartXid: sql`pg_current_xact_id()`,
+            },
+          });
+        await tx.delete(notificationRules).where(eq(notificationRules.userId, user.id));
+      } else {
+        await tx
+          .insert(notificationPreferences)
+          .values({ userId: user.id, emailEnabled: false })
+          .onConflictDoUpdate({
+            target: notificationPreferences.userId,
+            set: {
+              emailEnabled: false,
+              version: sql`${notificationPreferences.version} + 1`,
+              emailStartXid: sql`pg_current_xact_id()`,
+            },
+          });
+        await tx.execute(sql`
+          UPDATE notification_rules
+          SET email = false, email_start_xid = pg_current_xact_id()
+          WHERE user_id = ${user.id}
+        `);
+      }
+      await tx.execute(sql`
+        UPDATE notification_email_challenges SET closed_at = clock_timestamp()
+        WHERE user_id = ${user.id} AND closed_at IS NULL
+      `);
       await this.audit.record(
         {
           actor: userActor(user.id),
@@ -415,5 +509,169 @@ export class NotificationsService {
         tx,
       );
     });
+  }
+
+  private async admitAnchoredBucket(
+    tx: Parameters<Parameters<DrizzleDB['transaction']>[0]>[0],
+    key: string,
+    limit: number,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    const ttl = sql.raw(String(ttlSeconds));
+    const rows = await tx.execute<{ count: number }>(sql`
+      INSERT INTO notification_rate_buckets (bucket_key, count, expires_at, updated_at)
+      VALUES (${key}, 1, clock_timestamp() + interval '${ttl} seconds', clock_timestamp())
+      ON CONFLICT (bucket_key) DO UPDATE SET
+        count = CASE WHEN notification_rate_buckets.expires_at <= clock_timestamp() THEN 1
+                     ELSE notification_rate_buckets.count + 1 END,
+        expires_at = CASE WHEN notification_rate_buckets.expires_at <= clock_timestamp()
+                          THEN clock_timestamp() + interval '${ttl} seconds'
+                          ELSE notification_rate_buckets.expires_at END,
+        updated_at = clock_timestamp()
+      WHERE notification_rate_buckets.expires_at <= clock_timestamp()
+         OR notification_rate_buckets.count < ${limit}
+      RETURNING count
+    `);
+    return rows.length > 0;
+  }
+
+  async requestEmailVerification(principal: NotificationPrincipal): Promise<void> {
+    if (!this.emailEffective()) throw new NotFoundException();
+    const user = await this.freshUser(principal);
+    if (normalizeMailbox(user.email) === null) throw new BadRequestException();
+    await this.db.transaction(async (tx) => {
+      await tx.select({ id: users.id }).from(users).where(eq(users.id, user.id)).for('update');
+      const [capacity] = await tx.execute<{ outstanding: number; tracked: number }>(sql`
+        SELECT count(*) FILTER (WHERE state IN ('QUEUED','RETRY_WAIT','CLAIMED','INTENT'))::int AS outstanding,
+               count(*)::int AS tracked
+        FROM notification_deliveries
+      `);
+      if ((capacity?.outstanding ?? 0) >= 128 || (capacity?.tracked ?? 0) >= 5600) {
+        throw new HttpException('Too Many Requests', HttpStatus.TOO_MANY_REQUESTS);
+      }
+      const buckets = [
+        { key: `verify:user:${user.id}:15m`, limit: 1, ttlSeconds: 900 },
+        { key: `verify:user:${user.id}:day`, limit: 3, ttlSeconds: 86_400 },
+        { key: 'verify:deploy:day', limit: 100, ttlSeconds: 86_400 },
+      ];
+      for (const bucket of buckets) {
+        if (!(await this.admitAnchoredBucket(tx, bucket.key, bucket.limit, bucket.ttlSeconds))) {
+          throw new HttpException('Too Many Requests', HttpStatus.TOO_MANY_REQUESTS);
+        }
+      }
+      await tx.execute(sql`
+        UPDATE notification_email_challenges SET closed_at = clock_timestamp()
+        WHERE user_id = ${user.id} AND closed_at IS NULL
+      `);
+      const inserted = await tx.execute<{ id: string; expires_at: string }>(sql`
+        INSERT INTO notification_email_challenges (user_id, email_revision, expires_at)
+        VALUES (${user.id}, ${user.emailRevision}, clock_timestamp() + interval '900 seconds')
+        RETURNING id, expires_at::text AS expires_at
+      `);
+      const challenge = inserted[0];
+      if (challenge === undefined) {
+        throw new HttpException('Too Many Requests', HttpStatus.TOO_MANY_REQUESTS);
+      }
+      const [prefs] = await tx
+        .select({ version: notificationPreferences.version })
+        .from(notificationPreferences)
+        .where(eq(notificationPreferences.userId, user.id))
+        .limit(1);
+      await this.delivery.enqueueVerification(tx, {
+        challengeId: challenge.id,
+        preferenceVersion: prefs?.version ?? 1,
+        emailRevision: user.emailRevision,
+        expiresAt: new Date(challenge.expires_at),
+      });
+    });
+  }
+
+  async confirmEmailVerification(principal: NotificationPrincipal, code: string): Promise<void> {
+    if (!this.emailEffective()) throw new NotFoundException();
+    const user = await this.freshUser(principal);
+    const normalized = normalizeCode(code);
+    if (normalized.length !== 12) throw new BadRequestException();
+    const outcome = await this.db.transaction(async (tx) => {
+      const rows = await tx.execute<{
+        id: string;
+        email_revision: number;
+        code_digest: string | null;
+        expires_live: boolean;
+      }>(sql`
+        SELECT id, email_revision, code_digest, (expires_at > clock_timestamp()) AS expires_live
+        FROM notification_email_challenges
+        WHERE user_id = ${user.id} AND closed_at IS NULL
+        FOR UPDATE
+      `);
+      const challenge = rows[0];
+      if (challenge === undefined) return 'invalid';
+      if (!challenge.expires_live) {
+        await tx.execute(sql`
+          UPDATE notification_email_challenges SET closed_at = clock_timestamp()
+          WHERE id = ${challenge.id} AND closed_at IS NULL
+        `);
+        return 'invalid';
+      }
+      const recordFailure = async (): Promise<void> => {
+        await tx.execute(sql`
+          UPDATE notification_email_challenges
+          SET failures = LEAST(failures + 1, 5),
+              closed_at = CASE WHEN failures + 1 >= 5 THEN clock_timestamp() ELSE closed_at END
+          WHERE id = ${challenge.id}
+        `);
+      };
+      if (challenge.code_digest === null) {
+        await recordFailure();
+        return 'invalid';
+      }
+      const expected = Buffer.from(
+        digestCode(
+          verificationPepper(this.configService.get<string>('JWT_SECRET') ?? ''),
+          challenge.id,
+          normalized,
+        ),
+        'hex',
+      );
+      const stored = Buffer.from(challenge.code_digest, 'hex');
+      const matches = expected.length === stored.length && crypto.timingSafeEqual(expected, stored);
+      if (!matches) {
+        await recordFailure();
+        return 'invalid';
+      }
+      if (
+        challenge.email_revision !== user.emailRevision ||
+        normalizeMailbox(user.email) === null
+      ) {
+        await tx.execute(sql`
+          UPDATE notification_email_challenges SET closed_at = clock_timestamp()
+          WHERE id = ${challenge.id} AND closed_at IS NULL
+        `);
+        return 'invalid';
+      }
+      await tx.execute(sql`
+        INSERT INTO notification_email_contacts (user_id, email_revision, verified_at, expires_at)
+        VALUES (${user.id}, ${user.emailRevision}, clock_timestamp(), clock_timestamp() + interval '15552000 seconds')
+        ON CONFLICT (user_id) DO UPDATE SET
+          email_revision = EXCLUDED.email_revision,
+          verified_at = EXCLUDED.verified_at,
+          expires_at = EXCLUDED.expires_at
+      `);
+      await tx.execute(sql`
+        UPDATE notification_email_challenges SET closed_at = clock_timestamp()
+        WHERE id = ${challenge.id} AND closed_at IS NULL
+      `);
+      await this.audit.record(
+        {
+          actor: userActor(user.id),
+          action: AUDIT_ACTIONS.notificationEmailVerified,
+          targetType: AUDIT_TARGET_TYPES.user,
+          targetId: user.id,
+          metadata: { emailRevision: user.emailRevision },
+        },
+        tx,
+      );
+      return 'ok';
+    });
+    if (outcome !== 'ok') throw new BadRequestException();
   }
 }

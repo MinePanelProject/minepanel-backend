@@ -98,6 +98,15 @@ async function bootstrap() {
       'Bootstrap',
     );
   }
+  if (notificationsFlags.smtpInvalidFlag) {
+    Logger.warn(
+      'SERVER_NOTIFICATIONS_SMTP_ENABLED must be exactly "true" or "false"; email notifications disabled',
+      'Bootstrap',
+    );
+  }
+  for (const warning of notificationsFlags.warnings) {
+    Logger.warn(warning, 'Bootstrap');
+  }
   const filesystemFlags = readFilesystemConfig(configService);
   if (filesystemFlags.writesInvalidFlag) {
     Logger.warn(
@@ -177,7 +186,8 @@ async function bootstrap() {
     ),
   );
   const filesystemConfig = readFilesystemConfig(configService);
-  app.use(notificationsIngress(readNotificationsConfig(configService).enabled));
+  const notificationsConfig = readNotificationsConfig(configService);
+  app.use(notificationsIngress(notificationsConfig.enabled, notificationsConfig.email));
   app.use(
     fileWritesIngress({
       writesEnabled: filesystemConfig.writesEnabled,

@@ -7,6 +7,8 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Length,
+  Matches,
   MaxLength,
   ValidateNested,
 } from 'class-validator';
@@ -41,11 +43,19 @@ export class NotificationRuleDto {
 
   @IsBoolean()
   inApp!: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  email?: boolean;
 }
 
 export class PutPreferencesDto {
   @IsBoolean()
   inAppEnabled!: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  emailEnabled?: boolean;
 
   @IsArray()
   @ArrayMaxSize(16)
@@ -55,6 +65,13 @@ export class PutPreferencesDto {
 }
 
 export class UnsubscribeDto {
-  @IsIn(['inApp', 'all'])
+  @IsIn(['inApp', 'email', 'all'])
   channel!: string;
+}
+
+export class EmailVerificationConfirmDto {
+  @IsString()
+  @Length(8, 32)
+  @Matches(/^[A-Za-z0-9-]+$/u)
+  code!: string;
 }

@@ -52,6 +52,7 @@ const makeServer = (overrides: Partial<ServerRow> = {}): ServerRow => ({
 const makeUser = (overrides: Partial<UserRow> = {}): UserRow => ({
   id: 'user-1',
   email: 'user@example.com',
+  emailRevision: 1,
   username: 'player',
   passwordHash: 'hash',
   googleId: null,

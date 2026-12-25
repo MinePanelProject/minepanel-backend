@@ -356,6 +356,47 @@ describe('Database role separation (PostgreSQL e2e)', () => {
     }
   });
 
+  it('grants notification SMTP tables and applies the email revision trigger for the app role', async () => {
+    for (const table of [
+      'notification_control',
+      'notification_email_contacts',
+      'notification_email_challenges',
+      'notification_deliveries',
+      'notification_rate_buckets',
+    ]) {
+      const verbs =
+        table === 'notification_control'
+          ? ['SELECT', 'INSERT', 'UPDATE']
+          : ['SELECT', 'INSERT', 'UPDATE', 'DELETE'];
+      for (const privilege of verbs) {
+        await expect(
+          hasTablePrivilege(appSql, appRole, `public.${table}`, privilege),
+        ).resolves.toBe(true);
+      }
+      await expect(hasTablePrivilege(appSql, appRole, `public.${table}`, 'TRUNCATE')).resolves.toBe(
+        false,
+      );
+    }
+    const fn = await ownerSql<{ allowed: boolean }[]>`
+      SELECT has_function_privilege(
+        ${appRole}, 'public.minepanel_users_email_revision_bump()', 'EXECUTE'
+      ) AS allowed
+    `;
+    expect(fn[0]?.allowed).toBe(true);
+    const userId = crypto.randomUUID();
+    const suffixLocal = crypto.randomUUID().slice(0, 8);
+    await appSql`
+      INSERT INTO users (id, email, username, role, status)
+      VALUES (${userId}, ${`roles-${suffixLocal}@example.com`}, ${`roles-${suffixLocal}`}, 'USER', 'ACTIVE')
+    `;
+    await appSql`UPDATE users SET email = ${`roles2-${suffixLocal}@example.com`} WHERE id = ${userId}`;
+    const bumped = await appSql<{ email_revision: number }[]>`
+      SELECT email_revision FROM users WHERE id = ${userId}
+    `;
+    expect(bumped[0]?.email_revision).toBe(2);
+    await appSql`DELETE FROM users WHERE id = ${userId}`;
+  });
+
   it('denies UPDATE, DELETE and TRUNCATE on append-only tables at privilege level', async () => {
     const denied = { code: '42501', message: expect.stringMatching(/permission denied/u) };
     await expect(appSql`UPDATE audit_log SET action = 'x'`).rejects.toMatchObject(denied);
@@ -567,7 +608,8 @@ describe('Database role separation (PostgreSQL e2e)', () => {
         entry.tag !== '0028_files_enrollment_proof' &&
         entry.tag !== '0029_files_actor_rate_index' &&
         entry.tag !== '0030_files_operation_run_id' &&
-        entry.tag !== '0031_scheduler_timezone_iana',
+        entry.tag !== '0031_scheduler_timezone_iana' &&
+        entry.tag !== '0033_notifications_smtp',
     );
     await fs.mkdir(path.join(folder, 'meta'), { recursive: true });
     await fs.writeFile(path.join(folder, 'meta', '_journal.json'), JSON.stringify(journal));

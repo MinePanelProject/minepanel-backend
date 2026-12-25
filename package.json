@@ -35,7 +35,9 @@
     "db:migrate": "drizzle-kit migrate",
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio",
-    "backup:smoke": "bun scripts/backup-smoke.mjs"
+    "backup:smoke": "bun scripts/backup-smoke.mjs",
+    "notifications:maintenance": "bun scripts/notifications-maintenance.mjs",
+    "check:smtp-bun": "bun scripts/smtp-transport-bun-check.mjs"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.1",
