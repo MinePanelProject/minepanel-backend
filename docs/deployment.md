@@ -347,13 +347,14 @@ rm -rf -- "$target"
 
 > Never share `docker compose config` output: Compose interpolation renders `DATABASE_URL`, `POSTGRES_PASSWORD`, `JWT_SECRET`, and `ENCRYPTION_KEY` values into the expanded configuration. Redact secrets before posting any config output.
 
-### Notifications email (SMTP, default off)
+### Notifications email/webhook (SMTP and HTTPS, default off)
 
-Increment B adds an SMTP email channel behind `SERVER_NOTIFICATIONS_SMTP_ENABLED=false` and the
-existing `SERVER_NOTIFICATIONS_ENABLED=false` (both exact `true`/`false`, boot-only; invalid values
-disable with a static warning). Webhook/HTTPS is not implemented in B and `capabilities.webhook`
-stays `false`. Full behaviour, caps, retention and maintenance are in
-[`docs/notifications.md`](./notifications.md).
+Increment B adds an SMTP email channel behind `SERVER_NOTIFICATIONS_SMTP_ENABLED=false`;
+increment C adds an HTTPS webhook channel behind `SERVER_NOTIFICATIONS_WEBHOOK_ENABLED=false`
+(both require the existing `SERVER_NOTIFICATIONS_ENABLED=false`, all exact `true`/`false`,
+boot-only; invalid values disable with a static warning). `capabilities.notifications.webhook`
+reflects local static-config effectiveness only. Full behaviour, caps, retention, receiver
+HMAC/replay contract and maintenance are in [`docs/notifications.md`](./notifications.md).
 
 Relay configuration is static deployment config: `NOTIFICATIONS_SMTP_HOST` (canonical public DNS
 name), `NOTIFICATIONS_SMTP_PORT` (`465` implicit TLS or `587` mandatory STARTTLS),
@@ -367,6 +368,19 @@ Changing `NOTIFICATIONS_SMTP_CONFIG_REVISION` rotates the email activation floor
 old queued jobs; rotate it after a restore and restart with all workers quiesced. There is no
 admin config/test-send UI or API.
 
+Webhook configuration is also static deployment config only:
+`NOTIFICATIONS_WEBHOOK_BINDINGS_FILE` (0600 JSON owned by the backend UID, 1–8 bindings, one per
+assigned user, each `{id,userId,url,allowedIps,secretFile,keyId,caFile?}`, exact public HTTPS
+origin/path, public-only IP allowlist, per-binding 0600 HMAC secret and optional 0600 CA),
+`NOTIFICATIONS_WEBHOOK_CONFIG_REVISION` and `SERVER_NOTIFICATIONS_WEBHOOK_ENABLED`. Compose passes
+these variables with off/empty defaults to the backend only; mount bindings and secret files
+read-only for the app UID (missing/invalid files disable webhook only). The receiver owns HMAC
+verification, constant-time compare, ±300 s timestamp/replay window, delivery-ID dedupe for at
+least 24 h, key rotation and firewall/egress enforcement for approved public HTTPS destinations.
+Changing `NOTIFICATIONS_WEBHOOK_CONFIG_REVISION` rotates the webhook activation floor and
+invalidates old queued jobs; rotate it after a restore and restart with all workers quiesced.
+There is no admin configuration, test-send or manual resend/requeue UI or API.
+
 While SMTP or the whole notifications feature is off, no background worker runs; the operator
 must run the bounded owner-invoked maintenance path at least daily while retained notification
 data exists (including after downgrading):
@@ -375,9 +389,9 @@ data exists (including after downgrading):
 DATABASE_URL=postgresql://... bun run notifications:maintenance
 ```
 
-It only reaps/expires/cleans notification tables and never claims or sends. Do not enable SMTP
-without the item-15 enable evidence, a real relay test and explicit owner approval; keep both
-flags false.
+It only reaps/expires/cleans notification tables and never claims or sends. Do not enable SMTP or
+webhook without the item-15 enable evidence, a real relay/receiver test and explicit owner
+approval; keep all notification flags false.
 
 ### Player management flags (Slice A/B)
 

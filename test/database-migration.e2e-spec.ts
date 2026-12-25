@@ -305,7 +305,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(34);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(35);
     await expect(serversTableExists(databaseUrl)).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'audit_log')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'server_backups')).resolves.toBe(true);
@@ -333,10 +333,20 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       columnExists(databaseUrl, 'notification_preferences', 'email_enabled'),
     ).resolves.toBe(true);
     await expect(
+      columnExists(databaseUrl, 'notification_preferences', 'webhook_enabled'),
+    ).resolves.toBe(true);
+    await expect(columnExists(databaseUrl, 'notification_rules', 'webhook')).resolves.toBe(true);
+    await expect(
       columnExists(databaseUrl, 'notification_control', 'email_activation_xid'),
     ).resolves.toBe(true);
     await expect(
       columnExists(databaseUrl, 'notification_control', 'email_activation_revision'),
+    ).resolves.toBe(true);
+    await expect(
+      columnExists(databaseUrl, 'notification_control', 'webhook_activation_xid'),
+    ).resolves.toBe(true);
+    await expect(
+      columnExists(databaseUrl, 'notification_control', 'webhook_activation_revision'),
     ).resolves.toBe(true);
     await expect(
       hasCheckConstraint(
@@ -357,6 +367,13 @@ describe('Database migrations (PostgreSQL e2e)', () => {
         databaseUrl,
         'notification_rules',
         'notification_rules_email_in_app_check',
+      ),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'notification_rules',
+        'notification_rules_webhook_in_app_check',
       ),
     ).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'server_file_operations')).resolves.toBe(true);
@@ -469,7 +486,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(34);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(35);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -481,7 +498,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       runProductionMigrations(databaseUrl, realMigrationsFolder),
     ]);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(34);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(35);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -511,7 +528,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(countRefreshTokens(databaseUrl)).resolves.toBe(1);
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(34);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(35);
     await expect(readServerAccessType(databaseUrl, serverId)).resolves.toBe('OPEN');
     await expect(hasAccessTypeEnum(databaseUrl)).resolves.toBe(true);
     await expect(hasServerAccessCheck(databaseUrl)).resolves.toBe(true);
@@ -527,7 +544,9 @@ describe('Database migrations (PostgreSQL e2e)', () => {
   it('upgrades a pre-SMTP database additively and bumps user email_revision only on change', async () => {
     const databaseUrl = await createBlankDatabase('smtp_upgrade');
     const journal = await readJournal();
-    const preSmtpEntries = journal.entries.filter((entry) => !entry.tag.startsWith('0033_'));
+    const preSmtpEntries = journal.entries.filter(
+      (entry) => !entry.tag.startsWith('0033_') && !entry.tag.startsWith('0034_'),
+    );
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-smtp-'));
     tempFolders.push(folder);
     await fs.mkdir(path.join(folder, 'meta'));
@@ -629,6 +648,74 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       await expect(sql`
         INSERT INTO notification_rules (user_id, topic, scope_key, in_app, email)
         VALUES (${userId}, 'SERVER_LIFECYCLE', 'server:00000000-0000-0000-0000-000000000000', false, true)
+      `).rejects.toMatchObject({ code: '23514' });
+    });
+  });
+
+  it('upgrades a pre-webhook database additively with webhook defaults off and checks enforced', async () => {
+    const databaseUrl = await createBlankDatabase('webhook_upgrade');
+    const journal = await readJournal();
+    const preWebhookEntries = journal.entries.filter((entry) => !entry.tag.startsWith('0034_'));
+    const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-webhook-'));
+    tempFolders.push(folder);
+    await fs.mkdir(path.join(folder, 'meta'));
+    await fs.writeFile(
+      path.join(folder, 'meta', '_journal.json'),
+      JSON.stringify({ version: '7', dialect: 'postgresql', entries: preWebhookEntries }),
+      'utf8',
+    );
+    for (const entry of preWebhookEntries) {
+      await fs.copyFile(
+        path.join(realMigrationsFolder, `${entry.tag}.sql`),
+        path.join(folder, `${entry.tag}.sql`),
+      );
+    }
+    await runProductionMigrations(databaseUrl, folder);
+    const userId = crypto.randomUUID();
+    const username = `webhook-legacy-${crypto.randomUUID().slice(0, 8)}`;
+    await withDatabaseConnection(databaseUrl, async (sql) => {
+      await sql`
+        INSERT INTO users (id, email, username, role, status)
+        VALUES (${userId}, 'legacy-webhook@example.com', ${username}, 'USER', 'ACTIVE')
+      `;
+      await sql`
+        INSERT INTO notification_preferences (user_id, version, in_app_enabled, email_enabled)
+        VALUES (${userId}, 2, true, true)
+      `;
+      await sql`
+        INSERT INTO notification_rules (user_id, topic, scope_key, in_app, email)
+        VALUES (${userId}, 'ACCOUNT_SECURITY', 'self', true, true)
+      `;
+    });
+    await runProductionMigrations(databaseUrl, realMigrationsFolder);
+    await withDatabaseConnection(databaseUrl, async (sql) => {
+      const [prefs] = await sql<{ webhook_enabled: boolean; email_enabled: boolean }[]>`
+        SELECT webhook_enabled, email_enabled FROM notification_preferences WHERE user_id = ${userId}
+      `;
+      expect(prefs).toEqual({ webhook_enabled: false, email_enabled: true });
+      const [rule] = await sql<{ webhook: boolean; email: boolean }[]>`
+        SELECT webhook, email FROM notification_rules WHERE user_id = ${userId}
+      `;
+      expect(rule).toEqual({ webhook: false, email: true });
+      const [control] = await sql<
+        { webhook_activation_xid: string | null; webhook_activation_revision: string | null }[]
+      >`
+        SELECT webhook_activation_xid::text, webhook_activation_revision
+        FROM notification_control WHERE id = 'singleton'
+      `;
+      expect(control).toEqual({ webhook_activation_xid: null, webhook_activation_revision: null });
+      await sql`UPDATE notification_rules SET webhook = true WHERE user_id = ${userId}`;
+      await expect(
+        sql`UPDATE notification_rules SET in_app = false WHERE user_id = ${userId}`,
+      ).rejects.toMatchObject({ code: '23514' });
+      await expect(sql`
+        INSERT INTO notification_deliveries (
+          channel, target_kind, config_revision, preference_version, contact_revision,
+          state, expires_at
+        ) VALUES (
+          'webhook', 'VERIFICATION', 'w1', 3, 3, 'QUEUED',
+          clock_timestamp() + interval '1 hour'
+        )
       `).rejects.toMatchObject({ code: '23514' });
     });
   });

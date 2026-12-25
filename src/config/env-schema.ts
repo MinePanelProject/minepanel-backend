@@ -265,6 +265,12 @@ const envFields = {
     })
     .default('false')
     .catch('false'),
+  SERVER_NOTIFICATIONS_WEBHOOK_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'SERVER_NOTIFICATIONS_WEBHOOK_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
   NOTIFICATIONS_SMTP_HOST: z.string().optional(),
   NOTIFICATIONS_SMTP_PORT: z.string().optional(),
   NOTIFICATIONS_SMTP_FROM: z.string().optional(),
@@ -273,6 +279,8 @@ const envFields = {
   NOTIFICATIONS_SMTP_PASSWORD_FILE: z.string().optional(),
   NOTIFICATIONS_SMTP_CA_FILE: z.string().optional(),
   NOTIFICATIONS_SMTP_CONFIG_REVISION: z.string().optional(),
+  NOTIFICATIONS_WEBHOOK_BINDINGS_FILE: z.string().optional(),
+  NOTIFICATIONS_WEBHOOK_CONFIG_REVISION: z.string().optional(),
   NOTIFICATIONS_PUBLIC_URL: z.string().optional(),
   SERVER_PLAYER_MANAGEMENT_ENABLED: z
     .enum(['true', 'false'], {
@@ -378,6 +386,7 @@ export const CONSUMED_ENV_KEYS = [
   'SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED',
   'SERVER_NOTIFICATIONS_ENABLED',
   'SERVER_NOTIFICATIONS_SMTP_ENABLED',
+  'SERVER_NOTIFICATIONS_WEBHOOK_ENABLED',
   'NOTIFICATIONS_SMTP_HOST',
   'NOTIFICATIONS_SMTP_PORT',
   'NOTIFICATIONS_SMTP_FROM',
@@ -386,6 +395,8 @@ export const CONSUMED_ENV_KEYS = [
   'NOTIFICATIONS_SMTP_PASSWORD_FILE',
   'NOTIFICATIONS_SMTP_CA_FILE',
   'NOTIFICATIONS_SMTP_CONFIG_REVISION',
+  'NOTIFICATIONS_WEBHOOK_BINDINGS_FILE',
+  'NOTIFICATIONS_WEBHOOK_CONFIG_REVISION',
   'NOTIFICATIONS_PUBLIC_URL',
   'FS_BACKUP_PATH_HOST',
   'FS_RESTORE_STAGE_PATH_HOST',

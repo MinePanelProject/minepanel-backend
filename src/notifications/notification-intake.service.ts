@@ -48,6 +48,7 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
   private running = false;
   private cleanupNext = 0;
   private emailEnabled = false;
+  private webhookEnabled = false;
 
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
@@ -59,6 +60,7 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
     const config = readNotificationsConfig(this.configService);
     if (!config.enabled) return;
     this.emailEnabled = config.email;
+    this.webhookEnabled = config.webhook;
     this.schedule(0);
   }
 
@@ -101,7 +103,9 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
   private async intake(): Promise<boolean> {
     const config = readNotificationsConfig(this.configService);
     this.emailEnabled = config.email;
+    this.webhookEnabled = config.webhook;
     const emailRevision = config.email ? (config.smtp?.revision ?? null) : null;
+    const webhookRevision = config.webhook ? (config.webhookConfig?.revision ?? null) : null;
     return this.db.transaction(async (tx) => {
       const [control] = await tx
         .select()
@@ -116,6 +120,10 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
       const emailFloorStale =
         emailRevision !== null &&
         (control.emailActivationXid === null || control.emailActivationRevision !== emailRevision);
+      const webhookFloorStale =
+        webhookRevision !== null &&
+        (control.webhookActivationXid === null ||
+          control.webhookActivationRevision !== webhookRevision);
       const leaseLive =
         control.leaseExpiresAt !== null &&
         new Date(clock?.now ?? 0).getTime() <= control.leaseExpiresAt.getTime();
@@ -135,6 +143,13 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
                 ? sql`${clock?.floor ?? '0'}::xid8`
                 : control.emailActivationXid,
           emailActivationRevision: emailRevision ?? control.emailActivationRevision,
+          webhookActivationXid:
+            webhookRevision === null
+              ? control.webhookActivationXid
+              : webhookFloorStale
+                ? sql`${clock?.floor ?? '0'}::xid8`
+                : control.webhookActivationXid,
+          webhookActivationRevision: webhookRevision ?? control.webhookActivationRevision,
           updatedAt: sql`clock_timestamp()`,
         })
         .where(eq(notificationControl.id, 'singleton'));
@@ -217,7 +232,7 @@ export class NotificationIntakeService implements OnApplicationBootstrap, OnModu
             .onConflictDoNothing()
             .returning({ id: notificationInbox.id });
           const inboxId = insertedInbox[0]?.id;
-          if (inboxId !== undefined && this.emailEnabled) {
+          if (inboxId !== undefined && (this.emailEnabled || this.webhookEnabled)) {
             await this.delivery.enqueueForInbox(tx, {
               inboxId,
               userId,

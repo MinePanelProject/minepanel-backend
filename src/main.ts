@@ -104,6 +104,12 @@ async function bootstrap() {
       'Bootstrap',
     );
   }
+  if (notificationsFlags.webhookInvalidFlag) {
+    Logger.warn(
+      'SERVER_NOTIFICATIONS_WEBHOOK_ENABLED must be exactly "true" or "false"; webhook notifications disabled',
+      'Bootstrap',
+    );
+  }
   for (const warning of notificationsFlags.warnings) {
     Logger.warn(warning, 'Bootstrap');
   }

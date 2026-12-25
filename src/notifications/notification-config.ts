@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import type { ConfigService } from '@nestjs/config';
+import { z } from 'zod';
 import { hasForbiddenControl, normalizeMailbox } from './email-address';
 
 export const NOTIFICATIONS_ENABLED_ENV = 'SERVER_NOTIFICATIONS_ENABLED';
 export const NOTIFICATIONS_SMTP_ENABLED_ENV = 'SERVER_NOTIFICATIONS_SMTP_ENABLED';
+export const NOTIFICATIONS_WEBHOOK_ENABLED_ENV = 'SERVER_NOTIFICATIONS_WEBHOOK_ENABLED';
 export const SMTP_HOST_ENV = 'NOTIFICATIONS_SMTP_HOST';
 export const SMTP_PORT_ENV = 'NOTIFICATIONS_SMTP_PORT';
 export const SMTP_FROM_ENV = 'NOTIFICATIONS_SMTP_FROM';
@@ -14,6 +16,8 @@ export const SMTP_PASSWORD_FILE_ENV = 'NOTIFICATIONS_SMTP_PASSWORD_FILE';
 export const SMTP_CA_FILE_ENV = 'NOTIFICATIONS_SMTP_CA_FILE';
 export const SMTP_REVISION_ENV = 'NOTIFICATIONS_SMTP_CONFIG_REVISION';
 export const PUBLIC_URL_ENV = 'NOTIFICATIONS_PUBLIC_URL';
+export const WEBHOOK_BINDINGS_FILE_ENV = 'NOTIFICATIONS_WEBHOOK_BINDINGS_FILE';
+export const WEBHOOK_REVISION_ENV = 'NOTIFICATIONS_WEBHOOK_CONFIG_REVISION';
 
 export interface IpRange {
   address: string;
@@ -34,6 +38,22 @@ export interface SmtpRelayConfig {
   preferencesUrl: string;
 }
 
+export interface WebhookBindingConfig {
+  id: string;
+  userId: string;
+  host: string;
+  path: string;
+  allowedIps: IpRange[];
+  secret: string;
+  keyId: string;
+  caPem: string | null;
+}
+
+export interface WebhookSettings {
+  revision: string;
+  bindings: WebhookBindingConfig[];
+}
+
 export interface NotificationsConfig {
   enabled: boolean;
   invalidFlag: boolean;
@@ -41,6 +61,10 @@ export interface NotificationsConfig {
   smtpInvalidFlag: boolean;
   email: boolean;
   smtp: SmtpRelayConfig | null;
+  webhookEnabled: boolean;
+  webhookInvalidFlag: boolean;
+  webhook: boolean;
+  webhookConfig: WebhookSettings | null;
   warnings: string[];
 }
 
@@ -52,6 +76,10 @@ export const parseNotificationsFlag = (value: string | undefined) => {
 
 const HOSTNAME_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
 const REVISION = /^[A-Za-z0-9._-]{1,64}$/u;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const WEBHOOK_BINDING_ID = /^[a-z0-9][a-z0-9_-]{0,31}$/u;
+const WEBHOOK_KEY_ID = /^[A-Za-z0-9._-]{1,32}$/u;
+const WEBHOOK_PATH = /^(?:\/(?:[A-Za-z0-9._~-]+))*\/?$/u;
 
 const isSafeUsername = (value: string): boolean =>
   value.length >= 1 && value.length <= 255 && !hasForbiddenControl(value) && !/\s/u.test(value);
@@ -342,17 +370,149 @@ const parseSmtpConfig = (
   };
 };
 
+const WEBHOOK_BINDING_SCHEMA = z
+  .object({
+    id: z.string(),
+    userId: z.string(),
+    url: z.string(),
+    allowedIps: z.union([z.string(), z.array(z.string())]),
+    secretFile: z.string(),
+    keyId: z.string(),
+    caFile: z.string().optional(),
+  })
+  .strict();
+
+const isSafeWebhookPath = (pathname: string): boolean => {
+  if (!WEBHOOK_PATH.test(pathname)) return false;
+  return pathname
+    .split('/')
+    .slice(1)
+    .every((segment) => segment !== '.' && segment !== '..' && !segment.includes('%'));
+};
+
+const parseWebhookUrl = (raw: string): { host: string; path: string } | null => {
+  if (/\/\.{1,2}(?:\/|$|\?|#)/u.test(raw)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username !== '' || parsed.password !== '') return null;
+  if (parsed.search !== '' || parsed.hash !== '') return null;
+  if (parsed.port !== '' && parsed.port !== '443') return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!isCanonicalHostname(host)) return null;
+  if (!isSafeWebhookPath(parsed.pathname)) return null;
+  return { host, path: parsed.pathname };
+};
+
+const isSafeHmacSecret = (value: string): boolean =>
+  value.length >= 32 && value.length <= 512 && !hasForbiddenControl(value) && !/\s/u.test(value);
+
+const parseWebhookConfig = (
+  configService: ConfigService,
+  warnings: string[],
+): WebhookSettings | null => {
+  const warn = (message: string): null => {
+    warnings.push(`notification webhook ${message}; webhook disabled`);
+    return null;
+  };
+  const revision = configService.get<string>(WEBHOOK_REVISION_ENV)?.trim() ?? '';
+  if (!REVISION.test(revision)) return warn('config revision is invalid');
+  const filePath = configService.get<string>(WEBHOOK_BINDINGS_FILE_ENV)?.trim() ?? '';
+  if (filePath === '') return warn('bindings file is not configured');
+  const file = readPrivateFile(filePath, 65_536);
+  if ('error' in file) return warn(`bindings file ${file.error}`);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(file.value);
+  } catch {
+    return warn('bindings file is not valid JSON');
+  }
+  const parsed = z.array(WEBHOOK_BINDING_SCHEMA).min(1).max(8).safeParse(raw);
+  if (!parsed.success) return warn('bindings file is invalid');
+  const bindings: WebhookBindingConfig[] = [];
+  const ids = new Set<string>();
+  const users = new Set<string>();
+  const destinations = new Set<string>();
+  for (const entry of parsed.data) {
+    if (
+      !WEBHOOK_BINDING_ID.test(entry.id) ||
+      !UUID_PATTERN.test(entry.userId) ||
+      !WEBHOOK_KEY_ID.test(entry.keyId) ||
+      ids.has(entry.id) ||
+      users.has(entry.userId)
+    ) {
+      return warn('bindings file has invalid or duplicate assignments');
+    }
+    const url = parseWebhookUrl(entry.url);
+    if (url === null) return warn('binding destination is not an allowed public HTTPS URL');
+    const destination = `${url.host}${url.path}`;
+    if (destinations.has(destination)) return warn('bindings file has duplicate destinations');
+    const allowedRaw = Array.isArray(entry.allowedIps)
+      ? entry.allowedIps.join(',')
+      : entry.allowedIps;
+    const allowedIps = parseAllowedIps(allowedRaw);
+    if (allowedIps === null) {
+      return warn('binding allowed IPs are missing or not public unicast');
+    }
+    const secret = readSecretFile(entry.secretFile);
+    if ('error' in secret) return warn(`binding secret ${secret.error}`);
+    if (!isSafeHmacSecret(secret.value)) return warn('binding HMAC secret is invalid');
+    let caPem: string | null = null;
+    if (entry.caFile !== undefined && entry.caFile.trim() !== '') {
+      const ca = readPrivateFile(entry.caFile.trim(), 65_536);
+      if ('error' in ca) return warn(`binding CA ${ca.error}`);
+      if (!ca.value.includes('-----BEGIN CERTIFICATE-----')) {
+        return warn('binding CA file is invalid');
+      }
+      caPem = ca.value;
+    }
+    ids.add(entry.id);
+    users.add(entry.userId);
+    destinations.add(destination);
+    bindings.push({
+      id: entry.id,
+      userId: entry.userId,
+      host: url.host,
+      path: url.path,
+      allowedIps,
+      secret: secret.value,
+      keyId: entry.keyId,
+      caPem,
+    });
+  }
+  return { revision, bindings };
+};
+
+export const webhookBindingFor = (
+  config: WebhookSettings | null,
+  userId: string,
+): WebhookBindingConfig | null =>
+  config?.bindings.find((binding) => binding.userId === userId) ?? null;
+
 export const readNotificationsConfig = (configService: ConfigService): NotificationsConfig => {
   const flag = parseNotificationsFlag(configService.get<string>(NOTIFICATIONS_ENABLED_ENV));
   const smtpFlag = parseNotificationsFlag(
     configService.get<string>(NOTIFICATIONS_SMTP_ENABLED_ENV),
   );
+  const webhookFlag = parseNotificationsFlag(
+    configService.get<string>(NOTIFICATIONS_WEBHOOK_ENABLED_ENV),
+  );
   const warnings: string[] = [];
   let smtp: SmtpRelayConfig | null = null;
+  let webhookConfig: WebhookSettings | null = null;
   if (flag.enabled && smtpFlag.enabled) {
     smtp = parseSmtpConfig(configService, warnings);
   } else if (smtpFlag.enabled && !flag.enabled) {
     warnings.push('email notifications require the main notifications feature flag');
+  }
+  if (flag.enabled && webhookFlag.enabled) {
+    webhookConfig = parseWebhookConfig(configService, warnings);
+  } else if (webhookFlag.enabled && !flag.enabled) {
+    warnings.push('webhook notifications require the main notifications feature flag');
   }
   return {
     enabled: flag.enabled,
@@ -361,6 +521,10 @@ export const readNotificationsConfig = (configService: ConfigService): Notificat
     smtpInvalidFlag: smtpFlag.invalid,
     email: flag.enabled && smtpFlag.enabled && smtp !== null,
     smtp,
+    webhookEnabled: webhookFlag.enabled,
+    webhookInvalidFlag: webhookFlag.invalid,
+    webhook: flag.enabled && webhookFlag.enabled && webhookConfig !== null,
+    webhookConfig,
     warnings,
   };
 };

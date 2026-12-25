@@ -145,7 +145,7 @@ const ipv6InRange = (address: string, base: string, prefix: number): boolean => 
   return true;
 };
 
-const addressAllowed = (address: string, allowedIps: IpRange[]): boolean => {
+export const addressAllowed = (address: string, allowedIps: IpRange[]): boolean => {
   const family = net.isIP(address);
   if (family === 4) {
     return allowedIps.some(

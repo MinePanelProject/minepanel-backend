@@ -239,6 +239,13 @@
       "when": 1798172900000,
       "tag": "0033_notifications_smtp",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1798173000000,
+      "tag": "0034_notifications_webhook",
+      "breakpoints": true
     }
   ]
 }

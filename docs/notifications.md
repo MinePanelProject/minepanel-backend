@@ -1,14 +1,18 @@
-# Notifications — in-app (A) and SMTP email (B)
+# Notifications — in-app (A), SMTP email (B) and HTTPS webhook (C)
 
 Status: **IMPLEMENTED, flag-off** (`SERVER_NOTIFICATIONS_ENABLED=false`,
-`SERVER_NOTIFICATIONS_SMTP_ENABLED=false`); A in-app and B SMTP email are merged at
-`ab0d60e255ec1b7d0572084947750cb2e204efb7` on master and B is Argus `VERIFIED` flag-off
-(`workspaces/argus/minepanel-item15-notifications-B-rereview-20261225.md`). Design adopted 2026-12-24 with owner decisions in
-`plans/minepanel-phase3-notifications-design-20261221.md` §9.1. Increments delivered: **A** in-app
-inbox, **B** SMTP email. **C** (HTTPS webhook) and **D** (enable evidence) are not implemented and
-remain pending; `capabilities.notifications.webhook` is always `false`. No admin config/test-send
-UI, PWA, mobile or scheduler item-9 dispatch exists. No external channel may be enabled without
-the item-15 enable evidence and explicit owner approval.
+`SERVER_NOTIFICATIONS_SMTP_ENABLED=false`, `SERVER_NOTIFICATIONS_WEBHOOK_ENABLED=false`); A
+in-app and B SMTP email are merged at `ab0d60e255ec1b7d0572084947750cb2e204efb7` on master and
+B is Argus `VERIFIED` flag-off
+(`workspaces/argus/minepanel-item15-notifications-B-rereview-20261225.md`). Increment C (HTTPS
+webhook) is implemented flag-off on an isolated branch pending Argus review; it is not merged,
+verified or enabled. Design adopted 2026-12-24 with owner decisions in
+`plans/minepanel-phase3-notifications-design-20261221.md` §9.1. Increments delivered/implemented:
+**A** in-app inbox, **B** SMTP email, **C** HTTPS webhook (flag-off). **D** (enable evidence) is
+not implemented and remains pending; `capabilities.notifications.webhook` is true only when the
+webhook channel is locally effective from static deployment config. No admin config/test-send UI,
+PWA, mobile or scheduler item-9 dispatch exists. No external channel may be enabled without the
+item-15 enable evidence and explicit owner approval.
 
 ## Flags and static deployment configuration
 
@@ -16,6 +20,7 @@ the item-15 enable evidence and explicit owner approval.
 |---|---|---|
 | `SERVER_NOTIFICATIONS_ENABLED` | `false` | Boot-only in-app feature flag; exact `true`/`false`, invalid disables with a static warning. |
 | `SERVER_NOTIFICATIONS_SMTP_ENABLED` | `false` | Boot-only email channel flag; effective only with the main flag and complete static SMTP config; invalid disables with a static warning. |
+| `SERVER_NOTIFICATIONS_WEBHOOK_ENABLED` | `false` | Boot-only HTTPS webhook channel flag; effective only with the main flag and complete static webhook bindings config; invalid disables with a static warning. |
 | `NOTIFICATIONS_SMTP_HOST` | unset | Canonical public DNS relay name (no IP literals, no `localhost`). |
 | `NOTIFICATIONS_SMTP_PORT` | `465` | Only `465` (implicit TLS) or `587` (mandatory STARTTLS). |
 | `NOTIFICATIONS_SMTP_FROM` | unset | One plain mailbox; also the envelope sender. |
@@ -23,6 +28,8 @@ the item-15 enable evidence and explicit owner approval.
 | `NOTIFICATIONS_SMTP_USERNAME` / `NOTIFICATIONS_SMTP_PASSWORD_FILE` | unset | Optional AUTH PLAIN/LOGIN credentials; password read from a regular file owned by the backend UID with mode 0600. |
 | `NOTIFICATIONS_SMTP_CA_FILE` | unset | Optional trusted CA PEM for the relay certificate; same regular-file, owner-UID and mode-0600 checks. |
 | `NOTIFICATIONS_SMTP_CONFIG_REVISION` | unset | Nonsecret operator revision (1–64 chars); changing it rotates the activation floor and invalidates old queued jobs. |
+| `NOTIFICATIONS_WEBHOOK_BINDINGS_FILE` | unset | Path to a 0600 regular JSON file owned by the backend UID: 1–8 bindings, each `{id,userId,url,allowedIps,secretFile,keyId,caFile?}`; one binding/user and one destination/user, exact public HTTPS origin (port 443, canonical DNS host, no userinfo/query/fragment) and fixed literal path, public-only IPv4 `/24`–`/32` / IPv6 `/64`–`/128` allowlist, per-binding HMAC secret file (0600, 32–512 chars), optional CA file (0600). |
+| `NOTIFICATIONS_WEBHOOK_CONFIG_REVISION` | unset | Nonsecret operator revision (1–64 chars); changing it rotates the webhook activation floor and invalidates old queued jobs. |
 | `NOTIFICATIONS_PUBLIC_URL` | unset | Bare `https://` panel origin used for the fixed authenticated-preferences link in mail. |
 
 Provider-agnostic, per-installation files/secrets only: no central MinePanel SMTP service and no
@@ -146,10 +153,88 @@ routes. Enabled responses carry `Cache-Control: no-store`.
   notification data exists, including after downgrading the image. Schema, grants and evidence
   are preserved; there is no destructive down migration or manual resend/requeue.
 
+## Increment C — HTTPS webhook (flag-off, branch pending review)
+
+### Config, schema and grants (`drizzle/0034_notifications_webhook.sql`)
+
+- `SERVER_NOTIFICATIONS_WEBHOOK_ENABLED=false` boot-only exact `true`/`false`; effective only with
+  the main flag and valid static bindings config. Invalid config disables only webhook with fixed
+  warnings and never core boot, health, in-app or SMTP; `capabilities.notifications.webhook`
+  reflects local effectiveness. No admin configuration UI, test-send, destination parameter or
+  project-central webhook service.
+- Migration `0034` is forward-only additive: `notification_control.webhook_activation_xid`/
+  `webhook_activation_revision`, `notification_preferences.webhook_enabled`/`webhook_start_xid`,
+  `notification_rules.webhook`/`webhook_start_xid` with `CHECK (NOT webhook OR in_app)`, and the
+  `notification_deliveries` channel check extended to `email|webhook` with webhook limited to
+  `NOTIFICATION` targets. Existing append-only tables, triggers, grants and evidence tables are
+  untouched; `roles.ts` re-applies table/column and trigger-function grants after sweeps.
+- Bindings are static deployment files/secrets only: HMAC secret files and bindings/CA files are
+  strict regular files owned by the backend UID with mode 0600; secret values never appear in
+  logs, warnings, audit, DB, API or Compose env. Operator config is deployment-only.
+
+### API, consent and server-side checks
+
+- `GET /api/notifications/preferences` adds `webhookEnabled`, own `webhookReadiness`
+  (`ready|unavailable`) and per-rule `webhook`; no binding ID, host, path or secret is exposed.
+  `PUT /api/notifications/preferences` accepts `webhookEnabled` and per-rule `webhook`; enabling
+  requires in-app (`inAppEnabled` and rule `inApp`), effective webhook config and a current
+  assigned binding; `ACCOUNT_SECURITY` webhook rules are rejected (account security is inbox and
+  optionally verified email only, never webhook). Turning webhook off works with degraded or
+  disabled webhook config; re-enabling requires a new generation. Full replacement, strong ETag,
+  uniform sanitized errors, `Cache-Control: no-store`, CSRF/CORS and existing rate limits apply.
+- `POST /api/notifications/unsubscribe` accepts `inApp|email|webhook|all`; webhook/all clear
+  webhook preference/rule bits and generations without requiring an ETag. No public RFC 8058
+  endpoint and no admin read-on-behalf route exist. Ingress/Swagger parity remains unchanged: main
+  off is bodyless no-store 404 for `/api/notifications*`; webhook has no separate API surface.
+
+### Worker, transport and receiver contract
+
+- Shares the single leased global delivery slot and ordered CAS queue with SMTP, including
+  verification (≤1 in 4 starts while ordinary work is ready), round-robin channel choice when both
+  are ready, and 30 s DB-clock lease/generation fencing. Duplicate submission uses the common
+  cap/counter rules: 20 user/day, 400 deploy/day, 128 outstanding, 5,600 tracked rows, 1,200
+  attempts/day, 12 starts/min deploy-wide, 3/min/user and 3/min/binding; expiry/evidence cleanup
+  remains bounded (≤1,000 rows/pass, 14-day evidence, 1 h pending lifetime).
+- States `QUEUED|RETRY_WAIT -> CLAIMED -> INTENT -> DELIVERED|FAILED|UNKNOWN` with terminal
+  `SUPPRESSED|EXPIRED`. Claim/prepare/final-intent re-verify config revision, preference/rule
+  generations, fresh ACTIVE non-recovery user, visibility/ADMIN checks and the current binding.
+  After the `INTENT` commit the exact body, headers, signed timestamp and binding object are fixed
+  in memory; crash/expiry goes `UNKNOWN` and is never re-resolved, retried or replayed.
+- Only pre-effect failures (DNS unresolved, connect/deadline/abort before body bytes) may retry
+  (max 3 attempts, 30 s/5 min + 0–20% jitter). Once the POST body is admitted, redirect, timeout,
+  disconnect or 5xx never retry: `4xx` is terminal `FAILED` (`http_rejected`), `3xx` is
+  `FAILED` (`redirect_rejected`), `5xx` and post-request timeout/drop are `UNKNOWN`. No manual
+  resend/requeue endpoint and no exactly-once promise.
+- `https-transport.ts` resolves all A/AAAA at each new connection, requires every answer to be
+  public-unicast and inside that binding's allowlisted IPs, dials one pinned IP directly with the
+  configured host for `Host`/TLS SNI/certificate verification, checks `remoteAddress` after
+  certificate verification before writing the body, requires TLS 1.2+, uses a fresh connection
+  (`agent: false`) with no proxy support, follows no redirects, bounds response headers to 8 KiB
+  and discards at most 4 KiB of body, enforces a 10 s end-to-end deadline/fresh abort and destroys
+  sockets on timeout, abort and completion. Payload is fixed v1 JSON (≤2 KiB: version, delivery
+  ID, topic, kind, outcome, occurredAt, and serverId only for server-scoped topics; no names,
+  addresses, actor, message text, paths, commands or arbitrary event fields).
+- Signed request headers: `Idempotency-Key` and `X-MinePanel-Delivery-Id` (stable delivery UUID),
+  `X-MinePanel-Timestamp` (Unix seconds), `X-MinePanel-Key-Id`, and
+  `X-MinePanel-Signature: v1=<hex HMAC-SHA-256>`. Canonical signing input is the exact UTF-8 bytes
+  `minepanel-webhook-v1\n<timestamp>\n<deliveryId>\n<keyId>\n<bodyLength>\n` followed by the exact
+  body bytes. Receiver contract: recompute HMAC with per-binding secret, compare constant-time
+  (reject absent/malformed `v1=` signatures), reject timestamps outside ±300 s, dedupe on stable
+  delivery ID for at least 24 h, ignore body content for trust decisions and rotate keys with
+  overlap while draining old work. Receiver retention, firewall/egress enforcement and key
+  rotation are deployment-operator responsibilities; approved destinations are public HTTPS only
+  (no private relay exception in v1).
+- Config revision rotation (`NOTIFICATIONS_WEBHOOK_CONFIG_REVISION`) suppresses pre-rotation
+  queued work (`config_changed`) and marks pre-rotation intents `UNKNOWN`
+  (`config_revision_changed`). Restore/backup safety is handled by the same floor/cursor semantics:
+  after restore, rotate revision, restart, and never replay old intents or queued jobs. An
+  intentional webhook disable/re-enable must also use a new revision (or epoch) so pre-disable
+  queued work is abandoned rather than resumed. While webhook or the whole feature is off there is
+  no background work; the operator maintenance path (`bun run notifications:maintenance`) remains
+  reap/expire/cleanup only and never dispatches.
+
 ## Pending
 
-- **C**: HTTPS webhook transport, restricted bindings/pinning/egress, HMAC signing, receiver
-  runbook — not implemented in B.
 - **D**: enable evidence (real relay/receiver tests, firewall/egress proof, Pi capacity,
   kill-switch and 24 h measurements) and explicit owner approval — required before any flag is
   enabled.

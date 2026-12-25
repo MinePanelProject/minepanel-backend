@@ -9,6 +9,7 @@ import {
   parseIpRange,
   parseNotificationsFlag,
   readNotificationsConfig,
+  webhookBindingFor,
 } from './notification-config';
 
 const makeConfig = (values: Record<string, string | undefined>): ConfigService =>
@@ -178,6 +179,156 @@ describe('notification flags and static SMTP configuration', () => {
     );
     expect(config.smtpInvalidFlag).toBe(true);
     expect(config.email).toBe(false);
+  });
+});
+
+describe('Webhook static operator configuration', () => {
+  const userId = '11111111-1111-4111-8111-111111111111';
+  interface WebhookBindingInput {
+    id: string;
+    userId: string;
+    url: string;
+    allowedIps: string;
+    secretFile: string;
+    keyId: string;
+  }
+  const makeWebhook = (
+    bindingOverrides: Partial<WebhookBindingInput> = {},
+    extraBindings: WebhookBindingInput[] = [],
+  ) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notif-webhook-'));
+    const secretFile = path.join(dir, 'secret');
+    fs.writeFileSync(secretFile, 'webhook-hmac-secret-0123456789abcdef-0123456789\n', {
+      mode: 0o600,
+    });
+    fs.chmodSync(secretFile, 0o600);
+    const bindingsFile = path.join(dir, 'bindings.json');
+    const binding = {
+      id: 'b1',
+      userId,
+      url: 'https://hooks.example.com/minepanel/hook',
+      allowedIps: '8.8.8.8/32',
+      secretFile,
+      keyId: 'key-1',
+      ...bindingOverrides,
+    };
+    fs.writeFileSync(bindingsFile, JSON.stringify([binding, ...extraBindings]), { mode: 0o600 });
+    fs.chmodSync(bindingsFile, 0o600);
+    const env = {
+      SERVER_NOTIFICATIONS_ENABLED: 'true',
+      SERVER_NOTIFICATIONS_WEBHOOK_ENABLED: 'true',
+      NOTIFICATIONS_WEBHOOK_BINDINGS_FILE: bindingsFile,
+      NOTIFICATIONS_WEBHOOK_CONFIG_REVISION: 'w1',
+    };
+    return { dir, secretFile, bindingsFile, env };
+  };
+
+  it('enables webhook only with the main flag and complete static config', () => {
+    const fixture = makeWebhook();
+    try {
+      const config = readNotificationsConfig(makeConfig(fixture.env));
+      expect(config.webhook).toBe(true);
+      expect(config.webhookConfig?.revision).toBe('w1');
+      const binding = webhookBindingFor(config.webhookConfig, userId);
+      expect(binding).toMatchObject({
+        id: 'b1',
+        userId,
+        host: 'hooks.example.com',
+        path: '/minepanel/hook',
+        keyId: 'key-1',
+      });
+      expect(
+        webhookBindingFor(config.webhookConfig, '22222222-2222-4222-8222-222222222222'),
+      ).toBeNull();
+      expect(JSON.stringify(config.warnings)).not.toContain('webhook-hmac-secret');
+      const off = readNotificationsConfig(
+        makeConfig({ ...fixture.env, SERVER_NOTIFICATIONS_ENABLED: 'false' }),
+      );
+      expect(off.webhook).toBe(false);
+      expect(off.warnings).toContain(
+        'webhook notifications require the main notifications feature flag',
+      );
+      const invalid = readNotificationsConfig(
+        makeConfig({ ...fixture.env, SERVER_NOTIFICATIONS_WEBHOOK_ENABLED: 'yes' }),
+      );
+      expect(invalid.webhookInvalidFlag).toBe(true);
+      expect(invalid.webhook).toBe(false);
+    } finally {
+      fs.rmSync(fixture.dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects unsafe destinations, paths, allowlists, bindings and secrets', () => {
+    const badUrls = [
+      'http://hooks.example.com/hook',
+      'https://user:pass@hooks.example.com/hook',
+      'https://hooks.example.com/hook?x=1',
+      'https://hooks.example.com/hook#frag',
+      'https://8.8.8.8/hook',
+      'https://localhost/hook',
+      'https://*.example.com/hook',
+      'https://hooks.example.com:8443/hook',
+      'https://hooks.example.com/hook/../x',
+      'https://hooks.example.com/hook%2fx',
+      'https://hooks.example.com/bad path',
+    ];
+    for (const url of badUrls) {
+      const fixture = makeWebhook({ url });
+      try {
+        const config = readNotificationsConfig(makeConfig(fixture.env));
+        expect(config.webhook).toBe(false);
+        expect(config.webhookConfig).toBeNull();
+      } finally {
+        fs.rmSync(fixture.dir, { recursive: true, force: true });
+      }
+    }
+    for (const allowedIps of ['127.0.0.1/32', '10.0.0.5', '169.254.169.254', '::1', 'fd00::1']) {
+      const fixture = makeWebhook({ allowedIps });
+      try {
+        expect(readNotificationsConfig(makeConfig(fixture.env)).webhook).toBe(false);
+      } finally {
+        fs.rmSync(fixture.dir, { recursive: true, force: true });
+      }
+    }
+    const wide = makeWebhook();
+    try {
+      fs.chmodSync(wide.secretFile, 0o644);
+      expect(readNotificationsConfig(makeConfig(wide.env)).webhook).toBe(false);
+      fs.chmodSync(wide.secretFile, 0o600);
+      fs.writeFileSync(wide.secretFile, 'short-secret\n', { mode: 0o600 });
+      expect(readNotificationsConfig(makeConfig(wide.env)).webhook).toBe(false);
+    } finally {
+      fs.rmSync(wide.dir, { recursive: true, force: true });
+    }
+    const duplicate = makeWebhook({}, [
+      {
+        id: 'b2',
+        userId: '22222222-2222-4222-8222-222222222222',
+        url: 'https://hooks.example.com/minepanel/hook',
+        allowedIps: '8.8.8.8/32',
+        secretFile: '/tmp/whatever',
+        keyId: 'key-2',
+      },
+    ]);
+    try {
+      expect(readNotificationsConfig(makeConfig(duplicate.env)).webhook).toBe(false);
+    } finally {
+      fs.rmSync(duplicate.dir, { recursive: true, force: true });
+    }
+    const tooMany = Array.from({ length: 9 }, (_, index) => ({
+      id: `b${index}`,
+      userId: `11111111-1111-4111-8111-11111111111${index}`,
+      url: `https://hooks.example.com/hook/${index}`,
+      allowedIps: '8.8.8.8/32',
+      secretFile: '/tmp/whatever',
+      keyId: `key-${index}`,
+    }));
+    const manyFixture = makeWebhook(tooMany[0], tooMany.slice(1));
+    try {
+      expect(readNotificationsConfig(makeConfig(manyFixture.env)).webhook).toBe(false);
+    } finally {
+      fs.rmSync(manyFixture.dir, { recursive: true, force: true });
+    }
   });
 });
 

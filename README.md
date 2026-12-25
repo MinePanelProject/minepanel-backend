@@ -200,6 +200,7 @@ variables an operator must set are in **Quick deploy** above; the ones that most
 | `SERVER_CONSOLE_ENABLED` | Console command broker flag (exact `true`/`false`); when on, `POST /api/servers/:id/console/commands` serves ADMIN and MOD with a `SERVER_CONSOLE_EXECUTE` grant on a visible server (SPEC §17.2.1) | `false` |
 | `SERVER_NOTIFICATIONS_ENABLED` | In-app notifications (increment A) flag, exact `true`/`false`; `/api/info` exposes `capabilities.notifications.inApp` | `false` |
 | `SERVER_NOTIFICATIONS_SMTP_ENABLED` | SMTP email channel (increment B) flag, exact `true`/`false`; requires the main notifications flag plus static relay env/secret files; `capabilities.notifications.email`. See [`docs/notifications.md`](./docs/notifications.md) | `false` |
+| `SERVER_NOTIFICATIONS_WEBHOOK_ENABLED` | HTTPS webhook channel (increment C) flag, exact `true`/`false`; requires the main notifications flag plus static bindings/secret files; `capabilities.notifications.webhook`. See [`docs/notifications.md`](./docs/notifications.md) | `false` |
 
 The distinction between variables the application consumes and variables that exist only for Compose
 interpolation is documented in [`SPEC.md`](./SPEC.md) §13.2.

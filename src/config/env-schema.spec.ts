@@ -81,6 +81,8 @@ describe('envSchema', () => {
       NOTIFICATIONS_SMTP_PASSWORD_FILE: '',
       NOTIFICATIONS_SMTP_CA_FILE: '',
       NOTIFICATIONS_SMTP_CONFIG_REVISION: '',
+      NOTIFICATIONS_WEBHOOK_BINDINGS_FILE: '',
+      NOTIFICATIONS_WEBHOOK_CONFIG_REVISION: '',
       NOTIFICATIONS_PUBLIC_URL: '',
     };
     expect(Object.keys(parseEnv(allProvided)).sort()).toEqual([...CONSUMED_ENV_KEYS].sort());

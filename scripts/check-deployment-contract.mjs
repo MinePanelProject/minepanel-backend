@@ -36,8 +36,12 @@ required(compose, 'MINECRAFT_IMAGE:?Set MINECRAFT_IMAGE', 'minecraft image overr
 required(compose, 'SERVER_PLAYER_TELEMETRY_ENABLED: ${SERVER_PLAYER_TELEMETRY_ENABLED:-false}', 'player telemetry flag passthrough');
 required(compose, 'SERVER_NOTIFICATIONS_ENABLED: ${SERVER_NOTIFICATIONS_ENABLED:-false}', 'notifications flag passthrough');
 required(compose, 'SERVER_NOTIFICATIONS_SMTP_ENABLED: ${SERVER_NOTIFICATIONS_SMTP_ENABLED:-false}', 'notifications SMTP flag passthrough');
+required(compose, 'SERVER_NOTIFICATIONS_WEBHOOK_ENABLED: ${SERVER_NOTIFICATIONS_WEBHOOK_ENABLED:-false}', 'notifications webhook flag passthrough');
 required(compose, 'NOTIFICATIONS_SMTP_PASSWORD_FILE: ${NOTIFICATIONS_SMTP_PASSWORD_FILE:-}', 'notifications SMTP secret-file passthrough');
+required(compose, 'NOTIFICATIONS_WEBHOOK_BINDINGS_FILE: ${NOTIFICATIONS_WEBHOOK_BINDINGS_FILE:-}', 'notifications webhook bindings-file passthrough');
+required(compose, 'NOTIFICATIONS_WEBHOOK_CONFIG_REVISION: ${NOTIFICATIONS_WEBHOOK_CONFIG_REVISION:-}', 'notifications webhook revision passthrough');
 forbidden(compose, 'NOTIFICATIONS_SMTP_PASSWORD:', 'notifications SMTP raw password');
+forbidden(compose, 'NOTIFICATIONS_WEBHOOK_SECRET:', 'notifications webhook raw secret');
 required(compose, 'MINEPANEL_IMAGE', 'compose override');
 required(compose, 'cap_drop:', 'compose cap_drop');
 required(compose, 'read_only: true', 'compose read_only');
