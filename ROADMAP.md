@@ -239,7 +239,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 12 | Microsoft Minecraft account linking | `SPECIFIED` (scope only) | No design, code or enable gate |
 | 13 | Offline player UUID linking | `SPECIFIED` (scope only) | No design, code or enable gate |
 | 14 | Plugin and mod management | `SPECIFIED` (scope only) | No design, code or enable gate |
-| 15 | Notifications | `IMPLEMENTED` (in-app A + SMTP email B flag-off; C/D pending) | In-app inbox behind `SERVER_NOTIFICATIONS_ENABLED=false`; SMTP email behind `SERVER_NOTIFICATIONS_SMTP_ENABLED=false` (static operator config, migration 0033, verification/opt-out, worker/INTENT/UNKNOWN/restore safety, Bun fake-peer and PG16 evidence; merged `ab0d60e`, Argus PASS/VERIFIED flag-off); C (HTTPS webhook) and D (enable evidence) pending; no external channel enabled |
+| 15 | Notifications | `IMPLEMENTED` (in-app A + SMTP email B + HTTPS webhook C flag-off; D pending) | In-app, SMTP and webhook channels behind default-false flags (SMTP B merged `ab0d60e`; C merged `2a79f62`, static webhook bindings/HMAC/TLS/SSRF-safe transport, migration 0034, Argus PASS/VERIFIED flag-off); D enable evidence and any enablement pending; no external channel enabled |
 
 **Implementation note (2026-12-20):** Console broker, read-only log streaming and stopped-server
 backups are implemented, covered by unit/e2e and trusted real-Docker smokes, and remain off by
@@ -439,6 +439,19 @@ Open decisions and accepted engineering items that constrain this phase are list
   sealed-enrollment/deployment/scripts PASS. Flags remain false; no C/D, real relay/
   firewall/Pi/kill-switch evidence or enablement. Full e2e/PG17 not run locally (CI pins
   PG16; run full e2e in CI/merge). P2 residual: app-clock readiness/display timestamps.
+- **Item 15 C (HTTPS webhook, flag-off) merged and VERIFIED:** master
+  `2a79f62c3eaf85b1caab314b9d714d083ae826db` (branch `feat/notifications-c-webhook` at
+  `891504e`, base `490826c`), Argus independent review **PASS / READY TO MERGE, C VERIFIED
+  flag-off** (`workspaces/argus/minepanel-item15-notifications-C-review-20261225.md`; P0/P1
+  none; P2s noted: unused discard constant/doc mismatch, cert-regex fallback, 1xx mapping,
+  `agent:false` wording, stat/read TOCTOU). Delivered: static bindings/HMAC/CA config,
+  public-only pinned-IP HTTPS/TLS/SNI/no-redirect transport, HMAC/replay headers, migration
+  `0034`, webhook preferences/readiness/unsubscribe/security rejection, shared worker
+  INTENT/UNKNOWN/restore-safety/caps/≤1,000-row reaper, docs/Compose contract. Evidence:
+  Bun 1.3.14 fake-peer webhook 10/10 + SMTP 8/8; focused PG16 7 suites/64 tests; `test:ci`
+  116 suites/1,492 tests; typecheck/lint/build/sealed/deployment/scripts PASS. Flags remain
+  false; D (real receiver/relay evidence, firewall, Pi capacity/kill-switch, explicit owner
+  approval) and any enablement remain pending.
 - **Committed backend outside Phase 3:** API keys, outbound webhooks, external integrations and
   system-event consumers (§7.1) are committed backend scope; complete them or obtain an explicit
   owner scope change before the backend-complete audit.

@@ -2,14 +2,13 @@
 
 Status: **IMPLEMENTED, flag-off** (`SERVER_NOTIFICATIONS_ENABLED=false`,
 `SERVER_NOTIFICATIONS_SMTP_ENABLED=false`, `SERVER_NOTIFICATIONS_WEBHOOK_ENABLED=false`); A
-in-app and B SMTP email are merged at `ab0d60e255ec1b7d0572084947750cb2e204efb7` on master and
-B is Argus `VERIFIED` flag-off
-(`workspaces/argus/minepanel-item15-notifications-B-rereview-20261225.md`). Increment C (HTTPS
-webhook) is implemented flag-off on an isolated branch pending Argus review; it is not merged,
-verified or enabled. Design adopted 2026-12-24 with owner decisions in
-`plans/minepanel-phase3-notifications-design-20261221.md` §9.1. Increments delivered/implemented:
-**A** in-app inbox, **B** SMTP email, **C** HTTPS webhook (flag-off). **D** (enable evidence) is
-not implemented and remains pending; `capabilities.notifications.webhook` is true only when the
+in-app and B SMTP email merged at `ab0d60e255ec1b7d0572084947750cb2e204efb7`, C HTTPS webhook
+merged at `2a79f62c3eaf85b1caab314b9d714d083ae826db`; B and C are Argus `VERIFIED` flag-off
+(`workspaces/argus/minepanel-item15-notifications-B-rereview-20261225.md`,
+`workspaces/argus/minepanel-item15-notifications-C-review-20261225.md`). Design adopted
+2026-12-24 with owner decisions in `plans/minepanel-phase3-notifications-design-20261221.md`
+§9.1. Increments delivered: **A** in-app inbox, **B** SMTP email, **C** HTTPS webhook.
+**D** (enable evidence) is not implemented and remains pending; `capabilities.notifications.webhook` is true only when the
 webhook channel is locally effective from static deployment config. No admin config/test-send UI,
 PWA, mobile or scheduler item-9 dispatch exists. No external channel may be enabled without the
 item-15 enable evidence and explicit owner approval.
