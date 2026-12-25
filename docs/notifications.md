@@ -1,7 +1,9 @@
 # Notifications — in-app (A) and SMTP email (B)
 
 Status: **IMPLEMENTED, flag-off** (`SERVER_NOTIFICATIONS_ENABLED=false`,
-`SERVER_NOTIFICATIONS_SMTP_ENABLED=false`). Design adopted 2026-12-24 with owner decisions in
+`SERVER_NOTIFICATIONS_SMTP_ENABLED=false`); A in-app and B SMTP email are merged at
+`ab0d60e255ec1b7d0572084947750cb2e204efb7` on master and B is Argus `VERIFIED` flag-off
+(`workspaces/argus/minepanel-item15-notifications-B-rereview-20261225.md`). Design adopted 2026-12-24 with owner decisions in
 `plans/minepanel-phase3-notifications-design-20261221.md` §9.1. Increments delivered: **A** in-app
 inbox, **B** SMTP email. **C** (HTTPS webhook) and **D** (enable evidence) are not implemented and
 remain pending; `capabilities.notifications.webhook` is always `false`. No admin config/test-send

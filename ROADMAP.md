@@ -239,7 +239,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 12 | Microsoft Minecraft account linking | `SPECIFIED` (scope only) | No design, code or enable gate |
 | 13 | Offline player UUID linking | `SPECIFIED` (scope only) | No design, code or enable gate |
 | 14 | Plugin and mod management | `SPECIFIED` (scope only) | No design, code or enable gate |
-| 15 | Notifications | `IMPLEMENTED` (in-app A; owner decisions adopted 2026-12-24; B/C/D pending) | In-app inbox behind `SERVER_NOTIFICATIONS_ENABLED=false`; design adopted, proceeding B (SMTP) → C (HTTPS webhook) → D (enable evidence) flag-off with independent reviews; no external channel enabled; SMTP/webhook/delivery worker pending |
+| 15 | Notifications | `IMPLEMENTED` (in-app A + SMTP email B flag-off; C/D pending) | In-app inbox behind `SERVER_NOTIFICATIONS_ENABLED=false`; SMTP email behind `SERVER_NOTIFICATIONS_SMTP_ENABLED=false` (static operator config, migration 0033, verification/opt-out, worker/INTENT/UNKNOWN/restore safety, Bun fake-peer and PG16 evidence; merged `ab0d60e`, Argus PASS/VERIFIED flag-off); C (HTTPS webhook) and D (enable evidence) pending; no external channel enabled |
 
 **Implementation note (2026-12-20):** Console broker, read-only log streaming and stopped-server
 backups are implemented, covered by unit/e2e and trusted real-Docker smokes, and remain off by
@@ -423,7 +423,22 @@ Open decisions and accepted engineering items that constrain this phase are list
   via deployment files/secrets only, no admin config/test-send UI in this phase. No external
   channel may be enabled without verifiable evidence, real relay/receiver tests and explicit
   owner approval. Lifecycle `SPECIFIED → IMPLEMENTED → VERIFIED → OPERATIONAL → CLOSED`;
-  implementation completion does not authorize activation. B (SMTP) remains pending.
+  implementation completion does not authorize activation.
+- **Item 15 B (SMTP email, flag-off) merged and VERIFIED:** master
+  `ab0d60e255ec1b7d0572084947750cb2e204efb7` (branch `feat/notifications-b` at `fa00c60`,
+  commits `ecbb83a`/`62898eb`/`fa00c60`; base `1693843`), Argus independent review
+  BLOCKED on Bun/restore evidence then re-review **PASS / READY TO MERGE, B VERIFIED
+  flag-off** (`workspaces/argus/minepanel-item15-notifications-B-review-20261225.md`,
+  `minepanel-item15-notifications-B-rereview-20261225.md`). Delivered: static operator
+  SMTP config/public-relay allowlist/TLS1.2+ checks, migration `0033` (email revision
+  trigger, contacts/challenges/deliveries/rate buckets), email verification/opt-out API,
+  single-slot worker with INTENT/UNKNOWN/no-replay/restore-safety, anchored DB-clock caps,
+  ≤1,000-row lease-gated reaper/cleanup, no admin config/test-send UI, no public RFC 8058.
+  Evidence: Bun 1.3.14 fake-peer TLS 8/8; focused PG16 5 suites/51 tests incl. restore
+  safety/digest rollback; `test:ci` 115 suites/1,487 tests; typecheck/lint:ci/build/
+  sealed-enrollment/deployment/scripts PASS. Flags remain false; no C/D, real relay/
+  firewall/Pi/kill-switch evidence or enablement. Full e2e/PG17 not run locally (CI pins
+  PG16; run full e2e in CI/merge). P2 residual: app-clock readiness/display timestamps.
 - **Committed backend outside Phase 3:** API keys, outbound webhooks, external integrations and
   system-event consumers (§7.1) are committed backend scope; complete them or obtain an explicit
   owner scope change before the backend-complete audit.
