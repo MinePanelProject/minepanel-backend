@@ -126,7 +126,7 @@ export class AppController {
           notifications: {
             inApp: notifications.enabled,
             email: notifications.email,
-            webhook: false,
+            webhook: notifications.webhook,
           },
         },
       },

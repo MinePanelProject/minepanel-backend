@@ -25,7 +25,7 @@ import {
 } from 'src/db/schema';
 import type { PutPreferencesDto } from './dto/notifications.dto';
 import { normalizeMailbox } from './email-address';
-import { readNotificationsConfig } from './notification-config';
+import { readNotificationsConfig, webhookBindingFor } from './notification-config';
 import {
   digestCode,
   NotificationDeliveryService,
@@ -270,11 +270,22 @@ export class NotificationsService {
     version: number;
     inAppEnabled: boolean;
     emailEnabled: boolean;
+    webhookEnabled: boolean;
     emailReadiness: 'unverified' | 'verified' | 'unavailable';
-    rules: Array<{ topic: string; serverId: string | null; inApp: boolean; email: boolean }>;
+    webhookReadiness: 'ready' | 'unavailable';
+    rules: Array<{
+      topic: string;
+      serverId: string | null;
+      inApp: boolean;
+      email: boolean;
+      webhook: boolean;
+    }>;
   }> {
     const user = await this.freshUser(principal);
-    const emailOn = this.emailEffective();
+    const config = readNotificationsConfig(this.configService);
+    const emailOn = config.email;
+    const webhookOn = config.webhook;
+    const webhookBinding = webhookOn ? webhookBindingFor(config.webhookConfig, user.id) : null;
     const [prefs] = await this.db
       .select()
       .from(notificationPreferences)
@@ -286,6 +297,7 @@ export class NotificationsService {
         serverId: notificationRules.serverId,
         inApp: notificationRules.inApp,
         email: notificationRules.email,
+        webhook: notificationRules.webhook,
       })
       .from(notificationRules)
       .where(eq(notificationRules.userId, user.id));
@@ -310,6 +322,7 @@ export class NotificationsService {
       serverId: string | null;
       inApp: boolean;
       email: boolean;
+      webhook: boolean;
     }> = [];
     for (const rule of allRules) {
       if (
@@ -318,7 +331,11 @@ export class NotificationsService {
       ) {
         continue;
       }
-      const entry = { ...rule, email: emailOn && rule.email };
+      const entry = {
+        ...rule,
+        email: emailOn && rule.email,
+        webhook: webhookOn && rule.topic !== 'ACCOUNT_SECURITY' && rule.webhook,
+      };
       if (rule.serverId === null || user.role === 'ADMIN') {
         rules.push(entry);
         continue;
@@ -339,7 +356,9 @@ export class NotificationsService {
       version: prefs?.version ?? 0,
       inAppEnabled: prefs?.inAppEnabled ?? false,
       emailEnabled: emailOn && (prefs?.emailEnabled ?? false),
+      webhookEnabled: webhookOn && (prefs?.webhookEnabled ?? false),
       emailReadiness,
+      webhookReadiness: webhookBinding === null ? 'unavailable' : 'ready',
       rules,
     };
   }
@@ -354,12 +373,30 @@ export class NotificationsService {
     if (!dto.inAppEnabled && dto.rules.some((rule) => rule.inApp)) {
       throw new BadRequestException();
     }
-    const emailOn = this.emailEffective();
+    const config = readNotificationsConfig(this.configService);
+    const emailOn = config.email;
     const emailEnabled = dto.emailEnabled ?? false;
     const wantsEmail = emailEnabled || dto.rules.some((rule) => rule.email === true);
     if (wantsEmail && !emailOn) throw new BadRequestException();
     if (emailEnabled && !dto.inAppEnabled) throw new BadRequestException();
     if (dto.rules.some((rule) => rule.email === true && (!dto.inAppEnabled || !rule.inApp))) {
+      throw new BadRequestException();
+    }
+    const webhookOn = config.webhook;
+    const webhookEnabled = dto.webhookEnabled ?? false;
+    const wantsWebhook = webhookEnabled || dto.rules.some((rule) => rule.webhook === true);
+    if (wantsWebhook && !webhookOn) throw new BadRequestException();
+    if (wantsWebhook && webhookBindingFor(config.webhookConfig, user.id) === null) {
+      throw new BadRequestException();
+    }
+    if (webhookEnabled && !dto.inAppEnabled) throw new BadRequestException();
+    if (
+      dto.rules.some(
+        (rule) =>
+          rule.webhook === true &&
+          (!dto.inAppEnabled || !rule.inApp || rule.topic === 'ACCOUNT_SECURITY'),
+      )
+    ) {
       throw new BadRequestException();
     }
     const seen = new Set<string>();
@@ -414,6 +451,7 @@ export class NotificationsService {
           version: current + 1,
           inAppEnabled: dto.inAppEnabled,
           emailEnabled,
+          webhookEnabled,
         })
         .onConflictDoUpdate({
           target: notificationPreferences.userId,
@@ -421,8 +459,10 @@ export class NotificationsService {
             version: current + 1,
             inAppEnabled: dto.inAppEnabled,
             emailEnabled,
+            webhookEnabled,
             startXid: sql`pg_current_xact_id()`,
             emailStartXid: sql`pg_current_xact_id()`,
+            webhookStartXid: sql`pg_current_xact_id()`,
           },
         })
         .returning();
@@ -436,6 +476,7 @@ export class NotificationsService {
             serverId: rule.serverId ?? null,
             inApp: rule.inApp,
             email: rule.email ?? false,
+            webhook: rule.webhook ?? false,
           })),
         );
       }
@@ -449,6 +490,7 @@ export class NotificationsService {
             version: updated?.version ?? current + 1,
             rules: dto.rules.length,
             emailEnabled,
+            webhookEnabled,
           },
         },
         tx,
@@ -459,24 +501,31 @@ export class NotificationsService {
 
   async unsubscribe(principal: NotificationPrincipal, channel: string): Promise<void> {
     const user = await this.freshUser(principal);
-    if (!['inApp', 'email', 'all'].includes(channel)) throw new BadRequestException();
+    if (!['inApp', 'email', 'webhook', 'all'].includes(channel)) throw new BadRequestException();
     await this.db.transaction(async (tx) => {
       if (channel === 'inApp' || channel === 'all') {
         await tx
           .insert(notificationPreferences)
-          .values({ userId: user.id, inAppEnabled: false, emailEnabled: false })
+          .values({
+            userId: user.id,
+            inAppEnabled: false,
+            emailEnabled: false,
+            webhookEnabled: false,
+          })
           .onConflictDoUpdate({
             target: notificationPreferences.userId,
             set: {
               inAppEnabled: false,
               emailEnabled: false,
+              webhookEnabled: false,
               version: sql`${notificationPreferences.version} + 1`,
               startXid: sql`pg_current_xact_id()`,
               emailStartXid: sql`pg_current_xact_id()`,
+              webhookStartXid: sql`pg_current_xact_id()`,
             },
           });
         await tx.delete(notificationRules).where(eq(notificationRules.userId, user.id));
-      } else {
+      } else if (channel === 'email') {
         await tx
           .insert(notificationPreferences)
           .values({ userId: user.id, emailEnabled: false })
@@ -491,6 +540,23 @@ export class NotificationsService {
         await tx.execute(sql`
           UPDATE notification_rules
           SET email = false, email_start_xid = pg_current_xact_id()
+          WHERE user_id = ${user.id}
+        `);
+      } else {
+        await tx
+          .insert(notificationPreferences)
+          .values({ userId: user.id, webhookEnabled: false })
+          .onConflictDoUpdate({
+            target: notificationPreferences.userId,
+            set: {
+              webhookEnabled: false,
+              version: sql`${notificationPreferences.version} + 1`,
+              webhookStartXid: sql`pg_current_xact_id()`,
+            },
+          });
+        await tx.execute(sql`
+          UPDATE notification_rules
+          SET webhook = false, webhook_start_xid = pg_current_xact_id()
           WHERE user_id = ${user.id}
         `);
       }

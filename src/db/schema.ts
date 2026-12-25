@@ -976,6 +976,8 @@ export const notificationControl = pgTable(
     lastPollAt: timestamp('last_poll_at', { withTimezone: true }),
     emailActivationXid: xid8('email_activation_xid'),
     emailActivationRevision: text('email_activation_revision'),
+    webhookActivationXid: xid8('webhook_activation_xid'),
+    webhookActivationRevision: text('webhook_activation_revision'),
     deliveryOwner: text('delivery_owner'),
     deliveryGeneration: bigint('delivery_generation', { mode: 'number' }).default(0).notNull(),
     deliveryLeaseExpiresAt: timestamp('delivery_lease_expires_at', { withTimezone: true }),
@@ -1007,8 +1009,10 @@ export const notificationPreferences = pgTable(
     version: integer('version').default(1).notNull(),
     inAppEnabled: boolean('in_app_enabled').default(false).notNull(),
     emailEnabled: boolean('email_enabled').default(false).notNull(),
+    webhookEnabled: boolean('webhook_enabled').default(false).notNull(),
     startXid: xid8('start_xid').default(sql`pg_current_xact_id()`).notNull(),
     emailStartXid: xid8('email_start_xid').default(sql`pg_current_xact_id()`).notNull(),
+    webhookStartXid: xid8('webhook_start_xid').default(sql`pg_current_xact_id()`).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true })
       .defaultNow()
@@ -1030,8 +1034,10 @@ export const notificationRules = pgTable(
     serverId: text('server_id').references(() => servers.id, { onDelete: 'cascade' }),
     inApp: boolean('in_app').default(false).notNull(),
     email: boolean('email').default(false).notNull(),
+    webhook: boolean('webhook').default(false).notNull(),
     startXid: xid8('start_xid').default(sql`pg_current_xact_id()`).notNull(),
     emailStartXid: xid8('email_start_xid').default(sql`pg_current_xact_id()`).notNull(),
+    webhookStartXid: xid8('webhook_start_xid').default(sql`pg_current_xact_id()`).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
@@ -1050,6 +1056,7 @@ export const notificationRules = pgTable(
       sql`(${table.topic} = 'ACCOUNT_SECURITY' AND ${table.serverId} IS NULL AND ${table.scopeKey} = 'self') OR (${table.topic} <> 'ACCOUNT_SECURITY' AND ${table.serverId} IS NOT NULL AND ${table.scopeKey} = 'server:' || ${table.serverId})`,
     ),
     check('notification_rules_email_in_app_check', sql`NOT ${table.email} OR ${table.inApp}`),
+    check('notification_rules_webhook_in_app_check', sql`NOT ${table.webhook} OR ${table.inApp}`),
   ],
 );
 
@@ -1197,8 +1204,9 @@ export const notificationDeliveries = pgTable(
     index('notification_deliveries_expiry_idx').on(table.expiresAt),
     check(
       'notification_deliveries_state_check',
-      sql`${table.channel} = 'email'
+      sql`${table.channel} IN ('email','webhook')
         AND ${table.targetKind} IN ('NOTIFICATION','VERIFICATION')
+        AND (${table.channel} <> 'webhook' OR ${table.targetKind} = 'NOTIFICATION')
         AND ${table.state} IN ('QUEUED','RETRY_WAIT','CLAIMED','INTENT','DELIVERED','FAILED','SUPPRESSED','EXPIRED','UNKNOWN')
         AND ${table.preferenceVersion} >= 1
         AND ${table.contactRevision} >= 1

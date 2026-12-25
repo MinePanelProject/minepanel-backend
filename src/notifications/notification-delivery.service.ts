@@ -12,16 +12,24 @@ import { eq, sql } from 'drizzle-orm';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { notificationControl } from 'src/db/schema';
 import { normalizeMailbox } from './email-address';
+import { sendWebhook, type WebhookOutcome, type WebhookSendRequest } from './https-transport';
 import {
   type NotificationsConfig,
   readNotificationsConfig,
   type SmtpRelayConfig,
+  type WebhookBindingConfig,
+  type WebhookSettings,
+  webhookBindingFor,
 } from './notification-config';
 import { buildNotificationMessage, buildVerificationMessage } from './smtp-message';
 import { type SmtpOutcome, type SmtpSendRequest, sendSmtp } from './smtp-transport';
+import { buildWebhookBody, buildWebhookHeaders } from './webhook-message';
 
 export const NOTIFICATIONS_SMTP_SEND = 'NOTIFICATIONS_SMTP_SEND';
+export const NOTIFICATIONS_WEBHOOK_SEND = 'NOTIFICATIONS_WEBHOOK_SEND';
 export type SmtpSender = (request: SmtpSendRequest) => Promise<SmtpOutcome>;
+export type WebhookSender = (request: WebhookSendRequest) => Promise<WebhookOutcome>;
+export type DeliveryOutcome = SmtpOutcome | WebhookOutcome;
 
 const CLAIM_LEASE_SECONDS = 30;
 const DEADLINE_MS = 10_000;
@@ -43,24 +51,30 @@ export type NotificationTx = Tx;
 interface OptInRow extends Record<string, unknown> {
   prefs_version: number;
   email_enabled: boolean;
+  webhook_enabled: boolean;
   in_app_enabled: boolean;
   prefs_start_before: boolean;
   prefs_email_before: boolean;
+  prefs_webhook_before: boolean;
   rule_email: boolean | null;
+  rule_webhook: boolean | null;
   rule_in_app: boolean | null;
   rule_start_before: boolean | null;
   rule_email_before: boolean | null;
+  rule_webhook_before: boolean | null;
   user_email: string;
   email_revision: number;
   status: string;
   must_change_password: boolean;
   contact_revision: number | null;
   contact_live: boolean | null;
-  after_floor: boolean;
+  email_after_floor: boolean;
+  webhook_after_floor: boolean;
 }
 
 export interface ClaimedDelivery {
   id: string;
+  channel: 'email' | 'webhook';
   targetKind: 'NOTIFICATION' | 'VERIFICATION';
   inboxId: string | null;
   challengeId: string | null;
@@ -75,6 +89,7 @@ export interface ClaimedDelivery {
 
 interface AssessmentRow extends Record<string, unknown> {
   id: string;
+  channel: string;
   target_kind: string;
   inbox_id: string | null;
   challenge_id: string | null;
@@ -87,14 +102,15 @@ interface AssessmentRow extends Record<string, unknown> {
   contact_revision: number;
   lease_live: boolean;
   expires_live: boolean;
-  email_floor: string | null;
   inbox_live: boolean;
   topic: string | null;
+  kind: string | null;
   outcome: string | null;
   occurred_at: string | null;
   inbox_server_id: string | null;
   event_xid: string | null;
-  event_after_floor: boolean | null;
+  email_event_after_floor: boolean | null;
+  webhook_event_after_floor: boolean | null;
   user_id: string | null;
   user_email: string | null;
   user_email_revision: number | null;
@@ -104,14 +120,18 @@ interface AssessmentRow extends Record<string, unknown> {
   prefs_version: number | null;
   prefs_in_app: boolean | null;
   prefs_email: boolean | null;
+  prefs_webhook: boolean | null;
   prefs_start_before: boolean | null;
   prefs_email_before: boolean | null;
+  prefs_webhook_before: boolean | null;
   contact_email_revision: number | null;
   contact_live: boolean | null;
   rule_email: boolean | null;
+  rule_webhook: boolean | null;
   rule_in_app: boolean | null;
   rule_start_before: boolean | null;
   rule_email_before: boolean | null;
+  rule_webhook_before: boolean | null;
   challenge_user_id: string | null;
   challenge_revision: number | null;
   challenge_live: boolean | null;
@@ -123,13 +143,24 @@ type Verdict =
   | { ok: true; snapshot: PreparedDelivery }
   | { ok: false; state: 'SUPPRESSED' | 'EXPIRED'; reason: string };
 
-interface PreparedDelivery {
+interface PreparedEmailDelivery {
+  channel: 'email';
   delivery: ClaimedDelivery;
   to: string;
   relay: SmtpRelayConfig;
   message: Buffer;
   verification: { challengeId: string; digest: string } | null;
 }
+
+interface PreparedWebhookDelivery {
+  channel: 'webhook';
+  delivery: ClaimedDelivery;
+  binding: WebhookBindingConfig;
+  body: Buffer;
+  headers: Record<string, string>;
+}
+
+type PreparedDelivery = PreparedEmailDelivery | PreparedWebhookDelivery;
 
 @Injectable()
 export class NotificationDeliveryService implements OnApplicationBootstrap, OnModuleDestroy {
@@ -149,6 +180,9 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     @Optional()
     @Inject(NOTIFICATIONS_SMTP_SEND)
     private readonly transport: SmtpSender = sendSmtp,
+    @Optional()
+    @Inject(NOTIFICATIONS_WEBHOOK_SEND)
+    private readonly webhookTransport: WebhookSender = sendWebhook,
   ) {}
 
   private loadConfig(): NotificationsConfig {
@@ -156,14 +190,29 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     return this.config;
   }
 
-  private effective(): { relay: SmtpRelayConfig } | null {
+  private emailEffective(): { relay: SmtpRelayConfig } | null {
     const config = this.loadConfig();
     if (!config.email || config.smtp === null) return null;
     return { relay: config.smtp };
   }
 
+  private webhookEffective(): { settings: WebhookSettings } | null {
+    const config = this.loadConfig();
+    if (!config.webhook || config.webhookConfig === null) return null;
+    return { settings: config.webhookConfig };
+  }
+
+  private anyEffective(): boolean {
+    return this.emailEffective() !== null || this.webhookEffective() !== null;
+  }
+
   onApplicationBootstrap(): void {
-    if (this.effective() === null) return;
+    if (!this.anyEffective()) return;
+    this.startLoop();
+  }
+
+  private startLoop(): void {
+    if (this.timer !== null) return;
     this.schedule(0);
   }
 
@@ -205,12 +254,11 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
 
   /** Claims, prepares, commits INTENT, sends and finalizes at most one delivery. */
   async runOnce(): Promise<boolean> {
-    const effective = this.effective();
-    if (effective === null) return false;
+    if (!this.anyEffective()) return false;
     const claimed = await this.claimNext();
     if (claimed === null) return false;
     try {
-      const prepared = await this.prepare(claimed, effective.relay);
+      const prepared = await this.prepare(claimed);
       if (!prepared.ok) {
         await this.settleWithoutSend(claimed, prepared.state, prepared.reason);
         return true;
@@ -230,9 +278,9 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
   }
 
   private async claimNext(): Promise<ClaimedDelivery | null> {
-    const effective = this.effective();
-    if (effective === null) return null;
-    const relay = effective.relay;
+    const emailInfo = this.emailEffective();
+    const webhookInfo = this.webhookEffective();
+    if (emailInfo === null && webhookInfo === null) return null;
     return this.db.transaction(async (tx) => {
       const [control] = await tx
         .select()
@@ -250,11 +298,29 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         control.deliveryLeaseExpiresAt !== null &&
         control.deliveryLeaseExpiresAt.getTime() > now.getTime();
       if (slotLive) return null;
-      const floorStale =
-        control.emailActivationXid === null || control.emailActivationRevision !== relay.revision;
-      const floor = floorStale ? (clock?.xid ?? null) : control.emailActivationXid;
-      if (floor === null) return null;
-      if (floorStale) {
+      const emailFloorStale =
+        emailInfo !== null &&
+        (control.emailActivationXid === null ||
+          control.emailActivationRevision !== emailInfo.relay.revision);
+      const emailFloor =
+        emailInfo === null
+          ? null
+          : emailFloorStale
+            ? (clock?.xid ?? null)
+            : control.emailActivationXid;
+      if (emailInfo !== null && emailFloor === null) return null;
+      const webhookFloorStale =
+        webhookInfo !== null &&
+        (control.webhookActivationXid === null ||
+          control.webhookActivationRevision !== webhookInfo.settings.revision);
+      const webhookFloor =
+        webhookInfo === null
+          ? null
+          : webhookFloorStale
+            ? (clock?.xid ?? null)
+            : control.webhookActivationXid;
+      if (webhookInfo !== null && webhookFloor === null) return null;
+      if (emailInfo !== null && emailFloorStale) {
         // A restored/rotated database must not dispatch pre-rotation intents or queued mail.
         await tx.execute(sql`
           UPDATE notification_deliveries
@@ -263,7 +329,8 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
               updated_at = clock_timestamp()
           WHERE id IN (
             SELECT id FROM notification_deliveries
-            WHERE state = 'INTENT' AND config_revision <> ${relay.revision}
+            WHERE channel = 'email' AND state = 'INTENT'
+              AND config_revision <> ${emailInfo.relay.revision}
             LIMIT 200
           )
         `);
@@ -274,7 +341,34 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
               updated_at = clock_timestamp()
           WHERE id IN (
             SELECT id FROM notification_deliveries
-            WHERE state IN ('QUEUED','RETRY_WAIT','CLAIMED') AND config_revision <> ${relay.revision}
+            WHERE channel = 'email' AND state IN ('QUEUED','RETRY_WAIT','CLAIMED')
+              AND config_revision <> ${emailInfo.relay.revision}
+            LIMIT 200
+          )
+        `);
+      }
+      if (webhookInfo !== null && webhookFloorStale) {
+        await tx.execute(sql`
+          UPDATE notification_deliveries
+          SET state = 'UNKNOWN', safe_reason = 'config_revision_changed',
+              finished_at = clock_timestamp(), owner = NULL, lease_expires_at = NULL,
+              updated_at = clock_timestamp()
+          WHERE id IN (
+            SELECT id FROM notification_deliveries
+            WHERE channel = 'webhook' AND state = 'INTENT'
+              AND config_revision <> ${webhookInfo.settings.revision}
+            LIMIT 200
+          )
+        `);
+        await tx.execute(sql`
+          UPDATE notification_deliveries
+          SET state = 'SUPPRESSED', safe_reason = 'config_changed',
+              finished_at = clock_timestamp(), owner = NULL, lease_expires_at = NULL,
+              updated_at = clock_timestamp()
+          WHERE id IN (
+            SELECT id FROM notification_deliveries
+            WHERE channel = 'webhook' AND state IN ('QUEUED','RETRY_WAIT','CLAIMED')
+              AND config_revision <> ${webhookInfo.settings.revision}
             LIMIT 200
           )
         `);
@@ -283,8 +377,16 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
       await tx
         .update(notificationControl)
         .set({
-          emailActivationXid: sql`${floor}::xid8`,
-          emailActivationRevision: relay.revision,
+          emailActivationXid:
+            emailInfo === null ? control.emailActivationXid : sql`${emailFloor ?? '0'}::xid8`,
+          emailActivationRevision:
+            emailInfo === null ? control.emailActivationRevision : emailInfo.relay.revision,
+          webhookActivationXid:
+            webhookInfo === null ? control.webhookActivationXid : sql`${webhookFloor ?? '0'}::xid8`,
+          webhookActivationRevision:
+            webhookInfo === null
+              ? control.webhookActivationRevision
+              : webhookInfo.settings.revision,
           deliveryOwner: this.owner,
           deliveryGeneration: slotGeneration,
           deliveryLeaseExpiresAt: sql`clock_timestamp() + interval '${sql.raw(String(CLAIM_LEASE_SECONDS))} seconds'`,
@@ -292,57 +394,111 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         })
         .where(eq(notificationControl.id, 'singleton'));
 
-      const ordinary = await tx.execute<{ id: string; user_id: string | null }>(sql`
-        SELECT d.id, i.user_id FROM notification_deliveries d
-        JOIN notification_inbox i ON i.id = d.inbox_id
-        JOIN system_events se ON se.id = i.source_event_id::text
-        WHERE d.state IN ('QUEUED','RETRY_WAIT')
-          AND d.target_kind = 'NOTIFICATION'
-          AND d.ready_at <= clock_timestamp()
-          AND d.expires_at > clock_timestamp()
-          AND se.notification_xid IS NOT NULL
-          AND se.notification_xid >= ${floor}::xid8
-        ORDER BY d.ready_at, d.id
-        LIMIT 1
-      `);
-      const verification = await tx.execute<{ id: string; user_id: string | null }>(sql`
-        SELECT d.id, ch.user_id FROM notification_deliveries d
-        JOIN notification_email_challenges ch ON ch.id = d.challenge_id
-        WHERE d.state IN ('QUEUED','RETRY_WAIT')
-          AND d.target_kind = 'VERIFICATION'
-          AND d.challenge_id IS NOT NULL
-          AND d.ready_at <= clock_timestamp()
-          AND d.expires_at > clock_timestamp()
-        ORDER BY d.ready_at, d.id
-        LIMIT 1
-      `);
-      const ordinaryId = ordinary[0]?.id ?? null;
-      const verificationId = verification[0]?.id ?? null;
+      const ordinaryEmail =
+        emailInfo === null || emailFloor === null
+          ? []
+          : await tx.execute<{ id: string; user_id: string | null }>(sql`
+              SELECT d.id, i.user_id FROM notification_deliveries d
+              JOIN notification_inbox i ON i.id = d.inbox_id
+              JOIN system_events se ON se.id = i.source_event_id::text
+              WHERE d.channel = 'email'
+                AND d.state IN ('QUEUED','RETRY_WAIT')
+                AND d.target_kind = 'NOTIFICATION'
+                AND d.ready_at <= clock_timestamp()
+                AND d.expires_at > clock_timestamp()
+                AND se.notification_xid IS NOT NULL
+                AND se.notification_xid >= ${emailFloor}::xid8
+              ORDER BY d.ready_at, d.id
+              LIMIT 1
+            `);
+      const webhookUserIds = webhookInfo?.settings.bindings.map((binding) => binding.userId) ?? [];
+      const ordinaryWebhook =
+        webhookInfo === null || webhookFloor === null || webhookUserIds.length === 0
+          ? []
+          : await tx.execute<{ id: string; user_id: string | null }>(sql`
+              SELECT d.id, i.user_id FROM notification_deliveries d
+              JOIN notification_inbox i ON i.id = d.inbox_id
+              JOIN system_events se ON se.id = i.source_event_id::text
+              WHERE d.channel = 'webhook'
+                AND d.state IN ('QUEUED','RETRY_WAIT')
+                AND d.target_kind = 'NOTIFICATION'
+                AND d.ready_at <= clock_timestamp()
+                AND d.expires_at > clock_timestamp()
+                AND se.notification_xid IS NOT NULL
+                AND se.notification_xid >= ${webhookFloor}::xid8
+                AND i.user_id IN (${sql.join(
+                  webhookUserIds.map((id) => sql`${id}`),
+                  sql`, `,
+                )})
+              ORDER BY d.ready_at, d.id
+              LIMIT 1
+            `);
+      const verification =
+        emailInfo === null
+          ? []
+          : await tx.execute<{ id: string; user_id: string | null }>(sql`
+              SELECT d.id, ch.user_id FROM notification_deliveries d
+              JOIN notification_email_challenges ch ON ch.id = d.challenge_id
+              WHERE d.channel = 'email'
+                AND d.state IN ('QUEUED','RETRY_WAIT')
+                AND d.target_kind = 'VERIFICATION'
+                AND d.challenge_id IS NOT NULL
+                AND d.ready_at <= clock_timestamp()
+                AND d.expires_at > clock_timestamp()
+              ORDER BY d.ready_at, d.id
+              LIMIT 1
+            `);
       let candidate: string | null = null;
       let candidateUser: string | null = null;
-      if (ordinaryId !== null && verificationId !== null) {
-        const useVerification = control.deliveryStarts % 4 === 3;
-        candidate = useVerification ? verificationId : ordinaryId;
-        candidateUser = useVerification
-          ? (verification[0]?.user_id ?? null)
-          : (ordinary[0]?.user_id ?? null);
-      } else if (ordinaryId !== null) {
-        candidate = ordinaryId;
-        candidateUser = ordinary[0]?.user_id ?? null;
-      } else if (verificationId !== null) {
+      let candidateChannel: 'email' | 'webhook' = 'email';
+      let ordinaryId: string | null = null;
+      let ordinaryUser: string | null = null;
+      const emailOrdId = ordinaryEmail[0]?.id ?? null;
+      const webhookOrdId = ordinaryWebhook[0]?.id ?? null;
+      if (emailOrdId !== null && webhookOrdId !== null) {
+        const useWebhook = control.deliveryStarts % 2 === 1;
+        ordinaryId = useWebhook ? webhookOrdId : emailOrdId;
+        ordinaryUser = useWebhook
+          ? (ordinaryWebhook[0]?.user_id ?? null)
+          : (ordinaryEmail[0]?.user_id ?? null);
+        candidateChannel = useWebhook ? 'webhook' : 'email';
+      } else if (emailOrdId !== null) {
+        ordinaryId = emailOrdId;
+        ordinaryUser = ordinaryEmail[0]?.user_id ?? null;
+        candidateChannel = 'email';
+      } else if (webhookOrdId !== null) {
+        ordinaryId = webhookOrdId;
+        ordinaryUser = ordinaryWebhook[0]?.user_id ?? null;
+        candidateChannel = 'webhook';
+      }
+      const verificationId = verification[0]?.id ?? null;
+      if (verificationId !== null && (ordinaryId === null || control.deliveryStarts % 4 === 3)) {
         candidate = verificationId;
         candidateUser = verification[0]?.user_id ?? null;
+        candidateChannel = 'email';
+      } else if (ordinaryId !== null) {
+        candidate = ordinaryId;
+        candidateUser = ordinaryUser;
       }
       if (candidate === null || candidateUser === null) {
         await this.releaseSlot(tx, slotGeneration);
         return null;
       }
-      if (!(await this.admitDispatch(tx, candidateUser))) {
+      const bindingId =
+        candidateChannel === 'webhook' && webhookInfo !== null
+          ? (webhookBindingFor(webhookInfo.settings, candidateUser)?.id ?? null)
+          : null;
+      if (candidateChannel === 'webhook' && bindingId === null) {
+        await this.releaseSlot(tx, slotGeneration);
+        return null;
+      }
+      if (!(await this.admitDispatch(tx, candidateUser, bindingId))) {
         await this.releaseSlot(tx, slotGeneration);
         return null;
       }
       const claimed = await tx.execute<{
         id: string;
+        channel: string;
         target_kind: 'NOTIFICATION' | 'VERIFICATION';
         inbox_id: string | null;
         challenge_id: string | null;
@@ -361,9 +517,10 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
             lease_expires_at = clock_timestamp() + interval '${sql.raw(String(CLAIM_LEASE_SECONDS))} seconds',
             updated_at = clock_timestamp()
         WHERE id = ${candidate}
+          AND channel = ${candidateChannel}
           AND state IN ('QUEUED','RETRY_WAIT')
           AND expires_at > clock_timestamp()
-        RETURNING id, target_kind, inbox_id, challenge_id, config_revision, preference_version,
+        RETURNING id, channel, target_kind, inbox_id, challenge_id, config_revision, preference_version,
                   contact_revision, attempt_count, claim_generation, expires_at::text AS expires_at
       `);
       const row = claimed[0];
@@ -377,6 +534,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         .where(eq(notificationControl.id, 'singleton'));
       return {
         id: row.id,
+        channel: row.channel === 'webhook' ? 'webhook' : 'email',
         targetKind: row.target_kind,
         inboxId: row.inbox_id,
         challengeId: row.challenge_id,
@@ -397,7 +555,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     await this.cleanupPass(true);
   }
 
-  /** Enqueues (or records suppression for) one email delivery inside the intake transaction. */
+  /** Enqueues (or records suppression for) email/webhook deliveries inside the intake transaction. */
   async enqueueForInbox(
     tx: Tx,
     input: {
@@ -409,30 +567,39 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
       eventXid: string;
     },
   ): Promise<void> {
-    const effective = this.effective();
-    if (effective === null) return;
-    const floorRows = await tx.execute<{ floor: string | null }>(sql`
-      SELECT email_activation_xid::text AS floor FROM notification_control WHERE id = 'singleton'
+    const emailInfo = this.emailEffective();
+    const webhookInfo = this.webhookEffective();
+    if (emailInfo === null && webhookInfo === null) return;
+    const floorRows = await tx.execute<{
+      email_floor: string | null;
+      webhook_floor: string | null;
+    }>(sql`
+      SELECT email_activation_xid::text AS email_floor,
+             webhook_activation_xid::text AS webhook_floor
+      FROM notification_control WHERE id = 'singleton'
     `);
-    const floor = floorRows[0]?.floor ?? null;
-    if (floor === null) return;
+    const emailFloor = floorRows[0]?.email_floor ?? null;
+    const webhookFloor = floorRows[0]?.webhook_floor ?? null;
     const rows = await tx.execute<OptInRow>(sql`
       SELECT
-        p.version AS prefs_version, p.email_enabled, p.in_app_enabled,
+        p.version AS prefs_version, p.email_enabled, p.webhook_enabled, p.in_app_enabled,
         (p.start_xid < ${input.eventXid}::xid8) AS prefs_start_before,
         (p.email_start_xid < ${input.eventXid}::xid8) AS prefs_email_before,
-        r.email AS rule_email, r.in_app AS rule_in_app,
+        (p.webhook_start_xid < ${input.eventXid}::xid8) AS prefs_webhook_before,
+        r.email AS rule_email, r.webhook AS rule_webhook, r.in_app AS rule_in_app,
         (r.id IS NOT NULL AND r.start_xid < ${input.eventXid}::xid8) AS rule_start_before,
         (r.id IS NOT NULL AND r.email_start_xid < ${input.eventXid}::xid8) AS rule_email_before,
+        (r.id IS NOT NULL AND r.webhook_start_xid < ${input.eventXid}::xid8) AS rule_webhook_before,
         u.email AS user_email, u.email_revision, u.status, u.must_change_password,
         ct.email_revision AS contact_revision,
         (ct.user_id IS NOT NULL AND ct.expires_at > clock_timestamp()) AS contact_live,
-        (${input.eventXid}::xid8 >= ${floor}::xid8) AS after_floor
+        (${input.eventXid}::xid8 >= COALESCE(${emailFloor}::xid8, '0'::xid8)) AS email_after_floor,
+        (${input.eventXid}::xid8 >= COALESCE(${webhookFloor}::xid8, '0'::xid8)) AS webhook_after_floor
       FROM notification_preferences p
       JOIN users u ON u.id = p.user_id
       LEFT JOIN notification_email_contacts ct ON ct.user_id = u.id
       LEFT JOIN LATERAL (
-        SELECT r.id, r.email, r.in_app, r.start_xid, r.email_start_xid
+        SELECT r.id, r.email, r.webhook, r.in_app, r.start_xid, r.email_start_xid, r.webhook_start_xid
         FROM notification_rules r
         WHERE r.user_id = p.user_id AND r.topic = ${input.topic}
           AND ((${input.topic} = 'ACCOUNT_SECURITY' AND r.scope_key = 'self')
@@ -444,70 +611,114 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     `);
     const row = rows[0];
     if (row === undefined) return;
-    if (row.rule_email !== true) return;
     const expiresAt = new Date(input.occurredAt.getTime() + PENDING_LIFETIME_MS);
     if (expiresAt.getTime() <= Date.now()) return;
-    let state: 'QUEUED' | 'SUPPRESSED' = 'QUEUED';
-    let reason: string | null = null;
-    if (row.after_floor !== true) {
-      state = 'SUPPRESSED';
-      reason = 'floor';
-    } else if (
-      row.status !== 'ACTIVE' ||
-      row.must_change_password === true ||
-      normalizeMailbox(row.user_email) === null
-    ) {
-      state = 'SUPPRESSED';
-      reason = 'user_ineligible';
-    } else if (
-      row.email_enabled !== true ||
-      row.in_app_enabled !== true ||
-      row.rule_in_app !== true ||
-      row.prefs_start_before !== true ||
-      row.prefs_email_before !== true ||
-      row.rule_start_before !== true ||
-      row.rule_email_before !== true
-    ) {
-      state = 'SUPPRESSED';
-      reason = 'consent_stale';
-    } else if (row.contact_revision === null) {
-      state = 'SUPPRESSED';
-      reason = 'contact_unverified';
-    } else if (row.contact_revision !== row.email_revision) {
-      state = 'SUPPRESSED';
-      reason = 'contact_revision_mismatch';
-    } else if (row.contact_live !== true) {
-      state = 'SUPPRESSED';
-      reason = 'contact_expired';
-    }
-    if (state === 'QUEUED') {
-      const [outstanding] = await tx.execute<{ count: number }>(sql`
-        SELECT count(*)::int AS count FROM notification_deliveries
-        WHERE state IN ('QUEUED','RETRY_WAIT','CLAIMED','INTENT')
-      `);
-      const [tracked] = await tx.execute<{ count: number }>(sql`
-        SELECT count(*)::int AS count FROM notification_deliveries
-      `);
-      if ((outstanding?.count ?? 0) >= 128 || (tracked?.count ?? 0) >= 5600) return;
-      const userOk = await this.admitBucket(tx, `deliver:user:${input.userId}:day`, 20, 86_400);
-      const deployOk = userOk && (await this.admitBucket(tx, 'deliver:deploy:day', 400, 86_400));
-      if (!deployOk) {
-        state = 'SUPPRESSED';
-        reason = 'capacity_suppressed';
+
+    const persist = async (
+      channel: 'email' | 'webhook',
+      initial: { state: 'QUEUED' | 'SUPPRESSED'; reason: string | null },
+      revision: string,
+    ): Promise<void> => {
+      let state = initial.state;
+      let reason = initial.reason;
+      if (state === 'QUEUED') {
+        const [outstanding] = await tx.execute<{ count: number }>(sql`
+          SELECT count(*)::int AS count FROM notification_deliveries
+          WHERE state IN ('QUEUED','RETRY_WAIT','CLAIMED','INTENT')
+        `);
+        const [tracked] = await tx.execute<{ count: number }>(sql`
+          SELECT count(*)::int AS count FROM notification_deliveries
+        `);
+        if ((outstanding?.count ?? 0) >= 128 || (tracked?.count ?? 0) >= 5600) return;
+        const userOk = await this.admitBucket(tx, `deliver:user:${input.userId}:day`, 20, 86_400);
+        const deployOk = userOk && (await this.admitBucket(tx, 'deliver:deploy:day', 400, 86_400));
+        if (!deployOk) {
+          state = 'SUPPRESSED';
+          reason = 'capacity_suppressed';
+        }
       }
+      const finishedAt = state === 'SUPPRESSED' ? new Date().toISOString() : null;
+      await tx.execute(sql`
+        INSERT INTO notification_deliveries (
+          channel, target_kind, inbox_id, config_revision, preference_version, contact_revision,
+          state, safe_reason, ready_at, expires_at, finished_at
+        ) VALUES (
+          ${channel}, 'NOTIFICATION', ${input.inboxId}, ${revision}, ${row.prefs_version},
+          ${row.email_revision}, ${state}, ${reason}, clock_timestamp(),
+          ${expiresAt.toISOString()}::timestamptz, ${finishedAt}::timestamptz
+        )
+        ON CONFLICT DO NOTHING
+      `);
+    };
+
+    if (emailInfo !== null && emailFloor !== null && row.rule_email === true) {
+      let state: 'QUEUED' | 'SUPPRESSED' = 'QUEUED';
+      let reason: string | null = null;
+      if (row.email_after_floor !== true) {
+        state = 'SUPPRESSED';
+        reason = 'floor';
+      } else if (
+        row.status !== 'ACTIVE' ||
+        row.must_change_password === true ||
+        normalizeMailbox(row.user_email) === null
+      ) {
+        state = 'SUPPRESSED';
+        reason = 'user_ineligible';
+      } else if (
+        row.email_enabled !== true ||
+        row.in_app_enabled !== true ||
+        row.rule_in_app !== true ||
+        row.prefs_start_before !== true ||
+        row.prefs_email_before !== true ||
+        row.rule_start_before !== true ||
+        row.rule_email_before !== true
+      ) {
+        state = 'SUPPRESSED';
+        reason = 'consent_stale';
+      } else if (row.contact_revision === null) {
+        state = 'SUPPRESSED';
+        reason = 'contact_unverified';
+      } else if (row.contact_revision !== row.email_revision) {
+        state = 'SUPPRESSED';
+        reason = 'contact_revision_mismatch';
+      } else if (row.contact_live !== true) {
+        state = 'SUPPRESSED';
+        reason = 'contact_expired';
+      }
+      await persist('email', { state, reason }, emailInfo.relay.revision);
     }
-    const finishedAt = state === 'SUPPRESSED' ? new Date().toISOString() : null;
-    await tx.execute(sql`
-      INSERT INTO notification_deliveries (
-        channel, target_kind, inbox_id, config_revision, preference_version, contact_revision,
-        state, safe_reason, ready_at, expires_at, finished_at
-      ) VALUES (
-        'email', 'NOTIFICATION', ${input.inboxId}, ${effective.relay.revision}, ${row.prefs_version},
-        ${row.email_revision}, ${state}, ${reason}, clock_timestamp(),
-        ${expiresAt.toISOString()}::timestamptz, ${finishedAt}::timestamptz
-      )
-      ON CONFLICT DO NOTHING
-    `);
+
+    if (
+      webhookInfo !== null &&
+      webhookFloor !== null &&
+      row.rule_webhook === true &&
+      input.topic !== 'ACCOUNT_SECURITY'
+    ) {
+      let state: 'QUEUED' | 'SUPPRESSED' = 'QUEUED';
+      let reason: string | null = null;
+      if (row.webhook_after_floor !== true) {
+        state = 'SUPPRESSED';
+        reason = 'floor';
+      } else if (row.status !== 'ACTIVE' || row.must_change_password === true) {
+        state = 'SUPPRESSED';
+        reason = 'user_ineligible';
+      } else if (
+        row.webhook_enabled !== true ||
+        row.in_app_enabled !== true ||
+        row.rule_in_app !== true ||
+        row.prefs_start_before !== true ||
+        row.prefs_webhook_before !== true ||
+        row.rule_start_before !== true ||
+        row.rule_webhook_before !== true
+      ) {
+        state = 'SUPPRESSED';
+        reason = 'consent_stale';
+      } else if (webhookBindingFor(webhookInfo.settings, input.userId) === null) {
+        state = 'SUPPRESSED';
+        reason = 'binding_missing';
+      }
+      await persist('webhook', { state, reason }, webhookInfo.settings.revision);
+    }
   }
 
   /** Enqueues a verification delivery for a freshly created challenge (same transaction as the request). */
@@ -520,14 +731,14 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
       expiresAt: Date;
     },
   ): Promise<void> {
-    const effective = this.effective();
-    if (effective === null) return;
+    const emailInfo = this.emailEffective();
+    if (emailInfo === null) return;
     await tx.execute(sql`
       INSERT INTO notification_deliveries (
         channel, target_kind, challenge_id, config_revision, preference_version, contact_revision,
         state, ready_at, expires_at
       ) VALUES (
-        'email', 'VERIFICATION', ${input.challengeId}, ${effective.relay.revision}, ${input.preferenceVersion},
+        'email', 'VERIFICATION', ${input.challengeId}, ${emailInfo.relay.revision}, ${input.preferenceVersion},
         ${input.emailRevision}, 'QUEUED', clock_timestamp(), ${input.expiresAt.toISOString()}::timestamptz
       )
       ON CONFLICT DO NOTHING
@@ -559,12 +770,15 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     return rows.length > 0;
   }
 
-  private async admitDispatch(tx: Tx, userId: string): Promise<boolean> {
+  private async admitDispatch(tx: Tx, userId: string, bindingId: string | null): Promise<boolean> {
     const checks = [
       { key: 'dispatch:deploy:min', limit: 12, ttlSeconds: 60 },
       { key: `dispatch:user:${userId}:min`, limit: 3, ttlSeconds: 60 },
       { key: 'attempts:day', limit: 1200, ttlSeconds: 86_400 },
     ];
+    if (bindingId !== null) {
+      checks.push({ key: `dispatch:binding:${bindingId}:min`, limit: 3, ttlSeconds: 60 });
+    }
     for (const check of checks) {
       if (!(await this.admitBucket(tx, check.key, check.limit, check.ttlSeconds))) return false;
     }
@@ -586,28 +800,32 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
   ): Promise<Verdict> {
     const rows = await tx.execute<AssessmentRow>(sql`
       SELECT
-        d.id, d.target_kind, d.inbox_id, d.challenge_id, d.state AS factory_state,
+        d.id, d.channel, d.target_kind, d.inbox_id, d.challenge_id, d.state AS factory_state,
         d.owner AS factory_owner, d.claim_generation, d.attempt_count, d.config_revision,
         d.preference_version, d.contact_revision,
         (d.lease_expires_at > clock_timestamp()) AS lease_live,
         (d.expires_at > clock_timestamp()) AS expires_live,
-        c.email_activation_xid::text AS email_floor,
         (i.id IS NOT NULL AND i.expires_at > clock_timestamp()) AS inbox_live,
-        i.topic, i.outcome, i.occurred_at::text AS occurred_at, i.server_id AS inbox_server_id,
+        i.topic, i.kind, i.outcome, i.occurred_at::text AS occurred_at,
+        i.server_id AS inbox_server_id,
         se.notification_xid::text AS event_xid,
         (se.notification_xid IS NOT NULL AND c.email_activation_xid IS NOT NULL
-          AND se.notification_xid >= c.email_activation_xid) AS event_after_floor,
+          AND se.notification_xid >= c.email_activation_xid) AS email_event_after_floor,
+        (se.notification_xid IS NOT NULL AND c.webhook_activation_xid IS NOT NULL
+          AND se.notification_xid >= c.webhook_activation_xid) AS webhook_event_after_floor,
         u.id AS user_id, u.email AS user_email, u.email_revision AS user_email_revision,
         u.status AS user_status, u.must_change_password, u.role AS user_role,
         p.version AS prefs_version, p.in_app_enabled AS prefs_in_app,
-        p.email_enabled AS prefs_email,
+        p.email_enabled AS prefs_email, p.webhook_enabled AS prefs_webhook,
         (se.notification_xid IS NOT NULL AND p.start_xid < se.notification_xid) AS prefs_start_before,
         (se.notification_xid IS NOT NULL AND p.email_start_xid < se.notification_xid) AS prefs_email_before,
+        (se.notification_xid IS NOT NULL AND p.webhook_start_xid < se.notification_xid) AS prefs_webhook_before,
         ct.email_revision AS contact_email_revision,
         (ct.user_id IS NOT NULL AND ct.expires_at > clock_timestamp()) AS contact_live,
-        r.email AS rule_email, r.in_app AS rule_in_app,
+        r.email AS rule_email, r.webhook AS rule_webhook, r.in_app AS rule_in_app,
         (r.id IS NOT NULL AND se.notification_xid IS NOT NULL AND r.start_xid < se.notification_xid) AS rule_start_before,
         (r.id IS NOT NULL AND se.notification_xid IS NOT NULL AND r.email_start_xid < se.notification_xid) AS rule_email_before,
+        (r.id IS NOT NULL AND se.notification_xid IS NOT NULL AND r.webhook_start_xid < se.notification_xid) AS rule_webhook_before,
         ch.user_id AS challenge_user_id, ch.email_revision AS challenge_revision,
         (ch.id IS NOT NULL AND ch.closed_at IS NULL) AS challenge_live,
         (ch.code_digest IS NOT NULL) AS challenge_digest_present,
@@ -624,7 +842,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
       LEFT JOIN notification_preferences p ON p.user_id = u.id
       LEFT JOIN notification_email_contacts ct ON ct.user_id = u.id
       LEFT JOIN LATERAL (
-        SELECT r.id, r.email, r.in_app, r.start_xid, r.email_start_xid
+        SELECT r.id, r.email, r.webhook, r.in_app, r.start_xid, r.email_start_xid, r.webhook_start_xid
         FROM notification_rules r
         WHERE i.id IS NOT NULL AND r.user_id = i.user_id AND r.topic = i.topic
           AND ((i.topic = 'ACCOUNT_SECURITY' AND r.scope_key = 'self')
@@ -641,18 +859,23 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
       return { ok: false, state: 'SUPPRESSED', reason: 'stale_generation' };
     }
     if (!row.lease_live) return { ok: false, state: 'SUPPRESSED', reason: 'lease_expired' };
-    const relay = this.effective()?.relay ?? null;
-    if (relay === null || relay.revision !== row.config_revision) {
+    const channel: 'email' | 'webhook' = row.channel === 'webhook' ? 'webhook' : 'email';
+    const emailInfo = this.emailEffective();
+    const webhookInfo = this.webhookEffective();
+    if (channel === 'email') {
+      if (emailInfo === null || emailInfo.relay.revision !== row.config_revision) {
+        return { ok: false, state: 'SUPPRESSED', reason: 'config_changed' };
+      }
+    } else if (webhookInfo === null || webhookInfo.settings.revision !== row.config_revision) {
       return { ok: false, state: 'SUPPRESSED', reason: 'config_changed' };
     }
     if (row.user_id === null || row.user_status !== 'ACTIVE' || row.must_change_password === true) {
       return { ok: false, state: 'SUPPRESSED', reason: 'user_ineligible' };
     }
-    const to = normalizeMailbox(row.user_email);
-    if (to === null) return { ok: false, state: 'SUPPRESSED', reason: 'address_invalid' };
     const userRevision = row.user_email_revision ?? 0;
     const delivery: ClaimedDelivery = {
       id: row.id,
+      channel,
       targetKind: row.target_kind === 'VERIFICATION' ? 'VERIFICATION' : 'NOTIFICATION',
       inboxId: row.inbox_id,
       challengeId: row.challenge_id,
@@ -665,6 +888,86 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
       expiresAt: new Date(),
     };
 
+    if (channel === 'webhook') {
+      if (delivery.targetKind !== 'NOTIFICATION' || delivery.inboxId === null) {
+        return { ok: false, state: 'SUPPRESSED', reason: 'detached' };
+      }
+      if (row.inbox_live !== true) {
+        return { ok: false, state: 'EXPIRED', reason: 'detached' };
+      }
+      if (row.event_xid === null || row.webhook_event_after_floor !== true) {
+        return { ok: false, state: 'SUPPRESSED', reason: 'floor' };
+      }
+      if (row.topic === 'ACCOUNT_SECURITY' || row.topic === null) {
+        return { ok: false, state: 'SUPPRESSED', reason: 'webhook_topic' };
+      }
+      if (
+        row.prefs_webhook !== true ||
+        row.prefs_in_app !== true ||
+        row.prefs_version !== delivery.preferenceVersion ||
+        row.prefs_start_before !== true ||
+        row.prefs_webhook_before !== true
+      ) {
+        return { ok: false, state: 'SUPPRESSED', reason: 'preferences_changed' };
+      }
+      if (row.rule_webhook !== true || row.rule_in_app !== true) {
+        return { ok: false, state: 'SUPPRESSED', reason: 'rule_missing' };
+      }
+      if (row.rule_start_before !== true || row.rule_webhook_before !== true) {
+        return { ok: false, state: 'SUPPRESSED', reason: 'rule_generation' };
+      }
+      const visible = await this.visibleFor(tx, row);
+      if (!visible) return { ok: false, state: 'SUPPRESSED', reason: 'visibility_lost' };
+      const settings = webhookInfo?.settings ?? null;
+      if (settings === null) {
+        return { ok: false, state: 'SUPPRESSED', reason: 'config_changed' };
+      }
+      const binding = webhookBindingFor(settings, row.user_id);
+      if (binding === null) {
+        return { ok: false, state: 'SUPPRESSED', reason: 'binding_missing' };
+      }
+      if (mode === 'intent') {
+        return {
+          ok: true,
+          snapshot: {
+            channel: 'webhook',
+            delivery,
+            binding,
+            body: Buffer.alloc(0),
+            headers: {},
+          },
+        };
+      }
+      const body = buildWebhookBody({
+        deliveryId: delivery.id,
+        topic: row.topic,
+        kind: row.kind ?? '',
+        outcome: row.outcome ?? '',
+        occurredAt: new Date(row.occurred_at ?? ''),
+        serverId: row.inbox_server_id,
+      });
+      if (body === null) {
+        return { ok: false, state: 'SUPPRESSED', reason: 'payload_invalid' };
+      }
+      const timestamp = Math.floor(Date.now() / 1_000);
+      const headers = buildWebhookHeaders({
+        secret: binding.secret,
+        timestamp,
+        deliveryId: delivery.id,
+        keyId: binding.keyId,
+        body,
+      });
+      return {
+        ok: true,
+        snapshot: { channel: 'webhook', delivery, binding, body, headers },
+      };
+    }
+
+    const relay = emailInfo?.relay ?? null;
+    if (relay === null) return { ok: false, state: 'SUPPRESSED', reason: 'config_changed' };
+    const to = normalizeMailbox(row.user_email);
+    if (to === null) return { ok: false, state: 'SUPPRESSED', reason: 'address_invalid' };
+
     if (delivery.targetKind === 'NOTIFICATION') {
       if (row.inbox_id === null || row.inbox_live !== true) {
         return {
@@ -673,7 +976,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
           reason: 'detached',
         };
       }
-      if (row.event_xid === null || row.event_after_floor !== true) {
+      if (row.event_xid === null || row.email_event_after_floor !== true) {
         return { ok: false, state: 'SUPPRESSED', reason: 'floor' };
       }
       if (
@@ -710,7 +1013,14 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
       if (mode === 'intent') {
         return {
           ok: true,
-          snapshot: { delivery, to, relay, message: Buffer.alloc(0), verification: null },
+          snapshot: {
+            channel: 'email',
+            delivery,
+            to,
+            relay,
+            message: Buffer.alloc(0),
+            verification: null,
+          },
         };
       }
       const message = buildNotificationMessage({
@@ -722,7 +1032,10 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         occurredAt: new Date(row.occurred_at ?? Date.now()),
         preferencesUrl: relay.preferencesUrl,
       });
-      return { ok: true, snapshot: { delivery, to, relay, message, verification: null } };
+      return {
+        ok: true,
+        snapshot: { channel: 'email', delivery, to, relay, message, verification: null },
+      };
     }
 
     if (row.challenge_id === null || row.challenge_live !== true) {
@@ -748,6 +1061,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
       return {
         ok: true,
         snapshot: {
+          channel: 'email',
           delivery,
           to,
           relay,
@@ -771,6 +1085,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     return {
       ok: true,
       snapshot: {
+        channel: 'email',
         delivery,
         to,
         relay,
@@ -808,44 +1123,59 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     return verificationPepper(this.configService.get<string>('JWT_SECRET') ?? '');
   }
 
-  private async prepare(claimed: ClaimedDelivery, relay: SmtpRelayConfig): Promise<Verdict> {
-    const verdict = await this.db.transaction(async (tx) => this.assess(tx, claimed.id));
-    if (verdict.ok && verdict.snapshot.relay.revision !== relay.revision) {
-      return { ok: false, state: 'SUPPRESSED', reason: 'config_changed' };
-    }
-    return verdict;
+  private async prepare(claimed: ClaimedDelivery): Promise<Verdict> {
+    return this.db.transaction(async (tx) => this.assess(tx, claimed.id));
   }
 
   private async commitIntent(snapshot: PreparedDelivery): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       const verdict = await this.assess(tx, snapshot.delivery.id, 'intent');
       if (!verdict.ok) return false;
-      if (verdict.snapshot.to !== snapshot.to) return false;
+      if (verdict.snapshot.channel !== snapshot.channel) return false;
       if (verdict.snapshot.delivery.configRevision !== snapshot.delivery.configRevision)
         return false;
+      if (verdict.snapshot.delivery.preferenceVersion !== snapshot.delivery.preferenceVersion) {
+        return false;
+      }
       if (verdict.snapshot.delivery.contactRevision !== snapshot.delivery.contactRevision) {
         return false;
       }
-      if ((verdict.snapshot.verification === null) !== (snapshot.verification === null))
-        return false;
-      if (
-        verdict.snapshot.verification !== null &&
-        snapshot.verification !== null &&
-        verdict.snapshot.verification.challengeId !== snapshot.verification.challengeId
-      ) {
-        return false;
-      }
-      if (snapshot.verification !== null) {
-        const updated = await tx.execute<{ id: string }>(sql`
-          UPDATE notification_email_challenges
-          SET code_digest = ${snapshot.verification.digest}, digest_committed_at = clock_timestamp()
-          WHERE id = ${snapshot.verification.challengeId}
-            AND closed_at IS NULL
-            AND code_digest IS NULL
-            AND expires_at > clock_timestamp()
-          RETURNING id
-        `);
-        if (updated.length === 0) return false;
+      if (snapshot.channel === 'webhook') {
+        if (verdict.snapshot.channel !== 'webhook') return false;
+        const current = verdict.snapshot.binding;
+        const expected = snapshot.binding;
+        if (
+          current.id !== expected.id ||
+          current.host !== expected.host ||
+          current.path !== expected.path ||
+          current.keyId !== expected.keyId
+        ) {
+          return false;
+        }
+      } else {
+        if (verdict.snapshot.channel !== 'email') return false;
+        if (verdict.snapshot.to !== snapshot.to) return false;
+        if ((verdict.snapshot.verification === null) !== (snapshot.verification === null))
+          return false;
+        if (
+          verdict.snapshot.verification !== null &&
+          snapshot.verification !== null &&
+          verdict.snapshot.verification.challengeId !== snapshot.verification.challengeId
+        ) {
+          return false;
+        }
+        if (snapshot.verification !== null) {
+          const updated = await tx.execute<{ id: string }>(sql`
+            UPDATE notification_email_challenges
+            SET code_digest = ${snapshot.verification.digest}, digest_committed_at = clock_timestamp()
+            WHERE id = ${snapshot.verification.challengeId}
+              AND closed_at IS NULL
+              AND code_digest IS NULL
+              AND expires_at > clock_timestamp()
+            RETURNING id
+          `);
+          if (updated.length === 0) return false;
+        }
       }
       const intent = await tx.execute<{ id: string }>(sql`
         UPDATE notification_deliveries
@@ -866,10 +1196,22 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     });
   }
 
-  private async deliver(snapshot: PreparedDelivery): Promise<SmtpOutcome> {
+  private async deliver(snapshot: PreparedDelivery): Promise<DeliveryOutcome> {
     const controller = new AbortController();
     this.abort = controller;
     try {
+      if (snapshot.channel === 'webhook') {
+        return await this.webhookTransport({
+          host: snapshot.binding.host,
+          path: snapshot.binding.path,
+          allowedIps: snapshot.binding.allowedIps,
+          caPem: snapshot.binding.caPem,
+          body: snapshot.body,
+          headers: snapshot.headers,
+          deadlineMs: DEADLINE_MS,
+          signal: controller.signal,
+        });
+      }
       return await this.transport({
         host: snapshot.relay.host,
         port: snapshot.relay.port,
@@ -892,8 +1234,9 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
   private async finalize(
     claimed: ClaimedDelivery,
     snapshot: PreparedDelivery,
-    outcome: SmtpOutcome,
+    outcome: DeliveryOutcome,
   ): Promise<void> {
+    const verification = snapshot.channel === 'email' ? snapshot.verification : null;
     await this.db.transaction(async (tx) => {
       const [clock] = await tx.execute<{ now: string }>(sql`
         SELECT clock_timestamp()::text AS now
@@ -925,12 +1268,12 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
           WHERE id = ${claimed.id} AND owner = ${this.owner}
             AND claim_generation = ${claimed.claimGeneration} AND state = 'INTENT'
         `);
-        if (snapshot.verification !== null) {
+        if (verification !== null) {
           // Provably not accepted: the next attempt generates a fresh code instead of reusing this one.
           await tx.execute(sql`
             UPDATE notification_email_challenges
             SET code_digest = NULL, digest_committed_at = NULL
-            WHERE id = ${snapshot.verification.challengeId} AND closed_at IS NULL
+            WHERE id = ${verification.challengeId} AND closed_at IS NULL
           `);
         }
         return;
@@ -944,11 +1287,11 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         WHERE id = ${claimed.id} AND owner = ${this.owner}
           AND claim_generation = ${claimed.claimGeneration} AND state = 'INTENT'
       `);
-      if (state === 'FAILED' && snapshot.verification !== null) {
+      if (state === 'FAILED' && verification !== null) {
         await tx.execute(sql`
           UPDATE notification_email_challenges
           SET closed_at = clock_timestamp()
-          WHERE id = ${snapshot.verification.challengeId} AND closed_at IS NULL
+          WHERE id = ${verification.challengeId} AND closed_at IS NULL
         `);
       }
     });
@@ -1007,8 +1350,9 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
 
   /** Bounded reaper: expired claims, ambiguous intents, expired queues and detached work. */
   async reaperPass(force = false): Promise<void> {
-    if (!force && this.effective() === null) return;
-    const relayRevision = this.effective()?.relay.revision ?? null;
+    if (!force && !this.anyEffective()) return;
+    const emailRevision = this.emailEffective()?.relay.revision ?? null;
+    const webhookRevision = this.webhookEffective()?.settings.revision ?? null;
     await this.db.transaction(async (tx) => {
       const leaseGeneration = await this.acquireMaintenanceLease(tx, force);
       if (leaseGeneration === null) return;
@@ -1052,7 +1396,11 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
             UPDATE notification_deliveries
             SET state = 'UNKNOWN',
                 safe_reason = CASE
-                  WHEN ${relayRevision}::text IS NOT NULL AND config_revision <> ${relayRevision}::text
+                  WHEN channel = 'email' AND ${emailRevision}::text IS NOT NULL
+                    AND config_revision <> ${emailRevision}::text
+                    THEN 'config_revision_changed'
+                  WHEN channel = 'webhook' AND ${webhookRevision}::text IS NOT NULL
+                    AND config_revision <> ${webhookRevision}::text
                     THEN 'config_revision_changed'
                   ELSE 'lease_expired' END,
                 finished_at = clock_timestamp(), owner = NULL, lease_expires_at = NULL,
@@ -1061,8 +1409,10 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
               SELECT id FROM notification_deliveries
               WHERE state = 'INTENT' AND (
                 lease_expires_at <= clock_timestamp()
-                OR (${relayRevision}::text IS NOT NULL
-                  AND config_revision <> ${relayRevision}::text)
+                OR (channel = 'email' AND ${emailRevision}::text IS NOT NULL
+                  AND config_revision <> ${emailRevision}::text)
+                OR (channel = 'webhook' AND ${webhookRevision}::text IS NOT NULL
+                  AND config_revision <> ${webhookRevision}::text)
               )
               LIMIT ${limit()}
             )
@@ -1099,7 +1449,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
           `),
         );
       }
-      if (remaining > 0 && relayRevision !== null) {
+      if (remaining > 0 && (emailRevision !== null || webhookRevision !== null)) {
         consume(
           await tx.execute(sql`
             UPDATE notification_deliveries
@@ -1109,7 +1459,12 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
             WHERE id IN (
               SELECT id FROM notification_deliveries
               WHERE state IN ('QUEUED','RETRY_WAIT','CLAIMED')
-                AND config_revision <> ${relayRevision}
+                AND (
+                  (channel = 'email' AND ${emailRevision}::text IS NOT NULL
+                    AND config_revision <> ${emailRevision}::text)
+                  OR (channel = 'webhook' AND ${webhookRevision}::text IS NOT NULL
+                    AND config_revision <> ${webhookRevision}::text)
+                )
               LIMIT ${limit()}
             )
           `),
@@ -1134,7 +1489,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
 
   /** Bounded retention cleanup: delivery evidence 14 days, challenges 24 h after expiry, buckets, contacts. */
   async cleanupPass(force = false): Promise<void> {
-    if (!force && this.effective() === null) return;
+    if (!force && !this.anyEffective()) return;
     await this.db.transaction(async (tx) => {
       const leaseGeneration = await this.acquireMaintenanceLease(tx, force);
       if (leaseGeneration === null) return;

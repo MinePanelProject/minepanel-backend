@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { HttpStatus } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
@@ -160,6 +163,54 @@ describe('AppController', () => {
     const info = controller.getInfo(res);
     expect(info.capabilities.servers.scheduler).toBe(true);
     expect(info.capabilities.servers.schedulerBackup).toBe(true);
+  });
+
+  it('advertises notifications webhook only when the static config is locally effective', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-webhook-'));
+    try {
+      const secretFile = path.join(dir, 'secret');
+      fs.writeFileSync(secretFile, 'capability-secret-0123456789abcdef-0123456789\n', {
+        mode: 0o600,
+      });
+      fs.chmodSync(secretFile, 0o600);
+      const bindingsFile = path.join(dir, 'bindings.json');
+      fs.writeFileSync(
+        bindingsFile,
+        JSON.stringify([
+          {
+            id: 'b1',
+            userId: '11111111-1111-4111-8111-111111111111',
+            url: 'https://hooks.example.com/minepanel',
+            allowedIps: '8.8.8.8/32',
+            secretFile,
+            keyId: 'key-1',
+          },
+        ]),
+        { mode: 0o600 },
+      );
+      fs.chmodSync(bindingsFile, 0o600);
+      const values = new Map<string, string>([
+        ['PANEL_NAME', 'MinePanel'],
+        ['PANEL_VERSION', '1.0.0'],
+        ['SERVER_NOTIFICATIONS_ENABLED', 'true'],
+        ['SERVER_NOTIFICATIONS_WEBHOOK_ENABLED', 'true'],
+        ['NOTIFICATIONS_WEBHOOK_BINDINGS_FILE', bindingsFile],
+        ['NOTIFICATIONS_WEBHOOK_CONFIG_REVISION', 'w1'],
+      ]);
+      getConfig.mockImplementation(
+        (key: string, defaultValue?: string) => values.get(key) ?? defaultValue,
+      );
+      const res = { setHeader: jest.fn() };
+      expect(controller.getInfo(res).capabilities.servers.notifications).toEqual({
+        inApp: true,
+        email: false,
+        webhook: true,
+      });
+      values.set('SERVER_NOTIFICATIONS_WEBHOOK_ENABLED', 'false');
+      expect(controller.getInfo(res).capabilities.servers.notifications.webhook).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('resolves playerManagement once at boot and always reports writes false', async () => {

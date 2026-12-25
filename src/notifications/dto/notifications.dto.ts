@@ -47,6 +47,10 @@ export class NotificationRuleDto {
   @IsOptional()
   @IsBoolean()
   email?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  webhook?: boolean;
 }
 
 export class PutPreferencesDto {
@@ -57,6 +61,10 @@ export class PutPreferencesDto {
   @IsBoolean()
   emailEnabled?: boolean;
 
+  @IsOptional()
+  @IsBoolean()
+  webhookEnabled?: boolean;
+
   @IsArray()
   @ArrayMaxSize(16)
   @ValidateNested({ each: true })
@@ -65,7 +73,7 @@ export class PutPreferencesDto {
 }
 
 export class UnsubscribeDto {
-  @IsIn(['inApp', 'email', 'all'])
+  @IsIn(['inApp', 'email', 'webhook', 'all'])
   channel!: string;
 }
 

@@ -4,6 +4,7 @@ import {
   digestCode,
   generateCode,
   NOTIFICATIONS_SMTP_SEND,
+  NOTIFICATIONS_WEBHOOK_SEND,
   NotificationDeliveryService,
   normalizeCode,
   verificationPepper,
@@ -44,6 +45,10 @@ describe('NotificationDeliveryService disabled paths', () => {
         SERVER_NOTIFICATIONS_ENABLED: 'true',
         SERVER_NOTIFICATIONS_SMTP_ENABLED: 'false',
       },
+      {
+        SERVER_NOTIFICATIONS_ENABLED: 'true',
+        SERVER_NOTIFICATIONS_WEBHOOK_ENABLED: 'true',
+      },
     ];
     for (const env of cases) {
       const { db, touches } = makeUntouchableDb();
@@ -79,7 +84,8 @@ describe('verification code primitives', () => {
     expect(digestCode(otherPepper, 'challenge-1', 'abcd-efgh-jklm')).not.toBe(digest);
   });
 
-  it('exports the SMTP sender injection token', () => {
+  it('exports the SMTP and webhook sender injection tokens', () => {
     expect(NOTIFICATIONS_SMTP_SEND).toBe('NOTIFICATIONS_SMTP_SEND');
+    expect(NOTIFICATIONS_WEBHOOK_SEND).toBe('NOTIFICATIONS_WEBHOOK_SEND');
   });
 });
