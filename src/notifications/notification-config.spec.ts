@@ -140,6 +140,35 @@ describe('notification flags and static SMTP configuration', () => {
     expect(missing.email).toBe(false);
   });
 
+  it('requires a private CA file with mode 0600 owned by the backend user', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notif-config-ca-'));
+    try {
+      const caFile = path.join(dir, 'ca.pem');
+      fs.writeFileSync(caFile, '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n', {
+        mode: 0o644,
+      });
+      const { file, dir: secretDir } = withSecretFile('pass\n', 0o600);
+      try {
+        const wide = readNotificationsConfig(
+          makeConfig({ ...validEnv(file), NOTIFICATIONS_SMTP_CA_FILE: caFile }),
+        );
+        expect(wide.email).toBe(false);
+        expect(wide.smtp).toBeNull();
+        expect(wide.warnings.join(' ')).toContain('CA file permissions are too broad');
+        fs.chmodSync(caFile, 0o600);
+        const valid = readNotificationsConfig(
+          makeConfig({ ...validEnv(file), NOTIFICATIONS_SMTP_CA_FILE: caFile }),
+        );
+        expect(valid.email).toBe(true);
+        expect(valid.smtp?.caPem).toContain('BEGIN CERTIFICATE');
+      } finally {
+        fs.rmSync(secretDir, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('reports an invalid SMTP feature flag separately', () => {
     const config = readNotificationsConfig(
       makeConfig({
@@ -172,7 +201,11 @@ describe('IP classification and mailbox validation', () => {
   it('accepts single ranges and rejects overly broad prefixes', () => {
     expect(parseIpRange('8.8.8.8')).toEqual({ address: '8.8.8.8', prefix: 32, family: 4 });
     expect(parseIpRange('8.8.8.0/24')).not.toBeNull();
+    expect(parseIpRange('8.8.0.0/16')).toBeNull();
+    expect(parseIpRange('8.0.0.0/8')).toBeNull();
     expect(parseIpRange('8.0.0.0/4')).toBeNull();
+    expect(parseIpRange('2001:4860:4860::/64')).not.toBeNull();
+    expect(parseIpRange('2001:4860::/32')).toBeNull();
     expect(parseAllowedIps('8.8.8.8, 2001:4860:4860::8888')).toHaveLength(2);
     expect(parseAllowedIps('')).toBeNull();
   });

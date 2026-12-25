@@ -24,16 +24,18 @@ export const notificationsIngress =
       next();
       return;
     }
+    const bodyless404 = (): void => {
+      res.status(404).setHeader('Cache-Control', 'no-store');
+      res.end();
+    };
     if (enabled) {
       res.setHeader('Cache-Control', 'no-store');
       if (!emailEnabled && isEmailSurface(path)) {
-        res.status(404);
-        res.json({ statusCode: 404, error: 'NOT_FOUND', message: 'Not Found' });
+        bodyless404();
         return;
       }
       next();
       return;
     }
-    res.status(404).setHeader('Cache-Control', 'no-store');
-    res.json({ statusCode: 404, error: 'NOT_FOUND', message: 'Not Found' });
+    bodyless404();
   };

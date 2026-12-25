@@ -17,9 +17,9 @@ the item-15 enable evidence and explicit owner approval.
 | `NOTIFICATIONS_SMTP_HOST` | unset | Canonical public DNS relay name (no IP literals, no `localhost`). |
 | `NOTIFICATIONS_SMTP_PORT` | `465` | Only `465` (implicit TLS) or `587` (mandatory STARTTLS). |
 | `NOTIFICATIONS_SMTP_FROM` | unset | One plain mailbox; also the envelope sender. |
-| `NOTIFICATIONS_SMTP_ALLOWED_IPS` | unset | Comma list of public unicast IPs/prefixes (max 16); the resolved relay must match. |
-| `NOTIFICATIONS_SMTP_USERNAME` / `NOTIFICATIONS_SMTP_PASSWORD_FILE` | unset | Optional AUTH PLAIN/LOGIN credentials; password read from a 0600 regular file. |
-| `NOTIFICATIONS_SMTP_CA_FILE` | unset | Optional trusted CA PEM for the relay certificate. |
+| `NOTIFICATIONS_SMTP_ALLOWED_IPS` | unset | Comma list of public unicast IPs/prefixes (max 16; IPv4 `/24`–`/32`, IPv6 `/64`–`/128` only); the resolved relay must match. |
+| `NOTIFICATIONS_SMTP_USERNAME` / `NOTIFICATIONS_SMTP_PASSWORD_FILE` | unset | Optional AUTH PLAIN/LOGIN credentials; password read from a regular file owned by the backend UID with mode 0600. |
+| `NOTIFICATIONS_SMTP_CA_FILE` | unset | Optional trusted CA PEM for the relay certificate; same regular-file, owner-UID and mode-0600 checks. |
 | `NOTIFICATIONS_SMTP_CONFIG_REVISION` | unset | Nonsecret operator revision (1–64 chars); changing it rotates the activation floor and invalidates old queued jobs. |
 | `NOTIFICATIONS_PUBLIC_URL` | unset | Bare `https://` panel origin used for the fixed authenticated-preferences link in mail. |
 
@@ -117,7 +117,9 @@ routes. Enabled responses carry `Cache-Control: no-store`.
   fail closed on mixed/unresolved); TLS 1.2+ with implicit TLS (465) or mandatory STARTTLS (587,
   no downgrade); certificate/hostname verification before AUTH; one RCPT, fixed plain-text body
   (4 KiB bound), dot-stuffing, no CC/BCC/header injection, 10 s end-to-end deadline, bounded
-  shutdown abort. No secret value or message body is stored in delivery rows.
+  shutdown abort. Fake-peer TLS proof under the production Bun runtime:
+  `bun run check:smtp-bun` (real loopback sockets, no external network). No secret value or
+  message body is stored in delivery rows.
 - Delivery caps (pilot baseline): 20 notification jobs/user/day, 400/day deployment-wide,
   128 outstanding, 5,600 tracked rows, 1,200 attempts/day, 12 dispatch starts/min globally and
   3/min/user (verification included). Full queue drops/suppresses external work independently of
@@ -131,8 +133,11 @@ routes. Enabled responses carry `Cache-Control: no-store`.
 
 - Delivery evidence is purged 14 days after creation once terminal; challenges are closed at
   15 min and purged 24 h after expiry; rate buckets 1 h after expiry; contacts after expiry plus
-  24 h; inbox/dedupe cleanup remains from increment A. All cleanup is bounded (200-row slices).
-- While SMTP or the whole feature is off there is **no background work**. The operator runs the
+  24 h; inbox/dedupe cleanup remains from increment A. All cleanup is bounded (200-row slices,
+  at most 1,000 rows per pass) and automatic reaper/cleanup runs only under the singleton
+  delivery lease; automatic windows are anchored at first admission in DB time, not calendar
+  boundaries, so 15-minute, minute and daily caps cannot double on boundary ticks. While SMTP
+  or the whole feature is off there is **no background work**. The operator runs the
   version-matched maintenance path (reap/expire/cleanup only, never claim or send):
   `bun run notifications:maintenance` with `DATABASE_URL` set (or the same SQL in
   `scripts/notifications-maintenance.mjs`). It is required at least daily while retained

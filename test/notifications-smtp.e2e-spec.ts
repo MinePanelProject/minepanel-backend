@@ -109,7 +109,6 @@ describe('Notifications increment B SMTP (PostgreSQL e2e, fake peer)', () => {
   let offEmailApp: INestApplication;
   let delivery: NotificationDeliveryService;
   let intake: NotificationIntakeService;
-  let eventsMain: SystemEventsService;
   let fixture: SmtpFixture | null = null;
   const activeFixture = (): SmtpFixture => {
     if (fixture === null) throw new Error('smtp fixture not started');
@@ -298,7 +297,6 @@ describe('Notifications increment B SMTP (PostgreSQL e2e, fake peer)', () => {
     mainApp = await buildApp(baseEnv, activeFixture, true);
     delivery = mainApp.get(NotificationDeliveryService);
     intake = mainApp.get(NotificationIntakeService);
-    eventsMain = mainApp.get(SystemEventsService);
     const jwt = mainApp.get(JwtService);
     cookie = `access_token=${await jwt.signAsync({ sub: userId, username: `smtp-${suffix}`, type: 'access' })}`;
   }, 60_000);
@@ -338,7 +336,7 @@ describe('Notifications increment B SMTP (PostgreSQL e2e, fake peer)', () => {
       .set('Cookie', cookie);
     expect(response.status).toBe(404);
     expect(response.headers['cache-control']).toBe('no-store');
-    expect(response.body).toEqual({ statusCode: 404, error: 'NOT_FOUND', message: 'Not Found' });
+    expect(response.text ?? '').toBe('');
     const previous = process.env.SERVER_NOTIFICATIONS_SMTP_ENABLED;
     process.env.SERVER_NOTIFICATIONS_SMTP_ENABLED = 'false';
     try {
@@ -676,25 +674,16 @@ describe('Notifications increment B SMTP (PostgreSQL e2e, fake peer)', () => {
     mainApp = await buildApp(rotatedEnv, activeFixture, true);
     delivery = mainApp.get(NotificationDeliveryService);
     intake = mainApp.get(NotificationIntakeService);
-    eventsMain = mainApp.get(SystemEventsService);
     expect(await delivery.runOnce()).toBe(false);
     expect(activeFixture().transcript().connections).toBe(0);
     const [control] = await sql<{ email_activation_revision: string | null }[]>`
       SELECT email_activation_revision FROM notification_control WHERE id = 'singleton'
     `;
     expect(control?.email_activation_revision).toBe('r2');
-    const [stillQueued] = await sql<{ state: string }[]>`
-      SELECT state FROM notification_deliveries WHERE id = ${preRotation?.id ?? ''}
+    const [suppressedRotation] = await sql<{ state: string; safe_reason: string }[]>`
+      SELECT state, safe_reason FROM notification_deliveries WHERE id = ${preRotation?.id ?? ''}
     `;
-    expect(stillQueued?.state).toBe('QUEUED');
-    await sql`UPDATE notification_deliveries SET expires_at = clock_timestamp() + interval '1 second'
-      WHERE id = ${preRotation?.id ?? ''}`;
-    await new Promise((resolve) => setTimeout(resolve, 1100));
-    await delivery.reaperPass();
-    const [expired] = await sql<{ state: string }[]>`
-      SELECT state FROM notification_deliveries WHERE id = ${preRotation?.id ?? ''}
-    `;
-    expect(expired?.state).toBe('EXPIRED');
+    expect(suppressedRotation).toEqual({ state: 'SUPPRESSED', safe_reason: 'config_changed' });
     expect(await delivery.runOnce()).toBe(false);
     expect(activeFixture().transcript().connections).toBe(0);
 
@@ -716,17 +705,206 @@ describe('Notifications increment B SMTP (PostgreSQL e2e, fake peer)', () => {
     expect(activeFixture().transcript().connections).toBe(1);
   }, 60_000);
 
+  it('restore safety: rotated worker never sends restored live INTENT or queued rows and maintenance stays inert', async () => {
+    await resetMail();
+    await sql`DELETE FROM notification_rate_buckets`;
+    await sql`
+      UPDATE notification_deliveries
+      SET state = 'EXPIRED', finished_at = clock_timestamp(), updated_at = clock_timestamp()
+      WHERE state IN ('QUEUED','RETRY_WAIT','CLAIMED','INTENT')
+    `;
+    await sql`
+      UPDATE notification_email_challenges SET closed_at = clock_timestamp()
+      WHERE user_id = ${userId} AND closed_at IS NULL
+    `;
+    await resetControl();
+    await sql`
+      UPDATE notification_control
+      SET email_activation_xid = NULL, email_activation_revision = 'r1'
+      WHERE id = 'singleton'
+    `;
+    const inboxIntent = crypto.randomUUID();
+    const inboxQueued = crypto.randomUUID();
+    const inboxRetry = crypto.randomUUID();
+    const intentId = crypto.randomUUID();
+    const queuedId = crypto.randomUUID();
+    const retryId = crypto.randomUUID();
+    const verificationId = crypto.randomUUID();
+    const challengeId = crypto.randomUUID();
+    await sql`
+      INSERT INTO notification_inbox (
+        id, user_id, server_id, source_event_id, topic, kind, outcome, occurred_at, expires_at
+      ) VALUES
+        (${inboxIntent}, ${userId}, ${serverId}, ${crypto.randomUUID()}, 'SERVER_LIFECYCLE',
+          'status.running', 'RUNNING', clock_timestamp(), clock_timestamp() + interval '1 hour'),
+        (${inboxQueued}, ${userId}, ${serverId}, ${crypto.randomUUID()}, 'SERVER_LIFECYCLE',
+          'status.running', 'RUNNING', clock_timestamp(), clock_timestamp() + interval '1 hour'),
+        (${inboxRetry}, ${userId}, ${serverId}, ${crypto.randomUUID()}, 'SERVER_LIFECYCLE',
+          'status.running', 'RUNNING', clock_timestamp(), clock_timestamp() + interval '1 hour')
+    `;
+    await sql`
+      INSERT INTO notification_email_challenges (id, user_id, email_revision, expires_at)
+      VALUES (${challengeId}, ${userId}, 1, clock_timestamp() + interval '15 minutes')
+    `;
+    await sql`
+      INSERT INTO notification_deliveries (
+        id, channel, target_kind, inbox_id, config_revision, preference_version, contact_revision,
+        state, owner, claim_generation, attempt_count, lease_expires_at, intent_at, ready_at, expires_at
+      ) VALUES
+        (${intentId}, 'email', 'NOTIFICATION', ${inboxIntent}, 'r1', 1, 2, 'INTENT',
+          'pre-restore-worker', 1, 1, clock_timestamp() + interval '20 seconds',
+          clock_timestamp(), clock_timestamp(), clock_timestamp() + interval '1 hour'),
+        (${queuedId}, 'email', 'NOTIFICATION', ${inboxQueued}, 'r1', 1, 2, 'QUEUED',
+          NULL, 0, 0, NULL, NULL, clock_timestamp(), clock_timestamp() + interval '1 hour'),
+        (${retryId}, 'email', 'NOTIFICATION', ${inboxRetry}, 'r1', 1, 2, 'RETRY_WAIT',
+          NULL, 0, 1, NULL, NULL, clock_timestamp(), clock_timestamp() + interval '1 hour')
+    `;
+    await sql`
+      INSERT INTO notification_deliveries (
+        id, channel, target_kind, challenge_id, config_revision, preference_version, contact_revision,
+        state, ready_at, expires_at
+      ) VALUES (
+        ${verificationId}, 'email', 'VERIFICATION', ${challengeId}, 'r1', 1, 1, 'QUEUED',
+        clock_timestamp(), clock_timestamp() + interval '15 minutes'
+      )
+    `;
+    // SAFETY: NotificationDeliveryService only reads static ConfigService.get values in this off-path test.
+    const offConfig = {
+      get: (key: string) => (key === 'SERVER_NOTIFICATIONS_ENABLED' ? 'false' : undefined),
+    } as ConfigService;
+    const offWorker = new NotificationDeliveryService(db, offConfig);
+    await offWorker.maintenancePass();
+    expect(activeFixture().transcript().connections).toBe(0);
+    const [stillIntent] = await sql<{ state: string }[]>`
+      SELECT state FROM notification_deliveries WHERE id = ${intentId}
+    `;
+    expect(stillIntent?.state).toBe('INTENT');
+
+    const restoreApp = await buildApp(
+      { ...baseEnv, NOTIFICATIONS_SMTP_CONFIG_REVISION: 'r2' },
+      activeFixture,
+      true,
+    );
+    try {
+      const restoreDelivery = restoreApp.get(NotificationDeliveryService);
+      expect(await restoreDelivery.runOnce()).toBe(false);
+      expect(activeFixture().transcript().connections).toBe(0);
+      const [intentAfter] = await sql<
+        { state: string; safe_reason: string; finished_at: string | null }[]
+      >`
+        SELECT state, safe_reason, finished_at::text AS finished_at
+        FROM notification_deliveries WHERE id = ${intentId}
+      `;
+      expect(intentAfter?.state).toBe('UNKNOWN');
+      expect(intentAfter?.safe_reason).toBe('config_revision_changed');
+      expect(intentAfter?.finished_at).not.toBeNull();
+      const suppressed = await sql<{ id: string; state: string; safe_reason: string }[]>`
+        SELECT id, state, safe_reason FROM notification_deliveries
+        WHERE id IN (${queuedId}, ${retryId}, ${verificationId})
+        ORDER BY id
+      `;
+      expect(suppressed).toHaveLength(3);
+      for (const row of suppressed) {
+        expect(row.state).toBe('SUPPRESSED');
+        expect(row.safe_reason).toBe('config_changed');
+      }
+      const [challengeAfter] = await sql<{ closed_at: string | null }[]>`
+        SELECT closed_at::text AS closed_at FROM notification_email_challenges WHERE id = ${challengeId}
+      `;
+      expect(challengeAfter?.closed_at).toBeNull();
+      const [controlAfter] = await sql<{ email_activation_revision: string | null }[]>`
+        SELECT email_activation_revision FROM notification_control WHERE id = 'singleton'
+      `;
+      expect(controlAfter?.email_activation_revision).toBe('r2');
+      await offWorker.maintenancePass();
+      expect(activeFixture().transcript().connections).toBe(0);
+      const [intentStable] = await sql<{ state: string }[]>`
+        SELECT state FROM notification_deliveries WHERE id = ${intentId}
+      `;
+      expect(intentStable?.state).toBe('UNKNOWN');
+    } finally {
+      await restoreApp.close();
+      await sql`DELETE FROM notification_deliveries WHERE id IN (${intentId}, ${queuedId}, ${retryId}, ${verificationId})`;
+      await sql`DELETE FROM notification_email_challenges WHERE id = ${challengeId}`;
+      await sql`DELETE FROM notification_inbox WHERE id IN (${inboxIntent}, ${inboxQueued}, ${inboxRetry})`;
+      await resetControl();
+      await runIntake(intake);
+    }
+  }, 60_000);
+
+  it('rolls back a committed challenge digest when the INTENT update affects zero rows', async () => {
+    await resetMail();
+    await sql`DELETE FROM notification_rate_buckets`;
+    await sql`
+      UPDATE notification_email_challenges SET closed_at = clock_timestamp()
+      WHERE user_id = ${userId} AND closed_at IS NULL
+    `;
+    const [userRow] = await sql<{ email_revision: number }[]>`
+      SELECT email_revision FROM users WHERE id = ${userId}
+    `;
+    const emailRevision = userRow?.email_revision ?? 1;
+    const challengeId = crypto.randomUUID();
+    await sql`
+      INSERT INTO notification_email_challenges (id, user_id, email_revision, expires_at)
+      VALUES (${challengeId}, ${userId}, ${emailRevision}, clock_timestamp() + interval '15 minutes')
+    `;
+    await sql`
+      INSERT INTO notification_deliveries (
+        channel, target_kind, challenge_id, config_revision, preference_version, contact_revision,
+        state, ready_at, expires_at
+      ) VALUES (
+        'email', 'VERIFICATION', ${challengeId}, 'r2', 1, ${emailRevision}, 'QUEUED',
+        clock_timestamp(), clock_timestamp() + interval '10 minutes'
+      )
+    `;
+    await sql.unsafe(`
+      CREATE OR REPLACE FUNCTION public.test_block_notif_intent() RETURNS trigger
+      LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.state = 'INTENT' THEN RAISE EXCEPTION 'blocked intent update'; END IF;
+        RETURN NEW;
+      END;
+      $$
+    `);
+    await sql.unsafe('DROP TRIGGER IF EXISTS test_block_notif_intent ON notification_deliveries');
+    await sql.unsafe(`
+      CREATE TRIGGER test_block_notif_intent BEFORE UPDATE ON notification_deliveries
+      FOR EACH ROW EXECUTE FUNCTION public.test_block_notif_intent()
+    `);
+    const [seeded] = await sql<{ id: string }[]>`
+      SELECT id FROM notification_deliveries WHERE challenge_id = ${challengeId}
+    `;
+    try {
+      expect(await delivery.runOnce()).toBe(true);
+      expect(activeFixture().transcript().connections).toBe(0);
+      const [deliveryRow] = await sql<{ state: string }[]>`
+        SELECT state FROM notification_deliveries WHERE id = ${seeded?.id ?? ''}
+      `;
+      expect(deliveryRow?.state).toBe('CLAIMED');
+      const [challengeRow] = await sql<
+        { code_digest: string | null; digest_committed_at: string | null }[]
+      >`
+        SELECT code_digest, digest_committed_at::text AS digest_committed_at
+        FROM notification_email_challenges WHERE id = ${challengeId}
+      `;
+      expect(challengeRow?.code_digest).toBeNull();
+      expect(challengeRow?.digest_committed_at).toBeNull();
+    } finally {
+      await sql.unsafe('DROP TRIGGER IF EXISTS test_block_notif_intent ON notification_deliveries');
+      await sql.unsafe('DROP FUNCTION IF EXISTS public.test_block_notif_intent()');
+      await sql`DELETE FROM notification_deliveries WHERE challenge_id = ${challengeId}`;
+      await sql`DELETE FROM notification_email_challenges WHERE id = ${challengeId}`;
+      await sql`DELETE FROM notification_rate_buckets`;
+      await resetControl();
+      await runIntake(intake);
+    }
+  }, 60_000);
+
   it('enforces delivery capacity caps and bounded cleanup; maintenance never dispatches while off', async () => {
     await resetMail();
-    const [epochRow] = await sql<{ epoch: string }[]>`
-      SELECT extract(epoch from clock_timestamp())::bigint::text AS epoch
-    `;
-    const epoch = Number(epochRow?.epoch ?? 0);
-    const utcDay = new Date(epoch * 1000).toISOString().slice(0, 10);
-    const dayExpires = new Date(Date.parse(`${utcDay}T00:00:00.000Z`) + 2 * 86_400_000);
     await sql`
       INSERT INTO notification_rate_buckets (bucket_key, count, expires_at, updated_at)
-      VALUES (${`deliver:user:${userId}:day:${utcDay}`}, 20, ${dayExpires.toISOString()}::timestamptz, clock_timestamp())
+      VALUES (${`deliver:user:${userId}:day`}, 20, clock_timestamp() + interval '1 day', clock_timestamp())
       ON CONFLICT (bucket_key) DO UPDATE SET count = 20, expires_at = EXCLUDED.expires_at
     `;
     await emitLifecycle(mainApp, serverId, 'STARTING', 'STOPPED');
@@ -745,14 +923,12 @@ describe('Notifications increment B SMTP (PostgreSQL e2e, fake peer)', () => {
       WHERE target_kind = 'NOTIFICATION' AND state = 'QUEUED'
       ORDER BY created_at DESC LIMIT 1
     `;
-    const minute = Math.floor(epoch / 60);
     await sql`
       INSERT INTO notification_rate_buckets (bucket_key, count, expires_at, updated_at)
-      VALUES
-        (${`dispatch:deploy:min:${minute}`}, 12, clock_timestamp() + interval '5 minutes', clock_timestamp()),
-        (${`dispatch:deploy:min:${minute + 1}`}, 12, clock_timestamp() + interval '5 minutes', clock_timestamp())
+      VALUES ('dispatch:deploy:min', 12, clock_timestamp() + interval '5 minutes', clock_timestamp())
       ON CONFLICT (bucket_key) DO UPDATE SET count = 12
     `;
+    // A full anchored deploy-minute bucket blocks claims until it expires, not at a clock boundary.
     expect(await delivery.runOnce()).toBe(false);
     expect(activeFixture().transcript().connections).toBe(0);
     const [notClaimed] = await sql<{ state: string; attempt_count: number }[]>`

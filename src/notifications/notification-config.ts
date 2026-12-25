@@ -190,7 +190,8 @@ export const parseIpRange = (raw: string): IpRange | null => {
   if (prefixRaw !== undefined) {
     if (!/^\d{1,3}$/u.test(prefixRaw)) return null;
     prefix = Number(prefixRaw);
-    const minPrefix = family === 4 ? 8 : 32;
+    // Narrow relay allowlists only: at most a /24 IPv4 or /64 IPv6 block.
+    const minPrefix = family === 4 ? 24 : 64;
     if (prefix < minPrefix || prefix > (family === 4 ? 32 : 128)) return null;
   }
   return { address: address.toLowerCase(), prefix, family };
@@ -211,7 +212,12 @@ export const parseAllowedIps = (raw: string): IpRange[] | null => {
   return out;
 };
 
-const readSecretFile = (filePath: string): { value: string } | { error: string } => {
+const currentProcessUid = (): number | null => process.getuid?.() ?? null;
+
+const readPrivateFile = (
+  filePath: string,
+  maxBytes: number,
+): { value: string } | { error: string } => {
   let stat: fs.Stats;
   try {
     stat = fs.statSync(filePath);
@@ -220,14 +226,24 @@ const readSecretFile = (filePath: string): { value: string } | { error: string }
   }
   if (!stat.isFile()) return { error: 'file is not a regular file' };
   if ((stat.mode & 0o077) !== 0) return { error: 'file permissions are too broad' };
+  const uid = currentProcessUid();
+  if (uid !== null && stat.uid !== uid)
+    return { error: 'file owner does not match the backend user' };
   try {
     const content = fs.readFileSync(filePath, 'utf8').replace(/\r?\n$/u, '');
-    if (content.length === 0 || content.length > 1024) return { error: 'file content is invalid' };
-    if (hasForbiddenControl(content)) return { error: 'file content is invalid' };
+    if (content.length === 0 || content.length > maxBytes)
+      return { error: 'file content is invalid' };
     return { value: content };
   } catch {
     return { error: 'file is not readable' };
   }
+};
+
+const readSecretFile = (filePath: string): { value: string } | { error: string } => {
+  const file = readPrivateFile(filePath, 1024);
+  if ('error' in file) return file;
+  if (hasForbiddenControl(file.value)) return { error: 'file content is invalid' };
+  return file;
 };
 
 const parsePublicUrl = (raw: string | undefined): string | null => {
@@ -291,18 +307,16 @@ const parseSmtpConfig = (
   const caFile = configService.get<string>(SMTP_CA_FILE_ENV)?.trim() ?? '';
   let caPem: string | null = null;
   if (caFile !== '') {
-    try {
-      const stat = fs.statSync(caFile);
-      const pem = stat.isFile() ? fs.readFileSync(caFile, 'utf8') : '';
-      if (pem.length === 0 || !pem.includes('-----BEGIN CERTIFICATE-----')) {
-        warnings.push('notification SMTP CA file is invalid; email disabled');
-        return null;
-      }
-      caPem = pem;
-    } catch {
-      warnings.push('notification SMTP CA file is not readable; email disabled');
+    const ca = readPrivateFile(caFile, 65_536);
+    if ('error' in ca) {
+      warnings.push(`notification SMTP CA ${ca.error}; email disabled`);
       return null;
     }
+    if (!ca.value.includes('-----BEGIN CERTIFICATE-----')) {
+      warnings.push('notification SMTP CA file is invalid; email disabled');
+      return null;
+    }
+    caPem = ca.value;
   }
   const revision = configService.get<string>(SMTP_REVISION_ENV)?.trim() ?? '';
   if (!REVISION.test(revision)) {

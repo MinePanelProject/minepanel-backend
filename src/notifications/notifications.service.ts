@@ -511,21 +511,36 @@ export class NotificationsService {
     });
   }
 
+  private async admitAnchoredBucket(
+    tx: Parameters<Parameters<DrizzleDB['transaction']>[0]>[0],
+    key: string,
+    limit: number,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    const ttl = sql.raw(String(ttlSeconds));
+    const rows = await tx.execute<{ count: number }>(sql`
+      INSERT INTO notification_rate_buckets (bucket_key, count, expires_at, updated_at)
+      VALUES (${key}, 1, clock_timestamp() + interval '${ttl} seconds', clock_timestamp())
+      ON CONFLICT (bucket_key) DO UPDATE SET
+        count = CASE WHEN notification_rate_buckets.expires_at <= clock_timestamp() THEN 1
+                     ELSE notification_rate_buckets.count + 1 END,
+        expires_at = CASE WHEN notification_rate_buckets.expires_at <= clock_timestamp()
+                          THEN clock_timestamp() + interval '${ttl} seconds'
+                          ELSE notification_rate_buckets.expires_at END,
+        updated_at = clock_timestamp()
+      WHERE notification_rate_buckets.expires_at <= clock_timestamp()
+         OR notification_rate_buckets.count < ${limit}
+      RETURNING count
+    `);
+    return rows.length > 0;
+  }
+
   async requestEmailVerification(principal: NotificationPrincipal): Promise<void> {
     if (!this.emailEffective()) throw new NotFoundException();
     const user = await this.freshUser(principal);
     if (normalizeMailbox(user.email) === null) throw new BadRequestException();
     await this.db.transaction(async (tx) => {
       await tx.select({ id: users.id }).from(users).where(eq(users.id, user.id)).for('update');
-      const [clock] = await tx.execute<{ now: string; epoch: string }>(sql`
-        SELECT clock_timestamp()::text AS now,
-               extract(epoch from clock_timestamp())::bigint::text AS epoch
-      `);
-      const now = new Date(clock?.now ?? Date.now());
-      const epoch = Number(clock?.epoch ?? Math.floor(Date.now() / 1000));
-      const utcDay = new Date(epoch * 1000).toISOString().slice(0, 10);
-      const window = Math.floor(epoch / 900);
-      const dayExpires = Date.parse(`${utcDay}T00:00:00.000Z`) + 2 * 86_400_000;
       const [capacity] = await tx.execute<{ outstanding: number; tracked: number }>(sql`
         SELECT count(*) FILTER (WHERE state IN ('QUEUED','RETRY_WAIT','CLAIMED','INTENT'))::int AS outstanding,
                count(*)::int AS tracked
@@ -535,28 +550,12 @@ export class NotificationsService {
         throw new HttpException('Too Many Requests', HttpStatus.TOO_MANY_REQUESTS);
       }
       const buckets = [
-        {
-          key: `verify:user:${user.id}:15m:${window}`,
-          limit: 1,
-          expiresAt: new Date((window + 1) * 900_000),
-        },
-        { key: `verify:user:${user.id}:day:${utcDay}`, limit: 3, expiresAt: new Date(dayExpires) },
-        { key: `verify:deploy:day:${utcDay}`, limit: 100, expiresAt: new Date(dayExpires) },
+        { key: `verify:user:${user.id}:15m`, limit: 1, ttlSeconds: 900 },
+        { key: `verify:user:${user.id}:day`, limit: 3, ttlSeconds: 86_400 },
+        { key: 'verify:deploy:day', limit: 100, ttlSeconds: 86_400 },
       ];
       for (const bucket of buckets) {
-        const incremented = await tx.execute<{ count: number }>(sql`
-          INSERT INTO notification_rate_buckets (bucket_key, count, expires_at, updated_at)
-          VALUES (${bucket.key}, 1, ${bucket.expiresAt.toISOString()}::timestamptz, clock_timestamp())
-          ON CONFLICT (bucket_key) DO UPDATE SET
-            count = CASE WHEN notification_rate_buckets.expires_at <= clock_timestamp() THEN 1
-                         ELSE notification_rate_buckets.count + 1 END,
-            expires_at = GREATEST(notification_rate_buckets.expires_at, ${bucket.expiresAt.toISOString()}::timestamptz),
-            updated_at = clock_timestamp()
-          WHERE notification_rate_buckets.expires_at <= clock_timestamp()
-             OR notification_rate_buckets.count < ${bucket.limit}
-          RETURNING count
-        `);
-        if (incremented.length === 0) {
+        if (!(await this.admitAnchoredBucket(tx, bucket.key, bucket.limit, bucket.ttlSeconds))) {
           throw new HttpException('Too Many Requests', HttpStatus.TOO_MANY_REQUESTS);
         }
       }
@@ -564,11 +563,10 @@ export class NotificationsService {
         UPDATE notification_email_challenges SET closed_at = clock_timestamp()
         WHERE user_id = ${user.id} AND closed_at IS NULL
       `);
-      const expiresAt = new Date(now.getTime() + 15 * 60_000);
-      const inserted = await tx.execute<{ id: string }>(sql`
+      const inserted = await tx.execute<{ id: string; expires_at: string }>(sql`
         INSERT INTO notification_email_challenges (user_id, email_revision, expires_at)
-        VALUES (${user.id}, ${user.emailRevision}, ${expiresAt.toISOString()}::timestamptz)
-        RETURNING id
+        VALUES (${user.id}, ${user.emailRevision}, clock_timestamp() + interval '900 seconds')
+        RETURNING id, expires_at::text AS expires_at
       `);
       const challenge = inserted[0];
       if (challenge === undefined) {
@@ -583,7 +581,7 @@ export class NotificationsService {
         challengeId: challenge.id,
         preferenceVersion: prefs?.version ?? 1,
         emailRevision: user.emailRevision,
-        expiresAt,
+        expiresAt: new Date(challenge.expires_at),
       });
     });
   }
@@ -650,11 +648,9 @@ export class NotificationsService {
         `);
         return 'invalid';
       }
-      const verifiedAt = new Date();
-      const expiresAt = new Date(verifiedAt.getTime() + 180 * 24 * 60 * 60_000);
       await tx.execute(sql`
         INSERT INTO notification_email_contacts (user_id, email_revision, verified_at, expires_at)
-        VALUES (${user.id}, ${user.emailRevision}, ${verifiedAt.toISOString()}::timestamptz, ${expiresAt.toISOString()}::timestamptz)
+        VALUES (${user.id}, ${user.emailRevision}, clock_timestamp(), clock_timestamp() + interval '15552000 seconds')
         ON CONFLICT (user_id) DO UPDATE SET
           email_revision = EXCLUDED.email_revision,
           verified_at = EXCLUDED.verified_at,

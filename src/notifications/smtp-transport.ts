@@ -318,6 +318,9 @@ export const sendSmtp = async (request: SmtpSendRequest): Promise<SmtpOutcome> =
       dns.lookup(host, { all: true, verbatim: true }).then((addresses) => addresses));
   let bytesAdmitted = false;
   const sockets: net.Socket[] = [];
+  const registerSocket = (socket: net.Socket): void => {
+    sockets.push(socket);
+  };
   let deadline: NodeJS.Timeout | null = null;
   let abortListener: (() => void) | null = null;
 
@@ -337,14 +340,13 @@ export const sendSmtp = async (request: SmtpSendRequest): Promise<SmtpOutcome> =
     let connectError: SmtpFailureReason = 'connect_failed';
     for (const candidate of candidates) {
       try {
-        socket = await connectSocket(candidate.address, request);
+        socket = await connectSocket(candidate.address, request, registerSocket);
         break;
       } catch (error) {
         connectError = error instanceof SmtpTransportError ? error.reason : 'connect_failed';
       }
     }
     if (socket === null) return classifyFailure(connectError, false);
-    sockets.push(socket);
 
     let reader = new SmtpReader(socket);
     const expect = async (
@@ -367,8 +369,7 @@ export const sendSmtp = async (request: SmtpSendRequest): Promise<SmtpOutcome> =
       await writeAll(socket, 'STARTTLS\r\n');
       await expect('starttls_rejected', 'starttls_rejected');
       reader.detach();
-      socket = await upgradeTls(socket, request);
-      sockets.push(socket);
+      socket = await upgradeTls(socket, request, registerSocket);
       reader = new SmtpReader(socket);
     }
 
@@ -462,7 +463,11 @@ const ehlo = async (
   return reply;
 };
 
-const connectSocket = (address: string, request: SmtpSendRequest): Promise<net.Socket> =>
+const connectSocket = (
+  address: string,
+  request: SmtpSendRequest,
+  register: (socket: net.Socket) => void,
+): Promise<net.Socket> =>
   new Promise<net.Socket>((resolve, reject) => {
     if (request.implicitTls) {
       const socket = tls.connect({
@@ -473,6 +478,7 @@ const connectSocket = (address: string, request: SmtpSendRequest): Promise<net.S
         minVersion: 'TLSv1.2',
         rejectUnauthorized: true,
       });
+      register(socket);
       socket.once('secureConnect', () => {
         if (!socket.authorized) {
           socket.destroy();
@@ -490,6 +496,7 @@ const connectSocket = (address: string, request: SmtpSendRequest): Promise<net.S
       return;
     }
     const socket = net.connect({ host: address, port: request.port });
+    register(socket);
     socket.once('connect', () => resolve(socket));
     socket.once('error', () => {
       socket.destroy();
@@ -497,7 +504,11 @@ const connectSocket = (address: string, request: SmtpSendRequest): Promise<net.S
     });
   });
 
-const upgradeTls = (socket: net.Socket, request: SmtpSendRequest): Promise<tls.TLSSocket> =>
+const upgradeTls = (
+  socket: net.Socket,
+  request: SmtpSendRequest,
+  register: (socket: net.Socket) => void,
+): Promise<tls.TLSSocket> =>
   new Promise<tls.TLSSocket>((resolve, reject) => {
     const secured = tls.connect({
       socket,
@@ -506,6 +517,7 @@ const upgradeTls = (socket: net.Socket, request: SmtpSendRequest): Promise<tls.T
       minVersion: 'TLSv1.2',
       rejectUnauthorized: true,
     });
+    register(secured);
     secured.once('secureConnect', () => {
       if (!secured.authorized) {
         secured.destroy();

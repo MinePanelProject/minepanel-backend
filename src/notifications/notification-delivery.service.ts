@@ -240,9 +240,8 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         .where(eq(notificationControl.id, 'singleton'))
         .for('update');
       if (control === undefined) return null;
-      const [clock] = await tx.execute<{ now: string; xid: string; epoch: string }>(sql`
-        SELECT clock_timestamp()::text AS now, pg_current_xact_id()::text AS xid,
-               extract(epoch from clock_timestamp())::bigint::text AS epoch
+      const [clock] = await tx.execute<{ now: string; xid: string }>(sql`
+        SELECT clock_timestamp()::text AS now, pg_current_xact_id()::text AS xid
       `);
       const now = new Date(clock?.now ?? 0);
       const slotLive =
@@ -255,7 +254,31 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         control.emailActivationXid === null || control.emailActivationRevision !== relay.revision;
       const floor = floorStale ? (clock?.xid ?? null) : control.emailActivationXid;
       if (floor === null) return null;
-      const epoch = Number(clock?.epoch ?? Math.floor(now.getTime() / 1000));
+      if (floorStale) {
+        // A restored/rotated database must not dispatch pre-rotation intents or queued mail.
+        await tx.execute(sql`
+          UPDATE notification_deliveries
+          SET state = 'UNKNOWN', safe_reason = 'config_revision_changed',
+              finished_at = clock_timestamp(), owner = NULL, lease_expires_at = NULL,
+              updated_at = clock_timestamp()
+          WHERE id IN (
+            SELECT id FROM notification_deliveries
+            WHERE state = 'INTENT' AND config_revision <> ${relay.revision}
+            LIMIT 200
+          )
+        `);
+        await tx.execute(sql`
+          UPDATE notification_deliveries
+          SET state = 'SUPPRESSED', safe_reason = 'config_changed',
+              finished_at = clock_timestamp(), owner = NULL, lease_expires_at = NULL,
+              updated_at = clock_timestamp()
+          WHERE id IN (
+            SELECT id FROM notification_deliveries
+            WHERE state IN ('QUEUED','RETRY_WAIT','CLAIMED') AND config_revision <> ${relay.revision}
+            LIMIT 200
+          )
+        `);
+      }
       const slotGeneration = control.deliveryGeneration + 1;
       await tx
         .update(notificationControl)
@@ -314,7 +337,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         await this.releaseSlot(tx, slotGeneration);
         return null;
       }
-      if (!(await this.admitDispatch(tx, candidateUser, epoch))) {
+      if (!(await this.admitDispatch(tx, candidateUser))) {
         await this.releaseSlot(tx, slotGeneration);
         return null;
       }
@@ -458,12 +481,6 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
       reason = 'contact_expired';
     }
     if (state === 'QUEUED') {
-      const [epochRow] = await tx.execute<{ epoch: string }>(sql`
-        SELECT extract(epoch from clock_timestamp())::bigint::text AS epoch
-      `);
-      const epoch = Number(epochRow?.epoch ?? Math.floor(Date.now() / 1000));
-      const utcDay = new Date(epoch * 1000).toISOString().slice(0, 10);
-      const dayExpires = new Date(Date.parse(`${utcDay}T00:00:00.000Z`) + 2 * 86_400_000);
       const [outstanding] = await tx.execute<{ count: number }>(sql`
         SELECT count(*)::int AS count FROM notification_deliveries
         WHERE state IN ('QUEUED','RETRY_WAIT','CLAIMED','INTENT')
@@ -472,14 +489,8 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
         SELECT count(*)::int AS count FROM notification_deliveries
       `);
       if ((outstanding?.count ?? 0) >= 128 || (tracked?.count ?? 0) >= 5600) return;
-      const userOk = await this.admitBucket(
-        tx,
-        `deliver:user:${input.userId}:day:${utcDay}`,
-        20,
-        dayExpires,
-      );
-      const deployOk =
-        userOk && (await this.admitBucket(tx, `deliver:deploy:day:${utcDay}`, 400, dayExpires));
+      const userOk = await this.admitBucket(tx, `deliver:user:${input.userId}:day`, 20, 86_400);
+      const deployOk = userOk && (await this.admitBucket(tx, 'deliver:deploy:day', 400, 86_400));
       if (!deployOk) {
         state = 'SUPPRESSED';
         reason = 'capacity_suppressed';
@@ -523,14 +534,23 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     `);
   }
 
-  private async admitBucket(tx: Tx, key: string, limit: number, expiresAt: Date): Promise<boolean> {
+  private async admitBucket(
+    tx: Tx,
+    key: string,
+    limit: number,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    // Anchored window: the expiry is fixed at first admission, never a calendar boundary.
+    const ttl = sql.raw(String(ttlSeconds));
     const rows = await tx.execute<{ count: number }>(sql`
       INSERT INTO notification_rate_buckets (bucket_key, count, expires_at, updated_at)
-      VALUES (${key}, 1, ${expiresAt.toISOString()}::timestamptz, clock_timestamp())
+      VALUES (${key}, 1, clock_timestamp() + interval '${ttl} seconds', clock_timestamp())
       ON CONFLICT (bucket_key) DO UPDATE SET
         count = CASE WHEN notification_rate_buckets.expires_at <= clock_timestamp() THEN 1
                      ELSE notification_rate_buckets.count + 1 END,
-        expires_at = GREATEST(notification_rate_buckets.expires_at, ${expiresAt.toISOString()}::timestamptz),
+        expires_at = CASE WHEN notification_rate_buckets.expires_at <= clock_timestamp()
+                          THEN clock_timestamp() + interval '${ttl} seconds'
+                          ELSE notification_rate_buckets.expires_at END,
         updated_at = clock_timestamp()
       WHERE notification_rate_buckets.expires_at <= clock_timestamp()
          OR notification_rate_buckets.count < ${limit}
@@ -539,18 +559,14 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     return rows.length > 0;
   }
 
-  private async admitDispatch(tx: Tx, userId: string, epoch: number): Promise<boolean> {
-    const minute = Math.floor(epoch / 60);
-    const utcDay = new Date(epoch * 1000).toISOString().slice(0, 10);
-    const minuteExpires = new Date((minute + 1) * 60_000);
-    const dayExpires = new Date(Date.parse(`${utcDay}T00:00:00.000Z`) + 2 * 86_400_000);
+  private async admitDispatch(tx: Tx, userId: string): Promise<boolean> {
     const checks = [
-      { key: `dispatch:deploy:min:${minute}`, limit: 12, expiresAt: minuteExpires },
-      { key: `dispatch:user:${userId}:min:${minute}`, limit: 3, expiresAt: minuteExpires },
-      { key: `attempts:day:${utcDay}`, limit: 1200, expiresAt: dayExpires },
+      { key: 'dispatch:deploy:min', limit: 12, ttlSeconds: 60 },
+      { key: `dispatch:user:${userId}:min`, limit: 3, ttlSeconds: 60 },
+      { key: 'attempts:day', limit: 1200, ttlSeconds: 86_400 },
     ];
     for (const check of checks) {
-      if (!(await this.admitBucket(tx, check.key, check.limit, check.expiresAt))) return false;
+      if (!(await this.admitBucket(tx, check.key, check.limit, check.ttlSeconds))) return false;
     }
     return true;
   }
@@ -602,7 +618,7 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
       LEFT JOIN system_events se ON se.id = i.source_event_id::text
       LEFT JOIN notification_email_challenges ch ON ch.id = d.challenge_id
       LEFT JOIN LATERAL (
-        SELECT COALESCE(i.user_id, ch.user_id) AS id
+        SELECT CASE WHEN d.target_kind = 'VERIFICATION' THEN ch.user_id ELSE i.user_id END AS id
       ) target ON TRUE
       LEFT JOIN users u ON u.id = target.id
       LEFT JOIN notification_preferences p ON p.user_id = u.id
@@ -711,6 +727,12 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
 
     if (row.challenge_id === null || row.challenge_live !== true) {
       return { ok: false, state: 'SUPPRESSED', reason: 'challenge_closed' };
+    }
+    if (row.inbox_id !== null) {
+      return { ok: false, state: 'SUPPRESSED', reason: 'detached' };
+    }
+    if (row.challenge_user_id === null || row.challenge_user_id !== row.user_id) {
+      return { ok: false, state: 'SUPPRESSED', reason: 'challenge_mismatch' };
     }
     if (row.challenge_expires_live !== true) {
       return { ok: false, state: 'EXPIRED', reason: 'challenge_expired' };
@@ -836,7 +858,11 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
           AND expires_at > clock_timestamp()
         RETURNING id
       `);
-      return intent.length === 1;
+      if (intent.length !== 1) {
+        // Roll back the committed challenge digest instead of leaving it live without an INTENT row.
+        throw new Error('intent_commit_not_claimed');
+      }
+      return true;
     });
   }
 
@@ -868,12 +894,16 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     snapshot: PreparedDelivery,
     outcome: SmtpOutcome,
   ): Promise<void> {
-    const retryEligible =
-      outcome.status === 'RETRY' &&
-      claimed.attemptCount < MAX_ATTEMPTS &&
-      Date.now() + (RETRY_DELAYS_MS[claimed.attemptCount - 1] ?? RETRY_DELAYS_MS[1] ?? 300_000) <
-        claimed.expiresAt.getTime();
     await this.db.transaction(async (tx) => {
+      const [clock] = await tx.execute<{ now: string }>(sql`
+        SELECT clock_timestamp()::text AS now
+      `);
+      const nowMs = new Date(clock?.now ?? 0).getTime();
+      const retryEligible =
+        outcome.status === 'RETRY' &&
+        claimed.attemptCount < MAX_ATTEMPTS &&
+        nowMs + (RETRY_DELAYS_MS[claimed.attemptCount - 1] ?? RETRY_DELAYS_MS[1] ?? 300_000) <
+          claimed.expiresAt.getTime();
       if (outcome.status === 'DELIVERED') {
         await tx.execute(sql`
           UPDATE notification_deliveries
@@ -941,72 +971,164 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
     });
   }
 
+  private async acquireMaintenanceLease(tx: Tx, force: boolean): Promise<number | null> {
+    if (force) return 0;
+    const [control] = await tx
+      .select()
+      .from(notificationControl)
+      .where(eq(notificationControl.id, 'singleton'))
+      .for('update');
+    if (control === undefined) return null;
+    const [clock] = await tx.execute<{ now: string }>(sql`
+      SELECT clock_timestamp()::text AS now
+    `);
+    const now = new Date(clock?.now ?? 0).getTime();
+    const otherLive =
+      control.deliveryOwner !== null &&
+      control.deliveryOwner !== this.owner &&
+      control.deliveryLeaseExpiresAt !== null &&
+      control.deliveryLeaseExpiresAt.getTime() > now;
+    if (otherLive) return null;
+    const generation =
+      control.deliveryOwner === this.owner
+        ? control.deliveryGeneration
+        : control.deliveryGeneration + 1;
+    await tx
+      .update(notificationControl)
+      .set({
+        deliveryOwner: this.owner,
+        deliveryGeneration: generation,
+        deliveryLeaseExpiresAt: sql`clock_timestamp() + interval '${sql.raw(String(CLAIM_LEASE_SECONDS))} seconds'`,
+        updatedAt: sql`clock_timestamp()`,
+      })
+      .where(eq(notificationControl.id, 'singleton'));
+    return generation;
+  }
+
   /** Bounded reaper: expired claims, ambiguous intents, expired queues and detached work. */
   async reaperPass(force = false): Promise<void> {
     if (!force && this.effective() === null) return;
+    const relayRevision = this.effective()?.relay.revision ?? null;
     await this.db.transaction(async (tx) => {
-      await tx.execute(sql`
-        UPDATE notification_deliveries
-        SET state = 'QUEUED', owner = NULL, lease_expires_at = NULL, ready_at = clock_timestamp(),
-            safe_reason = 'lease_expired', updated_at = clock_timestamp()
-        WHERE id IN (
-          SELECT id FROM notification_deliveries
-          WHERE state = 'CLAIMED' AND lease_expires_at <= clock_timestamp()
-            AND attempt_count < 3 AND expires_at > clock_timestamp()
-          LIMIT 200
-        )
-      `);
-      await tx.execute(sql`
-        UPDATE notification_deliveries
-        SET state = 'EXPIRED', safe_reason = 'lease_expired', finished_at = clock_timestamp(),
-            owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
-        WHERE id IN (
-          SELECT id FROM notification_deliveries
-          WHERE state = 'CLAIMED' AND lease_expires_at <= clock_timestamp()
-          LIMIT 200
-        )
-      `);
-      await tx.execute(sql`
-        UPDATE notification_deliveries
-        SET state = 'UNKNOWN', safe_reason = 'lease_expired', finished_at = clock_timestamp(),
-            owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
-        WHERE id IN (
-          SELECT id FROM notification_deliveries
-          WHERE state = 'INTENT' AND lease_expires_at <= clock_timestamp()
-          LIMIT 200
-        )
-      `);
-      await tx.execute(sql`
-        UPDATE notification_deliveries
-        SET state = 'EXPIRED', safe_reason = 'expired', finished_at = clock_timestamp(),
-            updated_at = clock_timestamp()
-        WHERE id IN (
-          SELECT id FROM notification_deliveries
-          WHERE state IN ('QUEUED','RETRY_WAIT') AND expires_at <= clock_timestamp()
-          LIMIT 200
-        )
-      `);
-      await tx.execute(sql`
-        UPDATE notification_deliveries
-        SET state = 'SUPPRESSED', safe_reason = 'detached', finished_at = clock_timestamp(),
-            updated_at = clock_timestamp()
-        WHERE id IN (
-          SELECT id FROM notification_deliveries
-          WHERE state IN ('QUEUED','RETRY_WAIT')
-            AND ((target_kind = 'NOTIFICATION' AND inbox_id IS NULL)
-              OR (target_kind = 'VERIFICATION' AND challenge_id IS NULL))
-          LIMIT 200
-        )
-      `);
-      await tx.execute(sql`
-        UPDATE notification_email_challenges
-        SET closed_at = clock_timestamp()
-        WHERE id IN (
-          SELECT id FROM notification_email_challenges
-          WHERE closed_at IS NULL AND expires_at <= clock_timestamp()
-          LIMIT 200
-        )
-      `);
+      const leaseGeneration = await this.acquireMaintenanceLease(tx, force);
+      if (leaseGeneration === null) return;
+      let remaining = 1000;
+      const consume = (result: { count?: number }): void => {
+        remaining -= result.count ?? 0;
+      };
+      const limit = (): number => Math.min(200, remaining);
+      if (remaining > 0) {
+        consume(
+          await tx.execute(sql`
+            UPDATE notification_deliveries
+            SET state = 'QUEUED', owner = NULL, lease_expires_at = NULL, ready_at = clock_timestamp(),
+                safe_reason = 'lease_expired', updated_at = clock_timestamp()
+            WHERE id IN (
+              SELECT id FROM notification_deliveries
+              WHERE state = 'CLAIMED' AND lease_expires_at <= clock_timestamp()
+                AND attempt_count < 3 AND expires_at > clock_timestamp()
+              LIMIT ${limit()}
+            )
+          `),
+        );
+      }
+      if (remaining > 0) {
+        consume(
+          await tx.execute(sql`
+            UPDATE notification_deliveries
+            SET state = 'EXPIRED', safe_reason = 'lease_expired', finished_at = clock_timestamp(),
+                owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
+            WHERE id IN (
+              SELECT id FROM notification_deliveries
+              WHERE state = 'CLAIMED' AND lease_expires_at <= clock_timestamp()
+              LIMIT ${limit()}
+            )
+          `),
+        );
+      }
+      if (remaining > 0) {
+        consume(
+          await tx.execute(sql`
+            UPDATE notification_deliveries
+            SET state = 'UNKNOWN',
+                safe_reason = CASE
+                  WHEN ${relayRevision}::text IS NOT NULL AND config_revision <> ${relayRevision}::text
+                    THEN 'config_revision_changed'
+                  ELSE 'lease_expired' END,
+                finished_at = clock_timestamp(), owner = NULL, lease_expires_at = NULL,
+                updated_at = clock_timestamp()
+            WHERE id IN (
+              SELECT id FROM notification_deliveries
+              WHERE state = 'INTENT' AND (
+                lease_expires_at <= clock_timestamp()
+                OR (${relayRevision}::text IS NOT NULL
+                  AND config_revision <> ${relayRevision}::text)
+              )
+              LIMIT ${limit()}
+            )
+          `),
+        );
+      }
+      if (remaining > 0) {
+        consume(
+          await tx.execute(sql`
+            UPDATE notification_deliveries
+            SET state = 'EXPIRED', safe_reason = 'expired', finished_at = clock_timestamp(),
+                updated_at = clock_timestamp()
+            WHERE id IN (
+              SELECT id FROM notification_deliveries
+              WHERE state IN ('QUEUED','RETRY_WAIT') AND expires_at <= clock_timestamp()
+              LIMIT ${limit()}
+            )
+          `),
+        );
+      }
+      if (remaining > 0) {
+        consume(
+          await tx.execute(sql`
+            UPDATE notification_deliveries
+            SET state = 'SUPPRESSED', safe_reason = 'detached', finished_at = clock_timestamp(),
+                updated_at = clock_timestamp()
+            WHERE id IN (
+              SELECT id FROM notification_deliveries
+              WHERE state IN ('QUEUED','RETRY_WAIT')
+                AND ((target_kind = 'NOTIFICATION' AND inbox_id IS NULL)
+                  OR (target_kind = 'VERIFICATION' AND challenge_id IS NULL))
+              LIMIT ${limit()}
+            )
+          `),
+        );
+      }
+      if (remaining > 0 && relayRevision !== null) {
+        consume(
+          await tx.execute(sql`
+            UPDATE notification_deliveries
+            SET state = 'SUPPRESSED', safe_reason = 'config_changed',
+                finished_at = clock_timestamp(), owner = NULL, lease_expires_at = NULL,
+                updated_at = clock_timestamp()
+            WHERE id IN (
+              SELECT id FROM notification_deliveries
+              WHERE state IN ('QUEUED','RETRY_WAIT','CLAIMED')
+                AND config_revision <> ${relayRevision}
+              LIMIT ${limit()}
+            )
+          `),
+        );
+      }
+      if (remaining > 0) {
+        consume(
+          await tx.execute(sql`
+            UPDATE notification_email_challenges
+            SET closed_at = clock_timestamp()
+            WHERE id IN (
+              SELECT id FROM notification_email_challenges
+              WHERE closed_at IS NULL AND expires_at <= clock_timestamp()
+              LIMIT ${limit()}
+            )
+          `),
+        );
+      }
+      if (!force && leaseGeneration > 0) await this.releaseSlot(tx, leaseGeneration);
     });
   }
 
@@ -1014,40 +1136,64 @@ export class NotificationDeliveryService implements OnApplicationBootstrap, OnMo
   async cleanupPass(force = false): Promise<void> {
     if (!force && this.effective() === null) return;
     await this.db.transaction(async (tx) => {
-      await tx.execute(sql`
-        DELETE FROM notification_deliveries
-        WHERE id IN (
-          SELECT id FROM notification_deliveries
-          WHERE state NOT IN ('QUEUED','RETRY_WAIT','CLAIMED','INTENT')
-            AND created_at < clock_timestamp() - interval '${sql.raw(String(Math.floor(EVIDENCE_TTL_MS / 1000)))} seconds'
-          LIMIT 200
-        )
-      `);
-      await tx.execute(sql`
-        DELETE FROM notification_email_challenges
-        WHERE id IN (
-          SELECT id FROM notification_email_challenges
-          WHERE closed_at IS NOT NULL
-            AND expires_at < clock_timestamp() - interval '${sql.raw(String(Math.floor(CHALLENGE_RETENTION_MS / 1000)))} seconds'
-          LIMIT 200
-        )
-      `);
-      await tx.execute(sql`
-        DELETE FROM notification_rate_buckets
-        WHERE bucket_key IN (
-          SELECT bucket_key FROM notification_rate_buckets
-          WHERE expires_at < clock_timestamp() - interval '${sql.raw(String(Math.floor(BUCKET_RETENTION_MS / 1000)))} seconds'
-          LIMIT 200
-        )
-      `);
-      await tx.execute(sql`
-        DELETE FROM notification_email_contacts
-        WHERE user_id IN (
-          SELECT user_id FROM notification_email_contacts
-          WHERE expires_at < clock_timestamp() - interval '${sql.raw(String(Math.floor(CHALLENGE_RETENTION_MS / 1000)))} seconds'
-          LIMIT 200
-        )
-      `);
+      const leaseGeneration = await this.acquireMaintenanceLease(tx, force);
+      if (leaseGeneration === null) return;
+      let remaining = 1000;
+      const consume = (result: { count?: number }): void => {
+        remaining -= result.count ?? 0;
+      };
+      const limit = (): number => Math.min(200, remaining);
+      if (remaining > 0) {
+        consume(
+          await tx.execute(sql`
+            DELETE FROM notification_deliveries
+            WHERE id IN (
+              SELECT id FROM notification_deliveries
+              WHERE state NOT IN ('QUEUED','RETRY_WAIT','CLAIMED','INTENT')
+                AND created_at < clock_timestamp() - interval '${sql.raw(String(Math.floor(EVIDENCE_TTL_MS / 1000)))} seconds'
+              LIMIT ${limit()}
+            )
+          `),
+        );
+      }
+      if (remaining > 0) {
+        consume(
+          await tx.execute(sql`
+            DELETE FROM notification_email_challenges
+            WHERE id IN (
+              SELECT id FROM notification_email_challenges
+              WHERE closed_at IS NOT NULL
+                AND expires_at < clock_timestamp() - interval '${sql.raw(String(Math.floor(CHALLENGE_RETENTION_MS / 1000)))} seconds'
+              LIMIT ${limit()}
+            )
+          `),
+        );
+      }
+      if (remaining > 0) {
+        consume(
+          await tx.execute(sql`
+            DELETE FROM notification_rate_buckets
+            WHERE bucket_key IN (
+              SELECT bucket_key FROM notification_rate_buckets
+              WHERE expires_at < clock_timestamp() - interval '${sql.raw(String(Math.floor(BUCKET_RETENTION_MS / 1000)))} seconds'
+              LIMIT ${limit()}
+            )
+          `),
+        );
+      }
+      if (remaining > 0) {
+        consume(
+          await tx.execute(sql`
+            DELETE FROM notification_email_contacts
+            WHERE user_id IN (
+              SELECT user_id FROM notification_email_contacts
+              WHERE expires_at < clock_timestamp() - interval '${sql.raw(String(Math.floor(CHALLENGE_RETENTION_MS / 1000)))} seconds'
+              LIMIT ${limit()}
+            )
+          `),
+        );
+      }
+      if (!force && leaseGeneration > 0) await this.releaseSlot(tx, leaseGeneration);
     });
   }
 }
