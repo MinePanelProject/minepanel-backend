@@ -2,8 +2,16 @@
 
 Status: **Gate B IMPLEMENTED and merged flag-off** at `d8b5344` (branch `feat/item12-linking-b`
 HEAD `40ac5a8`; code `3395dc5`; Argus PASS/READY TO MERGE 0 P0/0 P1/6 P2,
-`workspaces/argus/minepanel-item12-linking-B-review-20261226.md`). Item 12 is `IMPLEMENTED`
-flag-off, not VERIFIED/OPERATIONAL/CLOSED. Gate A merged flag-off at `a8b7de9` (branch
+`workspaces/argus/minepanel-item12-linking-B-review-20261226.md`). Gate C controlled evidence
+package passed as controlled-only; **Gate C follow-up merged at `64915eb`** (branch
+`fix/item12-gate-c-followup` HEAD `a464832`, Argus PASS/READY TO MERGE):
+canonical Caddy log-redaction (`Caddyfile.logging`, docs rule/runbook, contract check/tests),
+controlled expiry/slot drill 86/0, audited `scripts/minecraft-linking-rebaseline.mjs` with
+audit/events/runbook/e2e, P2 evidence corrections/redactions. Item 12 is `IMPLEMENTED`
+flag-off, not VERIFIED/OPERATIONAL/CLOSED; **Gate C closure/`VERIFIED` remains blocked** on
+P1-3 owner/pre-release gates (browser CHIPS harness, approved Microsoft app/account/App-ID/
+real opt-in end-to-end, production Compose/TLS/egress/header audit, live Google verifier, CI
+green, explicit owner enable approval). Gate A merged flag-off at `a8b7de9` (branch
 `feat/item12-linking-a` HEAD `561f30b`, Argus PASS 0 P0/0 P1/5 P2). Flags
 `MINECRAFT_ACCOUNT_LINKING_ENABLED=false`, `MINECRAFT_ACCOUNT_LINKING_PROVIDER_ENABLED=false`
 remain default false. Gate B adds the Microsoft proof flow, public callback, return receipt,
