@@ -171,9 +171,15 @@ Registration defaults to `ACTIVE` unless `REQUIRE_ADMIN_APPROVAL=true`, in which
 
 ## Minecraft Account Linking
 
-Minecraft account linking is **not implemented**. The schema contains `minecraftUUID`, `minecraftName`, and `minecraftVerified` fields, but no endpoint or service currently writes them. Microsoft Minecraft account linking and offline UUID linking remain deferred future onboarding work; they are not prerequisites for the current server-access implementation.
+Item 12 Microsoft Minecraft account linking is **Gate A implemented, flag-off**
+(`MINECRAFT_ACCOUNT_LINKING_ENABLED=false`, `MINECRAFT_ACCOUNT_LINKING_PROVIDER_ENABLED=false`):
+local persistence plus authenticated self-service status, unlink and local step-up only. There is no
+Microsoft provider flow, callback, preview or confirm in Gate A. See
+[docs/minecraft-account-linking.md](./minecraft-account-linking.md) for the exact contract.
 
-The future player-management phase may consume linked identities for whitelist automation, but it must define the provider, verification, unlinking, and offline-mode rules before adding an endpoint.
+The legacy `users.minecraftUUID`, `minecraftName` and `minecraftVerified` fields remain in the
+public projection (`minecraftVerified=false`) and are **not** Item 12 authority; no code writes
+them and they never count as proof. Offline UUID linking belongs to Item 13 and remains separate.
 
 ---
 
