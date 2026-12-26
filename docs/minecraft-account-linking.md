@@ -1,7 +1,7 @@
 # Minecraft account linking (Item 12) — Gate B
 
-Status: **Gate B IMPLEMENTED and merged flag-off** (branch `feat/item12-linking-b` HEAD
-`40ac5a8`; code `3395dc5`; Argus PASS/READY TO MERGE 0 P0/0 P1/6 P2,
+Status: **Gate B IMPLEMENTED and merged flag-off** at `d8b5344` (branch `feat/item12-linking-b`
+HEAD `40ac5a8`; code `3395dc5`; Argus PASS/READY TO MERGE 0 P0/0 P1/6 P2,
 `workspaces/argus/minepanel-item12-linking-B-review-20261226.md`). Item 12 is `IMPLEMENTED`
 flag-off, not VERIFIED/OPERATIONAL/CLOSED. Gate A merged flag-off at `a8b7de9` (branch
 `feat/item12-linking-a` HEAD `561f30b`, Argus PASS 0 P0/0 P1/5 P2). Flags
