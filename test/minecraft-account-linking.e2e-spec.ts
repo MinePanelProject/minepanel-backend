@@ -633,7 +633,9 @@ describe('Minecraft account linking Gate A (PostgreSQL 16 e2e)', () => {
       const journal = JSON.parse(
         await fs.readFile(path.join(REAL_MIGRATIONS, 'meta', '_journal.json'), 'utf8'),
       ) as { entries: Array<{ tag: string }> };
-      const preEntries = journal.entries.filter((entry) => !entry.tag.startsWith('0035_'));
+      const preEntries = journal.entries.filter(
+        (entry) => !entry.tag.startsWith('0035_') && !entry.tag.startsWith('0036_'),
+      );
       const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'item12-pre0035-'));
       try {
         await fs.mkdir(path.join(folder, 'meta'), { recursive: true });

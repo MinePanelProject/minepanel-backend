@@ -9,6 +9,10 @@ import {
   readMinecraftAccountLinkingConfig,
 } from './minecraft-account-linking/minecraft-account-linking.config';
 import { readNotificationsConfig } from './notifications/notification-config';
+import {
+  type OfflinePlayerLinkingBootSnapshot,
+  resolveOfflinePlayerLinkingBootSnapshot,
+} from './offline-player-linking/offline-player-linking.config';
 import { readPlayerManagementConfig } from './player-management/player-management.config';
 
 export const resolveSwaggerEnabled = (
@@ -101,11 +105,23 @@ export const filterDocumentForMinecraftAccountLinking = (
   }
 };
 
+export const filterDocumentForOfflinePlayerLinking = (
+  document: { paths: Record<string, object | undefined> },
+  config: Pick<OfflinePlayerLinkingBootSnapshot, 'enabled'>,
+): void => {
+  if (config.enabled) return;
+  for (const filePath of Object.keys(document.paths)) {
+    const lower = filePath.toLowerCase();
+    if (/\/me\/offline-player-links(?:\/|$)/u.test(lower)) delete document.paths[filePath];
+  }
+};
+
 export const setupSwagger = (
   app: INestApplication,
   configService: ConfigService,
   playerManagementEnabled?: boolean,
   minecraftAccountLinking?: Pick<MinecraftAccountLinkingConfig, 'enabled' | 'providerEnabled'>,
+  offlinePlayerLinking?: Pick<OfflinePlayerLinkingBootSnapshot, 'enabled'>,
 ): void => {
   const enabled = resolveSwaggerEnabled(
     configService.get<string>('SWAGGER_ENABLED'),
@@ -116,6 +132,8 @@ export const setupSwagger = (
     playerManagementEnabled ?? readPlayerManagementConfig(configService).enabled;
   const minecraftLinking =
     minecraftAccountLinking ?? readMinecraftAccountLinkingConfig(configService);
+  const offlineLinking =
+    offlinePlayerLinking ?? resolveOfflinePlayerLinkingBootSnapshot(configService);
 
   const builder = new DocumentBuilder()
     .setTitle(`${configService.get<string>('PANEL_NAME', 'MinePanel')} API`)
@@ -124,7 +142,9 @@ export const setupSwagger = (
     )
     .setVersion(resolvePanelVersion(configService.get<string>('PANEL_VERSION')))
     .addBearerAuth();
-  if (playerManagement || minecraftLinking.enabled) builder.addCookieAuth('access_token');
+  if (playerManagement || minecraftLinking.enabled || offlineLinking.enabled) {
+    builder.addCookieAuth('access_token');
+  }
   const config = builder.build();
 
   const document = SwaggerModule.createDocument(app, config);
@@ -132,5 +152,6 @@ export const setupSwagger = (
   filterDocumentForPlayerManagement(document, playerManagement);
   filterDocumentForNotifications(document, readNotificationsConfig(configService));
   filterDocumentForMinecraftAccountLinking(document, minecraftLinking);
+  filterDocumentForOfflinePlayerLinking(document, offlineLinking);
   SwaggerModule.setup('docs', app, document);
 };
