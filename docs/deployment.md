@@ -272,6 +272,8 @@ docker build -t minepanel .
 MINEPANEL_IMAGE=minepanel docker compose up -d
 ```
 
+The Docker build context excludes `.git`, so the build stage runs `bun run build:docker` (the explicit sealed-enrollment build-context mode: exact recorded source/dist hashes plus a fail-closed scan of the copied context for stray sealed-enrollment files). Local and CI builds from a full checkout keep the strict git working-tree gate.
+
 ## Logs
 
 ```bash

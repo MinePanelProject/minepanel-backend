@@ -9,7 +9,7 @@ COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
 
 COPY . .
-RUN bun run build
+RUN bun run build:docker
 
 # ── Stage 2: production dependencies ──────────────────────────────────────────
 FROM oven/bun:1.3.14-alpine AS production
