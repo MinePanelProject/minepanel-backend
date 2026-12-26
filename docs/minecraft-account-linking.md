@@ -1,7 +1,11 @@
 # Minecraft account linking (Item 12) — Gate A
 
-Status: **Gate A IMPLEMENTED, flag-off** (`MINECRAFT_ACCOUNT_LINKING_ENABLED=false`,
-`MINECRAFT_ACCOUNT_LINKING_PROVIDER_ENABLED=false`). Not verified, operational or enabled.
+Status: **Gate A IMPLEMENTED and merged flag-off** at `a8b7de9` (branch
+`feat/item12-linking-a` HEAD `561f30b`; Argus PASS/READY TO MERGE 0 P0/0 P1/5 P2,
+`workspaces/argus/minepanel-item12-linking-A-review-20261226.md`; base master `703491d`).
+Flags `MINECRAFT_ACCOUNT_LINKING_ENABLED=false`, `MINECRAFT_ACCOUNT_LINKING_PROVIDER_ENABLED=false`
+remain default false; Gate B Microsoft provider flow is pending (isolated implementation in
+progress), no provider calls or enablement claimed. Not verified, operational or enabled.
 Gate A delivers persistence and local self-service only: status, unlink and local step-up. It ships
 no Microsoft provider adapter, callback, authorization URL, preview, receipt or confirm flow, no
 provider proof and no PWA/mobile/mod client. `SPEC.md` remains the contract authority; this document
