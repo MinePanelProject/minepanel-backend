@@ -4,6 +4,10 @@ import { ConfigService } from '@nestjs/config';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { resolvePanelVersion } from './common/panel-version';
 import { readFilesystemConfig } from './filesystem/filesystem-config';
+import {
+  type MinecraftAccountLinkingConfig,
+  readMinecraftAccountLinkingConfig,
+} from './minecraft-account-linking/minecraft-account-linking.config';
 import { readNotificationsConfig } from './notifications/notification-config';
 import { readPlayerManagementConfig } from './player-management/player-management.config';
 
@@ -81,10 +85,27 @@ export const filterDocumentForNotifications = (
   }
 };
 
+export const filterDocumentForMinecraftAccountLinking = (
+  document: { paths: Record<string, object | undefined> },
+  config: Pick<MinecraftAccountLinkingConfig, 'enabled' | 'providerEnabled'>,
+): void => {
+  for (const filePath of Object.keys(document.paths)) {
+    const lower = filePath.toLowerCase();
+    if (!/\/me\/minecraft-account(?:\/|$)/u.test(lower)) continue;
+    const providerOnly = /\/me\/minecraft-account\/(?:start|callback|preview|confirm)$/u.test(
+      lower,
+    );
+    if (!config.enabled || (providerOnly && !config.providerEnabled)) {
+      delete document.paths[filePath];
+    }
+  }
+};
+
 export const setupSwagger = (
   app: INestApplication,
   configService: ConfigService,
   playerManagementEnabled?: boolean,
+  minecraftAccountLinking?: Pick<MinecraftAccountLinkingConfig, 'enabled' | 'providerEnabled'>,
 ): void => {
   const enabled = resolveSwaggerEnabled(
     configService.get<string>('SWAGGER_ENABLED'),
@@ -93,6 +114,8 @@ export const setupSwagger = (
   if (!enabled) return;
   const playerManagement =
     playerManagementEnabled ?? readPlayerManagementConfig(configService).enabled;
+  const minecraftLinking =
+    minecraftAccountLinking ?? readMinecraftAccountLinkingConfig(configService);
 
   const builder = new DocumentBuilder()
     .setTitle(`${configService.get<string>('PANEL_NAME', 'MinePanel')} API`)
@@ -101,12 +124,13 @@ export const setupSwagger = (
     )
     .setVersion(resolvePanelVersion(configService.get<string>('PANEL_VERSION')))
     .addBearerAuth();
-  if (playerManagement) builder.addCookieAuth('access_token');
+  if (playerManagement || minecraftLinking.enabled) builder.addCookieAuth('access_token');
   const config = builder.build();
 
   const document = SwaggerModule.createDocument(app, config);
   filterDocumentForFilesystem(document, readFilesystemConfig(configService));
   filterDocumentForPlayerManagement(document, playerManagement);
   filterDocumentForNotifications(document, readNotificationsConfig(configService));
+  filterDocumentForMinecraftAccountLinking(document, minecraftLinking);
   SwaggerModule.setup('docs', app, document);
 };

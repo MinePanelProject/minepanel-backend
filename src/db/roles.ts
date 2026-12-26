@@ -513,6 +513,38 @@ export async function applyRuntimeGrants(
         await sql.unsafe(`GRANT UPDATE (read_at) ON public.notification_inbox TO ${appIdent}`);
       }
     }
+    for (const table of [
+      'minecraft_account_links',
+      'minecraft_link_attempts',
+      'minecraft_link_stepups',
+    ]) {
+      const rows = await sql<{ relation: string | null }[]>`
+        SELECT to_regclass(${`public.${table}`})::text AS relation
+      `;
+      if (rows[0]?.relation === null || rows[0]?.relation === undefined) continue;
+      await sql.unsafe(
+        `REVOKE UPDATE, TRUNCATE, REFERENCES, TRIGGER ON public.${table} FROM ${appIdent}`,
+      );
+      if (table === 'minecraft_account_links') {
+        await sql.unsafe(
+          `GRANT SELECT, INSERT, DELETE ON public.minecraft_account_links TO ${appIdent}`,
+        );
+        await sql.unsafe(
+          `GRANT UPDATE (java_name, verified_at) ON public.minecraft_account_links TO ${appIdent}`,
+        );
+      } else if (table === 'minecraft_link_attempts') {
+        await sql.unsafe(
+          `GRANT SELECT, INSERT, DELETE ON public.minecraft_link_attempts TO ${appIdent}`,
+        );
+        await sql.unsafe(
+          `GRANT UPDATE (state, sealed_verifier, failure_code, staged_java_uuid, staged_java_name, verified_at, receipt_digest, updated_at) ON public.minecraft_link_attempts TO ${appIdent}`,
+        );
+      } else {
+        await sql.unsafe(
+          `GRANT SELECT, INSERT, DELETE ON public.minecraft_link_stepups TO ${appIdent}`,
+        );
+      }
+    }
     await sql.unsafe(
       `ALTER DEFAULT PRIVILEGES FOR ROLE ${ownerIdent} IN SCHEMA public ` +
         `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${appIdent}`,

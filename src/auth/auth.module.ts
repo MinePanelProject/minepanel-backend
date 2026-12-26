@@ -62,6 +62,6 @@ import { parseRefreshTokenTtl, REFRESH_TOKEN_TTL } from './refresh-token-ttl';
     OAuthChallengeService,
     LoginAbuseService,
   ],
-  exports: [AccessTokenService, IdentityService, OAuthChallengeService],
+  exports: [AccessTokenService, IdentityService, OAuthChallengeService, GoogleTokenService],
 })
 export class AuthModule {}

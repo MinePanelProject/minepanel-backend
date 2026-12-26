@@ -16,6 +16,12 @@ import { DbModule } from './db/db.module';
 import { DockerModule } from './docker/docker.module';
 import { FilesystemModule } from './filesystem/filesystem.module';
 import { GatewayModule } from './gateway/gateway.module';
+import {
+  MINECRAFT_ACCOUNT_LINKING_BOOT_SNAPSHOT,
+  type MinecraftAccountLinkingBootSnapshot,
+  resolveMinecraftAccountLinkingBootSnapshot,
+} from './minecraft-account-linking/minecraft-account-linking.config';
+import { MinecraftAccountLinkingModule } from './minecraft-account-linking/minecraft-account-linking.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import {
   PLAYER_MANAGEMENT_BOOT_SNAPSHOT,
@@ -96,16 +102,25 @@ export class AppModule {
     processOwnership: ProcessOwnershipGuard,
     bootStartedAt?: number,
     playerManagementBoot?: PlayerManagementBootSnapshot,
+    minecraftAccountLinkingBoot?: MinecraftAccountLinkingBootSnapshot,
   ): DynamicModule {
     const playerManagement =
       playerManagementBoot ??
       resolvePlayerManagementBootSnapshot({
         get: (key) => process.env[key],
       });
+    const minecraftAccountLinking =
+      minecraftAccountLinkingBoot ??
+      resolveMinecraftAccountLinkingBootSnapshot({
+        get: (key) => process.env[key],
+      });
     return {
       module: AppModule,
       global: true,
-      imports: [PlayerManagementModule.register(playerManagement.enabled)],
+      imports: [
+        PlayerManagementModule.register(playerManagement.enabled),
+        MinecraftAccountLinkingModule.register(minecraftAccountLinking),
+      ],
       providers: [
         { provide: PROCESS_OWNERSHIP, useValue: processOwnership },
         {
@@ -116,8 +131,17 @@ export class AppModule {
           provide: PLAYER_MANAGEMENT_BOOT_SNAPSHOT,
           useValue: playerManagement,
         },
+        {
+          provide: MINECRAFT_ACCOUNT_LINKING_BOOT_SNAPSHOT,
+          useValue: minecraftAccountLinking,
+        },
       ],
-      exports: [PROCESS_OWNERSHIP, RCON_ADMISSION_OPTIONS, PLAYER_MANAGEMENT_BOOT_SNAPSHOT],
+      exports: [
+        PROCESS_OWNERSHIP,
+        RCON_ADMISSION_OPTIONS,
+        PLAYER_MANAGEMENT_BOOT_SNAPSHOT,
+        MINECRAFT_ACCOUNT_LINKING_BOOT_SNAPSHOT,
+      ],
     };
   }
 }
