@@ -5,6 +5,11 @@ import { spawn } from 'node:child_process';
 import Dockerode from 'dockerode';
 import postgres from 'postgres';
 import { io } from 'socket.io-client';
+import {
+  formatActiveResources,
+  startTeardownWatchdog,
+  stopSmokeChild,
+} from './stop-smoke-child.mjs';
 
 const image =
   process.env.MINECRAFT_IMAGE ??
@@ -16,6 +21,11 @@ const minecraftReadyTimeoutMs =
   Number.isFinite(configuredReadyTimeoutMs) && configuredReadyTimeoutMs > 0
     ? Math.floor(configuredReadyTimeoutMs)
     : 600_000;
+const configuredTeardownTimeoutMs = Number(process.env.LIFECYCLE_TEARDOWN_TIMEOUT_MS ?? 90_000);
+const teardownTimeoutMs =
+  Number.isFinite(configuredTeardownTimeoutMs) && configuredTeardownTimeoutMs > 0
+    ? Math.floor(configuredTeardownTimeoutMs)
+    : 90_000;
 const minecraftPort = 25575;
 const networkName = `minepanel-lifecycle-${process.pid}`;
 const databaseUrl =
@@ -36,6 +46,7 @@ let network;
 let containerId;
 let serverId;
 let sql;
+let lifecyclePassed = false;
 let backendLogs = '';
 const streamSockets = new Set();
 const fixtureUserIds = new Set();
@@ -636,16 +647,22 @@ const openConsoleStream = async (ticket, label) => {
 };
 
 const disconnectStream = async (state) => {
-  if (!state.socket.connected) return;
-  await new Promise((resolve) => {
-    const timer = setTimeout(resolve, 1000);
-    state.socket.once('disconnect', () => {
-      clearTimeout(timer);
-      resolve();
+  const socket = state.socket;
+  if (socket.connected) {
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 1000);
+      socket.once('disconnect', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      socket.close();
     });
-    state.socket.close();
-  });
-  streamSockets.delete(state.socket);
+  }
+  try {
+    socket.close();
+    socket.io?.engine?.close?.();
+  } catch {}
+  streamSockets.delete(socket);
 };
 
 const sayViaBroker = async (consoleRoute, text, requestId, sessionCookie) => {
@@ -790,6 +807,7 @@ const stopExecEventWatcher = () => {
   }
 };
 
+let lifecycleError;
 try {
   await pullImage();
 
@@ -1308,67 +1326,128 @@ try {
     'container removal',
   );
   await access(expectedDataDir);
-  console.log(`trusted Docker lifecycle passed for ${serverId}`);
+  lifecyclePassed = true;
+} catch (error) {
+  lifecycleError = error;
 } finally {
-  for (const socket of streamSockets) {
-    try {
-      socket.close();
-    } catch {}
-  }
-  streamSockets.clear();
-  stopExecEventWatcher();
-  if (sql) {
-    for (const userIdToDelete of fixtureUserIds) {
-      try {
-        await sql`DELETE FROM users WHERE id = ${userIdToDelete}`;
-      } catch {}
-    }
-    try {
-      await sql.end({ timeout: 5 });
-    } catch {}
-  }
-  if (child && !child.killed) child.kill('SIGTERM');
-  if (containerId) {
-    try {
-      const container = docker.getContainer(containerId);
-      const info = await container.inspect();
-      if (
-        info.Config?.Labels?.['minepanel.managed'] === 'true' &&
-        info.Config?.Labels?.['minepanel.server-id'] === serverId
-      ) {
-        await container.remove({ force: true });
-      }
-    } catch {}
-  }
-  if (network) {
-    try {
-      await network.remove();
-    } catch {}
-  }
+  const teardownStartedAt = Date.now();
+  let teardownPhase = 'starting';
+  let teardownError;
+  const enterPhase = (phase) => {
+    teardownPhase = phase;
+    console.log(
+      `trusted lifecycle teardown phase=${phase} t=${new Date().toISOString()} elapsedMs=${Date.now() - teardownStartedAt}`,
+    );
+  };
+  const watchdog = startTeardownWatchdog({
+    timeoutMs: teardownTimeoutMs,
+    getPhase: () => teardownPhase,
+    onStall: ({ phase, elapsedMs, activeResources }) => {
+      console.error(
+        `trusted lifecycle teardown stalled at phase=${phase} elapsedMs=${elapsedMs} active=[${activeResources}]`,
+      );
+      process.exit(1);
+    },
+  });
   try {
-    await rm(dataRoot, { recursive: true, force: true });
-  } catch (error) {
-    if (error?.code === 'EACCES') {
-      const cleaner = await docker.createContainer({
-        Image: image,
-        Entrypoint: ['/bin/sh'],
-        Cmd: ['-c', 'rm -rf /data'],
-        HostConfig: {
-          AutoRemove: true,
-          Binds: [`${dataRoot}:/data`],
-          NetworkMode: 'none',
-        },
-      });
+    enterPhase('socket.io clients');
+    for (const socket of streamSockets) {
       try {
-        await cleaner.start();
-        await cleaner.wait();
-      } catch {}
-      try {
-        await cleaner.remove({ force: true });
-      } catch {}
-      try {
-        await rm(dataRoot, { recursive: true, force: true });
+        socket.close();
+        socket.io?.engine?.close?.();
+        socket.io?.removeAllListeners?.();
+        socket.removeAllListeners?.();
       } catch {}
     }
+    streamSockets.clear();
+    enterPhase('docker exec event watcher');
+    stopExecEventWatcher();
+    enterPhase('database');
+    if (sql) {
+      for (const userIdToDelete of fixtureUserIds) {
+        try {
+          await sql`DELETE FROM users WHERE id = ${userIdToDelete}`;
+        } catch {}
+      }
+      try {
+        await sql.end({ timeout: 5 });
+      } catch {}
+      sql = undefined;
+    }
+    enterPhase('backend child');
+    try {
+      // Default 25s SIGTERM grace (above the 20s RCON shutdown drain) then
+      // SIGKILL escalation; bounded by the teardown watchdog.
+      const stopResult = await stopSmokeChild(child);
+      if (stopResult.escalated) {
+        console.warn('Smoke backend required SIGKILL during teardown');
+      }
+    } catch (error) {
+      teardownError = error instanceof Error ? error : new Error(String(error));
+      console.error(`Smoke backend teardown failed: ${teardownError.message}`);
+    }
+    child = undefined;
+    enterPhase('managed container');
+    if (containerId) {
+      try {
+        const container = docker.getContainer(containerId);
+        const info = await container.inspect();
+        if (
+          info.Config?.Labels?.['minepanel.managed'] === 'true' &&
+          info.Config?.Labels?.['minepanel.server-id'] === serverId
+        ) {
+          await container.remove({ force: true });
+        }
+      } catch {}
+    }
+    enterPhase('network');
+    if (network) {
+      try {
+        await network.remove();
+      } catch {}
+    }
+    enterPhase('data root');
+    try {
+      await rm(dataRoot, { recursive: true, force: true });
+    } catch (error) {
+      if (error?.code === 'EACCES') {
+        const cleaner = await docker.createContainer({
+          Image: image,
+          Entrypoint: ['/bin/sh'],
+          Cmd: ['-c', 'rm -rf /data'],
+          HostConfig: {
+            AutoRemove: true,
+            Binds: [`${dataRoot}:/data`],
+            NetworkMode: 'none',
+          },
+        });
+        try {
+          await cleaner.start();
+          await cleaner.wait();
+        } catch {}
+        try {
+          await cleaner.remove({ force: true });
+        } catch {}
+        try {
+          await rm(dataRoot, { recursive: true, force: true });
+        } catch {}
+      }
+    }
+    enterPhase('event loop drain');
+    console.log(
+      `trusted lifecycle teardown complete t=${new Date().toISOString()} elapsedMs=${Date.now() - teardownStartedAt} active=[${formatActiveResources()}]`,
+    );
+    if (teardownError !== undefined && lifecycleError === undefined) {
+      throw teardownError;
+    }
+  } finally {
+    watchdog.disarm();
   }
+}
+if (lifecycleError !== undefined) {
+  throw lifecycleError;
+}
+if (lifecyclePassed) {
+  console.log(`trusted Docker lifecycle passed for ${serverId} (cleanup complete)`);
+  process.exit(0);
 }
