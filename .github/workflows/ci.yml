@@ -367,6 +367,87 @@ jobs:
           severity: HIGH
           ignore-unfixed: true
 
+  dockerfile-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [test, migration]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: minepanel
+          POSTGRES_PASSWORD: ci-smoke-pass
+          POSTGRES_DB: minepanel
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U minepanel"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build stock Dockerfile context
+        run: docker build -f Dockerfile --tag minepanel-backend:dockerfile .
+
+      - name: Verify stock-built image config
+        run: |
+          test "$(docker image inspect -f '{{.Config.User}}' minepanel-backend:dockerfile)" = "10001:10001"
+          test "$(docker image inspect -f '{{json .Config.Cmd}}' minepanel-backend:dockerfile)" = '["bun","dist/src/main.js"]'
+
+      - name: Run one-shot migrate smoke (stock-built image)
+        run: |
+          migrate_output=$(docker run --rm --network host \
+            --cap-drop ALL --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+            -e NODE_ENV=production \
+            -e ADMIN_DATABASE_URL=postgresql://minepanel:ci-smoke-pass@localhost:5432/minepanel \
+            -e MIGRATION_DATABASE_URL=postgresql://minepanel_owner:ci-smoke-pass@localhost:5432/minepanel \
+            -e DATABASE_URL=postgresql://minepanel_app:ci-smoke-pass@localhost:5432/minepanel \
+            minepanel-backend:dockerfile bun dist/src/db/migrate-cli.js 2>&1)
+          printf '%s\n' "$migrate_output"
+          printf '%s\n' "$migrate_output" | grep -F 'Database migrations complete'
+
+      - name: Smoke test stock-built container (degraded mode, no daemon access)
+        run: |
+          docker run -d --name minepanel-dockerfile-smoke --network host \
+            --cap-drop ALL --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+            -e NODE_ENV=production \
+            -e DATABASE_URL=postgresql://minepanel_app:ci-smoke-pass@localhost:5432/minepanel \
+            -e JWT_SECRET=dockerfile-smoke-jwt-secret-long-enough \
+            -e JWT_EXPIRES_IN=15m \
+            -e ENCRYPTION_KEY=0000000000000000000000000000000000000000000000000000000000000000 \
+            -e CORS_ORIGIN=http://localhost:3000 \
+            -e DOCKER_SOCKET=/var/run/docker.sock \
+            minepanel-backend:dockerfile
+
+          ok=0
+          for attempt in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://localhost:3000/health || true)
+            if [ "$code" = "200" ] || [ "$code" = "503" ]; then
+              echo "health endpoint responding with $code (degraded mode expected without daemon)"
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$ok" != "1" ]; then
+            echo "health endpoint never responded"
+            docker logs minepanel-dockerfile-smoke
+            exit 1
+          fi
+
+      - name: Verify stock-built app delegates migrations and connects as runtime role
+        run: |
+          docker logs minepanel-dockerfile-smoke 2>&1 | grep -F 'Database migrations delegated to the migrate service'
+          docker logs minepanel-dockerfile-smoke 2>&1 | grep -F 'Database connected'
+
+      - name: Stop stock-built smoke container
+        if: always()
+        run: docker rm -f minepanel-dockerfile-smoke || true
+
   trusted-lifecycle:
     runs-on: ubuntu-latest
     timeout-minutes: 45

@@ -10,7 +10,7 @@
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -39,6 +39,20 @@ const EXPECTED_REGISTRY_EXPORTS = [
 ];
 const FACTORY_LIKE_EXPORT =
   /(?:create|build|mint|make|new|construct|forge|spawn|produce|instantiate|hydrate|load|factory).*(?:enrollment|registry)|(?:enrollment|registry).*(?:factory|creator|builder|constructor|mint|create|build|make)|forTests|forTest/iu;
+const ALLOWED_BUILD_CONTEXT_SEALED_FILES = new Set([
+  'scripts/check-sealed-enrollment-build.mjs',
+  'scripts/generate-sealed-enrollment.mjs',
+  'src/player-management/evidence/sealed-enrollment.generated.ts',
+  'src/player-management/evidence/sealed-enrollment.ts',
+  'src/player-management/evidence/sealed-enrollment.spec.ts',
+  'dist/src/player-management/evidence/sealed-enrollment.generated.js',
+  'dist/src/player-management/evidence/sealed-enrollment.generated.js.map',
+  'dist/src/player-management/evidence/sealed-enrollment.generated.d.ts',
+  'dist/src/player-management/evidence/sealed-enrollment.js',
+  'dist/src/player-management/evidence/sealed-enrollment.js.map',
+  'dist/src/player-management/evidence/sealed-enrollment.d.ts',
+]);
+const SKIPPED_BUILD_CONTEXT_DIRECTORIES = new Set(['.git', 'node_modules']);
 
 const fail = (message) => {
   process.stderr.write(`sealed-enrollment gate failed: ${message}\n`);
@@ -48,6 +62,7 @@ const fail = (message) => {
 const parseArgs = (argv) => {
   let root = path.resolve(import.meta.dirname, '..');
   let requireDist = false;
+  let dockerBuildContext = false;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--root') {
@@ -57,11 +72,13 @@ const parseArgs = (argv) => {
       index += 1;
     } else if (arg === '--require-dist') {
       requireDist = true;
+    } else if (arg === '--docker-build-context') {
+      dockerBuildContext = true;
     } else {
       fail(`unexpected argument: ${arg}`);
     }
   }
-  return { root, requireDist };
+  return { root, requireDist, dockerBuildContext };
 };
 
 const sha256File = (filePath) => {
@@ -124,6 +141,64 @@ const assertWorkingTreeClean = (root) => {
   if (suspicious.length > 0) {
     fail('untracked sealed-enrollment canary or stale file present in the working tree');
   }
+};
+
+const isInsideGitWorkingTree = (root) => {
+  const probe = spawnSync('git', ['-C', root, 'rev-parse', '--is-inside-work-tree'], {
+    encoding: 'utf8',
+  });
+  return probe.error === undefined && probe.status === 0 && probe.stdout.trim() === 'true';
+};
+
+const assertNoStraySealedEnrollmentFiles = (root) => {
+  const violations = [];
+  const visit = (relativeDir) => {
+    const absoluteDir = relativeDir === '' ? root : path.join(root, relativeDir);
+    let entries;
+    try {
+      entries = readdirSync(absoluteDir, { withFileTypes: true });
+    } catch {
+      fail(`docker build context scan could not read ${relativeDir || '.'}`);
+    }
+    for (const entry of entries) {
+      if (SKIPPED_BUILD_CONTEXT_DIRECTORIES.has(entry.name)) continue;
+      const relativePath = relativeDir === '' ? entry.name : `${relativeDir}/${entry.name}`;
+      const suspiciousName = entry.name.toLowerCase().includes('sealed-enrollment');
+      if (entry.isDirectory()) {
+        if (suspiciousName) {
+          violations.push(`${relativePath}/`);
+          continue;
+        }
+        visit(relativePath);
+      } else if (entry.isFile()) {
+        if (suspiciousName && !ALLOWED_BUILD_CONTEXT_SEALED_FILES.has(relativePath)) {
+          violations.push(relativePath);
+        }
+      } else if (suspiciousName) {
+        violations.push(relativePath);
+      }
+    }
+  };
+  visit('');
+  if (violations.length > 0) {
+    fail(`stray sealed-enrollment file(s) in Docker build context: ${violations.sort().join(', ')}`);
+  }
+};
+
+// Docker build contexts intentionally exclude .git (see .dockerignore); the exact
+// source/dist hashes, loaded export/registry surface and a fail-closed scan of the
+// copied context replace the working-tree cleanliness check there. Normal local/CI
+// builds keep the strict git working-tree gate.
+const assertDockerBuildContext = (root) => {
+  if (existsSync(path.join(root, '.git'))) {
+    fail('--docker-build-context requires a build context without .git metadata');
+  }
+  if (isInsideGitWorkingTree(root)) {
+    fail(
+      '--docker-build-context requires a build context without a git working tree; use the strict working-tree gate',
+    );
+  }
+  assertNoStraySealedEnrollmentFiles(root);
 };
 
 const assertSource = async (root) => {
@@ -219,12 +294,16 @@ const assertRegistryEmpty = async (root) => {
 };
 
 const main = async () => {
-  const { root, requireDist } = parseArgs(process.argv.slice(2));
+  const { root, requireDist, dockerBuildContext } = parseArgs(process.argv.slice(2));
   const realRoot = existsSync(root) ? realpathSync(root) : root;
   await assertSource(realRoot);
   const hasDist = assertDist(realRoot, requireDist);
   await assertRegistryEmpty(realRoot);
-  assertWorkingTreeClean(realRoot);
+  if (dockerBuildContext) {
+    assertDockerBuildContext(realRoot);
+  } else {
+    assertWorkingTreeClean(realRoot);
+  }
 
   process.stdout.write(`sealed-enrollment source ok sha256=${RECORDED_SOURCE_SHA256}\n`);
   if (hasDist) {
@@ -232,7 +311,11 @@ const main = async () => {
   } else {
     process.stdout.write('sealed-enrollment dist module not built yet\n');
   }
-  process.stdout.write('normal sealed-enrollment build gate satisfied\n');
+  if (dockerBuildContext) {
+    process.stdout.write('docker build context sealed-enrollment gate satisfied\n');
+  } else {
+    process.stdout.write('normal sealed-enrollment build gate satisfied\n');
+  }
 };
 
 main().catch(() => fail('unexpected verification error'));

@@ -9,6 +9,7 @@ import path from 'node:path';
 
 const requiredScripts = [
   'build',
+  'build:docker',
   'format',
   'smoke:totp',
   'docker:lifecycle',

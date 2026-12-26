@@ -2,6 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -47,7 +48,7 @@ const runGate = (
   };
 };
 
-const makeFixture = (options?: { commitSourceOverride?: string }): string => {
+const makeFixture = (options?: { commitSourceOverride?: string; withGit?: boolean }): string => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'sealed-gate-fixture-'));
   tempRoots.push(root);
   mkdirSync(path.join(root, 'src/player-management/evidence'), { recursive: true });
@@ -73,6 +74,9 @@ const makeFixture = (options?: { commitSourceOverride?: string }): string => {
     throw new Error('run bun run build before the sealed-enrollment gate tests');
   }
   copyFileSync(distPath, path.join(root, DIST_REL));
+  if (options?.withGit === false) {
+    return root;
+  }
   writeFileSync(path.join(root, '.gitignore'), 'dist/\nnode_modules/\n');
   git(root, ['init', '-q']);
   git(root, ['config', 'user.email', 'gate-test@example.invalid']);
@@ -89,6 +93,78 @@ afterAll(() => {
   for (const root of tempRoots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+describe('sealed-enrollment Docker build-context gate', () => {
+  const dockerArgs = (root: string): string[] => [
+    '--root',
+    root,
+    '--require-dist',
+    '--docker-build-context',
+  ];
+
+  it('passes in an explicit git-free build context and keeps strict mode default', () => {
+    const root = makeFixture({ withGit: false });
+    const result = runGate(root, dockerArgs(root));
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('docker build context sealed-enrollment gate satisfied');
+
+    const strictResult = runGate(root);
+    expect(strictResult.status).not.toBe(0);
+    expect(strictResult.stderr).toContain('requires a git working tree');
+  });
+
+  it('refuses the Docker context mode inside a git working tree or with .git metadata', () => {
+    const root = makeFixture();
+    const result = runGate(root, dockerArgs(root));
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('build context without .git metadata');
+
+    const nested = mkdtempSync(path.join(os.tmpdir(), 'sealed-gate-nested-'));
+    tempRoots.push(nested);
+    const subdir = path.join(root, 'context-without-dot-git');
+    mkdirSync(subdir);
+    cpSync(path.join(root, 'src'), path.join(subdir, 'src'), { recursive: true });
+    cpSync(path.join(root, 'dist'), path.join(subdir, 'dist'), { recursive: true });
+    copyFileSync(path.join(root, 'tsconfig.json'), path.join(subdir, 'tsconfig.json'));
+    const nestedResult = runGate(subdir, dockerArgs(subdir));
+    expect(nestedResult.status).not.toBe(0);
+    expect(nestedResult.stderr).toContain('build context without a git working tree');
+  });
+
+  it('fails closed on stray sealed-enrollment files in the copied context', () => {
+    const root = makeFixture({ withGit: false });
+    writeFileSync(
+      path.join(root, 'src/player-management/evidence/sealed-enrollment.canary.ts'),
+      'export const leaked = true;\n',
+    );
+    writeFileSync(path.join(root, 'sealed-enrollment.v1.json'), '{}\n');
+    const result = runGate(root, dockerArgs(root));
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('stray sealed-enrollment file(s) in Docker build context');
+    expect(result.stderr).toContain('src/player-management/evidence/sealed-enrollment.canary.ts');
+    expect(result.stderr).toContain('sealed-enrollment.v1.json');
+  });
+
+  it('still enforces exact source and dist hashes in Docker context mode', () => {
+    const altered = makeFixture({ withGit: false });
+    writeFileSync(
+      path.join(altered, SOURCE_REL),
+      `${readFileSync(path.join(altered, SOURCE_REL), 'utf8')}\n// altered stub\n`,
+    );
+    const alteredResult = runGate(altered, dockerArgs(altered));
+    expect(alteredResult.status).not.toBe(0);
+    expect(alteredResult.stderr).toContain('source module sha256');
+
+    const stale = makeFixture({ withGit: false });
+    writeFileSync(
+      path.join(stale, DIST_REL),
+      `${readFileSync(path.join(stale, DIST_REL), 'utf8')}\n// stale dist\n`,
+    );
+    const staleResult = runGate(stale, dockerArgs(stale));
+    expect(staleResult.status).not.toBe(0);
+    expect(staleResult.stderr).toContain('dist module sha256');
+  });
 });
 
 describe('sealed-enrollment build gate (exact hashes and loaded values)', () => {

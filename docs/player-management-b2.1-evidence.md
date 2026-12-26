@@ -81,6 +81,17 @@ All existing B1 run/artifact/config/mode/revision/bind-source/DB/receipt/slot ru
   cover altered stub, nonempty export, extra export, stale/missing/nonempty dist,
   untracked canary source, untracked/modified working-tree source, production factory
   export and nonempty loaded registry.
+- Official Docker image builds (`docker build -f Dockerfile .`) use `bun run build:docker`:
+  the build stage has no `git` and `.dockerignore` excludes `.git`, so the explicit
+  `--docker-build-context` mode runs the same exact source/dist SHA-256 checks, loaded
+  export/registry assertions and fails closed on any stray `sealed-enrollment*` entry in the
+  copied context (excluding `node_modules`/`.git`). It refuses `.git` metadata or any path
+  inside a git working tree, so normal local/CI `bun run build`, `bun run check:sealed-enrollment`,
+  `bun run lint:ci` and `bun run test:ci` keep the strict git working-tree gate; the `test`
+  CI job runs that strict gate and a dedicated `dockerfile-build` job runs stock
+  `docker build -f Dockerfile .` plus container smoke. Tradeoff: the Docker context cannot
+  prove full working-tree cleanliness for paths excluded by `.dockerignore` (tests/docs or
+  untracked ignored files); CI's strict checkout gate covers that before images publish.
 - The registry loader (`src/player-management/evidence/sealed-enrollment.ts`) validates and
   deep-freezes only this generated module's records, mints opaque handles and capture
   tokens bound to private WeakMaps owned by that single registry instance (no module-global
