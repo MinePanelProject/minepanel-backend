@@ -24,6 +24,7 @@ const tokenFile = path.join(root, 'token');
 const docker = new Dockerode({ socketPath: process.env.DOCKER_SOCKET ?? '/var/run/docker.sock' });
 let helper;
 let backend;
+let backendStartedAt = 0;
 let network;
 let sql;
 let serverId;
@@ -122,6 +123,7 @@ const startBackend = (helperUrl, quotaValue = quota) => {
     FS_BACKUP_QUOTA_BYTES: quotaValue,
   };
   delete env.MIGRATION_DATABASE_URL;
+  backendStartedAt = Date.now();
   backend = spawn('bun', ['dist/src/main.js'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   backend.stdout.on('data', (chunk) => {
     backendLogs += chunk.toString();
@@ -275,6 +277,14 @@ try {
   await fs.writeFile(path.join(serverDir, 'cache', 'item'), 'cache\n');
 
   const key = crypto.randomUUID();
+  // Backend boot barrier refuses backup state changes for the first ~20s
+  // after process start. The server row is inserted directly with SQL in this
+  // smoke, so it is not covered by the API's post-boot provision mark: wait
+  // for the barrier instead of weakening it or hammering the throttled API.
+  const bootBarrierReadyAt = backendStartedAt + 22_000;
+  if (Date.now() < bootBarrierReadyAt) {
+    await sleep(bootBarrierReadyAt - Date.now());
+  }
   const created = await backendFetch('POST', `/api/servers/${serverId}/backups`, {}, cookie, undefined, {
     'Idempotency-Key': key,
   });

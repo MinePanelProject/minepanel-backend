@@ -19,6 +19,7 @@ const requiredScripts = [
   'lint:ci',
   'test',
   'test:ci',
+  'test:scripts',
   'test:e2e',
   'check:sealed-enrollment',
   'db:migrate',
