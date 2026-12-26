@@ -49,6 +49,7 @@ export const AUDIT_ACTIONS = {
   userMinecraftLinkReverify: 'user.minecraft_link.reverify',
   userMinecraftLinkUnlink: 'user.minecraft_link.unlink',
   userMinecraftLinkAttempt: 'user.minecraft_link.attempt',
+  userMinecraftLinkRebaseline: 'user.minecraft_link.rebaseline',
   serverBackupCreate: 'server.backup.create',
   serverBackupDownloadStarted: 'server.backup.download.started',
   serverBackupDownloadFinished: 'server.backup.download.finished',
@@ -116,6 +117,7 @@ export const SYSTEM_EVENT_TYPES = {
   serverFsFileStatusChanged: 'server.fs.file.status.changed',
   authSessionRevoked: 'auth.session.revoked',
   userMinecraftLinkChanged: 'user.minecraft_link.changed',
+  userMinecraftLinkRebaselined: 'user.minecraft_link.rebaselined',
   serverBackupStatusChanged: 'server.backup.status.changed',
   serverBackupRestoreStatusChanged: 'server.backup.restore.status.changed',
 } as const;

@@ -2006,6 +2006,111 @@ describe('Minecraft account linking Gate B (PostgreSQL 16 e2e)', () => {
     expect(evidence).not.toContain(googleSub);
   });
 
+  it('rejects expired attempts and expired Google step-up nonces (10-minute / 2-minute TTL)', async () => {
+    const googleSub = `google-${crypto.randomUUID()}`;
+    const user = await createUser({ passwordHash: null, googleId: googleSub });
+    const session = await issueSession(currentApp, user);
+
+    // Start TTL is 10 minutes (600 s), bounded by session expiry.
+    const pending = await startAttempt(currentApp, session);
+    const pendingTtlMs = new Date(pending.expiresAt).getTime() - Date.now();
+    expect(pendingTtlMs).toBeGreaterThan(585_000);
+    expect(pendingTtlMs).toBeLessThanOrEqual(600_000);
+
+    // Expire the AWAITING_PROVIDER attempt: callback is rejected, no exchange, no receipt.
+    await ownerSql`
+      UPDATE minecraft_link_attempts
+         SET created_at = now() - interval '20 minutes',
+             expires_at = now() - interval '10 minutes',
+             access_expires_at = now() - interval '9 minutes',
+             refresh_expires_at = now() - interval '8 minutes'
+       WHERE user_id = ${user.id}
+    `;
+    fixture.reset();
+    const expiredCallback = await callback(currentApp, pending.state);
+    expect(expiredCallback.status).toBe(400);
+    expect(expiredCallback.headers.location).toBeUndefined();
+    expect(expiredCallback.headers['set-cookie']).toBeUndefined();
+    const pendingRow = await attemptRowFor(user.id);
+    expect(pendingRow?.state).toBe('AWAITING_PROVIDER');
+    expect(await auditRowsFor(user.id)).toHaveLength(0);
+    expect(await eventRowsFor(user.id)).toHaveLength(0);
+
+    // Expire a PROVED attempt: preview, confirm and Google confirm challenge reject it.
+    const proof = await proveProfile(currentApp, session);
+    const challengeBeforeExpiry = await request(currentApp.getHttpServer())
+      .post('/api/me/minecraft-account/step-up/google/challenge')
+      .set('Cookie', session.cookie)
+      .send({ action: 'confirm', attemptId: proof.attemptId, receipt: proof.receipt });
+    expect(challengeBeforeExpiry.status).toBe(201);
+    const nonce = challengeBeforeExpiry.body.nonce as string;
+    const challengeTtlMs =
+      new Date(challengeBeforeExpiry.body.expiresAt as string).getTime() - Date.now();
+    expect(challengeTtlMs).toBeGreaterThan(110_000);
+    expect(challengeTtlMs).toBeLessThanOrEqual(120_000);
+    const [stepupRow] = await ownerSql<{ expires_at: Date; created_at: Date }[]>`
+      SELECT expires_at, created_at FROM minecraft_link_stepups WHERE user_id = ${user.id}
+    `;
+    expect(stepupRow).toBeDefined();
+    expect(Math.abs((stepupRow?.expires_at.getTime() ?? 0) - Date.now() - 120_000)).toBeLessThan(
+      5_000,
+    );
+
+    // Valid Google credential but expired step-up nonce: 403 before any proof consumption.
+    google.register(`${SENTINEL_GOOGLE_CREDENTIAL}-expired`, {
+      iss: 'https://accounts.google.com',
+      sub: googleSub,
+      email: 'google-owner@example.test',
+      email_verified: true,
+      nonce,
+      iat: nowSec(),
+      exp: nowSec() + 300,
+    });
+    await ownerSql`
+      UPDATE minecraft_link_stepups
+         SET created_at = now() - interval '5 minutes',
+             expires_at = now() - interval '1 minute'
+       WHERE user_id = ${user.id}
+    `;
+    const expiredStepup = await confirm(currentApp, session, {
+      attemptId: proof.attemptId,
+      receipt: proof.receipt,
+      proof: { kind: 'google', credential: `${SENTINEL_GOOGLE_CREDENTIAL}-expired` },
+    });
+    expect(expiredStepup.status).toBe(403);
+    expect(expiredStepup.body.error).toBe('MinecraftStepUpRequired');
+    expect(
+      await ownerSql`SELECT 1 FROM minecraft_account_links WHERE user_id = ${user.id}`,
+    ).toHaveLength(0);
+    expect(await auditRowsFor(user.id)).toHaveLength(0);
+
+    await ownerSql`
+      UPDATE minecraft_link_attempts
+         SET created_at = now() - interval '20 minutes',
+             expires_at = now() - interval '10 minutes'
+       WHERE user_id = ${user.id}
+    `;
+    const expiredPreview = await preview(currentApp, session, { receipt: proof.receipt });
+    expect(expiredPreview.status).toBe(404);
+    expect(expiredPreview.body.error).toBe('MinecraftLinkAttemptNotFound');
+    const expiredConfirm = await confirm(currentApp, session, {
+      attemptId: proof.attemptId,
+      receipt: proof.receipt,
+      proof: { kind: 'google', credential: `${SENTINEL_GOOGLE_CREDENTIAL}-expired` },
+    });
+    expect(expiredConfirm.status).toBe(404);
+    expect(expiredConfirm.body.error).toBe('MinecraftLinkAttemptNotFound');
+    const expiredChallenge = await request(currentApp.getHttpServer())
+      .post('/api/me/minecraft-account/step-up/google/challenge')
+      .set('Cookie', session.cookie)
+      .send({ action: 'confirm', attemptId: proof.attemptId, receipt: proof.receipt });
+    expect(expiredChallenge.status).toBe(404);
+    expect(expiredChallenge.body.error).toBe('MinecraftLinkAttemptNotFound');
+    expect(
+      await ownerSql`SELECT 1 FROM minecraft_account_links WHERE user_id = ${user.id}`,
+    ).toHaveLength(0);
+  });
+
   it('rolls back confirm on audit or event failure and maps lost transaction ack to 503', async () => {
     const auditUser = await createUser({});
     const auditSession = await issueSession(currentApp, auditUser);

@@ -38,6 +38,7 @@
     "db:studio": "drizzle-kit studio",
     "backup:smoke": "bun scripts/backup-smoke.mjs",
     "notifications:maintenance": "bun scripts/notifications-maintenance.mjs",
+    "linking:rebaseline": "bun scripts/minecraft-linking-rebaseline.mjs",
     "check:smtp-bun": "bun scripts/smtp-transport-bun-check.mjs",
     "check:webhook-bun": "bun scripts/webhook-transport-bun-check.mjs"
   },

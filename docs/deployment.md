@@ -192,6 +192,57 @@ your-domain.com {
 
 Do not add `tls internal`; Caddy uses public ACME by default.
 
+### Access logging and redaction (canonical requirement)
+
+The stock `Caddyfile` has no `log` directive and therefore writes no HTTP access log.
+Do **not** add a bare `log` block or any proxy access logging that records raw callback
+traffic. The Microsoft Minecraft account-linking callback
+(`/api/me/minecraft-account/callback`) carries one-time `state`/`code` (or
+`error`/`error_description`) query values and redirects to the landing URI with
+`#receipt=` in the response `Location` header.
+
+**Canonical rule:** any Caddy or other reverse-proxy HTTP access logging in front of
+MinePanel **must** delete or redact:
+
+- request URI query fields `state`, `code`, `error`, `error_description`, `iss`;
+- the response `Location` header (it carries `#receipt=`);
+- the response `Set-Cookie` header and all raw request headers (the hardened filter
+  deletes the whole `request>headers` map, covering `Cookie`, `Authorization` and
+  `X-Setup-Token`);
+- and must not log raw callback query strings, raw request headers or raw response headers.
+
+The named hardened logging variant is `Caddyfile.logging` in the repository root. It is
+the reference implementation of the rule: use it **instead of** `./Caddyfile` (mount it
+at `/etc/caddy/Caddyfile:ro`) when access logging is required. Its logging block is:
+
+```caddyfile
+log {
+    format filter {
+        wrap json
+        fields {
+            request>uri query {
+                delete state
+                delete code
+                delete error
+                delete error_description
+                delete iss
+            }
+            request>headers delete
+            resp_headers>Location delete
+            resp_headers>Set-Cookie delete
+        }
+    }
+}
+```
+
+Caddy's default access-log encoder already redacts `Cookie`, `Authorization` and
+`Set-Cookie` values, and deleting the whole `request>headers` map also removes other
+sensitive request headers such as `X-Setup-Token`, keeping the requirement enforceable
+when the log format or headers change. Alternative proxies (nginx, Traefik) must apply
+equivalent query/header redaction before any access log is enabled.
+`bun run check:deployment` enforces this document, the stock `Caddyfile` (no `log`
+directive) and `Caddyfile.logging` so a regression is caught in CI.
+
 ### Using nginx or Traefik instead
 
 Keep the backend private to the Docker app network. A containerized nginx/Traefik proxy may join that network and proxy to `nestjs:3000`; do not publish the backend port. A host-level proxy requires a deliberately designed host-to-container ingress boundary and must not expose an unauthenticated or host-wide plaintext backend port. The shipped Compose topology supports Caddy; alternative proxy wiring is outside the current release contract.
