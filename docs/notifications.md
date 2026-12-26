@@ -245,7 +245,8 @@ routes. Enabled responses carry `Cache-Control: no-store`.
   key rotation, retention, firewall); host/container egress firewall proof (465/587/443 incl.
   IPv6); design §8 24 h Pi off/on + combined authorized workload capacity and expiry/cap drills;
   explicit owner enable approval per channel. In-app operational gate is separate. P1 official
-  Dockerfile build-gate fix implemented in `fix/dockerfile-sealed-enrollment-gate` (explicit
-  Docker build-context gate mode + stock-build CI job; pending Argus review/Aether merge before
-  production image/D closure). P2 evidence hygiene corrected in the workspace D package and
-  follow-up report (`workspaces/hephaestus/minepanel-item15-followup-d-review-20261226.md`).
+  Dockerfile build-gate fix merged at `c314703` (branch `02bb0d2`, explicit Docker build-context
+  mode + stock-build CI job; Argus PASS/READY TO MERGE; GitHub runner proof pending). P2 evidence
+  hygiene closed (manifest 68/68 sha OK; synthetic code redacted; 429 latency invalid) and
+  verified by Argus (`workspaces/argus/minepanel-item15-followup-P1-review-20261226.md`). D
+  remains not VERIFIED/OPERATIONAL/CLOSED; no external channel enabled.

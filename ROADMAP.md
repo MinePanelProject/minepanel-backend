@@ -263,7 +263,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 12 | Microsoft Minecraft account linking | `SPECIFIED` (design adopted 2026-12-26; implementation pending) | No code or enable gate; Argus ADOPT 0 P0/0 P1/10 P2 (`workspaces/argus/minepanel-item12-design-review-20261226.md`); design `plans/minepanel-phase3-item12-microsoft-minecraft-account-linking-design-20261226.md`; flag-off implementation queued after Item 15 D follow-up |
 | 13 | Offline player UUID linking | `SPECIFIED` (scope only) | No design, code or enable gate |
 | 14 | Plugin and mod management | `SPECIFIED` (scope only) | No design, code or enable gate |
-| 15 | Notifications | `IMPLEMENTED` (A in-app + B SMTP + C webhook flag-off; D controlled evidence PASS, production gates open) | A/B/C merged behind default-false flags; D controlled Pi integration package PASS by Argus 2026-12-26 (isolated real TCP/TLS SMTP/HTTPS endpoints, verification/delivery/HMAC/replay/rotation/kill-switch/expiry; not production operational evidence); real approved relay/mailbox, external receiver/firewall/egress proof, 24 h Pi combined gate and explicit owner enable approval remain deferred; P1 official Dockerfile build-gate fix open; no external channel enabled |
+| 15 | Notifications | `IMPLEMENTED` (A in-app + B SMTP + C webhook flag-off; D controlled evidence PASS, production gates open) | A/B/C merged behind default-false flags; D controlled Pi integration package PASS by Argus 2026-12-26 (isolated real TCP/TLS SMTP/HTTPS endpoints, verification/delivery/HMAC/replay/rotation/kill-switch/expiry; not production operational evidence); real approved relay/mailbox, external receiver/firewall/egress proof, 24 h Pi combined gate and explicit owner enable approval remain deferred; P1 official Dockerfile build-gate fix merged at `c314703` (Argus PASS/READY TO MERGE, stock `docker build` proof and CI job; GitHub runner proof pending); P2 evidence hygiene closed; no external channel enabled |
 
 **Implementation note (2026-12-20):** Console broker, read-only log streaming and stopped-server
 backups are implemented, covered by unit/e2e and trusted real-Docker smokes, and remain off by
@@ -493,10 +493,12 @@ Open decisions and accepted engineering items that constrain this phase are list
   approved public SMTP relay/sender + opted-in real mailbox; approved external HTTPS
   receiver/operator/HMAC/firewall/receiver-retention/key-rotation; host/container egress
   firewall proof; design §8 24 h Pi off/on + combined-workload gate; explicit owner enable
-  approval per channel (in-app gate separate). P1 follow-up: stock `docker build -f Dockerfile .`
-  fails at sealed-enrollment gate (no git and `.git` excluded) — build/CI fix open before
-  production image/D closure; P2 evidence hygiene (redact synthetic expired code, refresh
-  manifest, filter 429 latency note) being cleaned.
+  approval per channel (in-app gate separate). P1 follow-up **fixed and merged at `c314703`**
+  (branch `fix/dockerfile-sealed-enrollment-gate`, `02bb0d2`; explicit Docker-build-context gate
+  mode; strict git gate remains default; stock `docker build -f Dockerfile .` Pi proof + CI job;
+  Argus PASS/READY TO MERGE, `workspaces/argus/minepanel-item15-followup-P1-review-20261226.md`;
+  GitHub runner proof pending); P2 evidence hygiene closed (manifest 68/68 sha OK, code redacted,
+  429 latency invalid, Argus verified). D remains not VERIFIED/OPERATIONAL/CLOSED.
 - **Item 12 design adopted (2026-12-26, design only, implementation pending):** owner directive
   2026-12-26 roadmap continuation; Daedalus design
   `plans/minepanel-phase3-item12-microsoft-minecraft-account-linking-design-20261226.md`;
