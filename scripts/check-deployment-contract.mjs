@@ -45,6 +45,51 @@ required(workflow, 'Run trusted stopped-server backup smoke', 'trusted backup sm
 required(workflow, 'filesystem helper digest:', 'helper digest evidence');
 required(workflow, 'file: ./fs-helper/Dockerfile', 'helper image build');
 
+const workflowLines = workflow.split('\n');
+const jobBlock = (name) => {
+  const start = workflowLines.findIndex((line) => line === `  ${name}:`);
+  if (start === -1) throw new Error(`workflow: missing job ${name}`);
+  let end = workflowLines.length;
+  for (let i = start + 1; i < workflowLines.length; i += 1) {
+    if (/^  [a-z][a-z0-9-]*:$/u.test(workflowLines[i])) {
+      end = i;
+      break;
+    }
+  }
+  return workflowLines.slice(start, end).join('\n');
+};
+
+// PR runs supersede each other; master/tag runs serialize so a newer push can
+// never cancel a publish/trusted-lifecycle run mid-flight.
+forbidden(workflow, 'cancel-in-progress: true', 'workflow concurrency');
+required(
+  workflow,
+  "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+  'workflow concurrency',
+);
+
+// Docs-only events are classified instead of filtered out by the workflow, so
+// documentation/README/Caddyfile contract inputs still get validated.
+forbidden(workflow, 'paths-ignore', 'workflow path filter');
+required(workflow, 'echo "docs=$docs" >> "$GITHUB_OUTPUT"', 'classifier docs output');
+const docsContract = jobBlock('docs-contract');
+required(docsContract, 'needs: [changes]', 'docs-contract gate');
+required(docsContract, "if: ${{ success() && needs.changes.outputs.docs == 'true' }}", 'docs-contract gate');
+required(docsContract, 'bun run check:scripts', 'docs-contract scripts check');
+required(docsContract, 'bun run check:deployment', 'docs-contract deployment check');
+
+// PR-built untrusted images run on the default bridge network (reaching the
+// runner-published service PostgreSQL through host-gateway) without any Docker
+// socket mount. Only the trusted push-only publish smoke keeps host networking.
+for (const prJob of ['image', 'dockerfile-build']) {
+  const block = jobBlock(prJob);
+  forbidden(block, '--network host', `${prJob} PR smoke host network`);
+  required(block, '--add-host=host.docker.internal:host-gateway', `${prJob} bridge gateway`);
+  forbidden(block, '-v /var/run/docker.sock', `${prJob} Docker socket mount`);
+  forbidden(block, '--volume /var/run/docker.sock', `${prJob} Docker socket mount`);
+}
+required(jobBlock('publish'), '--network host', 'publish trusted smoke host network');
+
 const compose = read('docker-compose.yml');
 required(compose, 'image: ${MINEPANEL_IMAGE:-ghcr.io/minepanelproject/minepanel-backend:latest}', 'compose image');
 required(compose, 'pull_policy: missing', 'compose pull policy');

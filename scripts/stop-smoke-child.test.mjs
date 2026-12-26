@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import {
+  DEFAULT_STOP_GRACE_MS,
   formatActiveResources,
   startTeardownWatchdog,
   stopSmokeChild,
@@ -103,6 +104,64 @@ test('stopSmokeChild rejects when SIGKILL does not close an unkillable child', a
   assert.ok(Date.now() - startedAt < 1000);
   assert.equal(fake.stdout.destroyed, true);
   assert.equal(fake.stderr.destroyed, true);
+});
+
+test('stopSmokeChild default grace exceeds the backend RCON drain budget', () => {
+  assert.ok(DEFAULT_STOP_GRACE_MS > 20_000);
+  assert.equal(DEFAULT_STOP_GRACE_MS, 25_000);
+});
+
+test('stopSmokeChild escalates SIGKILL in finally when the child errors while stopping', async () => {
+  const fake = new EventEmitter();
+  fake.exitCode = null;
+  fake.signalCode = null;
+  fake.stdout = { destroyed: false, destroy() { this.destroyed = true; } };
+  fake.stderr = { destroyed: false, destroy() { this.destroyed = true; } };
+  const signals = [];
+  fake.kill = (signal) => {
+    signals.push(signal);
+    if (signal === 'SIGTERM') queueMicrotask(() => fake.emit('error', new Error('kill failed')));
+    return true;
+  };
+  await assert.rejects(
+    stopSmokeChild(fake, { graceMs: 5000, killTimeoutMs: 1000, logger: silentLogger }),
+    /kill failed/u,
+  );
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
+  assert.equal(fake.stdout.destroyed, true);
+  assert.equal(fake.stderr.destroyed, true);
+});
+
+test('stopSmokeChild keeps a no-op error listener so a late error is not unhandled', async () => {
+  const fake = new EventEmitter();
+  fake.exitCode = null;
+  fake.signalCode = null;
+  fake.stdout = { destroyed: false, destroy() { this.destroyed = true; } };
+  fake.stderr = { destroyed: false, destroy() { this.destroyed = true; } };
+  fake.kill = (signal) => {
+    if (signal === 'SIGTERM') {
+      fake.exitCode = 0;
+      queueMicrotask(() => fake.emit('close', 0, null));
+    }
+    return true;
+  };
+  const result = await stopSmokeChild(fake, { graceMs: 100, logger: silentLogger });
+  assert.equal(result.exitCode, 0);
+  assert.ok(fake.listenerCount('error') >= 1);
+  assert.doesNotThrow(() => fake.emit('error', new Error('late error')));
+});
+
+test('stopSmokeChild resolves on exit even when a grandchild holds the stdio pipe', async () => {
+  const child = await spawnNode(
+    "const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 2000)'], { stdio: ['ignore', 'inherit', 'inherit'] }); process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000);",
+  );
+  const startedAt = Date.now();
+  const result = await stopSmokeChild(child, { graceMs: 5000, logger: silentLogger });
+  assert.equal(result.escalated, false);
+  assert.equal(result.exitCode, 0);
+  assert.ok(Date.now() - startedAt < 1500);
+  assert.equal(child.stdout.destroyed, true);
+  assert.equal(child.stderr.destroyed, true);
 });
 
 test('startTeardownWatchdog reports the current phase once and can be disarmed', () => {

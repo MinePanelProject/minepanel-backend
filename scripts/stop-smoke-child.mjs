@@ -1,6 +1,11 @@
 // Deterministic teardown helpers for the trusted Docker lifecycle smoke.
 // Sending a signal does not prove the child exited or its pipes drained.
 
+// Grace must exceed the backend RCON shutdown drain (RCON_SHUTDOWN_DRAIN_MS is
+// 20s) so a healthy backend can finish shutting down before SIGKILL escalation.
+export const DEFAULT_STOP_GRACE_MS = 25_000;
+export const DEFAULT_KILL_TIMEOUT_MS = 5_000;
+
 const isExited = (child) => child.exitCode !== null || child.signalCode !== null;
 
 const destroyStdio = (child) => {
@@ -14,18 +19,29 @@ const destroyStdio = (child) => {
   }
 };
 
+const signalChild = (child, signal) => {
+  try {
+    return child.kill(signal);
+  } catch {
+    return false;
+  }
+};
+
 export async function stopSmokeChild(child, options = {}) {
   const graceMs =
-    Number.isFinite(options.graceMs) && options.graceMs >= 0 ? options.graceMs : 10_000;
+    Number.isFinite(options.graceMs) && options.graceMs >= 0 ? options.graceMs : DEFAULT_STOP_GRACE_MS;
   const killTimeoutMs =
     Number.isFinite(options.killTimeoutMs) && options.killTimeoutMs > 0
       ? options.killTimeoutMs
-      : 5_000;
+      : DEFAULT_KILL_TIMEOUT_MS;
   const logger = options.logger ?? console;
 
   if (!child) {
     return { skipped: true, escalated: false, exitCode: null, signal: null };
   }
+  // Permanent no-op listener: a late 'error' after teardown settled must never
+  // become an unhandled 'error' event and crash the parent.
+  child.on?.('error', () => {});
   if (isExited(child)) {
     destroyStdio(child);
     return {
@@ -37,14 +53,21 @@ export async function stopSmokeChild(child, options = {}) {
   }
 
   let escalated = false;
+  let exitCode = null;
+  let exitSignal = null;
   try {
     await new Promise((resolve, reject) => {
       let settled = false;
       let graceTimer;
       let killTimer;
+      const snapshot = (code, signal) => {
+        if (code !== undefined && code !== null) exitCode = code;
+        if (signal !== undefined && signal !== null) exitSignal = signal;
+      };
       const cleanup = () => {
         if (graceTimer !== undefined) clearTimeout(graceTimer);
         if (killTimer !== undefined) clearTimeout(killTimer);
+        child.off?.('exit', onExit);
         child.off?.('close', onClose);
         child.off?.('error', onError);
       };
@@ -55,14 +78,35 @@ export async function stopSmokeChild(child, options = {}) {
         if (error) reject(error);
         else resolve();
       };
-      const onClose = () => finish();
-      const onError = (error) => finish(error instanceof Error ? error : new Error(String(error)));
+      // 'exit' fires even when a grandchild keeps the stdio pipes open (which
+      // delays or prevents 'close'); destroying stdio there prevents an
+      // inherited pipe from holding the parent.
+      const onExit = (code, signal) => {
+        snapshot(code, signal);
+        destroyStdio(child);
+        finish();
+      };
+      const onClose = (code, signal) => {
+        snapshot(code, signal);
+        destroyStdio(child);
+        finish();
+      };
+      const onError = (error) =>
+        finish(error instanceof Error ? error : new Error(String(error)));
 
+      child.once?.('exit', onExit);
       child.once?.('close', onClose);
       child.once?.('error', onError);
 
+      if (isExited(child)) {
+        snapshot(child.exitCode, child.signalCode);
+        destroyStdio(child);
+        finish();
+        return;
+      }
       graceTimer = setTimeout(() => {
         if (isExited(child)) {
+          snapshot(child.exitCode, child.signalCode);
           destroyStdio(child);
           finish();
           return;
@@ -73,15 +117,11 @@ export async function stopSmokeChild(child, options = {}) {
             `Smoke backend did not exit within ${graceMs}ms after SIGTERM; sending SIGKILL`,
           );
         } catch {}
-        try {
-          const killed = child.kill('SIGKILL');
-          if (killed === false && isExited(child)) {
-            destroyStdio(child);
-            finish();
-            return;
-          }
-        } catch (error) {
-          finish(error instanceof Error ? error : new Error(String(error)));
+        const killed = signalChild(child, 'SIGKILL');
+        if (killed === false && isExited(child)) {
+          snapshot(child.exitCode, child.signalCode);
+          destroyStdio(child);
+          finish();
           return;
         }
         killTimer = setTimeout(() => {
@@ -91,24 +131,24 @@ export async function stopSmokeChild(child, options = {}) {
         }, killTimeoutMs);
       }, graceMs);
 
-      if (isExited(child)) {
+      const signaled = signalChild(child, 'SIGTERM');
+      if (signaled === false && isExited(child)) {
+        snapshot(child.exitCode, child.signalCode);
         destroyStdio(child);
         finish();
-        return;
-      }
-      try {
-        child.kill('SIGTERM');
-      } catch (error) {
-        finish(error instanceof Error ? error : new Error(String(error)));
       }
     });
     return {
       skipped: false,
       escalated,
-      exitCode: child.exitCode ?? null,
-      signal: child.signalCode ?? null,
+      exitCode: exitCode ?? child.exitCode ?? null,
+      signal: exitSignal ?? child.signalCode ?? null,
     };
   } finally {
+    // Last-resort escalation so error paths never leave a live child behind.
+    if (!isExited(child)) {
+      signalChild(child, 'SIGKILL');
+    }
     destroyStdio(child);
   }
 }

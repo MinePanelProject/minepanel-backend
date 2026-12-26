@@ -5,6 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import Dockerode from 'dockerode';
 import postgres from 'postgres';
+import { stopSmokeChild } from './stop-smoke-child.mjs';
+
+// Mirrors RCON_BOOT_BARRIER_MIN_MS (10s transport budget + 10s cooldown) from
+// src/servers/rcon-admission.service.ts; the smoke inserts its server row via
+// SQL, so it is not covered by the API's post-boot provision mark.
+const BOOT_BARRIER_MS = 20_000;
+// Extra safety margin after the observed first healthy /health response.
+const BOOT_BARRIER_MARGIN_MS = 500;
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'minepanel-backup-smoke-'));
 if (!path.isAbsolute(root) || !path.basename(root).startsWith('minepanel-backup-smoke-')) {
@@ -24,7 +32,6 @@ const tokenFile = path.join(root, 'token');
 const docker = new Dockerode({ socketPath: process.env.DOCKER_SOCKET ?? '/var/run/docker.sock' });
 let helper;
 let backend;
-let backendStartedAt = 0;
 let network;
 let sql;
 let serverId;
@@ -99,6 +106,30 @@ const waitBackend = () =>
     }
   }, 120_000, 'backend HTTP');
 
+// Anchor the boot-barrier wait to the first healthy /health response. The
+// barrier starts at backend boot (before module init and listen), so 20s after
+// a healthy /health is always past it, even on a cold/slow runner. Backoff is
+// bounded so the /health route is never hammered into the 10/min throttler.
+const waitHealthyBackend = async (timeoutMs = 60_000) => {
+  const deadline = Date.now() + timeoutMs;
+  let delay = 250;
+  let lastStatus = 'unreachable';
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/health`);
+      await response.arrayBuffer();
+      lastStatus = `HTTP ${response.status}`;
+      if (response.status === 200) return Date.now();
+    } catch {}
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(delay, remaining));
+    delay = Math.min(delay * 2, 8_000);
+  }
+  console.error(backendLogs.slice(-2000));
+  throw new Error(`backend /health never became healthy (last ${lastStatus})`);
+};
+
 const startBackend = (helperUrl, quotaValue = quota) => {
   const env = {
     ...process.env,
@@ -123,7 +154,6 @@ const startBackend = (helperUrl, quotaValue = quota) => {
     FS_BACKUP_QUOTA_BYTES: quotaValue,
   };
   delete env.MIGRATION_DATABASE_URL;
-  backendStartedAt = Date.now();
   backend = spawn('bun', ['dist/src/main.js'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   backend.stdout.on('data', (chunk) => {
     backendLogs += chunk.toString();
@@ -133,9 +163,18 @@ const startBackend = (helperUrl, quotaValue = quota) => {
   });
 };
 
-const stopBackend = async () => {
-  if (backend && backend.exitCode === null) backend.kill('SIGKILL');
+const stopBackend = async (options = {}) => {
+  const child = backend;
   backend = undefined;
+  if (!child) return;
+  const startedAt = Date.now();
+  const result = await stopSmokeChild(child, options);
+  console.log(
+    `backup smoke backend stopped elapsedMs=${Date.now() - startedAt} escalated=${result.escalated} exitCode=${result.exitCode} signal=${result.signal}`,
+  );
+  if (result.escalated) {
+    console.warn('backup smoke backend required SIGKILL during stop');
+  }
 };
 
 try {
@@ -231,6 +270,8 @@ try {
     console.error(backendLogs.slice(-3000));
     throw error;
   }
+  const healthReadyAt = await waitHealthyBackend();
+  const bootBarrierReadyAt = healthReadyAt + BOOT_BARRIER_MS + BOOT_BARRIER_MARGIN_MS;
   const setup = await backendFetch('POST', '/api/setup/init', {
     email: 'backup-smoke@example.com',
     username: 'backupsmoke',
@@ -277,17 +318,24 @@ try {
   await fs.writeFile(path.join(serverDir, 'cache', 'item'), 'cache\n');
 
   const key = crypto.randomUUID();
-  // Backend boot barrier refuses backup state changes for the first ~20s
-  // after process start. The server row is inserted directly with SQL in this
-  // smoke, so it is not covered by the API's post-boot provision mark: wait
-  // for the barrier instead of weakening it or hammering the throttled API.
-  const bootBarrierReadyAt = backendStartedAt + 22_000;
+  // Backend boot barrier refuses backup state changes for the first 20s after
+  // process start; the SQL-inserted server row is not covered by the API's
+  // provision mark. The wait is anchored to the first healthy /health response
+  // (always >= backend boot) rather than a fixed spawn offset, with a bounded
+  // 503 backoff fallback instead of weakening the barrier or hammering the
+  // throttled API.
   if (Date.now() < bootBarrierReadyAt) {
     await sleep(bootBarrierReadyAt - Date.now());
   }
-  const created = await backendFetch('POST', `/api/servers/${serverId}/backups`, {}, cookie, undefined, {
-    'Idempotency-Key': key,
-  });
+  let created;
+  const barrierRetryDelays = [1_000, 2_000, 4_000];
+  for (let attempt = 0; ; attempt += 1) {
+    created = await backendFetch('POST', `/api/servers/${serverId}/backups`, {}, cookie, undefined, {
+      'Idempotency-Key': key,
+    });
+    if (created.response.status !== 503 || attempt >= barrierRetryDelays.length) break;
+    await sleep(barrierRetryDelays[attempt]);
+  }
   if (created.response.status !== 202) {
     console.error(backendLogs.slice(-2000));
     throw new Error(`backup create ${created.response.status} ${created.text}`);
@@ -439,7 +487,7 @@ try {
   const lowHelperNetwork = await helper.inspect();
   const lowHelperIp = lowHelperNetwork.NetworkSettings.Networks[networkName]?.IPAddress;
   if (!lowHelperIp) throw new Error('low-quota helper address missing');
-  await stopBackend();
+  await stopBackend({ graceMs: 1_000 });
   startBackend(`http://${lowHelperIp}:8091`, '1');
   await waitBackend();
   const quotaKey = crypto.randomUUID();
@@ -458,7 +506,9 @@ try {
     VALUES
       (${crashBackupId}, ${serverId}, ${adminId}, ${crypto.randomUUID()}, '1.21.1', 1000, 'RUNNING', now() + interval '30 minutes')
   `;
-  await stopBackend();
+  // Deliberate crash simulation: bounded 1s SIGTERM grace then SIGKILL (no
+  // live RCON sessions exist in this SQL-seeded, stopped-server smoke).
+  await stopBackend({ graceMs: 1_000 });
   startBackend(helperUrl);
   await waitBackend();
   const recovered = await backendFetch('GET', `/api/servers/${serverId}/backups/${crashBackupId}`, undefined, cookie);
@@ -466,7 +516,11 @@ try {
 
   console.log(`backup smoke passed (${backupId}, archive ${archiveSha})`);
 } finally {
-  await stopBackend();
+  try {
+    await stopBackend();
+  } catch (error) {
+    console.warn(`backup smoke backend teardown failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
   if (helper) {
     try {
       await helper.stop();

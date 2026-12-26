@@ -1376,7 +1376,9 @@ try {
     }
     enterPhase('backend child');
     try {
-      const stopResult = await stopSmokeChild(child, { graceMs: 10_000 });
+      // Default 25s SIGTERM grace (above the 20s RCON shutdown drain) then
+      // SIGKILL escalation; bounded by the teardown watchdog.
+      const stopResult = await stopSmokeChild(child);
       if (stopResult.escalated) {
         console.warn('Smoke backend required SIGKILL during teardown');
       }

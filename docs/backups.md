@@ -319,6 +319,9 @@ row directly; the API path is covered by the PostgreSQL e2e), verifies the
 archive and manifest SHA-256 and
 the `d8-v1` exclusions independently, checks quota refusal `422`, helper-down `503` with metadata still readable,
 idempotent replay, lifecycle `409` fencing, and crash recovery to `AMBIGUOUS`. It prints no token or archive contents.
+The boot-barrier wait is anchored to the first healthy `/health` response plus the 20s barrier
+(with a bounded 503 retry fallback, never a tight retry loop against the throttled API), and backend
+stops reuse the bounded SIGTERM-grace/SIGKILL teardown helper.
 
 Local checklist before enabling:
 

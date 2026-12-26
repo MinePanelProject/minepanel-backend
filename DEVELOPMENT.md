@@ -158,10 +158,12 @@ No e2e suite creates a real Minecraft container. Real Docker coverage lives in
 isolated temporary data root and a unique bridge network, drives create → readiness → graceful RCON
 stop → delete, asserts the retained data directory, and cleans up. Teardown is bounded and logged per
 phase (socket.io clients, Docker event watcher, database, backend child, managed container, network,
-data root, event-loop drain); the backend child gets a bounded SIGTERM grace and is escalated to
-SIGKILL, and `LIFECYCLE_TEARDOWN_TIMEOUT_MS` (default 90000) fails the run non-zero with the stalled
-phase and active resource summary instead of hanging. The success line is emitted only after cleanup
-completes.
+data root, event-loop drain); the backend child gets a bounded SIGTERM grace (default 25s, above the
+20s RCON shutdown drain) and is escalated to SIGKILL, the helper settles on process exit, destroys
+stdio so an inherited pipe cannot hold the parent, keeps a no-op error listener for late errors and
+escalates SIGKILL in its `finally` if the child is still alive, and `LIFECYCLE_TEARDOWN_TIMEOUT_MS`
+(default 90000) fails the run non-zero with the stalled phase and active resource summary instead
+of hanging. The success line is emitted only after cleanup completes.
 
 ### 6.4 What to run before claiming completion
 
@@ -179,23 +181,31 @@ flags and asset-download instructions still match the repository. Editing `READM
 `docs/deployment.md`, `docker-compose.yml`, `.env.example` or `.github/workflows/ci.yml` can break
 them even when no application code changes.
 
-CI path filters skip the workflow for documentation-only changes (`README.md`, `SPEC.md`,
-`ARCHITECTURE.md`, `ROADMAP.md`, `DEVELOPMENT.md`, `AGENTS.md`, `roadmap.json`, `LICENSE`, `docs/**`,
-`.github/FUNDING.yml`, `.vscode/**`). Mixed documentation+code changes ignore the documentation
-class. The `changes` job classifies every other diff conservatively into `backend`, `rust`
-(`fs-helper/**`), `ci` (`.github/**`) or `all` (unknown paths); tags, missing base/head commits and
-empty before/unknown revisions force `all=true`. Push events to `master` or `v*` tags run the full
-gate set for any non-documentation class, while pull requests skip unrelated expensive jobs
-(backend-only PRs skip Rust; `fs-helper`-only PRs run Rust and the image job and skip backend
-test/migration/e2e/dockerfile-build). Trusted-lifecycle and publish remain push-master/tag only, so
-untrusted PRs never receive the runner Docker socket. `trusted-lifecycle` waits only on the fast
-gates (`test`, `migration`), not on `e2e`/`image`; `publish` waits on every required gate including
-`dockerfile-build`, `trusted-lifecycle`, `image` (with Trivy), `migration`, `e2e`, `rust` and
-`test`, and only runs when all of them succeed. Buildx cache scopes are explicit (`backend` for the
-backend image, `fs-helper` for the helper) to prevent cross-image cache collisions. Adding a new
-canonical Markdown file at the repository root means adding it to the workflows' `paths-ignore`
-lists and the `changes` classifier's documentation pattern; otherwise a documentation commit falls
-into the conservative `all=true` full CI run.
+CI does not filter documentation-only changes out of the workflow. The `changes` job classifies
+every event into `backend`, `rust` (`fs-helper/**`), `ci` (`.github/**`), `all` (unknown paths) and
+`docs` (`README.md`, `SPEC.md`, `ARCHITECTURE.md`, `ROADMAP.md`, `DEVELOPMENT.md`, `AGENTS.md`,
+`roadmap.json`, `LICENSE`, `docs/**`, `.github/FUNDING.yml`, `.vscode/**`). A docs-only event runs
+only `changes` and the fast `docs-contract` job (`check:scripts` + `check:deployment`, no install or
+heavy jobs), so README/`docs/**`/Caddyfile contract inputs are still validated. Mixed
+documentation+code changes set both `docs` and the code class (docs-contract plus the relevant code
+gates). Tags, missing base/head commits and empty before/unknown revisions force `all=true`. Push
+events to `master` or `v*` tags run the full gate set for any non-documentation class, while pull
+requests skip unrelated expensive jobs (backend-only PRs skip Rust; `fs-helper`-only PRs run Rust
+and the image job and skip backend test/migration/e2e/dockerfile-build). Trusted-lifecycle and
+publish remain push-master/tag only, so untrusted PRs never receive the runner Docker socket.
+PR-built image smokes (`image`, `dockerfile-build`) run on the default bridge network, reach the
+runner-published PostgreSQL service via `host.docker.internal:host-gateway`, publish health only on
+`127.0.0.1:3000` and never mount the Docker socket; only the trusted push-only `publish` smoke keeps
+`--network host` alongside the daemon socket. `concurrency` cancels superseded pull-request runs
+(`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`) while `master`/tag runs serialize,
+so a newer push cannot cancel an in-flight `trusted-lifecycle` or `publish` run. `trusted-lifecycle`
+waits only on the fast gates (`test`, `migration`), not on `e2e`/`image`; `publish` waits on every
+required gate including `dockerfile-build`, `trusted-lifecycle`, `image` (with Trivy), `migration`,
+`e2e`, `rust` and `test`, and only runs when all of them succeed. Buildx cache scopes are explicit
+(`backend` for the backend image, `fs-helper` for the helper) to prevent cross-image cache
+collisions. Adding a new canonical Markdown file at the repository root means adding it to the
+`changes` classifier's documentation pattern; otherwise a documentation commit falls into the
+conservative `all=true` full CI run.
 
 ---
 

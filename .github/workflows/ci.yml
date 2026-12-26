@@ -2,40 +2,18 @@ name: CI
 
 on:
   pull_request:
-    paths-ignore:
-      - README.md
-      - SPEC.md
-      - ARCHITECTURE.md
-      - ROADMAP.md
-      - DEVELOPMENT.md
-      - AGENTS.md
-      - roadmap.json
-      - LICENSE
-      - docs/**
-      - .github/FUNDING.yml
-      - .vscode/**
   push:
     branches: [master]
     tags: ['v*']
-    paths-ignore:
-      - README.md
-      - SPEC.md
-      - ARCHITECTURE.md
-      - ROADMAP.md
-      - DEVELOPMENT.md
-      - AGENTS.md
-      - roadmap.json
-      - LICENSE
-      - docs/**
-      - .github/FUNDING.yml
-      - .vscode/**
 
 permissions:
   contents: read
 
+# PRs supersede each other; master/tag runs serialize so a newer run never
+# cancels a publish/trusted-lifecycle run mid-flight.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
@@ -46,6 +24,7 @@ jobs:
       rust: ${{ steps.classify.outputs.rust }}
       ci: ${{ steps.classify.outputs.ci }}
       all: ${{ steps.classify.outputs.all }}
+      docs: ${{ steps.classify.outputs.docs }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,6 +46,7 @@ jobs:
           rust=false
           ci=false
           all=false
+          docs=false
           if [ "$EVENT_NAME" = "pull_request" ]; then
             base="$PR_BASE"
             head="$PR_HEAD"
@@ -87,6 +67,7 @@ jobs:
                 [ -z "$file" ] && continue
                 case "$file" in
                   README.md|SPEC.md|ARCHITECTURE.md|ROADMAP.md|DEVELOPMENT.md|AGENTS.md|roadmap.json|LICENSE|docs/*|.github/FUNDING.yml|.vscode/*)
+                    docs=true
                     ;;
                   fs-helper/*)
                     rust=true
@@ -99,7 +80,6 @@ jobs:
                     ;;
                   *)
                     all=true
-                    break
                     ;;
                 esac
               done <<< "$files"
@@ -109,7 +89,31 @@ jobs:
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "ci=$ci" >> "$GITHUB_OUTPUT"
           echo "all=$all" >> "$GITHUB_OUTPUT"
-          echo "path classes: backend=$backend rust=$rust ci=$ci all=$all"
+          echo "docs=$docs" >> "$GITHUB_OUTPUT"
+          echo "path classes: backend=$backend rust=$rust ci=$ci all=$all docs=$docs"
+
+  docs-contract:
+    needs: [changes]
+    if: ${{ success() && needs.changes.outputs.docs == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+
+      # Documentation and README/Caddyfile inputs are validated by these two
+      # dependency-free contract scripts; no install, lint or tests run here so
+      # docs-only events stay fast while contract inputs are still enforced.
+      - name: Package-script contract check
+        run: bun run check:scripts
+
+      - name: Deployment contract check
+        run: bun run check:deployment
 
   test:
     needs: [changes]
@@ -358,12 +362,16 @@ jobs:
 
       - name: Run one-shot migrate smoke (role provisioning + migrations)
         run: |
-          migrate_output=$(docker run --rm --network host \
+          # Default bridge network plus host-gateway: the container reaches the
+          # service PostgreSQL published on the runner without sharing the
+          # runner's network namespace.
+          migrate_output=$(docker run --rm \
+            --add-host=host.docker.internal:host-gateway \
             --cap-drop ALL --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
             -e NODE_ENV=production \
-            -e ADMIN_DATABASE_URL=postgresql://minepanel:minepanel@localhost:5432/minepanel \
-            -e MIGRATION_DATABASE_URL=postgresql://minepanel_owner:owner_smoke_pass@localhost:5432/minepanel \
-            -e DATABASE_URL=postgresql://minepanel_app:app_smoke_pass@localhost:5432/minepanel \
+            -e ADMIN_DATABASE_URL=postgresql://minepanel:minepanel@host.docker.internal:5432/minepanel \
+            -e MIGRATION_DATABASE_URL=postgresql://minepanel_owner:owner_smoke_pass@host.docker.internal:5432/minepanel \
+            -e DATABASE_URL=postgresql://minepanel_app:app_smoke_pass@host.docker.internal:5432/minepanel \
             minepanel-backend:smoke bun dist/src/db/migrate-cli.js 2>&1)
           printf '%s\n' "$migrate_output"
           printf '%s\n' "$migrate_output" | grep -F 'Database migrations complete'
@@ -375,10 +383,12 @@ jobs:
           # without one; this proves migrations finish before listen and the
           # HTTP layer responds. The daemon-backed health-200 smoke runs in the
           # trusted publish job only.
-          docker run -d --name minepanel-smoke --network host \
+          docker run -d --name minepanel-smoke \
+            --add-host=host.docker.internal:host-gateway \
+            -p 127.0.0.1:3000:3000 \
             --cap-drop ALL --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
             -e NODE_ENV=production \
-            -e DATABASE_URL=postgresql://minepanel_app:app_smoke_pass@localhost:5432/minepanel \
+            -e DATABASE_URL=postgresql://minepanel_app:app_smoke_pass@host.docker.internal:5432/minepanel \
             -e JWT_SECRET=smoke-jwt-secret-must-be-at-least-some-characters-long \
             -e JWT_EXPIRES_IN=15m \
             -e ENCRYPTION_KEY=0000000000000000000000000000000000000000000000000000000000000000 \
@@ -493,22 +503,25 @@ jobs:
 
       - name: Run one-shot migrate smoke (stock-built image)
         run: |
-          migrate_output=$(docker run --rm --network host \
+          migrate_output=$(docker run --rm \
+            --add-host=host.docker.internal:host-gateway \
             --cap-drop ALL --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
             -e NODE_ENV=production \
-            -e ADMIN_DATABASE_URL=postgresql://minepanel:ci-smoke-pass@localhost:5432/minepanel \
-            -e MIGRATION_DATABASE_URL=postgresql://minepanel_owner:ci-smoke-pass@localhost:5432/minepanel \
-            -e DATABASE_URL=postgresql://minepanel_app:ci-smoke-pass@localhost:5432/minepanel \
+            -e ADMIN_DATABASE_URL=postgresql://minepanel:ci-smoke-pass@host.docker.internal:5432/minepanel \
+            -e MIGRATION_DATABASE_URL=postgresql://minepanel_owner:ci-smoke-pass@host.docker.internal:5432/minepanel \
+            -e DATABASE_URL=postgresql://minepanel_app:ci-smoke-pass@host.docker.internal:5432/minepanel \
             minepanel-backend:dockerfile bun dist/src/db/migrate-cli.js 2>&1)
           printf '%s\n' "$migrate_output"
           printf '%s\n' "$migrate_output" | grep -F 'Database migrations complete'
 
       - name: Smoke test stock-built container (degraded mode, no daemon access)
         run: |
-          docker run -d --name minepanel-dockerfile-smoke --network host \
+          docker run -d --name minepanel-dockerfile-smoke \
+            --add-host=host.docker.internal:host-gateway \
+            -p 127.0.0.1:3000:3000 \
             --cap-drop ALL --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
             -e NODE_ENV=production \
-            -e DATABASE_URL=postgresql://minepanel_app:ci-smoke-pass@localhost:5432/minepanel \
+            -e DATABASE_URL=postgresql://minepanel_app:ci-smoke-pass@host.docker.internal:5432/minepanel \
             -e JWT_SECRET=dockerfile-smoke-jwt-secret-long-enough \
             -e JWT_EXPIRES_IN=15m \
             -e ENCRYPTION_KEY=0000000000000000000000000000000000000000000000000000000000000000 \
@@ -695,7 +708,9 @@ jobs:
         run: |
           # trusted-push job: mounting the runner socket here is the same trust
           # boundary as the runner executing the publish steps (PRs never see a
-          # daemon — the image job runs degraded-mode only)
+          # daemon — the image job runs degraded-mode only). Host networking is
+          # kept only here (push-only): this release smoke mirrors the Compose
+          # loopback-Postgres + daemon topology; PR-built images run on bridge.
           docker run -d --name minepanel-release-smoke --network host \
             --cap-drop ALL --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
             --group-add "$(stat -c '%g' /var/run/docker.sock)" \
