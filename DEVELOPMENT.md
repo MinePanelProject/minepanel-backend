@@ -222,8 +222,13 @@ node scripts/install-git-hooks.mjs --check     # or: bun run hooks:check
 * The installer writes `pre-push` into the repository's common hooks directory (shared by the main
   checkout and every linked worktree) and never changes git configuration (local, worktree or
   global). A pre-existing `core.hooksPath` is reported and left untouched; the installer fails
-  clearly instead of silently bypassing hooks. An unrelated existing `pre-push` is moved to a
-  `pre-push.pre-minepanel-*` backup and chained before the tracked hook with its stdin replayed.
+  clearly instead of silently bypassing hooks. The most recently preserved unmanaged `pre-push`
+  hook is kept as the single chained `pre-push.pre-minepanel-legacy` hook (its stdin is replayed)
+  and runs before the tracked hook. Older preserved hooks are archived as
+  `pre-push.pre-minepanel-legacy-<hash>` and are never chained, so repeated installs cannot
+  accumulate multiple old hooks. A preserved hook that is not executable (or a dangling symlink) is
+  ignored with a warning instead of failing every push, and an existing `pre-push` symlink
+  (including a dangling one) is preserved rather than silently overwritten.
 * The dispatcher resolves the active worktree at push time and fails closed when that checkout or
   the outgoing commit tree lacks an executable `.githooks/pre-push` (old branches must merge or
   rebase onto `master`; there is no silent skip and no bypass environment variable). Never use
@@ -233,8 +238,9 @@ node scripts/install-git-hooks.mjs --check     # or: bun run hooks:check
   checkout and a tip different from `HEAD` are supported. Malformed input, unresolvable objects,
   deletions mixed with updates, tags, new branches without a merge-base, unknown path classes and
   security-sensitive paths take the conservative full fallback.
-* Docs-only branch updates run only the docs contract checks (`check:scripts` and
-  `check:deployment`) on the pushed tree. Code pushes run the fast gate on a fresh worktree:
+* Documentation-only branch updates run only the docs contract checks (`check:scripts` and
+  `check:deployment`) on the pushed tree; this fast path is never taken for pushes to `master`,
+  which always run the full gate. Code pushes run the fast gate on a fresh worktree:
   `bun install --frozen-lockfile`, `check:scripts`, `check:deployment`, `test:scripts`, anti-slop
   rule tests, `lint:ci` and `build` in parallel, the sealed-enrollment dist gate, `smoke:totp`, and
   related unit tests (`jest --runInBand --findRelatedTests`; full unit suite when the base is
@@ -258,11 +264,16 @@ node scripts/install-git-hooks.mjs --check     # or: bun run hooks:check
   and unsupported Docker coverage are never recorded as passes. A per-repository lock serialises
   concurrent validations and recovers dead-PID locks; temporary worktrees, containers, volumes and
   data roots are always removed, including on failure.
-* The hook has bounded per-command timeouts, prints redacted failure tails (URL credentials and
-  token-like values are redacted), never prints environment/secrets, never commits or pushes.
-  `bun run test:scripts` covers the installer (idempotency, linked worktrees, subdirectories,
-  legacy hooks, existing hooks path, missing tracked hook) and the hook (docs path, full fast gate,
-  failure/no-cache, cache hits, classification fallbacks, locks, dispatcher end-to-end).
+* The hook has bounded per-command timeouts: a command that outlives its timeout is terminated with
+  SIGTERM, then SIGKILL after a short grace, and the hook settles within a bounded stdio drain
+  deadline even when an escaped grandchild keeps stdout/stderr open, so validation fails instead of
+  hanging. It prints redacted failure tails (URL credentials and token-like values are redacted),
+  never prints environment/secrets, never commits or pushes. `bun run test:scripts` covers the
+  installer (idempotency, linked worktrees, subdirectories, single active legacy hook, archived and
+  non-executable legacy hooks, dangling symlink, existing hooks path, missing tracked hook) and the
+  hook (docs path, full fast gate, failure/no-cache, cache hits, classification fallbacks including
+  docs-only `master` pushes, locks, redaction, timeout bound, stale-resource cleanup, dispatcher
+  end-to-end).
 
 ### 6.6 Push batching and CI ownership
 

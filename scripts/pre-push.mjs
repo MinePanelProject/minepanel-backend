@@ -150,12 +150,16 @@ export const isBackendClassPath = (relativePath) => {
   return false;
 };
 
+const isRustPath = (relativePath) => relativePath.startsWith('fs-helper/');
+
+const isCiClassPath = (relativePath) =>
+  relativePath.startsWith('.github/') || relativePath.startsWith('.githooks/');
+
+const isSourceOrTestPath = (relativePath) =>
+  relativePath.startsWith('src/') || relativePath.startsWith('test/');
+
 export const isKnownPath = (relativePath) =>
-  isDocsPath(relativePath) ||
-  relativePath.startsWith('fs-helper/') ||
-  relativePath.startsWith('.github/') ||
-  relativePath.startsWith('.githooks/') ||
-  isBackendClassPath(relativePath);
+  isDocsPath(relativePath) || isRustPath(relativePath) || isCiClassPath(relativePath) || isBackendClassPath(relativePath);
 
 export const isSecurityPath = (relativePath) =>
   SECURITY_PREFIXES.some((prefix) => relativePath.startsWith(prefix)) ||
@@ -167,38 +171,33 @@ export const isDbPath = (relativePath) =>
   relativePath.startsWith('test/database-') ||
   relativePath === 'test/test-database.ts';
 
-export const isDockerPath = (relativePath) =>
+const isDockerConfigPath = (relativePath) =>
   relativePath === 'Dockerfile' ||
   relativePath === '.dockerignore' ||
   /^docker-compose[^/]*\.ya?ml$/u.test(relativePath) ||
-  relativePath.startsWith('Caddyfile') ||
+  relativePath.startsWith('Caddyfile');
+
+export const isDockerPath = (relativePath) =>
+  isDockerConfigPath(relativePath) ||
   relativePath === 'scripts/docker-lifecycle-smoke.mjs' ||
   relativePath === 'scripts/backup-smoke.mjs' ||
   relativePath === 'scripts/stop-smoke-child.mjs' ||
   relativePath.startsWith('src/docker/');
 
 const isContractInputPath = (relativePath) =>
-  relativePath === 'Dockerfile' ||
-  relativePath === '.dockerignore' ||
-  /^docker-compose[^/]*\.ya?ml$/u.test(relativePath) ||
-  relativePath.startsWith('Caddyfile') ||
+  isDockerConfigPath(relativePath) ||
   relativePath === 'scripts/check-deployment-contract.mjs' ||
   relativePath === '.github/workflows/ci.yml';
 
 const isToolingClassPath = (relativePath) =>
-  relativePath.startsWith('.github/') ||
-  relativePath.startsWith('.githooks/') ||
+  isCiClassPath(relativePath) ||
   relativePath.startsWith('scripts/') ||
   relativePath.startsWith('tools/') ||
   relativePath === 'package.json' ||
   relativePath === 'bun.lock' ||
   relativePath === 'bun.lockb' ||
   relativePath === '.env.example' ||
-  relativePath === 'Dockerfile' ||
-  relativePath === '.dockerignore' ||
-  relativePath === 'Caddyfile' ||
-  relativePath.startsWith('Caddyfile.') ||
-  /^docker-compose[^/]*\.ya?ml$/u.test(relativePath) ||
+  isDockerConfigPath(relativePath) ||
   relativePath === 'drizzle.config.ts' ||
   relativePath === 'oxlint.config.ts' ||
   relativePath === 'nest-cli.json' ||
@@ -269,7 +268,8 @@ const mergeBaseFor = (root, tip, extraEnv) => {
 /**
  * Classify every outgoing ref from the actual stdin payload.
  * A docs fast path is only taken for a single existing branch update whose
- * whole diff is documentation; every other case takes the full gate, and
+ * whole diff is documentation and which does not target master; every other
+ * case takes the full gate, and
  * unknown bases, tags, mixed pushes, unsupported refs, unknown path classes
  * and security-sensitive paths force the conservative full integration tier.
  */
@@ -325,6 +325,7 @@ export const classifyPush = ({ root, refs, extraEnv }) => {
       !mixed &&
       isBranchRef &&
       !isNewBranch &&
+      !targetsMaster &&
       changedKnown &&
       changedPaths.every((entry) => isDocsPath(entry)) &&
       !security &&
@@ -394,12 +395,12 @@ export const selectIntegrationPlan = (entry) => {
   const has = (predicate) => Array.isArray(paths) && paths.some(predicate);
   const fullAll = entry.fullIntegration === true;
   const touchesDb = has(isDbPath);
-  const touchesBackend = has((p) => p.startsWith('src/') || p.startsWith('test/'));
-  const touchesRust = has((p) => p.startsWith('fs-helper/'));
+  const touchesBackend = has(isSourceOrTestPath);
+  const touchesRust = has(isRustPath);
   const touchesDocker = has(isDockerPath);
   const touchesContract = has(isContractInputPath);
   const touchesTooling = has(isToolingClassPath);
-  const touchesCiClass = has((p) => p.startsWith('.github/') || p.startsWith('.githooks/'));
+  const touchesCiClass = has(isCiClassPath);
   const backendClass = touchesBackend || touchesDb || touchesTooling || touchesDocker || touchesContract;
   const applicable = fullAll || backendClass || touchesRust || touchesCiClass;
 
@@ -453,7 +454,7 @@ export const selectIntegrationPlan = (entry) => {
   };
 };
 
-const redactText = (text) =>
+export const redactText = (text) =>
   String(text)
     .replace(/postgres(?:ql)?:\/\/[^\s'"<>]+/giu, (match) => {
       try {
@@ -555,6 +556,8 @@ const resolveExecutable = (name) => {
   executableCache.set(name, null);
   return null;
 };
+
+export const resetExecutableCache = () => executableCache.clear();
 
 const syncCommand = (command, args, { timeoutMs = 5000, cwd, env } = {}) => {
   const result = spawnSync(command, args, {
@@ -860,7 +863,10 @@ const killChildGroup = (child, signal) => {
   }
 };
 
-const runCommand = (command, args, { cwd, env, timeoutMs, signal, maxBuffer = 4 * 1024 * 1024 }) =>
+const TERMINATE_GRACE_MS = 2_000;
+const DRAIN_DEADLINE_MS = 2_000;
+
+export const runCommand = (command, args, { cwd, env, timeoutMs, signal, maxBuffer = 4 * 1024 * 1024 }) =>
   new Promise((resolve) => {
     const startedAt = Date.now();
     let child;
@@ -891,11 +897,13 @@ const runCommand = (command, args, { cwd, env, timeoutMs, signal, maxBuffer = 4 
     let timedOut = false;
     let aborted = false;
     let killTimer = null;
+    let drainTimer = null;
 
     const cleanup = () => {
       activeChildren.delete(child);
       clearTimeout(timeoutTimer);
       if (killTimer !== null) clearTimeout(killTimer);
+      if (drainTimer !== null) clearTimeout(drainTimer);
       signal?.removeEventListener('abort', onAbort);
     };
     const finish = (status, exitSignal, error) => {
@@ -913,12 +921,40 @@ const runCommand = (command, args, { cwd, env, timeoutMs, signal, maxBuffer = 4 
         durationMs: Date.now() - startedAt,
       });
     };
-    const terminate = () => {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      killChildGroup(child, 'SIGTERM');
-      killTimer = setTimeout(() => {
+    // A grandchild that escaped the process group can keep stdout/stderr open
+    // after the direct child exited or was SIGKILLed, so 'close' may never
+    // fire. Once the child has exited (or termination started) settle within a
+    // bounded drain deadline, destroying the pipes instead of hanging.
+    const destroyStdio = () => {
+      for (const stream of [child.stdout, child.stderr]) {
+        try {
+          stream?.removeAllListeners('data');
+          stream?.destroy();
+        } catch {}
+      }
+    };
+    const scheduleDrainDeadline = () => {
+      if (settled || drainTimer !== null) return;
+      drainTimer = setTimeout(() => {
+        drainTimer = null;
         killChildGroup(child, 'SIGKILL');
-      }, 2_000);
+        destroyStdio();
+        finish(child.exitCode ?? null, child.signalCode ?? 'SIGKILL');
+      }, DRAIN_DEADLINE_MS);
+    };
+    const terminate = () => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        scheduleDrainDeadline();
+        return;
+      }
+      killChildGroup(child, 'SIGTERM');
+      if (killTimer === null) {
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          killChildGroup(child, 'SIGKILL');
+          scheduleDrainDeadline();
+        }, TERMINATE_GRACE_MS);
+      }
     };
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
@@ -938,6 +974,7 @@ const runCommand = (command, args, { cwd, env, timeoutMs, signal, maxBuffer = 4 
       stderr = appendCapped(stderr, chunk.toString(), maxBuffer);
     });
     child.on('error', (error) => finish(null, null, error));
+    child.on('exit', () => scheduleDrainDeadline());
     child.on('close', (code, exitSignal) => finish(code, exitSignal));
   });
 
@@ -1765,10 +1802,7 @@ const runIntegrationTier = async (state, worktree, entry, plan) => {
 };
 
 const refSummary = (entry) => {
-  const refs =
-    entry.localRef.includes(',') || entry.remoteRef.includes(',')
-      ? `${entry.localRef} -> ${entry.remoteRef}`
-      : `${entry.localRef} -> ${entry.remoteRef}`;
+  const refs = `${entry.localRef} -> ${entry.remoteRef}`;
   const changed = entry.changedKnown ? `${entry.changedPaths.length} changed path(s)` : 'unknown diff';
   const reasons = entry.reasons.length > 0 ? `; ${entry.reasons.join(', ')}` : '';
   return `${refs} ${entry.tip.slice(0, 12)} (${entry.tier}; ${changed}${reasons})`;

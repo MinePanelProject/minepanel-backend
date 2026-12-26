@@ -13,6 +13,9 @@ import {
   computeCacheKey,
   isDocsPath,
   parsePrePushInput,
+  redactText,
+  resetExecutableCache,
+  runCommand,
   selectIntegrationPlan,
   executePrePush,
 } from './pre-push.mjs';
@@ -456,8 +459,16 @@ test('tags, mixed refs, security-sensitive and unknown paths force conservative 
       },
     ],
   }).validations[0];
-  assert.equal(masterDocs.tier, 'docs');
-  assert.equal(selectIntegrationPlan(masterDocs).applicable, false);
+  assert.equal(masterDocs.tier, 'full');
+  assert.equal(masterDocs.targetsMaster, true);
+  assert.equal(masterDocs.fullIntegration, true);
+  assert.ok(masterDocs.reasons.includes('push targets master'));
+  const masterPlan = selectIntegrationPlan(masterDocs);
+  assert.equal(masterPlan.applicable, true);
+  assert.equal(masterPlan.migration, true);
+  assert.equal(masterPlan.e2eMode, 'all');
+  assert.equal(masterPlan.rust, true);
+  assert.equal(masterPlan.docker, true);
 });
 
 test('cache key includes immutable OID, scope, hook/script hash, platform, tier and tool versions', () => {
@@ -575,4 +586,142 @@ test('tracked shim fails clearly when the orchestrator script is missing', () =>
   assert.equal(result.status, 1);
   assert.match(result.stderr, /missing .*scripts\/pre-push\.mjs/u);
   assert.match(result.stderr, /refusing to skip validation/u);
+});
+
+test('redaction removes database credentials, bearer tokens and secret key/value pairs', () => {
+  const text = [
+    'connect postgresql://minepanel_app:s3cr3t-pass@127.0.0.1:5432/minepanel_app failed',
+    'DATABASE_URL=postgres://owner:ownerpass@127.0.0.1:55432/owner',
+    'Authorization: Bearer abc123.def-456_ghi',
+    'password=hunter2 token: tok123 JWT_SECRET=supersecret',
+    'unparseable postgresql://[bad',
+  ].join('\n');
+  const redacted = redactText(text);
+  for (const secret of ['s3cr3t-pass', 'ownerpass', 'abc123', 'hunter2', 'tok123', 'supersecret']) {
+    assert.equal(redacted.includes(secret), false, `${secret} leaked in: ${redacted}`);
+  }
+  assert.match(redacted, /postgresql:\/\/\[redacted\]@127\.0\.0\.1:5432\/minepanel_app/u);
+  assert.match(redacted, /Authorization: Bearer \[redacted\]/u);
+  assert.match(redacted, /password=\[redacted\]/u);
+  assert.match(redacted, /token: \[redacted\]/u);
+});
+
+test('runCommand settles within a bounded deadline when a grandchild keeps stdio open', async () => {
+  const dir = fs.mkdtempSync(path.join(tempBase, 'timeout-'));
+  const pidFile = path.join(dir, 'grandchild.pid');
+  const script = path.join(dir, 'stubborn.mjs');
+  fs.writeFileSync(
+    script,
+    `import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+const grandchild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+  detached: true,
+  stdio: ['ignore', 'inherit', 'inherit'],
+});
+fs.writeFileSync(process.env.GRANDCHILD_PID_FILE, String(grandchild.pid));
+grandchild.unref();
+setInterval(() => {}, 1000);
+`,
+  );
+  const startedAt = Date.now();
+  const result = await runCommand(process.execPath, [script], {
+    cwd: dir,
+    env: { ...process.env, GRANDCHILD_PID_FILE: pidFile },
+    timeoutMs: 500,
+  });
+  const elapsed = Date.now() - startedAt;
+  try {
+    process.kill(Number(fs.readFileSync(pidFile, 'utf8').trim()), 'SIGKILL');
+  } catch {}
+  assert.equal(result.timedOut, true);
+  assert.equal(result.aborted, false);
+  assert.notEqual(result.status, 0);
+  assert.ok(elapsed >= 500, `settled before the timeout: ${elapsed}ms`);
+  assert.ok(elapsed < 8_000, `settled past the bounded drain deadline: ${elapsed}ms`);
+});
+
+test('integration plan selection maps changed path classes to tiers', () => {
+  const entry = (paths, overrides = {}) => ({
+    tier: 'full',
+    fullIntegration: false,
+    targetsMaster: false,
+    isTag: false,
+    reasons: [],
+    changedPaths: paths,
+    ...overrides,
+  });
+  const docsPaths = selectIntegrationPlan(entry(['README.md', 'docs/deployment.md']));
+  assert.equal(docsPaths.applicable, false);
+  assert.equal(docsPaths.e2eMode, 'none');
+
+  const db = selectIntegrationPlan(entry(['drizzle/0012_add_table.sql']));
+  assert.equal(db.applicable, true);
+  assert.equal(db.migration, true);
+  assert.equal(db.e2eMode, 'related');
+  assert.equal(db.rust, false);
+  assert.equal(db.docker, true);
+
+  const rust = selectIntegrationPlan(entry(['fs-helper/src/lib.rs']));
+  assert.equal(rust.applicable, true);
+  assert.equal(rust.rust, true);
+  assert.equal(rust.migration, false);
+  assert.equal(rust.e2eMode, 'none');
+  assert.equal(rust.docker, false);
+
+  const tooling = selectIntegrationPlan(entry(['scripts/pre-push.mjs']));
+  assert.equal(tooling.applicable, true);
+  assert.equal(tooling.migration, true);
+  assert.equal(tooling.e2eMode, 'related');
+  assert.equal(tooling.rust, false);
+  assert.equal(tooling.docker, false);
+
+  const docsTier = selectIntegrationPlan(entry(['README.md'], { tier: 'docs' }));
+  assert.equal(docsTier.applicable, false);
+  assert.equal(docsTier.reason, 'docs-only fast path');
+});
+
+test('stale temporary worktrees and disposable PostgreSQL containers are cleaned before validation', async () => {
+  const repo = createStubRepo();
+  const tip = repo.commit({ 'README.md': 'stale cleanup docs\n' }, 'stale cleanup', { branch: 'feature/cleanup' });
+
+  const cacheRoot = cacheRootFor(repo.dir);
+  const staleDir = path.join(cacheRoot, 'tmp', 'wt-stale-test');
+  fs.mkdirSync(path.dirname(staleDir), { recursive: true });
+  git(repo.dir, 'worktree', 'add', '--detach', '-q', staleDir, repo.base);
+  assert.equal(fs.existsSync(staleDir), true);
+
+  const binDir = fs.mkdtempSync(path.join(tempBase, 'docker-bin-'));
+  const dockerTrace = path.join(binDir, 'docker.trace');
+  fs.writeFileSync(dockerTrace, '');
+  const dockerStub = path.join(binDir, 'docker');
+  fs.writeFileSync(
+    dockerStub,
+    `#!/usr/bin/env bash
+case "$1" in
+  ps) printf 'mpph-prepush-stale|999999\\n' ;;
+  rm) printf 'rm %s\\n' "$*" >> ${JSON.stringify(dockerTrace)} ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  fs.chmodSync(dockerStub, 0o755);
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${binDir}${path.delimiter}${originalPath ?? ''}`;
+  resetExecutableCache();
+  try {
+    const result = await runHook(repo, refLine('refs/heads/feature/cleanup', tip, 'refs/heads/feature/cleanup', repo.base), {
+      fingerprint: { ...getFingerprint(), dockerServerVersion: '29.9.3' },
+    });
+    assert.equal(result.error, null, result.error?.message);
+    assert.equal(result.result.exitCode, 0);
+    const logs = result.logs.join('\n');
+    assert.match(logs, /cleaning stale temporary worktree/u);
+    assert.match(logs, /cleaning stale disposable PostgreSQL container mpph-prepush-stale/u);
+    assert.equal(fs.existsSync(staleDir), false);
+    assert.match(fs.readFileSync(dockerTrace, 'utf8'), /rm -f -v mpph-prepush-stale/u);
+  } finally {
+    resetExecutableCache();
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+  }
 });

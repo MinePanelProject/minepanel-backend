@@ -6,7 +6,8 @@
 // and never changes any git config, global or local. The dispatcher resolves
 // the active worktree's tracked .githooks/pre-push at push time and fails
 // closed when a branch predates that tracked hook. Existing unrelated hooks
-// and existing legacy pre-push hooks are preserved and chained.
+// and one active legacy pre-push hook are preserved and chained; older
+// preserved hooks are archived and never chained.
 
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -41,32 +42,85 @@ if [ ! -f "$hook" ] || [ ! -x "$hook" ]; then
   exit 1
 fi
 
-shopt -s nullglob
-legacy_files=("$hooks_dir"/${LEGACY_PREFIX}*)
-if (( \${#legacy_files[@]} > 0 )); then
+legacy="$hooks_dir/${LEGACY_CANONICAL}"
+if [ -f "$legacy" ] && [ -x "$legacy" ]; then
   stdin_file=$(mktemp "\${TMPDIR:-/tmp}/minepanel-pre-push-stdin.XXXXXX") || {
     printf 'pre-push: cannot create temporary stdin file\\n' >&2
     exit 1
   }
   cat >"$stdin_file"
-  for legacy in "\${legacy_files[@]}"; do
-    if [ ! -x "$legacy" ]; then
-      rm -f "$stdin_file"
-      printf 'pre-push: preserved legacy hook %s is not executable\\n' "$legacy" >&2
-      exit 1
-    fi
-    "$legacy" "$@" <"$stdin_file" || {
-      status=$?
-      rm -f "$stdin_file"
-      exit "$status"
-    }
-  done
+  status=0
+  "$legacy" "$@" <"$stdin_file" || status=$?
+  if [ "$status" -ne 0 ]; then
+    rm -f "$stdin_file"
+    exit "$status"
+  fi
   exec 3<"$stdin_file"
   rm -f "$stdin_file"
   exec "$hook" "$@" <&3
+elif [ -e "$legacy" ] || [ -L "$legacy" ]; then
+  printf 'pre-push: ignoring non-executable preserved legacy hook %s\\n' "$legacy" >&2
 fi
 exec "$hook" "$@"
 `;
+
+const lstatOrNull = (file) => {
+  try {
+    return fs.lstatSync(file);
+  } catch {
+    return null;
+  }
+};
+
+const legacyEntry = (file) => {
+  const stat = lstatOrNull(file);
+  if (stat === null) return null;
+  try {
+    if (stat.isSymbolicLink()) return { isSymlink: true, content: fs.readlinkSync(file) };
+    if (stat.isFile()) return { isSymlink: false, content: fs.readFileSync(file, 'utf8') };
+  } catch {
+    return null;
+  }
+  return null;
+};
+
+const sameLegacyEntry = (a, b) =>
+  a !== null && b !== null && a.isSymlink === b.isSymlink && a.content === b.content;
+
+const legacyHash = (entry) => crypto.createHash('sha256').update(entry.content).digest('hex').slice(0, 8);
+
+const archiveSlotFor = (hooksDir, entry) => {
+  const base = path.join(hooksDir, `${LEGACY_PREFIX}legacy-${legacyHash(entry)}`);
+  for (let index = 1; ; index += 1) {
+    const candidate = index === 1 ? base : `${base}-${index}`;
+    if (lstatOrNull(candidate) === null) return candidate;
+    if (sameLegacyEntry(legacyEntry(candidate), entry)) return candidate;
+  }
+};
+
+const preserveExistingHook = (hooksDir, hookPath) => {
+  const incoming = legacyEntry(hookPath);
+  if (incoming === null) {
+    throw new Error(`${hookPath} exists and is not a regular file or symlink; refusing to replace it`);
+  }
+  const canonical = path.join(hooksDir, LEGACY_CANONICAL);
+  const active = legacyEntry(canonical);
+  if (active === null && lstatOrNull(canonical) !== null) {
+    throw new Error(`${canonical} exists and is not a regular file or symlink; refusing to chain it`);
+  }
+  if (active !== null && !sameLegacyEntry(active, incoming)) {
+    // Keep exactly one active legacy hook: archive the previous one under its hash.
+    const archive = archiveSlotFor(hooksDir, active);
+    if (!sameLegacyEntry(legacyEntry(archive), active)) fs.renameSync(canonical, archive);
+  }
+  if (sameLegacyEntry(legacyEntry(canonical), incoming)) {
+    // The identical legacy hook is already the active preserved hook.
+    fs.rmSync(hookPath, { force: true });
+  } else {
+    fs.renameSync(hookPath, canonical);
+  }
+  return path.basename(canonical);
+};
 
 const repoContext = (cwd) => {
   const topResult = git(cwd, ['rev-parse', '--show-toplevel']);
@@ -135,43 +189,16 @@ export const installRepository = (cwd) => {
   const content = dispatcherContent();
 
   let backup = null;
-  if (fs.existsSync(hookPath)) {
+  const hookStat = lstatOrNull(hookPath);
+  if (hookStat !== null) {
     const existing = readIfRegular(hookPath);
-    if (existing === null) {
-      if (fs.lstatSync(hookPath).isSymbolicLink()) {
-        // Preserve symlinked unmanaged hooks by moving the link to a legacy slot.
-      } else {
-        throw new Error(`${hookPath} exists and is not a regular file or symlink; refusing to replace it`);
-      }
+    // lstat-based check: a dangling symlink is still an existing hook and must
+    // be preserved instead of silently overwritten.
+    if (existing === null && !hookStat.isSymbolicLink()) {
+      throw new Error(`${hookPath} exists and is not a regular file or symlink; refusing to replace it`);
     }
     if (existing === null || !existing.includes(DISPATCHER_MARKER)) {
-      const isSymlink = existing === null;
-      const legacyContent = isSymlink ? fs.readlinkSync(hookPath) : existing;
-      const contentHash = crypto.createHash('sha256').update(legacyContent).digest('hex').slice(0, 8);
-      const matchesCandidate = (candidate) => {
-        try {
-          if (isSymlink) {
-            return fs.lstatSync(candidate).isSymbolicLink() && fs.readlinkSync(candidate) === legacyContent;
-          }
-          return readIfRegular(candidate) === legacyContent;
-        } catch {
-          return false;
-        }
-      };
-      let candidate = path.join(hooksDir, LEGACY_CANONICAL);
-      if (fs.existsSync(candidate) && !matchesCandidate(candidate)) {
-        candidate = path.join(hooksDir, `${LEGACY_PREFIX}legacy-${contentHash}`);
-        for (let index = 2; fs.existsSync(candidate) && !matchesCandidate(candidate); index += 1) {
-          candidate = path.join(hooksDir, `${LEGACY_PREFIX}legacy-${contentHash}-${index}`);
-        }
-      }
-      if (!fs.existsSync(candidate)) {
-        fs.renameSync(hookPath, candidate);
-      } else if (fs.existsSync(hookPath)) {
-        // The identical legacy hook is already preserved in the legacy slot.
-        fs.rmSync(hookPath);
-      }
-      backup = path.basename(candidate);
+      backup = preserveExistingHook(hooksDir, hookPath);
     }
   }
 
@@ -184,7 +211,7 @@ export const installRepository = (cwd) => {
     }
   })();
   if (current === content && mode === 0o755) {
-    return { top, hooksDir, changed: false, backup, forgotten: [], legacy: listLegacy(hooksDir) };
+    return { top, hooksDir, changed: false, backup, legacy: listLegacy(hooksDir) };
   }
   writeExecutableAtomic(hookPath, content);
 
@@ -257,7 +284,9 @@ export const checkRepository = (cwd) => {
 const usage = `Usage: node scripts/install-git-hooks.mjs --install | --check | --help
 
   --install   Install/repair the shared repository pre-push dispatcher.
-              Existing unrelated pre-push hooks are preserved and chained.
+              One existing legacy pre-push hook is preserved as
+              ${LEGACY_CANONICAL} and chained; older preserved hooks are
+              archived as ${LEGACY_PREFIX}legacy-<hash> and never chained.
               Never touches git config (local, worktree or global).
   --check     Verify the dispatcher and the current checkout's tracked hook.
 `;
@@ -276,7 +305,11 @@ const runCli = (argv) => {
       if (result.changed) process.stdout.write('pre-push dispatcher installed\n');
       else process.stdout.write('pre-push dispatcher already installed\n');
       if (result.backup) process.stdout.write(`preserved existing pre-push hook as ${result.backup}\n`);
-      if (result.legacy.length > 0) process.stdout.write(`chained legacy hook(s): ${result.legacy.join(', ')}\n`);
+      if (result.legacy.includes(LEGACY_CANONICAL)) {
+        process.stdout.write(`chained legacy hook: ${LEGACY_CANONICAL}\n`);
+      }
+      const archived = result.legacy.filter((name) => name !== LEGACY_CANONICAL);
+      if (archived.length > 0) process.stdout.write(`archived legacy hook(s): ${archived.join(', ')}\n`);
       if (result.trackedHook === false) {
         process.stdout.write(
           `warning: ${result.tracked} is missing in this checkout; pushes from it will fail closed until merged or rebased onto master\n`,

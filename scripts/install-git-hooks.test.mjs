@@ -228,9 +228,109 @@ test('installer refuses to overwrite an existing core.hooksPath (local or global
   assert.match(noGit.stderr, /not inside a git working tree/u);
 });
 
-test('marker is stable and dispatcher references the preserved legacy prefix', () => {
+test('marker is stable and dispatcher chains only the canonical legacy hook', () => {
   assert.equal(DISPATCHER_MARKER, '# minepanel-managed-hook: pre-push v1');
   const content = dispatcherContent();
-  assert.match(content, /pre-push\.pre-minepanel-\*/u);
+  assert.match(content, /pre-push\.pre-minepanel-legacy/u);
+  assert.doesNotMatch(content, /pre-push\.pre-minepanel-\*/u);
   assert.match(content, /Refusing to skip validation/u);
+});
+
+test('only the newest legacy hook is chained; older preserved hooks are archived', () => {
+  const repo = createRepo();
+  const trace = path.join(makeTempDir('mpph-hooks-trace-'), 'trace.txt');
+  const hooksDir = path.join(repo.dir, '.git', 'hooks');
+  fs.mkdirSync(hooksDir, { recursive: true });
+  const legacyPath = path.join(hooksDir, 'pre-push');
+  writeFile(
+    legacyPath,
+    '#!/usr/bin/env bash\nprintf \'legacy-a\\n\' >> "$TRACE_FILE"\ncat >/dev/null\n',
+    0o755,
+  );
+  writeFile(
+    path.join(repo.dir, '.githooks', 'pre-push'),
+    '#!/usr/bin/env bash\nset -euo pipefail\nprintf \'tracked\\n\' >> "$TRACE_FILE"\ncat >/dev/null\n',
+    0o755,
+  );
+  git(repo.dir, 'add', '-A');
+  git(repo.dir, 'commit', '-q', '-m', 'tracked hook');
+
+  const first = runInstaller(repo.dir, ['--install']);
+  assert.equal(first.status, 0, first.stderr);
+  const canonical = path.join(hooksDir, 'pre-push.pre-minepanel-legacy');
+  assert.match(fs.readFileSync(canonical, 'utf8'), /legacy-a/u);
+
+  // A different unmanaged hook appears later: both must not be chained.
+  writeFile(
+    legacyPath,
+    '#!/usr/bin/env bash\nprintf \'legacy-b\\n\' >> "$TRACE_FILE"\ncat >/dev/null\n',
+    0o755,
+  );
+  const second = runInstaller(repo.dir, ['--install']);
+  assert.equal(second.status, 0, second.stderr);
+  assert.match(second.stdout, /archived legacy hook\(s\): pre-push\.pre-minepanel-legacy-/u);
+  assert.match(fs.readFileSync(canonical, 'utf8'), /legacy-b/u);
+  const archived = fs.readdirSync(hooksDir).filter((f) => f.startsWith('pre-push.pre-minepanel-legacy-'));
+  assert.equal(archived.length, 1);
+  assert.match(fs.readFileSync(path.join(hooksDir, archived[0]), 'utf8'), /legacy-a/u);
+
+  const input = 'refs/heads/main 3333333333333333333333333333333333333333 refs/heads/main 4444444444444444444444444444444444444444\n';
+  const result = runDispatcher(repo.dir, repo.dir, input, { TRACE_FILE: trace });
+  assert.equal(result.status, 0, result.stderr);
+  const traceText = fs.readFileSync(trace, 'utf8');
+  assert.match(traceText, /legacy-b/u);
+  assert.equal(traceText.includes('legacy-a'), false, `archived legacy hook must not run: ${traceText}`);
+  assert.match(traceText, /tracked/u);
+});
+
+test('a non-executable preserved legacy hook is ignored instead of failing every push', () => {
+  const repo = createRepo();
+  const trace = path.join(makeTempDir('mpph-hooks-trace-'), 'trace.txt');
+  const hooksDir = path.join(repo.dir, '.git', 'hooks');
+  fs.mkdirSync(hooksDir, { recursive: true });
+  writeFile(path.join(hooksDir, 'pre-push'), '#!/usr/bin/env bash\nexit 9\n', 0o644);
+  writeFile(
+    path.join(repo.dir, '.githooks', 'pre-push'),
+    '#!/usr/bin/env bash\nset -euo pipefail\nprintf \'tracked\\n\' >> "$TRACE_FILE"\ncat >/dev/null\n',
+    0o755,
+  );
+  git(repo.dir, 'add', '-A');
+  git(repo.dir, 'commit', '-q', '-m', 'tracked hook');
+
+  const install = runInstaller(repo.dir, ['--install']);
+  assert.equal(install.status, 0, install.stderr);
+  const canonical = path.join(hooksDir, 'pre-push.pre-minepanel-legacy');
+  assert.equal(fs.statSync(canonical).mode & 0o111, 0);
+
+  const input = 'refs/heads/main 5555555555555555555555555555555555555555 refs/heads/main 6666666666666666666666666666666666666666\n';
+  const result = runDispatcher(repo.dir, repo.dir, input, { TRACE_FILE: trace });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /ignoring non-executable preserved legacy hook/u);
+  assert.match(fs.readFileSync(trace, 'utf8'), /tracked/u);
+});
+
+test('a dangling pre-push symlink is preserved as the legacy hook instead of being replaced', () => {
+  const repo = createRepo();
+  const hooksDir = path.join(repo.dir, '.git', 'hooks');
+  fs.mkdirSync(hooksDir, { recursive: true });
+  const hookPath = path.join(hooksDir, 'pre-push');
+  const target = path.join(repo.dir, 'missing-legacy-hook.sh');
+  fs.symlinkSync(target, hookPath);
+  assert.equal(fs.existsSync(hookPath), false);
+
+  const install = runInstaller(repo.dir, ['--install']);
+  assert.equal(install.status, 0, install.stderr);
+  assert.match(install.stdout, /preserved existing pre-push hook as pre-push\.pre-minepanel-legacy/u);
+  assert.equal(fs.lstatSync(hookPath).isFile(), true);
+  assert.match(fs.readFileSync(hookPath, 'utf8'), /minepanel-managed-hook/u);
+  const canonical = path.join(hooksDir, 'pre-push.pre-minepanel-legacy');
+  assert.equal(fs.lstatSync(canonical).isSymbolicLink(), true);
+  assert.equal(fs.readlinkSync(canonical), target);
+
+  const second = runInstaller(repo.dir, ['--install']);
+  assert.equal(second.status, 0, second.stderr);
+  assert.match(second.stdout, /already installed/u);
+  assert.equal(fs.readlinkSync(canonical), target);
+  const legacyFiles = fs.readdirSync(hooksDir).filter((f) => f.startsWith('pre-push.pre-minepanel-'));
+  assert.deepEqual(legacyFiles, ['pre-push.pre-minepanel-legacy']);
 });
