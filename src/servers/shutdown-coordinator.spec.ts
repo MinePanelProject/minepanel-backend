@@ -6,6 +6,7 @@ import {
   type RconSlotLease,
 } from './rcon-admission.service';
 import {
+  DEFAULT_CLOSE_APP_TIMEOUT_MS,
   type ShutdownAdmission,
   ShutdownCoordinator,
   type ShutdownOwnership,
@@ -251,5 +252,53 @@ describe('ShutdownCoordinator', () => {
     expect(lease.signal.reason).toBe('shutdown');
     lease.cancelUnused();
     await expect(pending).resolves.toEqual({ drained: true, exitCode: 0 });
+  });
+
+  it('bounds a hung app close and still releases ownership with an unclean outcome', async () => {
+    const admission: ShutdownAdmission = {
+      beginShutdown: jest.fn(),
+      drainUntil: jest.fn().mockResolvedValue(true),
+    };
+    const order: string[] = [];
+    const ownership: ShutdownOwnership = {
+      teardown: jest.fn(async (drain?: () => Promise<void> | void) => {
+        order.push('ownership:start');
+        let drained = true;
+        try {
+          await drain?.();
+        } catch {
+          drained = false;
+          order.push('drain:failed');
+        }
+        order.push('ownership:release');
+        return { drained };
+      }),
+    };
+    const closeApp = jest.fn(() => new Promise<void>(() => {}));
+    const coordinator = new ShutdownCoordinator({
+      admission,
+      ownership,
+      closeApp,
+      closeAppTimeoutMs: 25,
+      logger: silentLogger,
+    });
+
+    const startedAt = Date.now();
+    await expect(coordinator.shutdown('signal')).resolves.toEqual({
+      drained: false,
+      exitCode: 1,
+    });
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(closeApp).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['ownership:start', 'drain:failed', 'ownership:release']);
+    expect(silentLogger.error).toHaveBeenCalledWith(
+      expect.stringContaining('app close exceeded 25ms'),
+      'Shutdown',
+    );
+  });
+
+  it('keeps the default app-close bound inside the lifecycle stop grace', () => {
+    expect(DEFAULT_CLOSE_APP_TIMEOUT_MS).toBeGreaterThan(0);
+    expect(DEFAULT_CLOSE_APP_TIMEOUT_MS).toBeLessThanOrEqual(5_000);
   });
 });

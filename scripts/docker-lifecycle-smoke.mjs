@@ -1377,10 +1377,23 @@ try {
     enterPhase('backend child');
     try {
       // Default 25s SIGTERM grace (above the 20s RCON shutdown drain) then
-      // SIGKILL escalation; bounded by the teardown watchdog.
+      // SIGKILL escalation; bounded by the teardown watchdog. A clean shutdown
+      // must exit 0 without requiring SIGKILL escalation.
+      const backendStopStartedAt = Date.now();
       const stopResult = await stopSmokeChild(child);
-      if (stopResult.escalated) {
-        console.warn('Smoke backend required SIGKILL during teardown');
+      const backendStopElapsedMs = Date.now() - backendStopStartedAt;
+      console.log(
+        `trusted lifecycle backend stop ${JSON.stringify({
+          escalated: stopResult.escalated,
+          exitCode: stopResult.exitCode,
+          signal: stopResult.signal,
+          elapsedMs: backendStopElapsedMs,
+        })}`,
+      );
+      if (stopResult.escalated || stopResult.exitCode !== 0) {
+        throw new Error(
+          `Smoke backend did not exit gracefully on SIGTERM: escalated=${stopResult.escalated} exitCode=${stopResult.exitCode} signal=${stopResult.signal}`,
+        );
       }
     } catch (error) {
       teardownError = error instanceof Error ? error : new Error(String(error));

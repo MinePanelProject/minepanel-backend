@@ -160,11 +160,16 @@ isolated temporary data root and a unique bridge network, drives create → read
 stop → delete, asserts the retained data directory, and cleans up. Teardown is bounded and logged per
 phase (socket.io clients, Docker event watcher, database, backend child, managed container, network,
 data root, event-loop drain); the backend child gets a bounded SIGTERM grace (default 25s, above the
-20s RCON shutdown drain) and is escalated to SIGKILL, the helper settles on process exit, destroys
-stdio so an inherited pipe cannot hold the parent, keeps a no-op error listener for late errors and
-escalates SIGKILL in its `finally` if the child is still alive, and `LIFECYCLE_TEARDOWN_TIMEOUT_MS`
-(default 90000) fails the run non-zero with the stalled phase and active resource summary instead
-of hanging. The success line is emitted only after cleanup completes.
+20s RCON shutdown drain) and is escalated to SIGKILL only as a fallback, the helper settles on
+process exit, destroys stdio so an inherited pipe cannot hold the parent, keeps a no-op error
+listener for late errors and escalates SIGKILL in its `finally` if the child is still alive, and
+`LIFECYCLE_TEARDOWN_TIMEOUT_MS` (default 90000) fails the run non-zero with the stalled phase and
+active resource summary instead of hanging. The smoke asserts the backend exit is graceful:
+`escalated=false`, `exitCode=0`, `signal=null`; a SIGKILL escalation or non-zero exit fails the run.
+The backend closes its Socket.IO engine and force-closes HTTP connections before `httpServer.close`
+(avoiding the Bun 1.3.14 close-callback hang) and bounds `app.close()` in the shutdown coordinator;
+`bun run test:scripts` includes a Bun-runtime SIGTERM regression covering zero, keep-alive and
+WebSocket clients. The success line is emitted only after cleanup completes.
 
 ### 6.4 What to run before claiming completion
 

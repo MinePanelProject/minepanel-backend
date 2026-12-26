@@ -263,7 +263,16 @@ async function bootstrap() {
     if (shutdownStarted) return;
     shutdownStarted = true;
     void shutdownCoordinator.shutdown(reason).then(
-      (outcome) => process.exit(outcome.exitCode),
+      (outcome) => {
+        process.exitCode = outcome.exitCode;
+        // The clean path leaves no forced exit: after app.close() and ownership
+        // teardown there are no ref'd listeners or timers, so the runtime exits
+        // naturally with exitCode 0. Unproven drains / close failures keep the
+        // lock until the process exits and deliberately terminate non-zero.
+        if (outcome.exitCode !== 0) {
+          process.exit(outcome.exitCode);
+        }
+      },
       () => {
         Logger.error('Shutdown failed unexpectedly', 'Bootstrap');
         process.exit(1);

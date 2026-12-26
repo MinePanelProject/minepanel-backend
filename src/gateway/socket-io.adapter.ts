@@ -6,6 +6,16 @@ import type { ServerOptions, Server as SocketIoServer } from 'socket.io';
 import { getCanonicalCorsOrigin } from 'src/common/cors-origin';
 import { type ReservedEngineSocket, SocketReservationService } from './socket-reservation.service';
 
+type CloseableHttpServer = {
+  closeAllConnections?: () => void;
+};
+
+type CloseableSocketIoServer = {
+  engine?: { close?: () => void };
+  httpServer?: CloseableHttpServer;
+  close?: (callback?: (error?: Error) => void) => void;
+};
+
 const isStringOrigin = (value: string | string[] | undefined): value is string =>
   typeof value === 'string';
 @Injectable()
@@ -39,6 +49,33 @@ export class SocketIoAdapter extends IoAdapter {
     });
 
     return server;
+  }
+
+  override async close(server: SocketIoServer): Promise<void> {
+    // Nest's SocketModule passes both the root Socket.IO server and namespaces
+    // from its sockets container. Namespaces have no engine/close and are closed
+    // by the root server, so only the root instance performs transport close.
+    // SAFETY: Socket.IO Server and Namespace are the only instances stored by
+    // Nest's websockets container; this shape guards the root-only members.
+    const target = server as CloseableSocketIoServer;
+    if (target.engine?.close === undefined || target.close === undefined) {
+      return;
+    }
+    // Close Socket.IO clients first, then force-close the HTTP server's
+    // connections before asking Socket.IO to close. Bun 1.3.14 never invokes
+    // httpServer.close(cb) once an upgraded WebSocket connection existed, even
+    // after the engine closed it, so Socket.IO Server.close() hangs app.close().
+    // closeAllConnections() must run before httpServer.close(); calling it
+    // while close() is pending does not release Bun's callback.
+    target.engine.close();
+    // SAFETY: Socket.IO's TServerInstance is Node's http/https/http2 server; the
+    // Bun node:http server and Node's http(s) servers expose closeAllConnections,
+    // guarded by the optional check below before calling.
+    const httpServer = (target.httpServer ?? this.httpServer) as CloseableHttpServer | undefined;
+    httpServer?.closeAllConnections?.();
+    await new Promise<void>((resolve) => {
+      target.close?.(() => resolve());
+    });
   }
 
   allowRequest(
