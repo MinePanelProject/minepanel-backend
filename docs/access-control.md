@@ -171,10 +171,12 @@ Registration defaults to `ACTIVE` unless `REQUIRE_ADMIN_APPROVAL=true`, in which
 
 ## Minecraft Account Linking
 
-Item 12 Microsoft Minecraft account linking is **Gate A implemented, flag-off**
+Item 12 Microsoft Minecraft account linking is **Gate B implemented, flag-off**
 (`MINECRAFT_ACCOUNT_LINKING_ENABLED=false`, `MINECRAFT_ACCOUNT_LINKING_PROVIDER_ENABLED=false`):
-local persistence plus authenticated self-service status, unlink and local step-up only. There is no
-Microsoft provider flow, callback, preview or confirm in Gate A. See
+local persistence/self-service plus the Microsoft proof flow, cookie-independent callback, return
+receipt, preview and confirm behind provider-local configuration. Effective provider intake is
+accepted only when both flags are exactly `true` and the provider config validates; no real
+provider call, credential or enablement is claimed. See
 [docs/minecraft-account-linking.md](./minecraft-account-linking.md) for the exact contract.
 
 The legacy `users.minecraftUUID`, `minecraftName` and `minecraftVerified` fields remain in the
