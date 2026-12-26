@@ -65,6 +65,31 @@ test('workflow concurrency cancels pull requests only', () => {
   assert.doesNotMatch(workflowText, /cancel-in-progress:\s*true/u);
 });
 
+test('master and tag validation/publish are never cancelled by a newer push', () => {
+  // Workflow-level concurrency keeps the cancel expression event-scoped. No
+  // job-level concurrency may override it, and release validation/publish stay
+  // push-only with every release gate preserved.
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    assert.equal(job.concurrency, undefined, `${name} must not override workflow concurrency`);
+  }
+  for (const jobName of ['trusted-lifecycle', 'publish']) {
+    const condition = workflow.jobs[jobName].if;
+    assert.match(condition, /github\.event_name == 'push'/u);
+    assert.match(condition, /github\.ref == 'refs\/heads\/master' \|\| startsWith\(github\.ref, 'refs\/tags\/v'\)/u);
+  }
+  assert.deepEqual(workflow.jobs.publish.needs, [
+    'changes',
+    'test',
+    'rust',
+    'migration',
+    'e2e',
+    'image',
+    'dockerfile-build',
+    'trusted-lifecycle',
+  ]);
+  assert.deepEqual(workflow.jobs['trusted-lifecycle'].needs, ['changes', 'test', 'migration']);
+});
+
 test('docs-only events are classified and run the docs-contract job', () => {
   for (const event of ['pull_request', 'push']) {
     const config = on[event];
@@ -105,6 +130,7 @@ test('classifier emits docs and code classes for PR and push diffs', () => {
       'docs+backend',
     );
     const rustOnly = repo.commit({ 'fs-helper/src/lib.rs': '// rust\n' }, 'rust');
+    const githooksOnly = repo.commit({ '.githooks/pre-push': '#!/usr/bin/env bash\n' }, 'githooks');
     const unknown = repo.commit({ 'mystery.bin': 'x\n' }, 'unknown');
     const empty = repo.commit({}, 'empty');
 
@@ -146,7 +172,14 @@ test('classifier emits docs and code classes for PR and push diffs', () => {
       all: 'false',
       docs: 'false',
     });
-    assert.deepEqual(pr(rustOnly, unknown), {
+    assert.deepEqual(pr(rustOnly, githooksOnly), {
+      backend: 'false',
+      rust: 'false',
+      ci: 'true',
+      all: 'false',
+      docs: 'false',
+    });
+    assert.deepEqual(pr(githooksOnly, unknown), {
       backend: 'false',
       rust: 'false',
       ci: 'false',
@@ -186,7 +219,7 @@ test('classifier emits docs and code classes for PR and push diffs', () => {
     assert.deepEqual(push(rustOnly, unknown), {
       backend: 'false',
       rust: 'false',
-      ci: 'false',
+      ci: 'true',
       all: 'true',
       docs: 'false',
     });

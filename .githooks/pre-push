@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# MinePanel tracked pre-push hook. Installed through the repository dispatcher:
+#   node scripts/install-git-hooks.mjs --install
+# The validation implementation lives in scripts/pre-push.mjs so it is covered
+# by the repository script tests. Never bypass validation with --no-verify.
+set -euo pipefail
+
+fail() {
+  printf 'pre-push: %s\n' "$*" >&2
+  exit 1
+}
+
+find_node() {
+  if command -v node >/dev/null 2>&1; then
+    command -v node
+    return 0
+  fi
+  local candidate
+  for candidate in \
+    "${HOME:-}/.local/node/bin/node" \
+    "${NVM_BIN:-}/node" \
+    /usr/local/bin/node \
+    /usr/bin/node; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || fail 'not inside a git working tree'
+cd "$root" || fail "cannot enter repository root $root"
+
+node_bin=$(find_node) || fail 'Node.js 20+ is required for the pre-push hook but node was not found (checked PATH and ~/.local/node/bin)'
+node_major=$("$node_bin" -p 'process.versions.node.split(".")[0]' 2>/dev/null || printf '0')
+if [ "${node_major:-0}" -lt 20 ]; then
+  fail "Node.js 20+ is required for the pre-push hook (found $("$node_bin" --version 2>/dev/null || printf unknown))"
+fi
+
+orchestrator="$root/scripts/pre-push.mjs"
+if [ ! -f "$orchestrator" ]; then
+  fail "missing $orchestrator in this checkout (branch predates the local pre-push contract); merge or rebase onto master; refusing to skip validation"
+fi
+
+exec "$node_bin" "$orchestrator" "$@"

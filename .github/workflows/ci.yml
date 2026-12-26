@@ -72,7 +72,7 @@ jobs:
                   fs-helper/*)
                     rust=true
                     ;;
-                  .github/*)
+                  .github/*|.githooks/*)
                     ci=true
                     ;;
                   src/*|test/*|drizzle/*|scripts/*|tools/*|package.json|bun.lock|bun.lockb|tsconfig*.json|drizzle.config.ts|oxlint.config.ts|nest-cli.json|biome.json|biome.jsonc|.oxlintrc*|jest*.js|jest*.json|jest*.ts|jest*.cjs|jest*.mjs|.env.example|Dockerfile|.dockerignore|docker-compose*.yml|Caddyfile|setup.sh|setup-mac.sh|setup.ps1)

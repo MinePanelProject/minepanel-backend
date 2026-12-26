@@ -22,6 +22,8 @@ const requiredScripts = [
   'test:scripts',
   'test:e2e',
   'check:sealed-enrollment',
+  'hooks:install',
+  'hooks:check',
   'db:migrate',
 ];
 
