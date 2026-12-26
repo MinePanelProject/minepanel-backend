@@ -1,10 +1,17 @@
 # Offline player UUID linking (Item 13) — flag-off backend slice
 
-Status: **IMPLEMENTED flag-off, pending independent review.** Design adopted 2026-12-26
-(`plans/minepanel-phase3-item13-offline-player-uuid-linking-design-20261226.md`; Argus re-review
-ADOPT 0 P0/0 P1, `workspaces/argus/minepanel-item13-design-rereview-20261226.md`). This slice is
-backend only, default-false flags, no PWA/mobile/mod client and no production exposure. It is not
-`VERIFIED`/`OPERATIONAL`/`CLOSED`; `SPEC.md` remains the contract authority.
+Status: **IMPLEMENTED and merged flag-off** at `4b62c7e` (branch `feat/item13-offline-uuid-linking`
+HEAD `71069e7`, base `4826a99`; Argus review
+`workspaces/argus/minepanel-item13-offline-uuid-linking-review-20261226.md` **PASS / READY TO
+MERGE flag-off**, 0 P0/0 P1/4 P2; Heph report
+`workspaces/hephaestus/minepanel-item13-offline-uuid-linking-20261226.md`). Design adopted
+2026-12-26 (`plans/minepanel-phase3-item13-offline-player-uuid-linking-design-20261226.md`;
+Argus re-review ADOPT 0 P0/0 P1). This slice is backend only, default-false flags, no
+PWA/mobile/mod client and no production exposure. Not `VERIFIED`/`OPERATIONAL`/`CLOSED`;
+`SPEC.md` remains the contract authority. Argus P2s: Swagger GET 403/401 doc mismatch; source
+budget consumed before Origin check; 503 mapping breadth; TOTP-supplied-after-disable 400.
+Remaining gates: independent full run/PG17, real Vanilla fixture, Caddy rehearsal, break-glass/
+erasure/rollback/quarantine drills, Pi metrics, CI-on-merge, explicit owner enable approval.
 
 ## Trust boundary
 
