@@ -101,6 +101,30 @@ satisfied, do not add review loops or documentation overhead. The Elysia parity 
 incrementally with each feature closure, reusing existing behavioural tests; it is not a separate
 large-scale testing or refactoring initiative.
 
+### 1.5 Autonomous execution and escalation (owner directive, 2026-12-26)
+
+Agents operate autonomously with minimal owner involvement: routine technical, architectural,
+testing and operational decisions are made independently; implementation, independent review,
+verification and documentation are coordinated across the appropriate agents; temporary testing
+infrastructure is provisioned from existing authorized resources when necessary (isolated
+containers, local SMTP relays, HTTPS receivers and realistic test environments); technical
+blockers are resolved before escalation; when an unrelated work package is blocked, the roadmap
+continues; routine reversible low-risk decisions do not require owner approval. Escalate only
+decisions involving significant financial commitments, destructive operations, production
+exposure, credentials unavailable to the agents, or fundamental product-direction changes.
+
+Notifications increment D proceeds autonomously wherever existing authorized infrastructure
+permits, including isolated SMTP/HTTPS endpoints, real delivery/TLS/firewall-egress/resource/
+failure/kill-switch checks. Controlled integration evidence MUST be distinguished from real
+production operational evidence; never fabricate evidence or mark unmet gates completed. If a
+requirement genuinely needs owner intervention (approved public relay, opted-in real mailbox,
+external receiver, host-firewall ownership or explicit enable approval), document the exact
+blocker, defer that specific requirement to the appropriate pre-release gate and continue other
+roadmap items. Do not enable production-facing features prematurely. Preserve the lifecycle in
+§1.2/§1.3; implementation completion never authorizes activation. The owner's role is product
+ownership and strategic direction; report meaningful milestones, material risks and genuinely
+unavoidable owner decisions rather than requesting approval for routine progress.
+
 ### 1.4 Development sequence (owner directive, 2026-12-21)
 
 1. Complete the committed NestJS backend scope.
@@ -585,6 +609,16 @@ section records their roadmap placement and boundary:
   separate MinePanel identities, Minecraft identities, server access, administrative permissions,
   native Minecraft privileges and plugin permissions; plugin capabilities may be exposed to
   authorized ADMIN/MOD/USER audiences only with explicit authorization.
+* **Commercial managed-hosting compatibility (owner update 2026-12-26):** MinePanel remains fully
+  self-hosted and open-source, while the owner intends eventually to offer commercial Minecraft
+  server hosting with MinePanel integrated as the management platform. Current and future
+  architectural decisions must remain compatible with commercial managed hosting, multi-tenancy and
+  strong customer isolation, distributed infrastructure/multi-node management, automated
+  provisioning and lifecycle management, resource quotas/limits/capacity management, future
+  billing/subscription integrations, centralized observability/auditing/operational controls and
+  secure reliable notification delivery. Do not implement these commercial capabilities
+  prematurely; preserve extensibility without unnecessary abstractions or delaying v1.0. Normative:
+  `SPEC.md` §21.8; architecture: `ARCHITECTURE.md` §14.
 * **Discipline:** direction is an architectural compatibility constraint, not authorization to build
   a universal manifest engine, marketplace, template system, builder or client renderer now. Build
   concrete, secure, verified domain capabilities first; coordinate design with the owning agents when

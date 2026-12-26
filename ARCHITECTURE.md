@@ -544,5 +544,20 @@ compatibility constraints for consequential decisions:
   baseline → Elysia 2 (stable) → parity/security/reliability/performance verification → PWA → mobile →
   client mod → launch. No PWA, mobile or mod implementation during the backend phase; the final 1.0
   scope is explicitly owner-confirmed.
+* Commercial managed-hosting compatibility (owner update 2026-12-26): MinePanel remains fully
+  self-hosted and open-source, while the owner intends eventually to offer commercial Minecraft
+  server hosting with MinePanel integrated as the management platform. Consequential architecture
+  decisions must remain compatible with multi-tenancy and strong customer isolation, distributed
+  infrastructure and multi-node management, automated provisioning and lifecycle, resource
+  quotas/capacity management, future billing/subscriptions, centralized observability/auditing and
+  secure reliable notifications. Do not implement commercial capabilities prematurely; preserve
+  extensibility without unnecessary abstractions or delaying v1.0. Existing single-tenant/
+  single-instance restrictions are documented explicitly where they exist; commercial hosted
+  control planes, billing and multi-tenant identity are not 1.0 scope. Normative: `SPEC.md` §21.8.
 * Delivery status follows `ROADMAP.md` §1.2 (`SPECIFIED → IMPLEMENTED → VERIFIED → OPERATIONAL →
   CLOSED`); code merged or green CI is not closure when an operational enable gate is open.
+* Autonomous execution (owner directive 2026-12-26): follow `ROADMAP.md` §1.5 and repository
+  `AGENTS.md` §15.7; routine decisions independent, temporary isolated test infra allowed from
+  existing authorized resources, escalate only significant financial/destructive/production/
+  credential/direction decisions; controlled integration evidence is distinct from production
+  operational evidence and implementation never authorizes activation.

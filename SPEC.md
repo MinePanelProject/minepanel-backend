@@ -1105,7 +1105,7 @@ Password storage:
 
 ---
 
-## 21. Long-term product direction and architectural compatibility constraints `[OWNER DECISION 2026-12-23]`
+## 21. Long-term product direction and architectural compatibility constraints `[OWNER DECISION 2026-12-23; UPDATED 2026-12-26]`
 
 These are product objectives and compatibility constraints, not authorization to implement unrelated
 features now and not mandatory 1.0 release blockers. The final 1.0 scope is explicitly confirmed by
@@ -1205,9 +1205,29 @@ introduce shared abstractions only when demonstrated requirements justify them. 
 reaches the relevant roadmap items, coordinate architectural design with the appropriate agents
 before implementation. Distinguish explicitly between existing implemented functionality, committed
 but incomplete functionality, newly recorded long-term direction, deferred functionality and
-unresolved owner-level decisions. Do not silently convert these objectives into mandatory 1.0 release
-blockers, silently remove or downgrade committed functionality, or obstruct the approved direction
-without escalation.
+unresolved owner-level decisions. Do not silently convert these objectives into mandatory 1.0 release blockers, silently remove or downgrade
+committed functionality, or obstruct the approved direction without escalation.
+
+### 21.8 Commercial managed-hosting compatibility — owner update 2026-12-26
+
+MinePanel MUST remain a fully self-hosted, open-source Minecraft management platform. The owner
+also intends eventually to offer commercial Minecraft server hosting with MinePanel integrated as
+the management platform. Current and future architectural decisions MUST remain compatible with:
+commercial managed Minecraft hosting; multi-tenancy and strong customer isolation; distributed
+infrastructure and multi-node management; automated server provisioning and lifecycle management;
+resource quotas, limits and capacity management; future billing and subscription integrations;
+centralized observability, auditing and operational controls; and secure, reliable notification
+delivery.
+
+This is an extensibility constraint, not authorization to implement commercial capabilities
+prematurely. Preserve architectural extensibility without introducing unnecessary abstractions or
+delaying v1.0. Consequential decisions must not assume a single-tenant, single-node or
+single-customer deployment where doing so would make those capabilities architecturally
+impossible; document existing single-instance/single-tenant restrictions explicitly and keep
+suitable extension boundaries where concrete domain work already requires them. Commercial
+billing, subscriptions, hosted control planes, multi-tenant identity/customer isolation and
+centralized operations are not 1.0 implementation scope unless separately authorized; they remain
+compatibility constraints and pre-release direction.
 
 ---
 
