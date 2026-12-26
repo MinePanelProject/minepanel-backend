@@ -152,11 +152,13 @@ describe('minecraft account linking ingress', () => {
 
     const wrongType = await request(app)
       .post('/api/me/minecraft-account/unlink')
+      .set('Origin', ORIGIN)
       .set('Content-Type', 'text/plain')
       .send('{}');
     expect(wrongType.status).toBe(400);
     expect(wrongType.body.error).toBe('ValidationError');
     expectFeatureHeaders(wrongType);
+    expect(wrongType.headers['access-control-allow-origin']).toBe(ORIGIN);
 
     const malformed = await request(app)
       .post('/api/me/minecraft-account/unlink')
@@ -168,11 +170,13 @@ describe('minecraft account linking ingress', () => {
 
     const encoded = await request(app)
       .post('/api/me/minecraft-account/unlink')
+      .set('Origin', ORIGIN)
       .set('Content-Type', 'application/json')
       .set('Content-Encoding', 'gzip')
       .send('{}');
     expect(encoded.status).toBe(400);
     expectFeatureHeaders(encoded);
+    expect(encoded.headers['access-control-allow-origin']).toBe(ORIGIN);
 
     const oversizedBody = JSON.stringify({
       pad: 'x'.repeat(MINECRAFT_ACCOUNT_LINKING_JSON_LIMIT_BYTES),
@@ -182,11 +186,13 @@ describe('minecraft account linking ingress', () => {
     );
     const oversized = await request(app)
       .post('/api/me/minecraft-account/unlink')
+      .set('Origin', ORIGIN)
       .set('Content-Type', 'application/json')
       .send(oversizedBody);
     expect(oversized.status).toBe(400);
     expect(oversized.body.error).toBe('ValidationError');
     expectFeatureHeaders(oversized);
+    expect(oversized.headers['access-control-allow-origin']).toBe(ORIGIN);
   });
 
   it('rejects query strings, GET body framing and HEAD on enabled routes', async () => {
@@ -221,23 +227,66 @@ describe('minecraft account linking ingress', () => {
     expectFeatureHeaders(headCallback);
   });
 
-  it('keeps Gate A provider seams fail-closed with 503 no-store and no parsing/auth', async () => {
+  it('does not short-circuit provider routes before Origin, CSRF, CORS or parsing', async () => {
     const app = buildApp({ enabled: true, providerEnabled: false });
     const routes: Array<['get' | 'post', string]> = [
       ['post', '/api/me/minecraft-account/start'],
-      ['get', '/api/me/minecraft-account/callback?code=x&state=y'],
       ['post', '/api/me/minecraft-account/preview'],
       ['post', '/api/me/minecraft-account/confirm'],
     ];
     for (const [method, path] of routes) {
-      const response = await request(app)
+      const foreign = await request(app)
         [method](path)
         .set('Origin', 'https://evil.example')
+        .set('Content-Type', 'application/json')
+        .send('{}');
+      expect(foreign.status).toBe(403);
+      expect(foreign.body.error).toBe('CsrfOriginForbidden');
+      expect(foreign.headers['access-control-allow-origin']).toBeUndefined();
+      expectFeatureHeaders(foreign);
+
+      const nonJson = await request(app)
+        [method](path)
+        .set('Origin', ORIGIN)
+        .set('Content-Type', 'text/plain')
         .send('not-json');
-      expect(response.status).toBe(503);
-      expect(response.body.error).toBe('MinecraftLinkUnavailable');
-      expectFeatureHeaders(response);
+      expect(nonJson.status).toBe(400);
+      expect(nonJson.body.error).toBe('ValidationError');
+      expect(nonJson.headers['access-control-allow-origin']).toBe(ORIGIN);
+      expectFeatureHeaders(nonJson);
+
+      const admitted = await request(app)
+        [method](path)
+        .set('Origin', ORIGIN)
+        .set('Content-Type', 'application/json')
+        .send({});
+      expect(admitted.status).toBe(200);
+      expect(admitted.body.reached).toBe(true);
+      expect(admitted.headers['access-control-allow-origin']).toBe(ORIGIN);
     }
+    const callback = await request(app).get('/api/me/minecraft-account/callback?code=x&state=y');
+    expect(callback.status).toBe(200);
+    expect(callback.body.reached).toBe(true);
+    expect(callback.headers['access-control-allow-origin']).toBeUndefined();
+
+    const providerPreflight = await request(app)
+      .options('/api/me/minecraft-account/start')
+      .set('Origin', ORIGIN)
+      .set('Access-Control-Request-Method', 'POST')
+      .set('Access-Control-Request-Headers', 'Content-Type');
+    expect(providerPreflight.status).toBe(404);
+    expect(providerPreflight.text).toBe('');
+    expectFeatureHeaders(providerPreflight);
+
+    const enabledApp = buildApp({ enabled: true, providerEnabled: true });
+    const enabledPreflight = await request(enabledApp)
+      .options('/api/me/minecraft-account/preview')
+      .set('Origin', ORIGIN)
+      .set('Access-Control-Request-Method', 'POST')
+      .set('Access-Control-Request-Headers', 'Content-Type');
+    expect(enabledPreflight.status).toBe(204);
+    expect(enabledPreflight.headers['access-control-allow-origin']).toBe(ORIGIN);
+
     const wrongMethod = await request(app).get('/api/me/minecraft-account/start');
     expect(wrongMethod.status).toBe(404);
     expectFeatureHeaders(wrongMethod);

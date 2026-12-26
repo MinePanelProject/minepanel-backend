@@ -5,6 +5,10 @@ export const MINECRAFT_RATE_LANE_CAP = 1024;
 
 export const MINECRAFT_RATE_LIMITS = {
   readUser: { limit: 20, ttlMs: 60_000 },
+  startUser: { limit: 3, ttlMs: 60_000 },
+  startPanel: { limit: 20, ttlMs: 60_000 },
+  callbackSource: { limit: 12, ttlMs: 60_000 },
+  callbackPanel: { limit: 60, ttlMs: 60_000 },
   stepUpUser: { limit: 5, ttlMs: 60_000 },
   stepUpSource: { limit: 10, ttlMs: 60_000 },
 } as const;
