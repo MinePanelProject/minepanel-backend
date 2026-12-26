@@ -85,6 +85,7 @@ for Compose only, are in `SPEC.md` §13.2 and `.env.example`.
 | Drizzle Studio | `bun db:studio` |
 | Package-script contract | `bun run check:scripts` |
 | Deployment/release contract | `bun run check:deployment` |
+| Install/check tracked pre-push hook | `bun run hooks:install` / `bun run hooks:check` (`node scripts/install-git-hooks.mjs --install\|--check`) |
 | Compiled TOTP seam smoke | `bun run smoke:totp` |
 | Script/teardown helper tests | `bun run test:scripts` |
 | Real-Docker lifecycle smoke | `bun run docker:lifecycle` |
@@ -175,6 +176,7 @@ of hanging. The success line is emitted only after cleanup completes.
 | Docker boundary, lifecycle, Compose, Dockerfile | Above + `bun run check:deployment` + `bun run docker:lifecycle` |
 | `package.json` scripts | `bun run check:scripts` |
 | Anything touching `README.md` or `docs/deployment.md` deployment claims | `bun run check:deployment` |
+| Pre-push hook, installer or local-gates scripts | `bun run test:scripts` + `bun run check:scripts` + `bun run check:deployment` |
 
 `check:scripts` and `check:deployment` assert that the documented workflow, image channels, Compose
 flags and asset-download instructions still match the repository. Editing `README.md`,
@@ -182,7 +184,7 @@ flags and asset-download instructions still match the repository. Editing `READM
 them even when no application code changes.
 
 CI does not filter documentation-only changes out of the workflow. The `changes` job classifies
-every event into `backend`, `rust` (`fs-helper/**`), `ci` (`.github/**`), `all` (unknown paths) and
+every event into `backend`, `rust` (`fs-helper/**`), `ci` (`.github/**`, `.githooks/**`), `all` (unknown paths) and
 `docs` (`README.md`, `SPEC.md`, `ARCHITECTURE.md`, `ROADMAP.md`, `DEVELOPMENT.md`, `AGENTS.md`,
 `roadmap.json`, `LICENSE`, `docs/**`, `.github/FUNDING.yml`, `.vscode/**`). A docs-only event runs
 only `changes` and the fast `docs-contract` job (`check:scripts` + `check:deployment`, no install or
@@ -206,6 +208,74 @@ required gate including `dockerfile-build`, `trusted-lifecycle`, `image` (with T
 collisions. Adding a new canonical Markdown file at the repository root means adding it to the
 `changes` classifier's documentation pattern; otherwise a documentation commit falls into the
 conservative `all=true` full CI run.
+
+### 6.5 Local pre-push gates, installer and cache
+
+Tracked `.githooks/pre-push` is the single entry point for local validation; `scripts/pre-push.mjs`
+implements the checks and `scripts/install-git-hooks.mjs` installs a shared dispatcher.
+
+```bash
+node scripts/install-git-hooks.mjs --install   # or: bun run hooks:install
+node scripts/install-git-hooks.mjs --check     # or: bun run hooks:check
+```
+
+* The installer writes `pre-push` into the repository's common hooks directory (shared by the main
+  checkout and every linked worktree) and never changes git configuration (local, worktree or
+  global). A pre-existing `core.hooksPath` is reported and left untouched; the installer fails
+  clearly instead of silently bypassing hooks. An unrelated existing `pre-push` is moved to a
+  `pre-push.pre-minepanel-*` backup and chained before the tracked hook with its stdin replayed.
+* The dispatcher resolves the active worktree at push time and fails closed when that checkout or
+  the outgoing commit tree lacks an executable `.githooks/pre-push` (old branches must merge or
+  rebase onto `master`; there is no silent skip and no bypass environment variable). Never use
+  `git push --no-verify` for this repository; it is policy, not a developer option.
+* The hook validates the actual outgoing commits from the pre-push stdin ref lines, not `HEAD` or
+  the working tree. Each tip commit is materialised in a temporary detached worktree, so a dirty
+  checkout and a tip different from `HEAD` are supported. Malformed input, unresolvable objects,
+  deletions mixed with updates, tags, new branches without a merge-base, unknown path classes and
+  security-sensitive paths take the conservative full fallback.
+* Docs-only branch updates run only the docs contract checks (`check:scripts` and
+  `check:deployment`) on the pushed tree. Code pushes run the fast gate on a fresh worktree:
+  `bun install --frozen-lockfile`, `check:scripts`, `check:deployment`, `test:scripts`, anti-slop
+  rule tests, `lint:ci` and `build` in parallel, the sealed-enrollment dist gate, `smoke:totp`, and
+  related unit tests (`jest --runInBand --findRelatedTests`; full unit suite when the base is
+  unknown).
+* The integration tier runs when backend, database, tooling, CI, Docker or Rust paths change. It
+  starts an isolated local `postgres:16-alpine` container on a free loopback port (the image must
+  already be present locally; the hook never pulls images or publishes), applies the migration
+  chain to a fresh database, runs the `migrate-cli` role provisioning smoke with its isolation
+  assertions, runs related e2e suites selected from the changed files (all suites for security,
+  mixed, tag, unknown-base and `master` pushes, plus database migration/role suites for database
+  changes), and runs `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and
+  `cargo test --locked` when `fs-helper/**` changes. Trusted Docker lifecycle and stopped-server
+  backup smokes run only on hosts where Docker reports memory-limit support. On hosts where Docker
+  reports no memory-limit support (for example the Raspberry Pi with `cgroup_disable=memory`) the
+  hook reports explicit `UNSUPPORTED` coverage instead of weakening the smoke assertion; CI
+  `trusted-lifecycle` (or a memory-capable host) remains authoritative for those smokes.
+* Successful tier results are cached under `${XDG_CACHE_HOME:-~/.cache}/minepanel-pre-push/` and
+  keyed by immutable commit OID, tier, validation scope (changed paths/plan), hook/script hash,
+  platform/architecture and Bun/Node/Docker/PostgreSQL-image/Rust versions. Entries are written
+  atomically (temp file + rename), only after every required check in that tier succeeds; failures
+  and unsupported Docker coverage are never recorded as passes. A per-repository lock serialises
+  concurrent validations and recovers dead-PID locks; temporary worktrees, containers, volumes and
+  data roots are always removed, including on failure.
+* The hook has bounded per-command timeouts, prints redacted failure tails (URL credentials and
+  token-like values are redacted), never prints environment/secrets, never commits or pushes.
+  `bun run test:scripts` covers the installer (idempotency, linked worktrees, subdirectories,
+  legacy hooks, existing hooks path, missing tracked hook) and the hook (docs path, full fast gate,
+  failure/no-cache, cache hits, classification fallbacks, locks, dispatcher end-to-end).
+
+### 6.6 Push batching and CI ownership
+
+* Push coherent, independently verified increments. Do not push a series of small fixup commits
+  while the same check is still running; batch local fixes and re-run the pre-push gates first.
+* Before pushing `master`, check active CI for the repository (`gh run list` or the Actions page)
+  and avoid starting another `master` push while a `trusted-lifecycle` or `publish` run is active.
+  Workflow concurrency cancels superseded pull-request runs, but serialises `master`/tag runs so a
+  newer push is queued; a third pending push can replace an earlier pending run, so keep pushes
+  purposeful.
+* Agents never fetch/push, merge, tag or rewrite history on their own: Aether owns merge and push
+  for agent branches. Personal/other workflow changes are also pushed in batched, verified
+  increments after reviewing active CI. Review agents stay read-only.
 
 ---
 
