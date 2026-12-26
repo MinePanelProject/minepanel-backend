@@ -8,6 +8,16 @@ export const createMinecraftBootEpoch = (): bigint => {
 export const createMinecraftStepUpNonce = (): string =>
   crypto.randomBytes(32).toString('base64url');
 
+export const createMinecraftState = (): string => crypto.randomBytes(32).toString('base64url');
+
+export const createMinecraftPkceVerifier = (): string =>
+  crypto.randomBytes(32).toString('base64url');
+
+export const minecraftPkceChallenge = (verifier: string): string =>
+  crypto.createHash('sha256').update(verifier, 'ascii').digest('base64url');
+
+export const createMinecraftReceipt = (): string => crypto.randomBytes(32).toString('base64url');
+
 export const sha256Hex = (value: string): string =>
   crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 

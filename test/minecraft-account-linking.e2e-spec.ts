@@ -115,6 +115,7 @@ const bootSnapshot = (
     enabled,
     providerEnabled,
     providerRequested: providerEnabled,
+    provider: null,
     warnings: Object.freeze([]),
   });
 
@@ -1529,21 +1530,52 @@ describe('Minecraft account linking Gate A (PostgreSQL 16 e2e)', () => {
   it('keeps provider seams fail-closed and rejects aliases, HEAD, oversized and non-JSON bodies', async () => {
     const user = await createUser({});
     const session = await issueSession(user);
-    const routes: Array<['get' | 'post', string]> = [
-      ['post', '/api/me/minecraft-account/start'],
-      ['get', '/api/me/minecraft-account/callback?code=abc&state=def'],
-      ['post', '/api/me/minecraft-account/preview'],
-      ['post', '/api/me/minecraft-account/confirm'],
+    const routes: Array<['post', string, Record<string, unknown>]> = [
+      ['post', '/api/me/minecraft-account/start', {}],
+      ['post', '/api/me/minecraft-account/preview', { receipt: 'x' }],
+      [
+        'post',
+        '/api/me/minecraft-account/confirm',
+        {
+          attemptId: crypto.randomUUID(),
+          receipt: 'x',
+          proof: { kind: 'password', password: 'x' },
+        },
+      ],
     ];
-    for (const [method, route] of routes) {
+    for (const [method, route, validBody] of routes) {
+      const nonJson = await request(app.getHttpServer())
+        [method](route)
+        .set('Cookie', session.cookie)
+        .set('Origin', ORIGIN)
+        .set('Content-Type', 'text/plain')
+        .send('not-json');
+      expect(nonJson.status).toBe(400);
+      expect(nonJson.body.error).toBe('ValidationError');
+      expect(nonJson.headers['access-control-allow-origin']).toBe(ORIGIN);
+      expectNoStoreHeaders(nonJson);
       const res = await request(app.getHttpServer())
         [method](route)
         .set('Cookie', session.cookie)
-        .send('not-json');
+        .send(validBody);
       expect(res.status).toBe(503);
       expect(res.body.error).toBe('MinecraftLinkUnavailable');
       expectNoStoreHeaders(res);
     }
+    const callback = await request(app.getHttpServer())
+      .get('/api/me/minecraft-account/callback?code=abc&state=def')
+      .set('Cookie', session.cookie);
+    expect(callback.status).toBe(503);
+    expect(callback.body.error).toBe('MinecraftLinkUnavailable');
+    expectNoStoreHeaders(callback);
+    const providerPreflight = await request(app.getHttpServer())
+      .options('/api/me/minecraft-account/start')
+      .set('Origin', ORIGIN)
+      .set('Access-Control-Request-Method', 'POST')
+      .set('Access-Control-Request-Headers', 'Content-Type');
+    expect(providerPreflight.status).toBe(404);
+    expect(providerPreflight.text ?? '').toBe('');
+    expectNoStoreHeaders(providerPreflight);
     const callbackHead = await request(app.getHttpServer()).head(
       '/api/me/minecraft-account/callback',
     );

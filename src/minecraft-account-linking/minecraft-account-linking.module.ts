@@ -16,6 +16,11 @@ import {
   MinecraftAttemptSealer,
 } from './minecraft-account-linking.crypto';
 import { MinecraftAccountLinkingMaintenance } from './minecraft-account-linking.maintenance';
+import { MinecraftProviderSlotLimiter } from './minecraft-account-linking.provider';
+import {
+  MINECRAFT_ACCOUNT_LINKING_PROVIDER_SEND,
+  sendMinecraftProviderRequest,
+} from './minecraft-account-linking.provider-transport';
 import { MinecraftAccountLinkingRateLimiter } from './minecraft-account-linking.rate-limit';
 import { MinecraftAccountLinkingService } from './minecraft-account-linking.service';
 import { MinecraftStepUpVerifier } from './minecraft-account-linking.step-up';
@@ -41,6 +46,14 @@ export class MinecraftAccountLinkingModule {
         {
           provide: MinecraftAttemptSealer,
           useFactory: (): MinecraftAttemptSealer => new MinecraftAttemptSealer(),
+        },
+        {
+          provide: MinecraftProviderSlotLimiter,
+          useFactory: (): MinecraftProviderSlotLimiter => new MinecraftProviderSlotLimiter(),
+        },
+        {
+          provide: MINECRAFT_ACCOUNT_LINKING_PROVIDER_SEND,
+          useValue: sendMinecraftProviderRequest,
         },
         {
           provide: MinecraftAccountLinkingRateLimiter,

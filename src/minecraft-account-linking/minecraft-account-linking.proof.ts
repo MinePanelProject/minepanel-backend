@@ -41,6 +41,16 @@ export interface MinecraftUnlinkRequest {
   readonly proof: MinecraftStepUpProof;
 }
 
+export interface MinecraftPreviewRequest {
+  readonly receipt: string;
+}
+
+export interface MinecraftConfirmRequest {
+  readonly attemptId: string;
+  readonly receipt: string;
+  readonly proof: MinecraftStepUpProof;
+}
+
 export type MinecraftGoogleChallengeRequest =
   | { readonly action: 'unlink'; readonly expectedLinkId: string }
   | { readonly action: 'confirm'; readonly attemptId: string; readonly receipt: string };
@@ -99,6 +109,40 @@ export const parseStepUpProof = (value: unknown): MinecraftStepUpProof | null =>
       : { kind: 'google', credential, totp: totp.totp };
   }
   return null;
+};
+
+const parseReceiptField = (value: unknown): string | null => {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > MAX_RECEIPT_LENGTH ||
+    !RECEIPT_PATTERN.test(value)
+  ) {
+    return null;
+  }
+  return value;
+};
+
+export const parseStartRequest = (value: unknown): boolean =>
+  isPlainRecord(value) && hasExactKeys(value, []);
+
+export const parsePreviewRequest = (value: unknown): MinecraftPreviewRequest | null => {
+  if (!isPlainRecord(value)) return null;
+  if (!hasExactKeys(value, ['receipt'])) return null;
+  const receipt = parseReceiptField(value.receipt);
+  if (receipt === null) return null;
+  return { receipt };
+};
+
+export const parseConfirmRequest = (value: unknown): MinecraftConfirmRequest | null => {
+  if (!isPlainRecord(value)) return null;
+  if (!hasExactKeys(value, ['attemptId', 'receipt', 'proof'])) return null;
+  if (!isCanonicalUuid(value.attemptId)) return null;
+  const receipt = parseReceiptField(value.receipt);
+  if (receipt === null) return null;
+  const proof = parseStepUpProof(value.proof);
+  if (proof === null) return null;
+  return { attemptId: value.attemptId, receipt, proof };
 };
 
 export const parseUnlinkRequest = (value: unknown): MinecraftUnlinkRequest | null => {

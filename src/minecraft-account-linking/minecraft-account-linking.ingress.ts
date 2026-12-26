@@ -25,16 +25,17 @@ interface RouteRule {
   readonly method: 'GET' | 'POST';
   readonly kind: RouteKind;
   readonly cors: boolean;
+  readonly providerOnly: boolean;
 }
 
 const ROUTES: readonly RouteRule[] = [
-  { path: STATUS_PATH, method: 'GET', kind: 'status', cors: true },
-  { path: UNLINK_PATH, method: 'POST', kind: 'unlink', cors: true },
-  { path: STEP_UP_GOOGLE_PATH, method: 'POST', kind: 'stepup', cors: true },
-  { path: START_PATH, method: 'POST', kind: 'provider', cors: true },
-  { path: CALLBACK_PATH, method: 'GET', kind: 'provider', cors: false },
-  { path: PREVIEW_PATH, method: 'POST', kind: 'provider', cors: true },
-  { path: CONFIRM_PATH, method: 'POST', kind: 'provider', cors: true },
+  { path: STATUS_PATH, method: 'GET', kind: 'status', cors: true, providerOnly: false },
+  { path: UNLINK_PATH, method: 'POST', kind: 'unlink', cors: true, providerOnly: false },
+  { path: STEP_UP_GOOGLE_PATH, method: 'POST', kind: 'stepup', cors: true, providerOnly: false },
+  { path: START_PATH, method: 'POST', kind: 'provider', cors: true, providerOnly: true },
+  { path: CALLBACK_PATH, method: 'GET', kind: 'provider', cors: false, providerOnly: true },
+  { path: PREVIEW_PATH, method: 'POST', kind: 'provider', cors: true, providerOnly: true },
+  { path: CONFIRM_PATH, method: 'POST', kind: 'provider', cors: true, providerOnly: true },
 ];
 
 const FIXED_METHOD_OVERRIDE_HEADERS = [
@@ -188,14 +189,6 @@ const writeCsrfForbidden = (res: Response): void => {
   });
 };
 
-const writeUnavailable = (res: Response): void => {
-  writeJson(res, 503, {
-    statusCode: 503,
-    error: 'MinecraftLinkUnavailable',
-    message: 'Minecraft account linking unavailable',
-  });
-};
-
 const isCanonicalOrigin = (origin: string | undefined, canonicalOrigin: string): boolean =>
   origin !== undefined && origin === canonicalOrigin;
 
@@ -264,6 +257,7 @@ const handlePreflight = (
   res: Response,
   canonicalOrigin: string,
   rawQuery: string,
+  providerEnabled: boolean,
 ): void => {
   const route = routeForPath(splitRawUrl(requestRawUrl(req)).rawPath);
   const origin = req.get('Origin');
@@ -272,6 +266,7 @@ const handlePreflight = (
   if (
     route === null ||
     !route.cors ||
+    (route.providerOnly && !providerEnabled) ||
     rawQuery.length > 0 ||
     origin !== canonicalOrigin ||
     hasDuplicateOriginHeader(req) ||
@@ -344,7 +339,7 @@ export const minecraftAccountLinkingIngress = (
       return;
     }
     if (req.method === 'OPTIONS') {
-      handlePreflight(req, res, configuredOrigin, rawQuery);
+      handlePreflight(req, res, configuredOrigin, rawQuery, providerEnabled);
       return;
     }
     const route = matchRoute(rawPath, req.method);
@@ -352,11 +347,20 @@ export const minecraftAccountLinkingIngress = (
       writeBodyless404(res);
       return;
     }
-    if (route.kind === 'provider') {
-      // Gate A ships no Microsoft provider adapter; provider-seam routes fail
-      // closed with no auth, parser, DB or network work.
-      void providerEnabled;
-      writeUnavailable(res);
+    const canonicalOriginRequest =
+      !hasDuplicateOriginHeader(req) && isCanonicalOrigin(req.get('Origin'), configuredOrigin);
+    // Browser-visible errors on admitted CORS routes carry the exact canonical
+    // CORS headers, including ingress-level rejections before the controller.
+    if (route.cors && canonicalOriginRequest) grantCorsHeaders(res, configuredOrigin);
+    if (route.path === CALLBACK_PATH) {
+      // Public provider callback: provider navigation, never CORS and never
+      // cookies; exact query parsing and provider gating happen in the service
+      // after rate-lane admission.
+      if (!hasZeroBodyFraming(req)) {
+        writeValidation(res);
+        return;
+      }
+      next();
       return;
     }
     if (rawQuery.length > 0) {
@@ -368,8 +372,6 @@ export const minecraftAccountLinkingIngress = (
         writeValidation(res);
         return;
       }
-      const origin = req.get('Origin');
-      if (isCanonicalOrigin(origin, configuredOrigin)) grantCorsHeaders(res, configuredOrigin);
       next();
       return;
     }
@@ -390,8 +392,6 @@ export const minecraftAccountLinkingIngress = (
       writeValidation(res);
       return;
     }
-    const origin = req.get('Origin');
-    if (isCanonicalOrigin(origin, configuredOrigin)) grantCorsHeaders(res, configuredOrigin);
     parseJsonBody(req, res, next);
   };
 };
