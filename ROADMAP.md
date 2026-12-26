@@ -263,7 +263,7 @@ does not change the status of any phase `3` item in this table (`SPEC.md` §6.1.
 | 12 | Microsoft Minecraft account linking | `SPECIFIED` (scope only) | No design, code or enable gate |
 | 13 | Offline player UUID linking | `SPECIFIED` (scope only) | No design, code or enable gate |
 | 14 | Plugin and mod management | `SPECIFIED` (scope only) | No design, code or enable gate |
-| 15 | Notifications | `IMPLEMENTED` (in-app A + SMTP email B + HTTPS webhook C flag-off; D pending) | In-app, SMTP and webhook channels behind default-false flags (SMTP B merged `ab0d60e`; C merged `2a79f62`, static webhook bindings/HMAC/TLS/SSRF-safe transport, migration 0034, Argus PASS/VERIFIED flag-off); D enable evidence and any enablement pending; no external channel enabled |
+| 15 | Notifications | `IMPLEMENTED` (A in-app + B SMTP + C webhook flag-off; D controlled evidence PASS, production gates open) | A/B/C merged behind default-false flags; D controlled Pi integration package PASS by Argus 2026-12-26 (isolated real TCP/TLS SMTP/HTTPS endpoints, verification/delivery/HMAC/replay/rotation/kill-switch/expiry; not production operational evidence); real approved relay/mailbox, external receiver/firewall/egress proof, 24 h Pi combined gate and explicit owner enable approval remain deferred; P1 official Dockerfile build-gate fix open; no external channel enabled |
 
 **Implementation note (2026-12-20):** Console broker, read-only log streaming and stopped-server
 backups are implemented, covered by unit/e2e and trusted real-Docker smokes, and remain off by
@@ -476,6 +476,27 @@ Open decisions and accepted engineering items that constrain this phase are list
   116 suites/1,492 tests; typecheck/lint/build/sealed/deployment/scripts PASS. Flags remain
   false; D (real receiver/relay evidence, firewall, Pi capacity/kill-switch, explicit owner
   approval) and any enablement remain pending.
+- **Item 15 D controlled enable evidence (2026-12-26, PASS as controlled package only):**
+  owner directive 2026-12-26 authorized autonomous isolated testground work; Argus review
+  `workspaces/argus/minepanel-item15-notifications-D-review-20261226.md` **PASS as controlled
+  integration evidence only** (not production operational evidence). Hephaestus report
+  `workspaces/hephaestus/minepanel-item15-notifications-D-20261226.md`; evidence
+  `workspaces/hephaestus/item15-notifications-D-20261226/`; no product code changes/commit;
+  flags false. Candidate `cd997b4` (code `605ef30`) under Bun 1.3.14 on isolated internal
+  Docker network with disposable PG16, local TLS SMTP relay/mailbox (465 implicit TLS + 587
+  STARTTLS, SNI/TLS1.2+, AUTH, one RCPT) and local HTTPS receiver: verification/lifecycle
+  delivery, HMAC v1/replay/dedupe, TLS/name/CA/non-allowlisted/mixed-DNS/proxy-ignored checks,
+  failure classifications/no-retry-after-UNKNOWN, rotation/kill-switch/maintenance/expiry/
+  crash/drain no-replay and secret/canary scans passed. Short controlled Pi sample RSS
+  +6.30 MiB (not a 24 h/combined gate; API latency sample contaminated by 429s and not valid
+  evidence). D remains **not VERIFIED/OPERATIONAL/CLOSED**. Production gates deferred:
+  approved public SMTP relay/sender + opted-in real mailbox; approved external HTTPS
+  receiver/operator/HMAC/firewall/receiver-retention/key-rotation; host/container egress
+  firewall proof; design §8 24 h Pi off/on + combined-workload gate; explicit owner enable
+  approval per channel (in-app gate separate). P1 follow-up: stock `docker build -f Dockerfile .`
+  fails at sealed-enrollment gate (no git and `.git` excluded) — build/CI fix open before
+  production image/D closure; P2 evidence hygiene (redact synthetic expired code, refresh
+  manifest, filter 429 latency note) being cleaned.
 - **Committed backend outside Phase 3:** API keys, outbound webhooks, external integrations and
   system-event consumers (§7.1) are committed backend scope; complete them or obtain an explicit
   owner scope change before the backend-complete audit.

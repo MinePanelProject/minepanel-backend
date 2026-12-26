@@ -234,6 +234,17 @@ routes. Enabled responses carry `Cache-Control: no-store`.
 
 ## Pending
 
-- **D**: enable evidence (real relay/receiver tests, firewall/egress proof, Pi capacity,
-  kill-switch and 24 h measurements) and explicit owner approval — required before any flag is
-  enabled.
+- **D controlled integration evidence (2026-12-26):** Argus **PASS as controlled package only**
+  (`workspaces/argus/minepanel-item15-notifications-D-review-20261226.md`): isolated real
+  TCP/TLS SMTP/HTTPS testground on Pi, verification/lifecycle delivery, HMAC/replay/dedupe,
+  failure classifications/no-retry-after-UNKNOWN, rotation/kill-switch/maintenance/expiry/crash/
+  drain, secret absence; short Pi RSS sample +6.30 MiB. **Not** production operational evidence;
+  D not VERIFIED/OPERATIONAL/CLOSED; flags remain false.
+- **D production gates still required before any enablement:** approved public SMTP relay/sender
+  + opted-in real mailbox; approved external HTTPS receiver/operator (HMAC v1, ±300 s, 24 h dedupe,
+  key rotation, retention, firewall); host/container egress firewall proof (465/587/443 incl.
+  IPv6); design §8 24 h Pi off/on + combined authorized workload capacity and expiry/cap drills;
+  explicit owner enable approval per channel. In-app operational gate is separate. P1 official
+  Dockerfile build-gate fix open before production image/D closure (no git in build stage and
+  `.git` excluded); P2 evidence hygiene cleanup pending (synthetic expired code redaction,
+  manifest refresh, API latency 429 caveat).
