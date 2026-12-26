@@ -1,0 +1,40 @@
+# Hardened access-logging variant of the stock Caddyfile for MinePanel.
+# Mount this file at /etc/caddy/Caddyfile instead of ./Caddyfile when HTTP
+# access logging is required; the stock Caddyfile keeps HTTP access logging off.
+#
+# Canonical rule: any Caddy/proxy access log in front of MinePanel MUST delete
+# or redact the callback query fields (state, code, error, error_description,
+# iss), the response Location header (it carries #receipt=), Set-Cookie, and
+# all raw request headers (request>headers delete, covering Cookie,
+# Authorization, X-Setup-Token), and MUST NOT log raw callback query strings
+# or raw request/response headers. Enforced by `bun run check:deployment`;
+# see docs/deployment.md and docs/minecraft-account-linking.md.
+{
+	admin off
+	persist_config off
+}
+
+https://{$DOMAIN} {
+	header {
+		-Server
+		-X-Powered-By
+	}
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					delete state
+					delete code
+					delete error
+					delete error_description
+					delete iss
+				}
+				request>headers delete
+				resp_headers>Location delete
+				resp_headers>Set-Cookie delete
+			}
+		}
+	}
+	reverse_proxy nestjs:3000
+}

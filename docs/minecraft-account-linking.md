@@ -183,12 +183,70 @@ access 15 min, refresh 7 d) and clients restart the flow rather than pausing ses
   for same-origin browser callers is not introduced.
 - Flow is bound to one backend boot epoch and process-local verifier key: a restart invalidates all
   pending attempts/step-ups and requires new interactive starts; no multi-replica enablement claim.
-- Caddy/proxy path, header and log filtering must be audited before any pilot enablement (Gate C).
+- **Caddy/proxy log redaction (canonical rule, enforced by `bun run check:deployment`).**
+  The stock `Caddyfile` writes no HTTP access log and must not add a bare `log` block. Any
+  Caddy/proxy access logging in front of MinePanel MUST delete or redact the callback query
+  fields `state`, `code`, `error`, `error_description`, `iss`; the response `Location`
+  header (it carries `#receipt=`); `Set-Cookie`; and all raw request headers
+  (`request>headers delete`, covering `Cookie`, `Authorization`, `X-Setup-Token`); and MUST
+  NOT log raw callback query strings or raw request/response headers. The named hardened
+  variant is `Caddyfile.logging` (mount it at
+  `/etc/caddy/Caddyfile:ro` instead of `./Caddyfile` when logging is required); see
+  [docs/deployment.md](./deployment.md#access-logging-and-redaction-canonical-requirement).
+  Runbook before any pilot enablement: (1) confirm `bun run check:deployment` passes;
+  (2) deploy `Caddyfile.logging` and validate it with
+  `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`; (3) exercise one
+  start → authorize → callback → preview cycle and inspect the proxy access log: no
+  `state`/`code`/`error`/`error_description`/`iss` query values, no `Location` value, no
+  `Set-Cookie` value and no raw request headers (`Cookie`, `Authorization`,
+  `X-Setup-Token`) and no `#receipt=` may appear; (4) a foreign proxy must be configured
+  with equivalent redaction and re-checked the same way.
 - Rollout order for an upgrade from a pre-0035 image: run the new `migrate` service (additive
   migration and grants) first, then start the new backend image. Do not boot an old image after
   migration while provider intake is on: an old image never references the new tables but its
   startup blanket `applyRuntimeGrants` would temporarily widen grants on them until the new image
   boots and reapplies explicit restrictions. Reapplying grants keeps the same restrictions.
 - Point-in-time restore: restore under quarantine with both flags off; old process boot keys never
-  return. Before reopening, run an audited offline rebaseline to remove restored Item 12 links and
-  intents and require fresh proof; never run a destructive down migration.
+  return. Before reopening, run the audited offline rebaseline
+  (`scripts/minecraft-linking-rebaseline.mjs`) to remove restored Item 12 links and intents and
+  require fresh proof; never run a destructive down migration. The rebaseline command is the only
+  supported path; it refuses unsafe contexts and never rewrites legacy fields or existing
+  audit/event rows. See the runbook below.
+
+## Restore quarantine and audited rebaseline runbook
+
+Conditions required before running the command (all are enforced by the script):
+
+1. The restored database is still quarantined with `MINECRAFT_ACCOUNT_LINKING_ENABLED=false` and
+   `MINECRAFT_ACCOUNT_LINKING_PROVIDER_ENABLED=false` (unset or exact `false`); any other value is
+   refused.
+2. Migration `0035` (and therefore the three Item 12 tables plus `audit_log`/`system_events`) is
+   present in the restored database; a missing schema is refused.
+3. No other client session is connected to the target database (stop the `nestjs` and `migrate`
+   services and any `psql` session first). The script also takes a transaction advisory lock and
+   `ACCESS EXCLUSIVE` locks on the three Item 12 tables with bounded `lock_timeout`/`statement_timeout`.
+4. The connection URL comes from `MINECRAFT_LINKING_REBASELINE_DATABASE_URL` and uses the database
+   owner or admin role (for example the one-time `ADMIN_DATABASE_URL` role); the runtime application
+   role is refused because it lacks the required elevated `audit_log` privilege.
+5. The operator passes the explicit `--confirm-rebaseline` flag.
+
+```bash
+MINECRAFT_LINKING_REBASELINE_DATABASE_URL="$ADMIN_DATABASE_URL" \
+MINECRAFT_ACCOUNT_LINKING_ENABLED=false \
+MINECRAFT_ACCOUNT_LINKING_PROVIDER_ENABLED=false \
+bun scripts/minecraft-linking-rebaseline.mjs --confirm-rebaseline
+```
+
+In one transaction the script counts and deletes all rows from `minecraft_link_stepups`,
+`minecraft_link_attempts` and `minecraft_account_links`, then appends one
+`audit_log` row (`action=user.minecraft_link.rebaseline`, `actor_type=SYSTEM`,
+`outcome=SUCCESS`, metadata: `provider`, `changeKind=rebaseline`, `reason=restore_quarantine`,
+deleted/before counts, `legacyUsersWithUuid`) and one `system_events` row
+(`type=user.minecraft_link.rebaselined`, same payload). It prints one JSON summary with the
+deleted counts, audit/event ids and remaining (zero) counts; secrets and the database URL are
+never printed. It does not touch `users.minecraft_uuid`, `minecraft_name`, `minecraft_verified`,
+existing audit/system-event rows, sessions or any other table. Running it again is a safe no-op
+that records another audited zero-count run. After it exits 0, restart the backend with the desired
+flags; every affected user must re-link with fresh Microsoft proof (old receipts, states and
+step-up nonces are gone). This command does not replace backups, session/user restore policy or
+erase older backups, and it does not by itself verify a production restore.

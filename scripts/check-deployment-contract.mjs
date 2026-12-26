@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-const root = resolve(import.meta.dirname, '..');
+const root = resolve(process.argv[2] ?? process.env.MINEPANEL_CONTRACT_ROOT ?? resolve(import.meta.dirname, '..'));
 const read = (relativePath) => readFileSync(resolve(root, relativePath), 'utf8');
 const required = (value, needle, label) => {
   if (!value.includes(needle)) throw new Error(`${label}: missing ${needle}`);
@@ -109,5 +109,55 @@ for (const relativePath of ['README.md', 'docs/deployment.md']) {
   required(docs, 'docker compose pull', `${relativePath} update command`);
   required(docs, 'pull_policy: missing', `${relativePath} pull policy explanation`);
 }
+
+// Canonical Minecraft account-linking proxy log-redaction contract (Item 12).
+// Stock Caddyfile writes no HTTP access log; the named hardened variant must
+// delete callback query values, Location (#receipt=), Set-Cookie and
+// Cookie/Authorization headers, and the docs must state the exact rule.
+const caddy = read('Caddyfile');
+required(caddy, 'reverse_proxy nestjs:3000', 'stock Caddyfile proxy');
+forbidden(caddy, 'log {', 'stock Caddyfile access log');
+if (/\blog\b/u.test(caddy)) throw new Error('stock Caddyfile: unexpected log directive');
+
+required(compose, './Caddyfile:/etc/caddy/Caddyfile:ro', 'compose stock Caddyfile mount');
+forbidden(compose, 'Caddyfile.logging', 'compose hardened logging variant opt-in');
+
+const hardenedCaddy = read('Caddyfile.logging');
+required(hardenedCaddy, 'reverse_proxy nestjs:3000', 'hardened Caddyfile proxy');
+required(hardenedCaddy, 'format filter', 'hardened Caddyfile filter format');
+required(hardenedCaddy, 'wrap json', 'hardened Caddyfile json wrap');
+required(hardenedCaddy, 'request>uri query {', 'hardened Caddyfile query filter');
+for (const field of ['state', 'code', 'error', 'error_description', 'iss']) {
+  required(hardenedCaddy, `delete ${field}`, `hardened Caddyfile query delete ${field}`);
+}
+required(hardenedCaddy, 'request>headers delete', 'hardened Caddyfile request headers delete');
+required(hardenedCaddy, 'resp_headers>Location delete', 'hardened Caddyfile Location delete');
+required(hardenedCaddy, 'resp_headers>Set-Cookie delete', 'hardened Caddyfile Set-Cookie delete');
+required(hardenedCaddy, '#receipt=', 'hardened Caddyfile receipt rationale');
+
+const deploymentDocs = read('docs/deployment.md');
+required(deploymentDocs, '### Access logging and redaction (canonical requirement)', 'deployment docs redaction section');
+required(deploymentDocs, 'Caddyfile.logging', 'deployment docs hardened variant');
+required(deploymentDocs, 'state`, `code`, `error`, `error_description`, `iss', 'deployment docs query fields');
+required(deploymentDocs, 'response `Location` header (it carries `#receipt=`)', 'deployment docs Location rule');
+required(deploymentDocs, 'response `Set-Cookie` header and all raw request headers', 'deployment docs header rule');
+required(deploymentDocs, '`Cookie`, `Authorization` and', 'deployment docs header coverage');
+required(deploymentDocs, 'X-Setup-Token', 'deployment docs setup token header');
+required(deploymentDocs, 'must not log raw callback query strings, raw request headers or raw response headers', 'deployment docs no raw logging');
+for (const field of ['state', 'code', 'error', 'error_description', 'iss']) {
+  required(deploymentDocs, `delete ${field}`, `deployment docs example delete ${field}`);
+}
+required(deploymentDocs, 'request>headers delete', 'deployment docs example header delete');
+required(deploymentDocs, 'resp_headers>Location delete', 'deployment docs example Location delete');
+required(deploymentDocs, 'resp_headers>Set-Cookie delete', 'deployment docs example Set-Cookie delete');
+
+const linkingDocs = read('docs/minecraft-account-linking.md');
+required(linkingDocs, 'Caddy/proxy log redaction (canonical rule', 'linking docs redaction rule');
+required(linkingDocs, 'Caddyfile.logging', 'linking docs hardened variant');
+required(linkingDocs, 'state`, `code`, `error`, `error_description`, `iss', 'linking docs query fields');
+required(linkingDocs, 'response `Location`', 'linking docs Location rule');
+required(linkingDocs, '`Set-Cookie`', 'linking docs Set-Cookie rule');
+required(linkingDocs, 'request>headers delete', 'linking docs request headers rule');
+required(linkingDocs, 'X-Setup-Token', 'linking docs setup token header');
 
 process.stdout.write('deployment/release contract ok\n');
