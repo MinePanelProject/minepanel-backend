@@ -23,6 +23,7 @@ export interface ShutdownCoordinatorOptions {
   readonly closeApp: () => Promise<void> | void;
   readonly now?: () => number;
   readonly drainBudgetMs?: number;
+  readonly closeAppTimeoutMs?: number;
   readonly logger?: ShutdownLogger;
 }
 
@@ -33,6 +34,8 @@ const silentLogger: ShutdownLogger = {
   warn: () => {},
 };
 
+export const DEFAULT_CLOSE_APP_TIMEOUT_MS = 3_000;
+
 /**
  * Single orderly-shutdown coordinator: bars admission synchronously, waits for
  * the bounded shared-grant drain, then closes the Nest app and only after
@@ -42,12 +45,19 @@ const silentLogger: ShutdownLogger = {
 export class ShutdownCoordinator {
   private readonly now: () => number;
   private readonly drainBudgetMs: number;
+  private readonly closeAppTimeoutMs: number;
   private readonly logger: ShutdownLogger;
   private inFlight: Promise<ShutdownOutcome> | null = null;
 
   constructor(private readonly options: ShutdownCoordinatorOptions) {
     this.now = options.now ?? (() => performance.now());
     this.drainBudgetMs = options.drainBudgetMs ?? RCON_SHUTDOWN_DRAIN_MS;
+    this.closeAppTimeoutMs =
+      options.closeAppTimeoutMs !== undefined &&
+      Number.isFinite(options.closeAppTimeoutMs) &&
+      options.closeAppTimeoutMs > 0
+        ? options.closeAppTimeoutMs
+        : DEFAULT_CLOSE_APP_TIMEOUT_MS;
     this.logger = options.logger ?? silentLogger;
   }
 
@@ -79,7 +89,7 @@ export class ShutdownCoordinator {
     let result: { drained: boolean };
     try {
       result = await this.options.ownership.teardown(async () => {
-        await this.options.closeApp();
+        await this.closeAppBounded();
       });
     } catch {
       this.logger.error('Shutdown teardown failed after drain', 'Shutdown');
@@ -90,5 +100,28 @@ export class ShutdownCoordinator {
       exitCode = 1;
     }
     return { drained: result.drained, exitCode };
+  }
+
+  /**
+   * A stuck lifecycle hook or transport close must not keep the ownership lock
+   * held past the Compose stop grace. Bound app.close(); a timeout rejects so
+   * ownership teardown still releases the lock and reports an unclean exit.
+   */
+  private async closeAppBounded(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        this.logger.error(
+          `Shutdown app close exceeded ${this.closeAppTimeoutMs}ms; continuing ownership release`,
+          'Shutdown',
+        );
+        reject(new Error(`app close exceeded ${this.closeAppTimeoutMs}ms`));
+      }, this.closeAppTimeoutMs);
+    });
+    try {
+      await Promise.race([Promise.resolve().then(() => this.options.closeApp()), timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 }

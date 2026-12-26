@@ -115,4 +115,99 @@ describe('SocketIoAdapter', () => {
     expect(options.perMessageDeflate).toBe(false);
     expect(options.connectTimeout).toBe(5000);
   });
+
+  it('closes clients, force-closes HTTP connections, then closes the Socket.IO server', async () => {
+    const order: string[] = [];
+    let finishClose: (() => void) | undefined;
+    const fake = {
+      engine: {
+        close: jest.fn(() => {
+          order.push('engine:close');
+        }),
+      },
+      httpServer: {
+        closeAllConnections: jest.fn(() => {
+          order.push('http:closeAllConnections');
+        }),
+      },
+      close: jest.fn((callback?: (error?: Error) => void) => {
+        order.push('server:close');
+        finishClose = () => {
+          order.push('server:close:callback');
+          callback?.();
+        };
+        return Promise.resolve();
+      }),
+    };
+    // SAFETY: Socket.IO Server.close producer consumes engine, httpServer and the
+    // close callback; this fixture supplies exactly those members under test.
+    const closing = adapter.close(fake as never);
+    expect(order).toEqual(['engine:close', 'http:closeAllConnections', 'server:close']);
+    expect(finishClose).toBeDefined();
+    finishClose?.();
+    await expect(closing).resolves.toBeUndefined();
+    expect(order).toEqual([
+      'engine:close',
+      'http:closeAllConnections',
+      'server:close',
+      'server:close:callback',
+    ]);
+  });
+
+  it('falls back to the constructor HTTP server when the Socket.IO server has none', async () => {
+    const httpServer = createServer();
+    const closeAllSpy = jest.spyOn(httpServer, 'closeAllConnections').mockImplementation(() => {});
+    const config = {
+      get: jest.fn().mockReturnValue('http://localhost:5173'),
+    } satisfies Pick<ConfigService, 'get'>;
+    const withHttpServer = new SocketIoAdapter(new SocketReservationService(), config, httpServer);
+    const fake = {
+      engine: { close: jest.fn() },
+      httpServer: undefined,
+      close: jest.fn((callback?: (error?: Error) => void) => {
+        callback?.();
+        return Promise.resolve();
+      }),
+    };
+    // SAFETY: Socket.IO Server.close producer consumes the real httpServer from the
+    // adapter constructor and the fixtures' engine/close members.
+    await expect(withHttpServer.close(fake as never)).resolves.toBeUndefined();
+    expect(closeAllSpy).toHaveBeenCalledTimes(1);
+    closeAllSpy.mockRestore();
+  });
+
+  it('skips Socket.IO namespace instances closed by the root server', async () => {
+    const namespace = {
+      engine: undefined,
+      httpServer: { closeAllConnections: jest.fn() },
+      close: undefined,
+    };
+    // SAFETY: Nest's websockets container stores root Server and Namespace
+    // instances; namespaces expose neither engine nor close.
+    await expect(adapter.close(namespace as never)).resolves.toBeUndefined();
+    expect(namespace.httpServer.closeAllConnections).not.toHaveBeenCalled();
+  });
+
+  it('still closes Socket.IO when the HTTP server lacks force-close support', async () => {
+    const config = {
+      get: jest.fn().mockReturnValue('http://localhost:5173'),
+    } satisfies Pick<ConfigService, 'get'>;
+    const adapterWithBareServer = new SocketIoAdapter(
+      new SocketReservationService(),
+      config,
+      createServer(),
+    );
+    const fake = {
+      engine: { close: jest.fn() },
+      httpServer: {},
+      close: jest.fn((callback?: (error?: Error) => void) => {
+        callback?.();
+        return Promise.resolve();
+      }),
+    };
+    // SAFETY: Socket.IO Server.close producer consumes engine, httpServer and the
+    // close callback; this fixture verifies the optional force-close path.
+    await expect(adapterWithBareServer.close(fake as never)).resolves.toBeUndefined();
+    expect(fake.close).toHaveBeenCalledTimes(1);
+  });
 });
