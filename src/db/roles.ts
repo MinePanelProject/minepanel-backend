@@ -545,6 +545,19 @@ export async function applyRuntimeGrants(
         );
       }
     }
+    // Item 13 offline player UUID linking: runtime SELECT/INSERT/DELETE only
+    // (delete/insert supersede and rename; no UPDATE, DDL, TRUNCATE,
+    // REFERENCES or TRIGGER). Re-applied after the blanket sweeps.
+    for (const table of ['offline_player_links', 'offline_player_link_intents']) {
+      const rows = await sql<{ relation: string | null }[]>`
+        SELECT to_regclass(${`public.${table}`})::text AS relation
+      `;
+      if (rows[0]?.relation === null || rows[0]?.relation === undefined) continue;
+      await sql.unsafe(
+        `REVOKE UPDATE, TRUNCATE, REFERENCES, TRIGGER ON public.${table} FROM ${appIdent}`,
+      );
+      await sql.unsafe(`GRANT SELECT, INSERT, DELETE ON public.${table} TO ${appIdent}`);
+    }
     await sql.unsafe(
       `ALTER DEFAULT PRIVILEGES FOR ROLE ${ownerIdent} IN SCHEMA public ` +
         `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${appIdent}`,

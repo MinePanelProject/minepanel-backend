@@ -397,6 +397,21 @@ describe('Database role separation (PostgreSQL e2e)', () => {
     await appSql`DELETE FROM users WHERE id = ${userId}`;
   });
 
+  it('grants offline player link tables SELECT/INSERT/DELETE only for the app role', async () => {
+    for (const table of ['offline_player_links', 'offline_player_link_intents']) {
+      for (const privilege of ['SELECT', 'INSERT', 'DELETE']) {
+        await expect(
+          hasTablePrivilege(appSql, appRole, `public.${table}`, privilege),
+        ).resolves.toBe(true);
+      }
+      for (const privilege of ['UPDATE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) {
+        await expect(
+          hasTablePrivilege(appSql, appRole, `public.${table}`, privilege),
+        ).resolves.toBe(false);
+      }
+    }
+  });
+
   it('denies UPDATE, DELETE and TRUNCATE on append-only tables at privilege level', async () => {
     const denied = { code: '42501', message: expect.stringMatching(/permission denied/u) };
     await expect(appSql`UPDATE audit_log SET action = 'x'`).rejects.toMatchObject(denied);
@@ -611,7 +626,8 @@ describe('Database role separation (PostgreSQL e2e)', () => {
         entry.tag !== '0031_scheduler_timezone_iana' &&
         entry.tag !== '0033_notifications_smtp' &&
         entry.tag !== '0034_notifications_webhook' &&
-        entry.tag !== '0035_famous_speed_demon',
+        entry.tag !== '0035_famous_speed_demon' &&
+        entry.tag !== '0036_cuddly_red_shift',
     );
     await fs.mkdir(path.join(folder, 'meta'), { recursive: true });
     await fs.writeFile(path.join(folder, 'meta', '_journal.json'), JSON.stringify(journal));

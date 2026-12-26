@@ -305,7 +305,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(36);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(37);
     await expect(serversTableExists(databaseUrl)).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'audit_log')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'server_backups')).resolves.toBe(true);
@@ -331,6 +331,34 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(tableExists(databaseUrl, 'minecraft_account_links')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'minecraft_link_attempts')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'minecraft_link_stepups')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'offline_player_links')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'offline_player_link_intents')).resolves.toBe(true);
+    await expect(
+      columnExists(databaseUrl, 'offline_player_links', 'ascii_fold_name'),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(databaseUrl, 'offline_player_links', 'offline_player_links_uuid_check'),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'offline_player_link_intents',
+        'offline_player_link_intents_shape_check',
+      ),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'offline_player_link_intents',
+        'offline_player_link_intents_nonce_shape_check',
+      ),
+    ).resolves.toBe(true);
+    await expect(
+      hasIndex(databaseUrl, 'offline_player_links_server_folded_name_unique'),
+    ).resolves.toBe(true);
+    await expect(hasIndex(databaseUrl, 'offline_player_link_intents_expiry_idx')).resolves.toBe(
+      true,
+    );
     await expect(columnExists(databaseUrl, 'users', 'email_revision')).resolves.toBe(true);
     await expect(
       columnExists(databaseUrl, 'notification_preferences', 'email_enabled'),
@@ -483,13 +511,129 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     });
   });
 
+  it('enforces offline player link constraints, ASCII folding and reservation uniqueness', async () => {
+    const databaseUrl = await createBlankDatabase('offline_links');
+
+    await runProductionMigrations(databaseUrl, realMigrationsFolder);
+
+    await withDatabaseConnection(databaseUrl, async (sql) => {
+      const userId = crypto.randomUUID();
+      const otherUserId = crypto.randomUUID();
+      const serverId = crypto.randomUUID();
+      await sql`
+        INSERT INTO users (id, email, username) VALUES
+          (${userId}, ${`${userId}@example.test`}, ${`u_${userId.slice(0, 8)}`}),
+          (${otherUserId}, ${`${otherUserId}@example.test`}, ${`u_${otherUserId.slice(0, 8)}`})
+      `;
+      await sql`
+        INSERT INTO servers (id, name, provider, version, port, owner_id)
+        VALUES (${serverId}, 'offline-server', 'VANILLA', '1.21.1', 25591, ${userId})
+      `;
+      const [inserted] = await sql`
+        INSERT INTO offline_player_links (user_id, server_id, kind, name, offline_uuid)
+        VALUES (${userId}, ${serverId}, 'offline_self_asserted', 'Alice',
+                '10920508-d5d8-3eed-93d2-92f193afe7d7'::uuid)
+        RETURNING ascii_fold_name
+      `;
+      expect(inserted.ascii_fold_name).toBe('alice');
+
+      // Case-equivalent name cannot be claimed twice on one server.
+      await expect(sql`
+        INSERT INTO offline_player_links (user_id, server_id, kind, name, offline_uuid)
+        VALUES (${otherUserId}, ${serverId}, 'offline_self_asserted', 'ALICE',
+                '81b5a0ee-ef3e-349d-9a7e-1a5138d5583b'::uuid)
+      `).rejects.toThrow(/offline_player_links_server_folded_name_unique/u);
+      // Second claim per (server, user) is rejected.
+      await expect(sql`
+        INSERT INTO offline_player_links (user_id, server_id, kind, name, offline_uuid)
+        VALUES (${userId}, ${serverId}, 'offline_self_asserted', 'Bob',
+                '8d9e4f4b-4a8a-3a9c-9f4b-1b0f4c4c5d1e'::uuid)
+      `).rejects.toThrow(/offline_player_links_server_user_unique/u);
+      // Non-v3 UUID, invalid name and invalid kind are rejected.
+      await expect(sql`
+        INSERT INTO offline_player_links (user_id, server_id, kind, name, offline_uuid)
+        VALUES (${otherUserId}, ${serverId}, 'offline_self_asserted', 'Bob',
+                '10920508-d5d8-1eed-93d2-92f193afe7d7'::uuid)
+      `).rejects.toThrow(/offline_player_links_uuid_check/u);
+      await expect(sql`
+        INSERT INTO offline_player_links (user_id, server_id, kind, name, offline_uuid)
+        VALUES (${otherUserId}, ${serverId}, 'offline_self_asserted', 'bob-bob',
+                '10920508-d5d8-3eed-93d2-92f193afe7d7'::uuid)
+      `).rejects.toThrow(/offline_player_links_name_check/u);
+      await expect(sql`
+        INSERT INTO offline_player_links (user_id, server_id, kind, name, offline_uuid)
+        VALUES (${otherUserId}, ${serverId}, 'verified', 'Bob',
+                '10920508-d5d8-3eed-93d2-92f193afe7d7'::uuid)
+      `).rejects.toThrow(/offline_player_links_kind_check/u);
+
+      const refreshId = crypto.randomUUID();
+      await sql`
+        INSERT INTO refresh_tokens (id, token_id_hash, user_id, expires_at)
+        VALUES (${refreshId}, ${`hash-${refreshId}`}, ${userId}, now() + interval '7 days')
+      `;
+      // Shape check: unlink must not stage a name; link must not stage a link id.
+      await expect(sql`
+        INSERT INTO offline_player_link_intents
+          (user_id, refresh_row_id, server_id, boot_epoch, action, expected_link_id, name, offline_uuid, step_up_kind, expires_at)
+        VALUES (${userId}, ${refreshId}, ${serverId}, 1, 'unlink', ${crypto.randomUUID()}, 'Alice',
+                '10920508-d5d8-3eed-93d2-92f193afe7d7'::uuid, 'password', now() + interval '2 minutes')
+      `).rejects.toThrow(/offline_player_link_intents_shape_check/u);
+      // Google intents require a nonce digest; password intents must not carry one.
+      await expect(sql`
+        INSERT INTO offline_player_link_intents
+          (user_id, refresh_row_id, server_id, boot_epoch, action, name, offline_uuid, step_up_kind, expires_at)
+        VALUES (${userId}, ${refreshId}, ${serverId}, 1, 'link', 'Alice',
+                '10920508-d5d8-3eed-93d2-92f193afe7d7'::uuid, 'google', now() + interval '2 minutes')
+      `).rejects.toThrow(/offline_player_link_intents_nonce_shape_check/u);
+      await expect(sql`
+        INSERT INTO offline_player_link_intents
+          (user_id, refresh_row_id, server_id, boot_epoch, action, name, offline_uuid, step_up_kind, nonce_digest, expires_at)
+        VALUES (${userId}, ${refreshId}, ${serverId}, 1, 'link', 'Alice',
+                '10920508-d5d8-3eed-93d2-92f193afe7d7'::uuid, 'password', ${'a'.repeat(64)}, now() + interval '2 minutes')
+      `).rejects.toThrow(/offline_player_link_intents_nonce_shape_check/u);
+      await expect(sql`
+        INSERT INTO offline_player_link_intents
+          (user_id, refresh_row_id, server_id, boot_epoch, action, name, offline_uuid, step_up_kind, expires_at)
+        VALUES (${userId}, ${refreshId}, ${serverId}, 1, 'link', 'Alice',
+                '10920508-d5d8-3eed-93d2-92f193afe7d7'::uuid, 'password', now() - interval '1 second')
+      `).rejects.toThrow(/offline_player_link_intents_expiry_check/u);
+
+      await sql`
+        INSERT INTO offline_player_link_intents
+          (user_id, refresh_row_id, server_id, boot_epoch, action, name, offline_uuid, step_up_kind, expires_at)
+        VALUES (${userId}, ${refreshId}, ${serverId}, 1, 'link', 'Alice',
+                '10920508-d5d8-3eed-93d2-92f193afe7d7'::uuid, 'password', now() + interval '2 minutes')
+      `;
+      // The unlink intent keeps a non-null cascading server_id for parent deletion.
+      const unlinkUserId = otherUserId;
+      await sql`DELETE FROM offline_player_links WHERE user_id = ${unlinkUserId}`;
+      const unlinkRefreshId = crypto.randomUUID();
+      await sql`
+        INSERT INTO refresh_tokens (id, token_id_hash, user_id, expires_at)
+        VALUES (${unlinkRefreshId}, ${`hash-${unlinkRefreshId}`}, ${unlinkUserId}, now() + interval '7 days')
+      `;
+      const [intent] = await sql`
+        INSERT INTO offline_player_link_intents
+          (user_id, refresh_row_id, server_id, boot_epoch, action, expected_link_id, step_up_kind, expires_at)
+        VALUES (${unlinkUserId}, ${unlinkRefreshId}, ${serverId}, 1, 'unlink', ${crypto.randomUUID()},
+                'password', now() + interval '2 minutes')
+        RETURNING server_id
+      `;
+      expect(intent.server_id).toBe(serverId);
+      await sql`DELETE FROM servers WHERE id = ${serverId}`;
+      const remainingIntents =
+        await sql`SELECT count(*)::int AS count FROM offline_player_link_intents`;
+      expect(remainingIntents[0].count).toBe(0);
+    });
+  });
+
   it('is a no-op when rerun against an already migrated database', async () => {
     const databaseUrl = await createBlankDatabase('rerun');
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(36);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(37);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -501,7 +645,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       runProductionMigrations(databaseUrl, realMigrationsFolder),
     ]);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(36);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(37);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -531,7 +675,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(countRefreshTokens(databaseUrl)).resolves.toBe(1);
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(36);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(37);
     await expect(readServerAccessType(databaseUrl, serverId)).resolves.toBe('OPEN');
     await expect(hasAccessTypeEnum(databaseUrl)).resolves.toBe(true);
     await expect(hasServerAccessCheck(databaseUrl)).resolves.toBe(true);
@@ -551,7 +695,8 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       (entry) =>
         !entry.tag.startsWith('0033_') &&
         !entry.tag.startsWith('0034_') &&
-        !entry.tag.startsWith('0035_'),
+        !entry.tag.startsWith('0035_') &&
+        !entry.tag.startsWith('0036_'),
     );
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-smtp-'));
     tempFolders.push(folder);
@@ -662,7 +807,10 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     const databaseUrl = await createBlankDatabase('webhook_upgrade');
     const journal = await readJournal();
     const preWebhookEntries = journal.entries.filter(
-      (entry) => !entry.tag.startsWith('0034_') && !entry.tag.startsWith('0035_'),
+      (entry) =>
+        !entry.tag.startsWith('0034_') &&
+        !entry.tag.startsWith('0035_') &&
+        !entry.tag.startsWith('0036_'),
     );
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-webhook-'));
     tempFolders.push(folder);

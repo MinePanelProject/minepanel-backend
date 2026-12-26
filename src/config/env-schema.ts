@@ -298,6 +298,19 @@ const envFields = {
   MINECRAFT_ACCOUNT_LINKING_MICROSOFT_CLIENT_SECRET_FILE: z.string().optional(),
   MINECRAFT_ACCOUNT_LINKING_CALLBACK_URI: z.string().optional(),
   MINECRAFT_ACCOUNT_LINKING_LANDING_URI: z.string().optional(),
+  MINECRAFT_OFFLINE_PLAYER_LINKING_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'MINECRAFT_OFFLINE_PLAYER_LINKING_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
+  MINECRAFT_OFFLINE_PLAYER_LINKING_CLAIMS_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'MINECRAFT_OFFLINE_PLAYER_LINKING_CLAIMS_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
+  MINECRAFT_OFFLINE_PLAYER_LINKING_SERVER_IDS: z.string().optional(),
   SERVER_PLAYER_MANAGEMENT_ENABLED: z
     .enum(['true', 'false'], {
       message: 'SERVER_PLAYER_MANAGEMENT_ENABLED must be exactly "true" or "false"',
@@ -420,6 +433,9 @@ export const CONSUMED_ENV_KEYS = [
   'MINECRAFT_ACCOUNT_LINKING_MICROSOFT_CLIENT_SECRET_FILE',
   'MINECRAFT_ACCOUNT_LINKING_CALLBACK_URI',
   'MINECRAFT_ACCOUNT_LINKING_LANDING_URI',
+  'MINECRAFT_OFFLINE_PLAYER_LINKING_ENABLED',
+  'MINECRAFT_OFFLINE_PLAYER_LINKING_CLAIMS_ENABLED',
+  'MINECRAFT_OFFLINE_PLAYER_LINKING_SERVER_IDS',
   'FS_BACKUP_PATH_HOST',
   'FS_RESTORE_STAGE_PATH_HOST',
   'FS_RESTORE_STAGE_ROOT',

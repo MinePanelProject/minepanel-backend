@@ -30,6 +30,14 @@ import {
 import { readNotificationsConfig } from './notifications/notification-config';
 import { notificationsIngress } from './notifications/notifications.ingress';
 import {
+  resolveOfflinePlayerLinkingBootSnapshot,
+  warnOnInvalidOfflinePlayerLinkingFlags,
+} from './offline-player-linking/offline-player-linking.config';
+import {
+  offlinePlayerLinkingCorsDelegate,
+  offlinePlayerLinkingIngress,
+} from './offline-player-linking/offline-player-linking.ingress';
+import {
   resolvePlayerManagementBootSnapshot,
   warnOnInvalidPlayerManagementFlags,
   warnOnUnsupportedPlayerManagementWrites,
@@ -83,6 +91,7 @@ async function bootstrap() {
   const bootStartedAt = performance.now();
   const playerManagementBoot = resolvePlayerManagementBootSnapshot(configService);
   const minecraftAccountLinkingBoot = resolveMinecraftAccountLinkingBootSnapshot(configService);
+  const offlinePlayerLinkingBoot = resolveOfflinePlayerLinkingBootSnapshot(configService);
 
   const consoleFlag = parseConsoleFlag(configService.get<string>('SERVER_CONSOLE_ENABLED'));
   if (consoleFlag.invalid) {
@@ -173,7 +182,13 @@ async function bootstrap() {
   }
 
   const app = await NestFactory.create(
-    AppModule.forRoot(ownership, bootStartedAt, playerManagementBoot, minecraftAccountLinkingBoot),
+    AppModule.forRoot(
+      ownership,
+      bootStartedAt,
+      playerManagementBoot,
+      minecraftAccountLinkingBoot,
+      offlinePlayerLinkingBoot,
+    ),
     {
       logger,
     },
@@ -213,6 +228,12 @@ async function bootstrap() {
     minecraftAccountLinkingIngress({
       enabled: minecraftAccountLinkingBoot.enabled,
       providerEnabled: minecraftAccountLinkingBoot.providerEnabled,
+      canonicalOrigin,
+    }),
+  );
+  app.use(
+    offlinePlayerLinkingIngress({
+      enabled: offlinePlayerLinkingBoot.enabled,
       canonicalOrigin,
     }),
   );
@@ -263,11 +284,14 @@ async function bootstrap() {
   warnOnInvalidPlayerManagementFlags(configService);
   warnOnUnsupportedPlayerManagementWrites(playerManagementBoot);
   warnOnInvalidMinecraftAccountLinkingFlags(configService);
+  warnOnInvalidOfflinePlayerLinkingFlags(configService);
 
   app.enableCors(
     minecraftAccountLinkingCorsDelegate(
-      playerManagementCorsDelegate(
-        buildCorsOptions(canonicalOrigin, filesystemConfig.fileManagerEnabled),
+      offlinePlayerLinkingCorsDelegate(
+        playerManagementCorsDelegate(
+          buildCorsOptions(canonicalOrigin, filesystemConfig.fileManagerEnabled),
+        ),
       ),
     ),
   );
@@ -280,7 +304,13 @@ async function bootstrap() {
 
   const port = configService.get<number>('PORT', 3000);
 
-  setupSwagger(app, configService, playerManagementBoot.enabled, minecraftAccountLinkingBoot);
+  setupSwagger(
+    app,
+    configService,
+    playerManagementBoot.enabled,
+    minecraftAccountLinkingBoot,
+    offlinePlayerLinkingBoot,
+  );
 
   await app.listen(port);
 }

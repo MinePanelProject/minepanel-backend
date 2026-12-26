@@ -1384,6 +1384,110 @@ export const minecraftLinkStepups = pgTable(
   ],
 );
 
+// Phase 3 item 13: offline player UUID linking (self-asserted, server-local).
+// `offline_uuid` is derived from the exact offline name and is not proof of
+// account ownership; `ascii_fold_name` is a reservation guard only.
+export const offlinePlayerLinks = pgTable(
+  'offline_player_links',
+  {
+    linkId: uuid('link_id').primaryKey().defaultRandom(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    serverId: text('server_id')
+      .notNull()
+      .references(() => servers.id, { onDelete: 'cascade' }),
+    kind: text('kind').default('offline_self_asserted').notNull(),
+    name: varchar('name', { length: 16 }).notNull(),
+    asciiFoldName: text('ascii_fold_name')
+      .notNull()
+      .generatedAlwaysAs(
+        sql`translate("name", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C"`,
+      ),
+    offlineUuid: uuid('offline_uuid').notNull(),
+    recordedAt: timestamp('recorded_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    unique('offline_player_links_server_user_unique').on(table.serverId, table.userId),
+    unique('offline_player_links_server_uuid_unique').on(table.serverId, table.offlineUuid),
+    unique('offline_player_links_server_folded_name_unique').on(
+      table.serverId,
+      table.asciiFoldName,
+    ),
+    index('offline_player_links_user_idx').on(table.userId, table.linkId),
+    index('offline_player_links_server_idx').on(table.serverId),
+    check('offline_player_links_kind_check', sql`${table.kind} = 'offline_self_asserted'`),
+    check('offline_player_links_name_check', sql`${table.name} ~ '^[A-Za-z0-9_]{3,16}$'`),
+    check(
+      'offline_player_links_uuid_check',
+      sql`${table.offlineUuid}::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-3[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`,
+    ),
+  ],
+);
+
+export const offlinePlayerLinkIntents = pgTable(
+  'offline_player_link_intents',
+  {
+    userId: text('user_id')
+      .primaryKey()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    intentId: uuid('intent_id').notNull().defaultRandom(),
+    refreshRowId: text('refresh_row_id')
+      .notNull()
+      .references(() => refreshTokens.id, { onDelete: 'cascade' }),
+    serverId: text('server_id')
+      .notNull()
+      .references(() => servers.id, { onDelete: 'cascade' }),
+    bootEpoch: bigint('boot_epoch', { mode: 'bigint' }).notNull(),
+    action: text('action').notNull(),
+    expectedLinkId: uuid('expected_link_id'),
+    name: varchar('name', { length: 16 }),
+    offlineUuid: uuid('offline_uuid'),
+    stepUpKind: text('step_up_kind').notNull(),
+    nonceDigest: text('nonce_digest'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    unique('offline_player_link_intents_intent_id_unique').on(table.intentId),
+    index('offline_player_link_intents_expiry_idx').on(table.expiresAt),
+    index('offline_player_link_intents_boot_epoch_idx').on(table.bootEpoch),
+    index('offline_player_link_intents_server_idx').on(table.serverId),
+    index('offline_player_link_intents_refresh_row_idx').on(table.refreshRowId),
+    check(
+      'offline_player_link_intents_action_check',
+      sql`${table.action} IN ('link','rename','unlink')`,
+    ),
+    check(
+      'offline_player_link_intents_step_up_kind_check',
+      sql`${table.stepUpKind} IN ('password','google')`,
+    ),
+    check(
+      'offline_player_link_intents_shape_check',
+      sql`((${table.action} = 'link' AND ${table.expectedLinkId} IS NULL AND ${table.name} IS NOT NULL AND ${table.offlineUuid} IS NOT NULL)
+        OR (${table.action} = 'rename' AND ${table.expectedLinkId} IS NOT NULL AND ${table.name} IS NOT NULL AND ${table.offlineUuid} IS NOT NULL)
+        OR (${table.action} = 'unlink' AND ${table.expectedLinkId} IS NOT NULL AND ${table.name} IS NULL AND ${table.offlineUuid} IS NULL))`,
+    ),
+    check(
+      'offline_player_link_intents_name_check',
+      sql`${table.name} IS NULL OR ${table.name} ~ '^[A-Za-z0-9_]{3,16}$'`,
+    ),
+    check(
+      'offline_player_link_intents_uuid_check',
+      sql`${table.offlineUuid} IS NULL OR ${table.offlineUuid}::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-3[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`,
+    ),
+    check(
+      'offline_player_link_intents_nonce_digest_check',
+      sql`${table.nonceDigest} IS NULL OR ${table.nonceDigest} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'offline_player_link_intents_nonce_shape_check',
+      sql`(${table.stepUpKind} = 'google') = (${table.nonceDigest} IS NOT NULL)`,
+    ),
+    check('offline_player_link_intents_expiry_check', sql`${table.expiresAt} > ${table.createdAt}`),
+  ],
+);
+
 // --- Inferred types ---
 
 export type User = typeof users.$inferSelect;
@@ -1422,3 +1526,7 @@ export type MinecraftLinkAttempt = typeof minecraftLinkAttempts.$inferSelect;
 export type NewMinecraftLinkAttempt = typeof minecraftLinkAttempts.$inferInsert;
 export type MinecraftLinkStepup = typeof minecraftLinkStepups.$inferSelect;
 export type NewMinecraftLinkStepup = typeof minecraftLinkStepups.$inferInsert;
+export type OfflinePlayerLink = typeof offlinePlayerLinks.$inferSelect;
+export type NewOfflinePlayerLink = typeof offlinePlayerLinks.$inferInsert;
+export type OfflinePlayerLinkIntent = typeof offlinePlayerLinkIntents.$inferSelect;
+export type NewOfflinePlayerLinkIntent = typeof offlinePlayerLinkIntents.$inferInsert;

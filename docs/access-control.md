@@ -185,6 +185,43 @@ them and they never count as proof. Offline UUID linking belongs to Item 13 and 
 
 ---
 
+## Offline player UUID linking (Item 13, flag-off)
+
+Item 13 records one self-asserted, server-local offline Java name/UUID claim per MinePanel account
+per eligible server behind `MINECRAFT_OFFLINE_PLAYER_LINKING_ENABLED=false`,
+`MINECRAFT_OFFLINE_PLAYER_LINKING_CLAIMS_ENABLED=false` and an empty
+`MINECRAFT_OFFLINE_PLAYER_LINKING_SERVER_IDS` allowlist. It is not Microsoft/Java profile proof,
+not MinePanel identity and grants no permission: it never reads or mutates native rosters,
+whitelists, bans, ops, worlds, player data or telemetry, and does not drive moderation, recovery,
+de-duplication, login or telemetry attribution. Item 12 `microsoft_java` evidence and Item 13
+`offline_self_asserted` claims are separate namespaces (tables, DTOs, intents, audit/events,
+flags); equal name/UUID across them triggers no merge, conflict, disclosure or fallback, and
+legacy `users.minecraftUUID/minecraftName/minecraftVerified` never participate in Item 13
+uniqueness or proof.
+
+Authorization stays own-only for every role: ACTIVE ADMIN, MOD and USER manage only their own
+rows with access+refresh cookies, no forced recovery, fresh local step-up (current password bcrypt
+or, for passwordless linked Google accounts, a fresh nonce-bound ID token; live TOTP when
+enabled) and an exact staged-intent confirmation bound to the live user, refresh row, boot epoch
+and two-minute expiry. Target admission needs the DB-current server to be in the boot allowlist,
+`VANILLA` `1.21.1`, `online_mode=false` and `RUNNING`/`STOPPED`, on top of the existing server
+visibility rule (ADMIN every non-creating server; MOD/USER `OPEN` or own `APPROVED` access; MOD
+grants and ownership never substitute). Hidden or absent targets share `404`; visible ineligible
+targets and closed intake are `409 OfflinePlayerLinkUnavailable`; own stale incarnations are
+`409 OfflinePlayerLinkChanged`; a foreign reservation is one generic `409 OfflinePlayerLinkConflict`
+without owner, name or subtype. Own claims stay listed and unlinkable after visibility or
+enrollment loss, with the server ID redacted to `null`. ADMIN has no list/search, force-link,
+verify, override or transfer API; support removals and user erasure are version-matched
+break-glass SQL runbooks only.
+
+The whole subtree `/api/me/offline-player-links` (GET read, POST prepare, POST confirm) is gated
+by the master flag: off returns a uniform bodyless no-store `404` before parsing/auth/DB with no
+feature job; `/api/info` exposes `capabilities.identity.offlinePlayerUuidLinking` additively next
+to Item 12 and Swagger lists the routes only with the master flag on. Full contract, errors,
+persistence, evidence, budgets and runbooks: [docs/offline-player-uuid-linking.md](./offline-player-uuid-linking.md).
+
+---
+
 ## Key IDs
 
 - `LAST_ADMIN_LOCK_KEY` = 7331 (role/status transitions + mod permission grants)

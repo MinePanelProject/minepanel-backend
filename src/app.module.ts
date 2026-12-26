@@ -24,6 +24,12 @@ import {
 import { MinecraftAccountLinkingModule } from './minecraft-account-linking/minecraft-account-linking.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import {
+  OFFLINE_PLAYER_LINKING_BOOT_SNAPSHOT,
+  type OfflinePlayerLinkingBootSnapshot,
+  resolveOfflinePlayerLinkingBootSnapshot,
+} from './offline-player-linking/offline-player-linking.config';
+import { OfflinePlayerLinkingModule } from './offline-player-linking/offline-player-linking.module';
+import {
   PLAYER_MANAGEMENT_BOOT_SNAPSHOT,
   type PlayerManagementBootSnapshot,
   resolvePlayerManagementBootSnapshot,
@@ -103,6 +109,7 @@ export class AppModule {
     bootStartedAt?: number,
     playerManagementBoot?: PlayerManagementBootSnapshot,
     minecraftAccountLinkingBoot?: MinecraftAccountLinkingBootSnapshot,
+    offlinePlayerLinkingBoot?: OfflinePlayerLinkingBootSnapshot,
   ): DynamicModule {
     const playerManagement =
       playerManagementBoot ??
@@ -114,12 +121,18 @@ export class AppModule {
       resolveMinecraftAccountLinkingBootSnapshot({
         get: (key) => process.env[key],
       });
+    const offlinePlayerLinking =
+      offlinePlayerLinkingBoot ??
+      resolveOfflinePlayerLinkingBootSnapshot({
+        get: (key) => process.env[key],
+      });
     return {
       module: AppModule,
       global: true,
       imports: [
         PlayerManagementModule.register(playerManagement.enabled),
         MinecraftAccountLinkingModule.register(minecraftAccountLinking),
+        OfflinePlayerLinkingModule.register(offlinePlayerLinking),
       ],
       providers: [
         { provide: PROCESS_OWNERSHIP, useValue: processOwnership },
@@ -135,12 +148,17 @@ export class AppModule {
           provide: MINECRAFT_ACCOUNT_LINKING_BOOT_SNAPSHOT,
           useValue: minecraftAccountLinking,
         },
+        {
+          provide: OFFLINE_PLAYER_LINKING_BOOT_SNAPSHOT,
+          useValue: offlinePlayerLinking,
+        },
       ],
       exports: [
         PROCESS_OWNERSHIP,
         RCON_ADMISSION_OPTIONS,
         PLAYER_MANAGEMENT_BOOT_SNAPSHOT,
         MINECRAFT_ACCOUNT_LINKING_BOOT_SNAPSHOT,
+        OFFLINE_PLAYER_LINKING_BOOT_SNAPSHOT,
       ],
     };
   }

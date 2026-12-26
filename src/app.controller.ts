@@ -16,6 +16,11 @@ import {
   resolveMinecraftAccountLinkingBootSnapshot,
 } from './minecraft-account-linking/minecraft-account-linking.config';
 import {
+  OFFLINE_PLAYER_LINKING_BOOT_SNAPSHOT,
+  type OfflinePlayerLinkingBootSnapshot,
+  resolveOfflinePlayerLinkingBootSnapshot,
+} from './offline-player-linking/offline-player-linking.config';
+import {
   PLAYER_MANAGEMENT_BOOT_SNAPSHOT,
   type PlayerManagementBootSnapshot,
   resolvePlayerManagementBootSnapshot,
@@ -53,10 +58,15 @@ export interface PanelCapabilities {
     notifications: { inApp: boolean; email: boolean; webhook: boolean };
   };
   identity?: {
-    minecraftAccountLinking: {
+    minecraftAccountLinking?: {
       version: 1;
       manage: boolean;
       microsoftProof: boolean;
+    };
+    offlinePlayerUuidLinking?: {
+      version: 1;
+      manage: boolean;
+      claims: boolean;
     };
   };
 }
@@ -73,6 +83,7 @@ export interface PanelInfo {
 export class AppController {
   private readonly playerManagementEnabled: boolean;
   private readonly minecraftAccountLinking: MinecraftAccountLinkingBootSnapshot;
+  private readonly offlinePlayerLinking: OfflinePlayerLinkingBootSnapshot;
 
   constructor(
     private configService: ConfigService,
@@ -84,12 +95,17 @@ export class AppController {
     @Optional()
     @Inject(MINECRAFT_ACCOUNT_LINKING_BOOT_SNAPSHOT)
     minecraftAccountLinkingBoot?: MinecraftAccountLinkingBootSnapshot,
+    @Optional()
+    @Inject(OFFLINE_PLAYER_LINKING_BOOT_SNAPSHOT)
+    offlinePlayerLinkingBoot?: OfflinePlayerLinkingBootSnapshot,
   ) {
     this.playerManagementEnabled = (
       playerManagementBoot ?? resolvePlayerManagementBootSnapshot(configService)
     ).enabled;
     this.minecraftAccountLinking =
       minecraftAccountLinkingBoot ?? resolveMinecraftAccountLinkingBootSnapshot(configService);
+    this.offlinePlayerLinking =
+      offlinePlayerLinkingBoot ?? resolveOfflinePlayerLinkingBootSnapshot(configService);
   }
 
   @Public()
@@ -143,14 +159,22 @@ export class AppController {
         },
       },
     };
-    if (this.minecraftAccountLinking.enabled) {
-      capabilities.identity = {
-        minecraftAccountLinking: {
+    if (this.minecraftAccountLinking.enabled || this.offlinePlayerLinking.enabled) {
+      capabilities.identity = {};
+      if (this.minecraftAccountLinking.enabled) {
+        capabilities.identity.minecraftAccountLinking = {
           version: 1,
           manage: true,
           microsoftProof: this.minecraftAccountLinking.providerEnabled,
-        },
-      };
+        };
+      }
+      if (this.offlinePlayerLinking.enabled) {
+        capabilities.identity.offlinePlayerUuidLinking = {
+          version: 1,
+          manage: true,
+          claims: this.offlinePlayerLinking.claimsEnabled,
+        };
+      }
     }
     return {
       name: this.configService.get<string>('PANEL_NAME', 'MinePanel'),
