@@ -83,33 +83,43 @@ export type EventMetadata = { [key: string]: JsonValue };
 
 // --- Tables ---
 
-export const users = pgTable('users', {
-  id: text('id')
-    .primaryKey()
-    .$defaultFn(() => crypto.randomUUID()),
-  email: varchar('email', { length: 254 }).notNull().unique(),
-  emailRevision: integer('email_revision').default(1).notNull(),
-  username: varchar('username', { length: 32 }).notNull().unique(),
-  passwordHash: text('password_hash'),
-  googleId: text('google_id').unique(),
-  githubId: text('github_id').unique(),
-  role: roleEnum('role').default('USER').notNull(),
-  status: userStatusEnum('status').default('ACTIVE').notNull(),
-  totpSecret: text('totp_secret'),
-  totpEnabled: boolean('totp_enabled').default(false).notNull(),
-  totpBackupCodes: text('totp_backup_codes'),
-  tempPasswordHash: text('temp_password_hash'),
-  tempPasswordExpiresAt: timestamp('temp_password_expires_at'),
-  mustChangePassword: boolean('must_change_password').default(false).notNull(),
-  minecraftUUID: text('minecraft_uuid').unique(),
-  minecraftName: text('minecraft_name'),
-  minecraftVerified: boolean('minecraft_verified').default(false).notNull(),
-  createdAt: timestamp('created_at').defaultNow().notNull(),
-  updatedAt: timestamp('updated_at')
-    .defaultNow()
-    .notNull()
-    .$onUpdateFn(() => new Date()),
-});
+export const users = pgTable(
+  'users',
+  {
+    id: text('id')
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    email: varchar('email', { length: 254 }).notNull().unique(),
+    emailRevision: integer('email_revision').default(1).notNull(),
+    username: varchar('username', { length: 32 }).notNull().unique(),
+    passwordHash: text('password_hash'),
+    googleId: text('google_id').unique(),
+    githubId: text('github_id').unique(),
+    role: roleEnum('role').default('USER').notNull(),
+    status: userStatusEnum('status').default('ACTIVE').notNull(),
+    totpSecret: text('totp_secret'),
+    totpEnabled: boolean('totp_enabled').default(false).notNull(),
+    totpBackupCodes: text('totp_backup_codes'),
+    tempPasswordHash: text('temp_password_hash'),
+    tempPasswordExpiresAt: timestamp('temp_password_expires_at'),
+    mustChangePassword: boolean('must_change_password').default(false).notNull(),
+    minecraftUUID: text('minecraft_uuid').unique(),
+    minecraftName: text('minecraft_name'),
+    minecraftVerified: boolean('minecraft_verified').default(false).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at')
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  () => [
+    index('users_minecraft_uuid_normalized_idx')
+      .on(sql`lower(replace(minecraft_uuid, '-', ''))`)
+      .where(
+        sql`minecraft_uuid ~* '^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$'`,
+      ),
+  ],
+);
 
 export const refreshTokens = pgTable(
   'refresh_tokens',
@@ -1239,6 +1249,141 @@ export const notificationRateBuckets = pgTable(
   ],
 );
 
+export const minecraftAccountLinks = pgTable(
+  'minecraft_account_links',
+  {
+    userId: text('user_id')
+      .primaryKey()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    linkId: uuid('link_id').defaultRandom().notNull(),
+    provider: text('provider').notNull(),
+    javaUuid: uuid('java_uuid').notNull(),
+    javaName: varchar('java_name', { length: 16 }).notNull(),
+    linkedAt: timestamp('linked_at', { withTimezone: true }).defaultNow().notNull(),
+    verifiedAt: timestamp('verified_at', { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    unique('minecraft_account_links_link_id_unique').on(table.linkId),
+    uniqueIndex('minecraft_account_links_java_uuid_unique').on(table.javaUuid),
+    check('minecraft_account_links_provider_check', sql`${table.provider} = 'microsoft_java'`),
+    check(
+      'minecraft_account_links_java_name_check',
+      sql`${table.javaName} ~ '^[A-Za-z0-9_]{3,16}$'`,
+    ),
+    check('minecraft_account_links_time_check', sql`${table.verifiedAt} >= ${table.linkedAt}`),
+  ],
+);
+
+export const minecraftLinkAttempts = pgTable(
+  'minecraft_link_attempts',
+  {
+    userId: text('user_id')
+      .primaryKey()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    attemptId: uuid('attempt_id').defaultRandom().notNull(),
+    refreshRowId: text('refresh_row_id')
+      .notNull()
+      .references(() => refreshTokens.id, { onDelete: 'cascade' }),
+    bootEpoch: bigint('boot_epoch', { mode: 'bigint' }).notNull(),
+    capturedLinkId: uuid('captured_link_id'),
+    stateDigest: text('state_digest').notNull(),
+    sealedVerifier: text('sealed_verifier'),
+    state: text('state').notNull(),
+    failureCode: text('failure_code'),
+    stagedJavaUuid: uuid('staged_java_uuid'),
+    stagedJavaName: varchar('staged_java_name', { length: 16 }),
+    verifiedAt: timestamp('verified_at', { withTimezone: true }),
+    receiptDigest: text('receipt_digest'),
+    accessExpiresAt: timestamp('access_expires_at', { withTimezone: true }).notNull(),
+    refreshExpiresAt: timestamp('refresh_expires_at', { withTimezone: true }).notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    unique('minecraft_link_attempts_attempt_id_unique').on(table.attemptId),
+    uniqueIndex('minecraft_link_attempts_state_digest_unique').on(table.stateDigest),
+    uniqueIndex('minecraft_link_attempts_receipt_digest_unique').on(table.receiptDigest),
+    index('minecraft_link_attempts_refresh_row_idx').on(table.refreshRowId),
+    index('minecraft_link_attempts_expiry_idx').on(table.expiresAt),
+    index('minecraft_link_attempts_boot_epoch_idx').on(table.bootEpoch),
+    check(
+      'minecraft_link_attempts_state_check',
+      sql`${table.state} IN ('AWAITING_PROVIDER','EXCHANGING','PROVED','FAILED')`,
+    ),
+    check(
+      'minecraft_link_attempts_presence_check',
+      sql`(${table.state} = 'AWAITING_PROVIDER' AND ${table.sealedVerifier} IS NOT NULL AND ${table.stagedJavaUuid} IS NULL AND ${table.stagedJavaName} IS NULL AND ${table.verifiedAt} IS NULL AND ${table.receiptDigest} IS NULL AND ${table.failureCode} IS NULL)
+        OR (${table.state} = 'EXCHANGING' AND ${table.sealedVerifier} IS NULL AND ${table.stagedJavaUuid} IS NULL AND ${table.stagedJavaName} IS NULL AND ${table.verifiedAt} IS NULL AND ${table.receiptDigest} IS NULL AND ${table.failureCode} IS NULL)
+        OR (${table.state} = 'PROVED' AND ${table.sealedVerifier} IS NULL AND ${table.stagedJavaUuid} IS NOT NULL AND ${table.stagedJavaName} IS NOT NULL AND ${table.verifiedAt} IS NOT NULL AND ${table.receiptDigest} IS NOT NULL AND ${table.failureCode} IS NULL)
+        OR (${table.state} = 'FAILED' AND ${table.sealedVerifier} IS NULL AND ${table.stagedJavaUuid} IS NULL AND ${table.stagedJavaName} IS NULL AND ${table.verifiedAt} IS NULL AND ${table.failureCode} IS NOT NULL)`,
+    ),
+    check(
+      'minecraft_link_attempts_digest_check',
+      sql`${table.stateDigest} ~ '^[0-9a-f]{64}$' AND (${table.receiptDigest} IS NULL OR ${table.receiptDigest} ~ '^[0-9a-f]{64}$')`,
+    ),
+    check(
+      'minecraft_link_attempts_verifier_size_check',
+      sql`${table.sealedVerifier} IS NULL OR char_length(${table.sealedVerifier}) <= 4096`,
+    ),
+    check(
+      'minecraft_link_attempts_java_name_check',
+      sql`${table.stagedJavaName} IS NULL OR ${table.stagedJavaName} ~ '^[A-Za-z0-9_]{3,16}$'`,
+    ),
+    check(
+      'minecraft_link_attempts_failure_code_check',
+      sql`${table.failureCode} IS NULL OR ${table.failureCode} ~ '^[A-Z][A-Za-z0-9_]{0,63}$'`,
+    ),
+    check(
+      'minecraft_link_attempts_expiry_check',
+      sql`${table.expiresAt} > ${table.createdAt} AND ${table.accessExpiresAt} > ${table.createdAt} AND ${table.refreshExpiresAt} > ${table.createdAt} AND ${table.expiresAt} <= ${table.accessExpiresAt} AND ${table.expiresAt} <= ${table.refreshExpiresAt}`,
+    ),
+  ],
+);
+
+export const minecraftLinkStepups = pgTable(
+  'minecraft_link_stepups',
+  {
+    userId: text('user_id')
+      .primaryKey()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    nonceDigest: text('nonce_digest').notNull(),
+    refreshRowId: text('refresh_row_id')
+      .notNull()
+      .references(() => refreshTokens.id, { onDelete: 'cascade' }),
+    bootEpoch: bigint('boot_epoch', { mode: 'bigint' }).notNull(),
+    action: text('action').notNull(),
+    attemptId: uuid('attempt_id').references(() => minecraftLinkAttempts.attemptId, {
+      onDelete: 'cascade',
+    }),
+    linkId: uuid('link_id').references(() => minecraftAccountLinks.linkId, {
+      onDelete: 'cascade',
+    }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('minecraft_link_stepups_nonce_digest_unique').on(table.nonceDigest),
+    index('minecraft_link_stepups_refresh_row_idx').on(table.refreshRowId),
+    index('minecraft_link_stepups_expiry_idx').on(table.expiresAt),
+    index('minecraft_link_stepups_boot_epoch_idx').on(table.bootEpoch),
+    check('minecraft_link_stepups_action_check', sql`${table.action} IN ('confirm','unlink')`),
+    check(
+      'minecraft_link_stepups_target_check',
+      sql`(${table.action} = 'confirm' AND ${table.attemptId} IS NOT NULL AND ${table.linkId} IS NULL)
+        OR (${table.action} = 'unlink' AND ${table.linkId} IS NOT NULL AND ${table.attemptId} IS NULL)`,
+    ),
+    check(
+      'minecraft_link_stepups_nonce_digest_check',
+      sql`${table.nonceDigest} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check('minecraft_link_stepups_expiry_check', sql`${table.expiresAt} > ${table.createdAt}`),
+  ],
+);
+
 // --- Inferred types ---
 
 export type User = typeof users.$inferSelect;
@@ -1271,3 +1416,9 @@ export type AuditLogEntry = typeof auditLog.$inferSelect;
 export type NewAuditLogEntry = typeof auditLog.$inferInsert;
 export type SystemEventRow = typeof systemEvents.$inferSelect;
 export type NewSystemEventRow = typeof systemEvents.$inferInsert;
+export type MinecraftAccountLink = typeof minecraftAccountLinks.$inferSelect;
+export type NewMinecraftAccountLink = typeof minecraftAccountLinks.$inferInsert;
+export type MinecraftLinkAttempt = typeof minecraftLinkAttempts.$inferSelect;
+export type NewMinecraftLinkAttempt = typeof minecraftLinkAttempts.$inferInsert;
+export type MinecraftLinkStepup = typeof minecraftLinkStepups.$inferSelect;
+export type NewMinecraftLinkStepup = typeof minecraftLinkStepups.$inferInsert;

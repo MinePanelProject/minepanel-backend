@@ -19,6 +19,14 @@ import { fileWritesIngress } from './filesystem/file-writes.ingress';
 import { readFilesystemConfig } from './filesystem/filesystem-config';
 import { SocketIoAdapter } from './gateway/socket-io.adapter';
 import { SocketReservationService } from './gateway/socket-reservation.service';
+import {
+  resolveMinecraftAccountLinkingBootSnapshot,
+  warnOnInvalidMinecraftAccountLinkingFlags,
+} from './minecraft-account-linking/minecraft-account-linking.config';
+import {
+  minecraftAccountLinkingCorsDelegate,
+  minecraftAccountLinkingIngress,
+} from './minecraft-account-linking/minecraft-account-linking.ingress';
 import { readNotificationsConfig } from './notifications/notification-config';
 import { notificationsIngress } from './notifications/notifications.ingress';
 import {
@@ -74,6 +82,7 @@ async function bootstrap() {
   }
   const bootStartedAt = performance.now();
   const playerManagementBoot = resolvePlayerManagementBootSnapshot(configService);
+  const minecraftAccountLinkingBoot = resolveMinecraftAccountLinkingBootSnapshot(configService);
 
   const consoleFlag = parseConsoleFlag(configService.get<string>('SERVER_CONSOLE_ENABLED'));
   if (consoleFlag.invalid) {
@@ -164,7 +173,7 @@ async function bootstrap() {
   }
 
   const app = await NestFactory.create(
-    AppModule.forRoot(ownership, bootStartedAt, playerManagementBoot),
+    AppModule.forRoot(ownership, bootStartedAt, playerManagementBoot, minecraftAccountLinkingBoot),
     {
       logger,
     },
@@ -198,6 +207,13 @@ async function bootstrap() {
     fileWritesIngress({
       writesEnabled: filesystemConfig.writesEnabled,
       fileManagerEnabled: filesystemConfig.fileManagerEnabled,
+    }),
+  );
+  app.use(
+    minecraftAccountLinkingIngress({
+      enabled: minecraftAccountLinkingBoot.enabled,
+      providerEnabled: minecraftAccountLinkingBoot.providerEnabled,
+      canonicalOrigin,
     }),
   );
   app.use(helmet());
@@ -246,10 +262,13 @@ async function bootstrap() {
 
   warnOnInvalidPlayerManagementFlags(configService);
   warnOnUnsupportedPlayerManagementWrites(playerManagementBoot);
+  warnOnInvalidMinecraftAccountLinkingFlags(configService);
 
   app.enableCors(
-    playerManagementCorsDelegate(
-      buildCorsOptions(canonicalOrigin, filesystemConfig.fileManagerEnabled),
+    minecraftAccountLinkingCorsDelegate(
+      playerManagementCorsDelegate(
+        buildCorsOptions(canonicalOrigin, filesystemConfig.fileManagerEnabled),
+      ),
     ),
   );
 
@@ -261,7 +280,7 @@ async function bootstrap() {
 
   const port = configService.get<number>('PORT', 3000);
 
-  setupSwagger(app, configService, playerManagementBoot.enabled);
+  setupSwagger(app, configService, playerManagementBoot.enabled, minecraftAccountLinkingBoot);
 
   await app.listen(port);
 }

@@ -11,6 +11,11 @@ import { resolvePanelVersion } from './common/panel-version';
 import { parseConsoleFlag } from './console/console-config';
 import { DockerService } from './docker/docker.service';
 import {
+  MINECRAFT_ACCOUNT_LINKING_BOOT_SNAPSHOT,
+  type MinecraftAccountLinkingBootSnapshot,
+  resolveMinecraftAccountLinkingBootSnapshot,
+} from './minecraft-account-linking/minecraft-account-linking.config';
+import {
   PLAYER_MANAGEMENT_BOOT_SNAPSHOT,
   type PlayerManagementBootSnapshot,
   resolvePlayerManagementBootSnapshot,
@@ -47,6 +52,13 @@ export interface PanelCapabilities {
     schedulerBackup: boolean;
     notifications: { inApp: boolean; email: boolean; webhook: boolean };
   };
+  identity?: {
+    minecraftAccountLinking: {
+      version: 1;
+      manage: boolean;
+      microsoftProof: boolean;
+    };
+  };
 }
 
 export interface PanelInfo {
@@ -60,6 +72,7 @@ export interface PanelInfo {
 @Controller()
 export class AppController {
   private readonly playerManagementEnabled: boolean;
+  private readonly minecraftAccountLinking: MinecraftAccountLinkingBootSnapshot;
 
   constructor(
     private configService: ConfigService,
@@ -68,10 +81,15 @@ export class AppController {
     @Optional()
     @Inject(PLAYER_MANAGEMENT_BOOT_SNAPSHOT)
     playerManagementBoot?: PlayerManagementBootSnapshot,
+    @Optional()
+    @Inject(MINECRAFT_ACCOUNT_LINKING_BOOT_SNAPSHOT)
+    minecraftAccountLinkingBoot?: MinecraftAccountLinkingBootSnapshot,
   ) {
     this.playerManagementEnabled = (
       playerManagementBoot ?? resolvePlayerManagementBootSnapshot(configService)
     ).enabled;
+    this.minecraftAccountLinking =
+      minecraftAccountLinkingBoot ?? resolveMinecraftAccountLinkingBootSnapshot(configService);
   }
 
   @Public()
@@ -86,50 +104,59 @@ export class AppController {
 
     const filesystem = readFilesystemConfig(this.configService);
     const notifications = readNotificationsConfig(this.configService);
+    const capabilities: PanelCapabilities = {
+      auth: {
+        partitionedCookies: true,
+        pkceAuthorizationCode: false,
+        googleOAuth: Boolean(this.configService.get<string>('GOOGLE_CLIENT_ID')?.trim()),
+      },
+      realtime: {
+        websocketTicket: false,
+        consoleStream: parseConsoleFlag(
+          this.configService.get<string>('SERVER_CONSOLE_STREAM_ENABLED'),
+        ).enabled,
+      },
+      servers: {
+        requestableDiscovery: true,
+        consoleCommands: parseConsoleFlag(this.configService.get<string>('SERVER_CONSOLE_ENABLED'))
+          .enabled,
+        backups: filesystem.enabled,
+        backupDownload: filesystem.enabled,
+        backupRestore: filesystem.enabled && filesystem.restoreEnabled,
+        playerTelemetry: parsePlayerTelemetryFlag(
+          this.configService.get<string>('SERVER_PLAYER_TELEMETRY_ENABLED'),
+        ).enabled,
+        playerStatsHistory: parsePlayerTelemetryFlag(
+          this.configService.get<string>('SERVER_PLAYER_TELEMETRY_ENABLED'),
+        ).enabled,
+        playerManagement: this.playerManagementEnabled,
+        playerManagementWrites: false,
+        scheduler: parseSchedulerFlag(this.configService.get<string>('SERVER_SCHEDULER_ENABLED'))
+          .enabled,
+        filesystemWrites: filesystem.writesEnabled,
+        fileManager: filesystem.fileManagerEnabled,
+        schedulerBackup: backupAdmissionEnabled(this.configService),
+        notifications: {
+          inApp: notifications.enabled,
+          email: notifications.email,
+          webhook: notifications.webhook,
+        },
+      },
+    };
+    if (this.minecraftAccountLinking.enabled) {
+      capabilities.identity = {
+        minecraftAccountLinking: {
+          version: 1,
+          manage: true,
+          microsoftProof: this.minecraftAccountLinking.providerEnabled,
+        },
+      };
+    }
     return {
       name: this.configService.get<string>('PANEL_NAME', 'MinePanel'),
       version: resolvePanelVersion(this.configService.get<string>('PANEL_VERSION')),
       api: { protocolVersion: PANEL_PROTOCOL_VERSION },
-      capabilities: {
-        auth: {
-          partitionedCookies: true,
-          pkceAuthorizationCode: false,
-          googleOAuth: Boolean(this.configService.get<string>('GOOGLE_CLIENT_ID')?.trim()),
-        },
-        realtime: {
-          websocketTicket: false,
-          consoleStream: parseConsoleFlag(
-            this.configService.get<string>('SERVER_CONSOLE_STREAM_ENABLED'),
-          ).enabled,
-        },
-        servers: {
-          requestableDiscovery: true,
-          consoleCommands: parseConsoleFlag(
-            this.configService.get<string>('SERVER_CONSOLE_ENABLED'),
-          ).enabled,
-          backups: filesystem.enabled,
-          backupDownload: filesystem.enabled,
-          backupRestore: filesystem.enabled && filesystem.restoreEnabled,
-          playerTelemetry: parsePlayerTelemetryFlag(
-            this.configService.get<string>('SERVER_PLAYER_TELEMETRY_ENABLED'),
-          ).enabled,
-          playerStatsHistory: parsePlayerTelemetryFlag(
-            this.configService.get<string>('SERVER_PLAYER_TELEMETRY_ENABLED'),
-          ).enabled,
-          playerManagement: this.playerManagementEnabled,
-          playerManagementWrites: false,
-          scheduler: parseSchedulerFlag(this.configService.get<string>('SERVER_SCHEDULER_ENABLED'))
-            .enabled,
-          filesystemWrites: filesystem.writesEnabled,
-          fileManager: filesystem.fileManagerEnabled,
-          schedulerBackup: backupAdmissionEnabled(this.configService),
-          notifications: {
-            inApp: notifications.enabled,
-            email: notifications.email,
-            webhook: notifications.webhook,
-          },
-        },
-      },
+      capabilities,
     };
   }
 

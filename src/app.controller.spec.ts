@@ -103,6 +103,43 @@ describe('AppController', () => {
     expect(info.api.protocolVersion).toBe(1);
   });
 
+  it('advertises minecraft account linking identity only when master is on and proof stays false in Gate A', async () => {
+    const getConfig = jest.fn((key: string, defaultValue?: string) => {
+      if (key === 'PANEL_NAME') return 'MinePanel';
+      if (key === 'PANEL_VERSION') return '1.0.0';
+      if (key === 'MINECRAFT_ACCOUNT_LINKING_ENABLED') return 'true';
+      if (key === 'MINECRAFT_ACCOUNT_LINKING_PROVIDER_ENABLED') return 'true';
+      return defaultValue;
+    });
+    const module = await Test.createTestingModule({
+      controllers: [AppController],
+      providers: [
+        { provide: ConfigService, useValue: { get: getConfig } },
+        { provide: DockerService, useValue: { ping: jest.fn() } },
+        { provide: DRIZZLE, useValue: { execute: jest.fn() } },
+      ],
+    }).compile();
+    const controllerWithLinking = module.get<AppController>(AppController);
+    const res = { setHeader: jest.fn() };
+    const info = controllerWithLinking.getInfo(res);
+    expect(info.capabilities.identity).toEqual({
+      minecraftAccountLinking: { version: 1, manage: true, microsoftProof: false },
+    });
+    getConfig.mockImplementation((key: string, defaultValue?: string) =>
+      key === 'MINECRAFT_ACCOUNT_LINKING_ENABLED' ? 'false' : defaultValue,
+    );
+    const offController = await Test.createTestingModule({
+      controllers: [AppController],
+      providers: [
+        { provide: ConfigService, useValue: { get: getConfig } },
+        { provide: DockerService, useValue: { ping: jest.fn() } },
+        { provide: DRIZZLE, useValue: { execute: jest.fn() } },
+      ],
+    }).compile();
+    const offInfo = offController.get<AppController>(AppController).getInfo(res);
+    expect(offInfo.capabilities).not.toHaveProperty('identity');
+  });
+
   it('reports ok for a healthy database and docker daemon', async () => {
     getConfig.mockReturnValue('1.0');
     executeDb.mockResolvedValue(undefined);

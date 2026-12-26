@@ -282,6 +282,18 @@ const envFields = {
   NOTIFICATIONS_WEBHOOK_BINDINGS_FILE: z.string().optional(),
   NOTIFICATIONS_WEBHOOK_CONFIG_REVISION: z.string().optional(),
   NOTIFICATIONS_PUBLIC_URL: z.string().optional(),
+  MINECRAFT_ACCOUNT_LINKING_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'MINECRAFT_ACCOUNT_LINKING_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
+  MINECRAFT_ACCOUNT_LINKING_PROVIDER_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'MINECRAFT_ACCOUNT_LINKING_PROVIDER_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
   SERVER_PLAYER_MANAGEMENT_ENABLED: z
     .enum(['true', 'false'], {
       message: 'SERVER_PLAYER_MANAGEMENT_ENABLED must be exactly "true" or "false"',
@@ -398,6 +410,8 @@ export const CONSUMED_ENV_KEYS = [
   'NOTIFICATIONS_WEBHOOK_BINDINGS_FILE',
   'NOTIFICATIONS_WEBHOOK_CONFIG_REVISION',
   'NOTIFICATIONS_PUBLIC_URL',
+  'MINECRAFT_ACCOUNT_LINKING_ENABLED',
+  'MINECRAFT_ACCOUNT_LINKING_PROVIDER_ENABLED',
   'FS_BACKUP_PATH_HOST',
   'FS_RESTORE_STAGE_PATH_HOST',
   'FS_RESTORE_STAGE_ROOT',

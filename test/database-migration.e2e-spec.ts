@@ -305,7 +305,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(35);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(36);
     await expect(serversTableExists(databaseUrl)).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'audit_log')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'server_backups')).resolves.toBe(true);
@@ -328,6 +328,9 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(tableExists(databaseUrl, 'notification_email_challenges')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'notification_deliveries')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'notification_rate_buckets')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'minecraft_account_links')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'minecraft_link_attempts')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'minecraft_link_stepups')).resolves.toBe(true);
     await expect(columnExists(databaseUrl, 'users', 'email_revision')).resolves.toBe(true);
     await expect(
       columnExists(databaseUrl, 'notification_preferences', 'email_enabled'),
@@ -486,7 +489,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(35);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(36);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -498,7 +501,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       runProductionMigrations(databaseUrl, realMigrationsFolder),
     ]);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(35);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(36);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -528,7 +531,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(countRefreshTokens(databaseUrl)).resolves.toBe(1);
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(35);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(36);
     await expect(readServerAccessType(databaseUrl, serverId)).resolves.toBe('OPEN');
     await expect(hasAccessTypeEnum(databaseUrl)).resolves.toBe(true);
     await expect(hasServerAccessCheck(databaseUrl)).resolves.toBe(true);
@@ -545,7 +548,10 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     const databaseUrl = await createBlankDatabase('smtp_upgrade');
     const journal = await readJournal();
     const preSmtpEntries = journal.entries.filter(
-      (entry) => !entry.tag.startsWith('0033_') && !entry.tag.startsWith('0034_'),
+      (entry) =>
+        !entry.tag.startsWith('0033_') &&
+        !entry.tag.startsWith('0034_') &&
+        !entry.tag.startsWith('0035_'),
     );
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-smtp-'));
     tempFolders.push(folder);
@@ -655,7 +661,9 @@ describe('Database migrations (PostgreSQL e2e)', () => {
   it('upgrades a pre-webhook database additively with webhook defaults off and checks enforced', async () => {
     const databaseUrl = await createBlankDatabase('webhook_upgrade');
     const journal = await readJournal();
-    const preWebhookEntries = journal.entries.filter((entry) => !entry.tag.startsWith('0034_'));
+    const preWebhookEntries = journal.entries.filter(
+      (entry) => !entry.tag.startsWith('0034_') && !entry.tag.startsWith('0035_'),
+    );
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-webhook-'));
     tempFolders.push(folder);
     await fs.mkdir(path.join(folder, 'meta'));

@@ -6,6 +6,7 @@ import request from 'supertest';
 import { PANEL_VERSION_FALLBACK } from './common/panel-version';
 import {
   filterDocumentForFilesystem,
+  filterDocumentForMinecraftAccountLinking,
   filterDocumentForPlayerManagement,
   resolveSwaggerEnabled,
   setupSwagger,
@@ -123,6 +124,46 @@ const makeDoc = () => ({
     '/api/servers/{id}/files/operations/{op}': { get: {} },
     '/health': { get: {} },
   },
+});
+
+describe('filterDocumentForMinecraftAccountLinking', () => {
+  const makeMinecraftDoc = () => ({
+    paths: {
+      '/api/me/minecraft-account': { get: {} },
+      '/api/me/minecraft-account/unlink': { post: {} },
+      '/api/me/minecraft-account/step-up/google/challenge': { post: {} },
+      '/api/me/minecraft-account/start': { post: {} },
+      '/api/me/minecraft-account/callback': { get: {} },
+      '/api/me/minecraft-account/preview': { post: {} },
+      '/api/me/minecraft-account/confirm': { post: {} },
+      '/api/me': { get: {} },
+      '/api/info': { get: {} },
+    },
+  });
+
+  it('removes every minecraft route when master is off', () => {
+    const doc = makeMinecraftDoc();
+    filterDocumentForMinecraftAccountLinking(doc, { enabled: false, providerEnabled: false });
+    expect(Object.keys(doc.paths).filter((path) => path.includes('/me/minecraft-account'))).toEqual(
+      [],
+    );
+    expect(doc.paths['/api/me']).toBeDefined();
+    expect(doc.paths['/api/info']).toBeDefined();
+  });
+
+  it('keeps local routes and removes provider routes while provider is off', () => {
+    const doc = makeMinecraftDoc();
+    filterDocumentForMinecraftAccountLinking(doc, { enabled: true, providerEnabled: false });
+    expect(Object.keys(doc.paths).sort()).toEqual(
+      [
+        '/api/info',
+        '/api/me',
+        '/api/me/minecraft-account',
+        '/api/me/minecraft-account/step-up/google/challenge',
+        '/api/me/minecraft-account/unlink',
+      ].sort(),
+    );
+  });
 });
 
 describe('filterDocumentForFilesystem', () => {

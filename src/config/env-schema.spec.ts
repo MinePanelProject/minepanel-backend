@@ -84,6 +84,8 @@ describe('envSchema', () => {
       NOTIFICATIONS_WEBHOOK_BINDINGS_FILE: '',
       NOTIFICATIONS_WEBHOOK_CONFIG_REVISION: '',
       NOTIFICATIONS_PUBLIC_URL: '',
+      MINECRAFT_ACCOUNT_LINKING_ENABLED: 'false',
+      MINECRAFT_ACCOUNT_LINKING_PROVIDER_ENABLED: 'false',
     };
     expect(Object.keys(parseEnv(allProvided)).sort()).toEqual([...CONSUMED_ENV_KEYS].sort());
   });
