@@ -38,7 +38,82 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      backend: ${{ steps.classify.outputs.backend }}
+      rust: ${{ steps.classify.outputs.rust }}
+      ci: ${{ steps.classify.outputs.ci }}
+      all: ${{ steps.classify.outputs.all }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          backend=false
+          rust=false
+          ci=false
+          all=false
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$PR_BASE"
+            head="$PR_HEAD"
+          else
+            base="$PUSH_BEFORE"
+            head="$PUSH_AFTER"
+          fi
+          if [[ "$WORKFLOW_REF" == refs/tags/v* ]] || [[ -z "$base" ]] || [[ -z "$head" ]] || [[ "$base" =~ ^0+$ ]] || [[ "$head" =~ ^0+$ ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null || ! git cat-file -e "${head}^{commit}" 2>/dev/null; then
+            all=true
+          else
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              files=$(git diff --name-only --no-renames "${base}...${head}") || all=true
+            else
+              files=$(git diff --name-only --no-renames "$base" "$head") || all=true
+            fi
+            if [ "$all" != "true" ]; then
+              while IFS= read -r file; do
+                [ -z "$file" ] && continue
+                case "$file" in
+                  README.md|SPEC.md|ARCHITECTURE.md|ROADMAP.md|DEVELOPMENT.md|AGENTS.md|roadmap.json|LICENSE|docs/*|.github/FUNDING.yml|.vscode/*)
+                    ;;
+                  fs-helper/*)
+                    rust=true
+                    ;;
+                  .github/*)
+                    ci=true
+                    ;;
+                  src/*|test/*|drizzle/*|scripts/*|tools/*|package.json|bun.lock|bun.lockb|tsconfig*.json|drizzle.config.ts|oxlint.config.ts|nest-cli.json|biome.json|biome.jsonc|.oxlintrc*|jest*.js|jest*.json|jest*.ts|jest*.cjs|jest*.mjs|.env.example|Dockerfile|.dockerignore|docker-compose*.yml|Caddyfile|setup.sh|setup-mac.sh|setup.ps1)
+                    backend=true
+                    ;;
+                  *)
+                    all=true
+                    break
+                    ;;
+                esac
+              done <<< "$files"
+            fi
+          fi
+          echo "backend=$backend" >> "$GITHUB_OUTPUT"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "ci=$ci" >> "$GITHUB_OUTPUT"
+          echo "all=$all" >> "$GITHUB_OUTPUT"
+          echo "path classes: backend=$backend rust=$rust ci=$ci all=$all"
+
   test:
+    needs: [changes]
+    if: ${{ success() && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.all == 'true' || (needs.changes.outputs.rust == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -70,6 +145,9 @@ jobs:
       - name: Anti-slop rule tests
         run: node --experimental-strip-types --test tools/oxlint/anti-slop/rules/*.test.ts
 
+      - name: Lifecycle teardown helper tests
+        run: bun run test:scripts
+
       - name: Compiled TOTP seam smoke (post-build)
         run: bun run smoke:totp
 
@@ -77,6 +155,8 @@ jobs:
         run: bun run test:ci
 
   rust:
+    needs: [changes]
+    if: ${{ success() && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.all == 'true' || (needs.changes.outputs.backend == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -107,6 +187,8 @@ jobs:
           sudo -u "$UID1000_USER" env -u XDG_RUNTIME_DIR HOME="$RUN_ROOT" XDG_STATE_HOME="$RUN_ROOT/.local/state" XDG_CONFIG_HOME="$RUN_ROOT/.config" XDG_CACHE_HOME="$RUN_ROOT/.cache" XDG_DATA_HOME="$RUN_ROOT/.local/share" CARGO_HOME="$RUN_ROOT/.cargo" RUSTUP_HOME="$RUN_ROOT/.rustup" PATH="$RUN_ROOT/.cargo/bin:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR="$RUN_ROOT/target" bash -c "cd '$RUN_ROOT/fs-helper' && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked"
 
   migration:
+    needs: [changes]
+    if: ${{ success() && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.all == 'true' || (needs.changes.outputs.rust == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     services:
@@ -163,7 +245,8 @@ jobs:
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [test, migration]
+    needs: [changes, test, migration]
+    if: ${{ success() && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.all == 'true' || (needs.changes.outputs.rust == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))) }}
     services:
       postgres:
         image: postgres:16-alpine
@@ -210,7 +293,8 @@ jobs:
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [test, migration]
+    needs: [changes, test, migration]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.all == 'true') }}
     services:
       postgres:
         image: postgres:16-alpine
@@ -229,9 +313,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
 
@@ -244,8 +325,8 @@ jobs:
           load: true
           tags: minepanel-backend:smoke
           platforms: linux/amd64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,scope=backend,mode=max
 
       - name: Build filesystem helper image (structural)
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
@@ -256,8 +337,8 @@ jobs:
           load: true
           tags: minepanel-fs-helper:smoke
           platforms: linux/amd64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=fs-helper
+          cache-to: type=gha,scope=fs-helper,mode=max
 
       - name: Check filesystem helper image hardening
         run: |
@@ -370,7 +451,8 @@ jobs:
   dockerfile-build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [test, migration]
+    needs: [changes, test, migration]
+    if: ${{ success() && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.all == 'true' || (needs.changes.outputs.rust == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))) }}
     services:
       postgres:
         image: postgres:16-alpine
@@ -389,8 +471,20 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
       - name: Build stock Dockerfile context
-        run: docker build -f Dockerfile --tag minepanel-backend:dockerfile .
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          load: true
+          tags: minepanel-backend:dockerfile
+          platforms: linux/amd64
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,scope=backend,mode=max
 
       - name: Verify stock-built image config
         run: |
@@ -451,8 +545,8 @@ jobs:
   trusted-lifecycle:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    needs: [test, migration, e2e, image]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [changes, test, migration]
+    if: ${{ success() && github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.all == 'true') }}
     services:
       postgres:
         image: postgres:16-alpine
@@ -507,8 +601,8 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    needs: [test, rust, migration, e2e, image, trusted-lifecycle]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [changes, test, rust, migration, e2e, image, dockerfile-build, trusted-lifecycle]
+    if: ${{ success() && github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.all == 'true') }}
     permissions:
       contents: read
       packages: write
@@ -583,7 +677,7 @@ jobs:
           load: true
           tags: minepanel-backend:release-smoke
           platforms: linux/amd64
-          cache-from: type=gha
+          cache-from: type=gha,scope=backend
 
       - name: Run one-shot migrate smoke for published image
         run: |
@@ -647,8 +741,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,scope=backend,mode=max
 
       - name: Build and push multi-arch filesystem helper image
         id: helper-push
@@ -662,8 +756,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=fs-helper
+          cache-to: type=gha,scope=fs-helper,mode=max
 
       - name: Record filesystem helper image digest
         run: |

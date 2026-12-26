@@ -86,6 +86,7 @@ for Compose only, are in `SPEC.md` §13.2 and `.env.example`.
 | Package-script contract | `bun run check:scripts` |
 | Deployment/release contract | `bun run check:deployment` |
 | Compiled TOTP seam smoke | `bun run smoke:totp` |
+| Script/teardown helper tests | `bun run test:scripts` |
 | Real-Docker lifecycle smoke | `bun run docker:lifecycle` |
 
 Never run `bun run lint` or `bun run format` in CI — they write to the working tree. CI uses
@@ -155,7 +156,12 @@ No e2e suite creates a real Minecraft container. Real Docker coverage lives in
 `bun run docker:lifecycle` requires a reachable Docker daemon, a live database, and an immutable
 `MINECRAFT_IMAGE` (it refuses `:latest` and any reference without an `@sha256:` digest). It creates an
 isolated temporary data root and a unique bridge network, drives create → readiness → graceful RCON
-stop → delete, asserts the retained data directory, and cleans up.
+stop → delete, asserts the retained data directory, and cleans up. Teardown is bounded and logged per
+phase (socket.io clients, Docker event watcher, database, backend child, managed container, network,
+data root, event-loop drain); the backend child gets a bounded SIGTERM grace and is escalated to
+SIGKILL, and `LIFECYCLE_TEARDOWN_TIMEOUT_MS` (default 90000) fails the run non-zero with the stalled
+phase and active resource summary instead of hanging. The success line is emitted only after cleanup
+completes.
 
 ### 6.4 What to run before claiming completion
 
@@ -173,12 +179,23 @@ flags and asset-download instructions still match the repository. Editing `READM
 `docs/deployment.md`, `docker-compose.yml`, `.env.example` or `.github/workflows/ci.yml` can break
 them even when no application code changes.
 
-CI path filters skip the backend jobs for documentation-only changes (`README.md`, `SPEC.md`,
+CI path filters skip the workflow for documentation-only changes (`README.md`, `SPEC.md`,
 `ARCHITECTURE.md`, `ROADMAP.md`, `DEVELOPMENT.md`, `AGENTS.md`, `roadmap.json`, `LICENSE`, `docs/**`,
-`.github/FUNDING.yml`, `.vscode/**`). Those changes therefore need local validation instead of a green
-CI run. Adding a new canonical Markdown file at the repository root means adding it to the workflows'
-`paths-ignore` lists, otherwise a documentation commit on `master` would trigger the image build,
-trusted lifecycle and publish jobs.
+`.github/FUNDING.yml`, `.vscode/**`). Mixed documentation+code changes ignore the documentation
+class. The `changes` job classifies every other diff conservatively into `backend`, `rust`
+(`fs-helper/**`), `ci` (`.github/**`) or `all` (unknown paths); tags, missing base/head commits and
+empty before/unknown revisions force `all=true`. Push events to `master` or `v*` tags run the full
+gate set for any non-documentation class, while pull requests skip unrelated expensive jobs
+(backend-only PRs skip Rust; `fs-helper`-only PRs run Rust and the image job and skip backend
+test/migration/e2e/dockerfile-build). Trusted-lifecycle and publish remain push-master/tag only, so
+untrusted PRs never receive the runner Docker socket. `trusted-lifecycle` waits only on the fast
+gates (`test`, `migration`), not on `e2e`/`image`; `publish` waits on every required gate including
+`dockerfile-build`, `trusted-lifecycle`, `image` (with Trivy), `migration`, `e2e`, `rust` and
+`test`, and only runs when all of them succeed. Buildx cache scopes are explicit (`backend` for the
+backend image, `fs-helper` for the helper) to prevent cross-image cache collisions. Adding a new
+canonical Markdown file at the repository root means adding it to the workflows' `paths-ignore`
+lists and the `changes` classifier's documentation pattern; otherwise a documentation commit falls
+into the conservative `all=true` full CI run.
 
 ---
 

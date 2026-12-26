@@ -18,7 +18,23 @@ required(workflow, 'type=semver,pattern={{major}}.{{minor}},enable=${{ startsWit
 required(workflow, 'type=semver,pattern={{major}},enable=${{ startsWith(github.ref, \'refs/tags/v\') }}', 'workflow');
 required(workflow, 'type=raw,value=latest,enable=${{ startsWith(github.ref, \'refs/tags/v\') }}', 'workflow');
 forbidden(workflow, 'type=raw,value=latest,enable=${{ github.ref == \'refs/heads/master\' }}', 'workflow');
-required(workflow, 'needs: [test, rust, migration, e2e, image, trusted-lifecycle]', 'publish gate');
+required(workflow, 'needs: [changes, test, rust, migration, e2e, image, dockerfile-build, trusted-lifecycle]', 'publish gate');
+forbidden(workflow, 'needs: [test, migration, e2e, image]', 'trusted lifecycle serialized gate');
+required(workflow, 'trusted-lifecycle:\n    runs-on: ubuntu-latest\n    timeout-minutes: 45\n    needs: [changes, test, migration]', 'trusted lifecycle gate');
+forbidden(workflow, 'needs: [test, rust, migration, e2e, image, trusted-lifecycle]', 'publish gate missing dockerfile-build');
+required(workflow, 'trusted-lifecycle:', 'trusted lifecycle job');
+required(workflow, 'Run trusted real-Docker lifecycle', 'trusted lifecycle');
+required(workflow, 'Run trusted stopped-server backup smoke', 'trusted backup smoke');
+required(workflow, 'cache-from: type=gha,scope=backend', 'backend image cache read');
+required(workflow, 'cache-to: type=gha,scope=backend,mode=max', 'backend image cache write');
+required(workflow, 'cache-from: type=gha,scope=fs-helper', 'filesystem helper cache read');
+required(workflow, 'cache-to: type=gha,scope=fs-helper,mode=max', 'filesystem helper cache write');
+if (
+  /^\s*cache-from:\s*type=gha\s*$/mu.test(workflow) ||
+  /^\s*cache-to:\s*type=gha(?:,mode=\w+)?\s*$/mu.test(workflow)
+) {
+  throw new Error('workflow: unscoped GHA cache entry');
+}
 required(workflow, 'Rust format, clippy and unit tests', 'rust gate');
 required(workflow, 'platforms: linux/amd64,linux/arm64', 'publish platforms');
 required(workflow, 'provenance: mode=max', 'publish provenance');
