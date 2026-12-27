@@ -85,6 +85,7 @@ const makeConfig = (overrides: Readonly<Record<string, string | undefined>> = {}
     EXTENSIONS_INSPECTOR_IMAGE: HELPER_IMAGE,
     SERVER_EXTENSIONS_STATE_DIR: STATE_ROOT,
     SERVER_EXTENSIONS_INBOX_DIR: INBOX_ROOT,
+    FS_DEPLOYMENT_ID: 'installation-1',
   } as const;
   const get = (key: string): string | undefined => {
     if (Object.hasOwn(overrides, key)) return overrides[key];
@@ -487,6 +488,23 @@ describe('extensions custody policy contract', () => {
         receiptLine(intake).replace('"store":"created"', '"store":"verified"'),
         intake,
       ).kind,
+    ).toBe('ok');
+    const verifiedRepeat = parseExtensionCustodyReceipt(
+      receiptLine(intake)
+        .replace('"store":"created"', '"store":"verified"')
+        .replace('"journal":"written"', '"journal":"verified"'),
+      intake,
+    );
+    expect(verifiedRepeat.kind).toBe('ok');
+    if (verifiedRepeat.kind === 'ok' && verifiedRepeat.receipt.kind === 'intake') {
+      expect(verifiedRepeat.receipt.store).toBe('verified');
+      expect(verifiedRepeat.receipt.journal).toBe('verified');
+    }
+    expect(
+      parseExtensionCustodyReceipt(
+        receiptLine(intake).replace('"store":"created"', '"store":"unchanged"'),
+        intake,
+      ).kind,
     ).toBe('invalid');
     expect(
       parseExtensionCustodyReceipt(
@@ -679,37 +697,46 @@ describe('extensions custody service boundary', () => {
     });
     fence.custody.mockResolvedValue(enrolledView());
 
-    jest
-      .spyOn(ExtensionsControlStore.prototype, 'loadCatalog')
-      .mockRejectedValueOnce(new Error('catalog'));
-    expect(await service.run({ operationId: OPERATION_ID, verb: 'intake' })).toEqual({
+    // Catalog variants: the catalog is boot-pinned (one validated snapshot per
+    // process) and drift-checked, so each variant needs its own service
+    // instance and the pinned snapshot is served again for the drift read.
+    const snapshot = catalogSnapshot();
+    const release = snapshot.catalog.releases[0];
+    const catalogSpy = jest.spyOn(ExtensionsControlStore.prototype, 'loadCatalog');
+    const variantFor = () =>
+      serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
+
+    catalogSpy.mockRejectedValue(new Error('catalog'));
+    expect(await variantFor().run({ operationId: OPERATION_ID, verb: 'intake' })).toEqual({
       ok: false,
       refusal: 'CATALOG_UNAVAILABLE',
     });
 
-    const snapshot = catalogSnapshot();
-    const release = snapshot.catalog.releases[0];
-    jest
-      .spyOn(ExtensionsControlStore.prototype, 'loadCatalog')
-      .mockResolvedValueOnce({ ...snapshot, catalog: { version: 1 as const, releases: [] } });
-    expect(await service.run({ operationId: OPERATION_ID, verb: 'intake' })).toEqual({
+    catalogSpy.mockResolvedValue({
+      ...snapshot,
+      catalog: { version: 1 as const, releases: [] },
+    });
+    expect(await variantFor().run({ operationId: OPERATION_ID, verb: 'intake' })).toEqual({
       ok: false,
       refusal: 'APPROVAL_REQUIRED',
     });
-    jest.spyOn(ExtensionsControlStore.prototype, 'loadCatalog').mockResolvedValueOnce({
+
+    catalogSpy.mockResolvedValue({
       ...snapshot,
       catalog: {
         version: 1 as const,
         releases: [{ ...release, profile: { ...PROFILE, jvmVersion: 'jdk-21' } }],
       },
     });
-    expect(await service.run({ operationId: OPERATION_ID, verb: 'intake' })).toEqual({
+    expect(await variantFor().run({ operationId: OPERATION_ID, verb: 'intake' })).toEqual({
       ok: false,
       refusal: 'APPROVAL_REQUIRED',
     });
-    jest
-      .spyOn(ExtensionsControlStore.prototype, 'loadCatalog')
-      .mockResolvedValue({ ...snapshot, catalog: { ...snapshot.catalog, releases: [release] } });
+
+    catalogSpy.mockResolvedValue({
+      ...snapshot,
+      catalog: { ...snapshot.catalog, releases: [release] },
+    });
 
     const noRoots = serviceFor({
       boot: bootOn,
@@ -946,5 +973,87 @@ describe('extensions custody service boundary', () => {
       ok: false,
       refusal: 'RECEIPT_MISMATCH',
     });
+  });
+
+  it('boot-pins the catalog and refuses a rotated catalog before any helper or store work', async () => {
+    const db: DbDouble = {
+      execute: jest.fn().mockResolvedValue([operationRow()]),
+      transaction: jest.fn(),
+    };
+    const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
+    const expectedRequest = makeRequest();
+    const docker = makeDocker(expectedRequest);
+    docker.readRestoreContainerLogs.mockResolvedValue(receiptLine(expectedRequest));
+    const audit: AuditDouble = { record: jest.fn().mockResolvedValue(undefined) };
+    const service = serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
+    const first = await service.run({ operationId: OPERATION_ID, verb: 'intake' });
+    expect(first.ok).toBe(true);
+    if (first.ok && first.receipt.kind === 'intake') {
+      expect(first.receipt.store).toBe('created');
+      expect(first.receipt.journal).toBe('written');
+    }
+    expect(docker.createRestoreContainer).toHaveBeenCalledTimes(1);
+    expect(audit.record).toHaveBeenCalledTimes(1);
+
+    // The operator rotates the catalog while the process runs: the boot-pinned
+    // snapshot is never replaced, so the same instance refuses CATALOG_STALE
+    // before any helper container (and therefore any store bytes) is created.
+    const catalogSpy = jest.spyOn(ExtensionsControlStore.prototype, 'loadCatalog');
+    catalogSpy.mockResolvedValue({
+      ...catalogSnapshot(),
+      sha256: 'd'.repeat(64),
+      fileIdentity: { device: '1', inode: '3', size: '11', mtimeMs: 2, ctimeMs: 2 },
+    });
+    docker.createRestoreContainer.mockClear();
+    expect(await service.run({ operationId: OPERATION_ID, verb: 'intake' })).toEqual({
+      ok: false,
+      refusal: 'CATALOG_STALE',
+    });
+    expect(docker.createRestoreContainer).not.toHaveBeenCalled();
+    expect(audit.record).toHaveBeenCalledTimes(1);
+
+    // The publish boundary is pinned the same way.
+    db.execute.mockResolvedValue([{ ...operationRow(), state: 'RUNNING' }]);
+    const publish = await service.runPublish({
+      operationId: OPERATION_ID,
+      action: 'enable',
+      targetEnabled: true,
+      releaseId: RELEASE_ID,
+      sha256: SHA,
+      bytes: BYTES,
+      previous: null,
+      liveRoot: '/srv/minepanel/extensions-v1/loader',
+      liveDevice: '1',
+      liveInode: '3',
+    });
+    expect(publish).toEqual({ ok: false, refusal: 'CATALOG_STALE' });
+    expect(docker.createRestoreContainer).not.toHaveBeenCalled();
+    expect(audit.record).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts a verified repeat-intake receipt from the helper (no rewrite)', async () => {
+    const db: DbDouble = {
+      execute: jest.fn().mockResolvedValue([operationRow()]),
+      transaction: jest.fn(),
+    };
+    const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
+    const expectedRequest = makeRequest();
+    const docker = makeDocker(expectedRequest);
+    docker.readRestoreContainerLogs.mockResolvedValue(
+      receiptLine(expectedRequest)
+        .replace('"store":"created"', '"store":"verified"')
+        .replace('"journal":"written"', '"journal":"verified"'),
+    );
+    const audit: AuditDouble = { record: jest.fn().mockResolvedValue(undefined) };
+    const service = serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
+    const result = await service.run({ operationId: OPERATION_ID, verb: 'intake' });
+    expect(result.ok).toBe(true);
+    if (result.ok && result.receipt.kind === 'intake') {
+      expect(result.receipt.store).toBe('verified');
+      expect(result.receipt.journal).toBe('verified');
+      expect(result.receipt.sha256).toBe(SHA);
+      expect(result.receipt.bytes).toBe(BYTES);
+    }
+    expect(audit.record).toHaveBeenCalledTimes(1);
   });
 });

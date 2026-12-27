@@ -613,7 +613,7 @@ describe('Gate B drain and worker service refusals (unit)', () => {
         [],
         [{ serverId }],
         [],
-        [operationRow({ id: operationId, serverId, state: 'STAGED', attempts: 1, live: false })],
+        [operationRow({ id: operationId, serverId, state: 'ADMITTED', attempts: 1, live: false })],
         [{ count: 0 }],
         [{ attempts: 2, deadlineAt: '2026-12-27T13:00:00.000Z' }],
       ],
@@ -622,7 +622,7 @@ describe('Gate B drain and worker service refusals (unit)', () => {
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.lease.operationId).toBe(operationId);
-      expect(result.lease.state).toBe('STAGED');
+      expect(result.lease.state).toBe('ADMITTED');
       expect(result.lease.attempts).toBe(2);
       expect(result.lease.incarnation).toMatch(/^[0-9a-f]{64}$/u);
       expect(result.lease.expiresAt).toBe('2026-12-27T13:00:00.000Z');
@@ -632,6 +632,34 @@ describe('Gate B drain and worker service refusals (unit)', () => {
     expect(extensionWorkerSlotKey('install-1')).toMatch(/^[0-9a-f]{64}$/u);
     expect(extensionWorkerSlotKey('install-1')).toBe(extensionWorkerSlotKey('install-1'));
     expect(extensionWorkerSlotKey('install-1')).not.toBe(extensionWorkerSlotKey('install-2'));
+  });
+
+  it('refuses to resume a STAGED operation: only ADMITTED is resumable', async () => {
+    const operationId = lease().operationId;
+    const serverId = lease().serverId;
+    const staged = buildWorker({
+      writesEnabled: true,
+      results: [
+        [],
+        [],
+        [],
+        [{ serverId }],
+        [],
+        [operationRow({ id: operationId, serverId, state: 'STAGED', attempts: 1, live: false })],
+      ],
+    });
+    expect(await staged.service.claim(operationId)).toEqual({
+      ok: false,
+      refusal: 'OPERATION_STALE',
+    });
+    expect(staged.execute).toHaveBeenCalledTimes(6);
+    expect(staged.auditRecord).not.toHaveBeenCalled();
+    // A STAGED lease can still progress (advance is not a claim); the worker
+    // e2e happy path covers ADMITTED -> STAGED -> PUBLISH_INTENT end to end.
+    expect(await staged.service.advance(lease({ state: 'FAILED' }), 'STAGED')).toEqual({
+      ok: false,
+      refusal: 'INVALID_TRANSITION',
+    });
   });
 
   it('refuses the effect-capable RUNNING transition without fresh dispatch authorization', async () => {

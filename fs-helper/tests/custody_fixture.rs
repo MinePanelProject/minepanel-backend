@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -73,13 +73,25 @@ impl Fixture {
     }
 
     fn request(&self, verb: &str, sha256: &str, bytes: u64, phase: &str) -> CustodyRequest {
+        self.request_with(verb, sha256, bytes, phase, OPERATION_ID, RELEASE_ID)
+    }
+
+    fn request_with(
+        &self,
+        verb: &str,
+        sha256: &str,
+        bytes: u64,
+        phase: &str,
+        operation_id: &str,
+        release_id: &str,
+    ) -> CustodyRequest {
         let mut env: BTreeMap<&str, String> = BTreeMap::new();
         env.insert("FS_CUSTODY_POLICY", "extensions-custody-v1".to_string());
         env.insert("FS_CUSTODY_SERVER_ID", SERVER_ID.to_string());
         env.insert("FS_CUSTODY_ENROLLMENT_ID", ENROLLMENT_ID.to_string());
-        env.insert("FS_CUSTODY_OPERATION_ID", OPERATION_ID.to_string());
+        env.insert("FS_CUSTODY_OPERATION_ID", operation_id.to_string());
         env.insert("FS_CUSTODY_PACKAGE_ID", PACKAGE_ID.to_string());
-        env.insert("FS_CUSTODY_RELEASE_ID", RELEASE_ID.to_string());
+        env.insert("FS_CUSTODY_RELEASE_ID", release_id.to_string());
         env.insert("FS_CUSTODY_SHA256", sha256.to_string());
         env.insert("FS_CUSTODY_BYTES", bytes.to_string());
         env.insert("FS_CUSTODY_PHASE", phase.to_string());
@@ -180,12 +192,24 @@ fn intake_publishes_sealed_store_and_journal_with_private_dirs() {
     assert!(receipt.contains("\"journal\":\"written\""));
     assert!(!receipt.contains(&fixture.root.display().to_string()));
 
-    // A second intake never overwrites the existing sealed slot.
-    let refused = run(&request).expect_err("existing slot must refuse");
-    assert_eq!(refused, CustodyRefusal::StoreExists);
-    assert!(refusal_json(refused).contains("STORE_EXISTS"));
-    assert_eq!(fs::read(&leaf).expect("store leaf intact"), PAYLOAD);
+    // A verified-identical second intake never rewrites the sealed slot: the
+    // staged copy is dropped and the receipt reports the verified leaf.
+    let leaf_before = fs::read(&leaf).expect("store leaf intact");
+    let meta_before = fs::symlink_metadata(&leaf).expect("leaf metadata before");
+    let repeat = run(&request).expect("verified repeat intake");
+    assert_eq!(repeat.store, "verified");
+    assert_eq!(repeat.journal, Some("verified"));
+    assert_eq!(repeat.phase.as_deref(), Some("STAGED"));
+    assert_eq!(repeat.inode, leaf_meta.ino().to_string());
+    assert_eq!(repeat.device, leaf_meta.dev().to_string());
+    assert_eq!(fs::read(&leaf).expect("store leaf intact"), leaf_before);
+    let meta_after = fs::symlink_metadata(&leaf).expect("leaf metadata after");
+    assert_eq!(meta_after.ino(), meta_before.ino());
+    assert_eq!(meta_after.dev(), meta_before.dev());
+    assert_eq!(mode_of(&leaf), 0o400);
     assert!(!fixture.tmp_jar().exists());
+    let repeat_receipt = receipt_ok_json(&request, &repeat).expect("repeat receipt");
+    assert!(repeat_receipt.contains("\"store\":\"verified\""));
 }
 
 #[test]
@@ -636,4 +660,261 @@ fn rejects_invalid_requests_cross_mount_and_traversal() {
     assert_eq!(absolute.err(), Some(PathError::Absolute));
     let traversal = open_confined(root.as_fd(), "etc/../../etc/passwd", libc::O_RDONLY, 0);
     assert_eq!(traversal.err(), Some(PathError::DotComponent));
+}
+
+#[test]
+fn intake_repeats_verified_only_for_an_identical_sealed_leaf() {
+    let fixture = Fixture::new();
+    fixture.write_inbox(RELEASE_ID, PAYLOAD);
+    let sha = sha256_hex(PAYLOAD);
+    let bytes = PAYLOAD.len() as u64;
+    let first = fixture.request_with("intake", &sha, bytes, "STAGED", OPERATION_ID, RELEASE_ID);
+    run(&first).expect("first intake");
+    let leaf = fixture.store_leaf(&sha);
+
+    // A later operation re-intakes the same digest (rollback / re-apply) and
+    // verifies the existing sealed leaf without rewriting it.
+    let retry_op = "66666666-6666-4666-8666-666666666666";
+    let retry = fixture.request_with("intake", &sha, bytes, "STAGED", retry_op, RELEASE_ID);
+    let verified = run(&retry).expect("verified repeat intake");
+    assert_eq!(verified.store, "verified");
+    assert_eq!(verified.journal, Some("written"));
+    assert_eq!(verified.phase.as_deref(), Some("STAGED"));
+    let retry_journal = fixture
+        .state
+        .join(SERVER_ID)
+        .join("ops")
+        .join(retry_op)
+        .join("journal.json");
+    assert!(fs::read_to_string(&retry_journal)
+        .expect("retry journal")
+        .contains("\"phase\":\"STAGED\""));
+    assert!(!fixture.tmp_jar().exists());
+
+    // Tampered bytes with the same length refuse STORE_EXISTS and stay intact.
+    let mut altered = PAYLOAD.to_vec();
+    altered[0] ^= 0xff;
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o600)).expect("writable");
+    fs::write(&leaf, &altered).expect("tamper");
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o400)).expect("seal");
+    let refused = run(&retry).expect_err("tampered leaf must refuse");
+    assert_eq!(refused, CustodyRefusal::StoreExists);
+    assert!(refusal_json(refused).contains("STORE_EXISTS"));
+    assert_eq!(fs::read(&leaf).expect("tampered leaf intact"), altered);
+    assert!(!fixture.tmp_jar().exists());
+
+    // Exact bytes with an unsealed mode are still a foreign leaf.
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o600)).expect("writable");
+    fs::write(&leaf, PAYLOAD).expect("restore");
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o600)).expect("unsealed");
+    assert_eq!(
+        run(&retry).expect_err("unsealed leaf"),
+        CustodyRefusal::StoreExists
+    );
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o400)).expect("seal");
+
+    // A hardlinked store leaf (nlink 2) is not the sealed copy.
+    let alias = fixture.root.join("store-alias.jar");
+    fs::hard_link(&leaf, &alias).expect("hard link");
+    assert_eq!(
+        run(&retry).expect_err("hardlinked leaf"),
+        CustodyRefusal::StoreExists
+    );
+    fs::remove_file(&alias).expect("remove alias");
+
+    // Once the tree is clean the same digest verifies again; the journal of
+    // the same operation/phase reports verified.
+    let again = run(&retry).expect("verified repeat intake");
+    assert_eq!(again.store, "verified");
+    assert_eq!(again.journal, Some("verified"));
+}
+
+const BIND_MOUNT_CHILD_ENV: &str = "FS_HELPER_CUSTODY_BIND_MOUNT_CHILD";
+const SECOND_RELEASE_ID: &str = "77777777-7777-4777-8777-777777777777";
+const SECOND_OPERATION_ID: &str = "88888888-8888-4888-8888-888888888888";
+
+fn c_path(path: &Path) -> std::ffi::CString {
+    std::ffi::CString::new(path.to_str().expect("utf8 path")).expect("cstring")
+}
+
+fn bind_mount(source: &Path, target: &Path) -> bool {
+    // SAFETY: both paths are valid NUL-terminated strings; MS_BIND inside the
+    // private child mount namespace never affects the caller.
+    let rc = unsafe {
+        libc::mount(
+            c_path(source).as_ptr(),
+            c_path(target).as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    rc == 0
+}
+
+fn detach_mount(target: &Path) {
+    // SAFETY: MNT_DETACH on a path inside the child namespace; failure is
+    // irrelevant to the assertions.
+    unsafe {
+        libc::umount2(c_path(target).as_ptr(), libc::MNT_DETACH);
+    }
+}
+
+/// Enters a private user+mount namespace so the fixture can bind-mount the
+/// inbox leaf without privileges. Returns false when the kernel forbids
+/// unprivileged user namespaces (documented skip, same policy as
+/// files_http.rs).
+fn enter_user_mount_namespace() -> bool {
+    // SAFETY: unshare(2) affects only the calling child process.
+    if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+        return false;
+    }
+    // SAFETY: getuid/getgid take no arguments and have no side effects.
+    let uid = unsafe { libc::getuid() };
+    // SAFETY: same.
+    let gid = unsafe { libc::getgid() };
+    if fs::write("/proc/self/setgroups", "deny").is_err() {
+        return false;
+    }
+    if fs::write("/proc/self/uid_map", format!("0 {uid} 1\n")).is_err() {
+        return false;
+    }
+    if fs::write("/proc/self/gid_map", format!("0 {gid} 1\n")).is_err() {
+        return false;
+    }
+    // SAFETY: makes the inherited mounts private in the new child namespace.
+    unsafe {
+        libc::mount(
+            std::ptr::null(),
+            c_path(Path::new("/")).as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        );
+    }
+    true
+}
+
+fn bind_mount_child_body() {
+    use minepanel_fs_helper::paths::{open_beneath_with, RelativePath};
+    use std::os::fd::AsFd;
+    if !enter_user_mount_namespace() {
+        eprintln!(
+            "skip: unprivileged user namespaces unavailable for the bind-mount custody fixture"
+        );
+        return;
+    }
+    let fixture = Fixture::new();
+    let outside = fixture.root.join("outside");
+    fs::create_dir_all(&outside).expect("outside dir");
+    let source = outside.join("real.jar");
+    fs::write(&source, PAYLOAD).expect("source jar");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o440)).expect("source mode");
+    let sha = sha256_hex(PAYLOAD);
+    let bytes = PAYLOAD.len() as u64;
+    let leaf = fixture.inbox.join(format!("{RELEASE_ID}.jar"));
+
+    // 1) The real container topology: the single approved leaf is a bind
+    //    mounted file. Intake accepts it through the narrow final-component
+    //    mount exception and every fstat check still applies.
+    fs::write(&leaf, b"").expect("mountpoint");
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o440)).expect("mountpoint mode");
+    assert!(bind_mount(&source, &leaf), "bind mount of the inbox leaf");
+    let request = fixture.request("intake", &sha, bytes, "STAGED");
+    let outcome = run(&request).expect("bind-mounted leaf intake");
+    assert_eq!(outcome.store, "created");
+    let source_meta = fs::symlink_metadata(&source).expect("source metadata");
+    assert_eq!(outcome.inode, source_meta.ino().to_string());
+    assert_eq!(outcome.device, source_meta.dev().to_string());
+    let store_leaf = fixture.store_leaf(&sha);
+    assert_eq!(fs::read(&store_leaf).expect("store leaf"), PAYLOAD);
+    assert_eq!(mode_of(&store_leaf), 0o400);
+
+    // 2) A hardlinked source (nlink 2) is still refused through the same open.
+    let alias = outside.join("alias.jar");
+    fs::hard_link(&source, &alias).expect("hard link");
+    let second = fixture.request_with(
+        "intake",
+        &sha,
+        bytes,
+        "STAGED",
+        SECOND_OPERATION_ID,
+        RELEASE_ID,
+    );
+    assert_eq!(
+        run(&second).expect_err("hardlinked bind leaf"),
+        CustodyRefusal::InboxUnsafe
+    );
+    fs::remove_file(&alias).expect("remove alias");
+
+    // 3) A symlinked leaf is still refused (final openat keeps O_NOFOLLOW).
+    detach_mount(&leaf);
+    fs::remove_file(&leaf).expect("remove mountpoint");
+    symlink(&source, &leaf).expect("symlink leaf");
+    assert_eq!(
+        run(&second).expect_err("symlinked leaf"),
+        CustodyRefusal::InboxUnsafe
+    );
+    fs::remove_file(&leaf).expect("remove symlink");
+
+    // 4) A bind mount above the final component is still refused: the parent
+    //    resolves with NO_XDEV even when the leaf may cross a mount.
+    let nested = fixture.inbox.join("sub");
+    fs::create_dir_all(&nested).expect("nested dir");
+    assert!(bind_mount(&outside, &nested), "bind mount of a parent dir");
+    let inbox_root = fs::File::open(&fixture.inbox).expect("inbox root fd");
+    let crossed = RelativePath::parse("sub/real.jar").expect("relative path");
+    assert!(open_beneath_with(inbox_root.as_fd(), &crossed, libc::O_RDONLY, 0, true).is_err());
+    assert!(open_beneath_with(inbox_root.as_fd(), &crossed, libc::O_RDONLY, 0, false).is_err());
+
+    // 5) A directory bound at the leaf position is refused: the intake fstat
+    //    requires a regular file, so the exception never widens to a directory.
+    let dir_leaf = fixture.inbox.join(format!("{SECOND_RELEASE_ID}.jar"));
+    fs::create_dir_all(&dir_leaf).expect("dir leaf");
+    assert!(
+        bind_mount(&outside, &dir_leaf),
+        "bind mount of a directory leaf"
+    );
+    let dir_request = fixture.request_with(
+        "intake",
+        &sha,
+        bytes,
+        "STAGED",
+        SECOND_OPERATION_ID,
+        SECOND_RELEASE_ID,
+    );
+    assert_eq!(
+        run(&dir_request).expect_err("directory leaf"),
+        CustodyRefusal::InboxUnsafe
+    );
+    detach_mount(&dir_leaf);
+}
+
+#[test]
+fn intake_accepts_bind_mounted_leaf_and_refuses_unsafe_leafs() {
+    if std::env::var_os(BIND_MOUNT_CHILD_ENV).is_some() {
+        bind_mount_child_body();
+        return;
+    }
+    // The fixture needs a private mount namespace; run the whole body in a
+    // re-executed single-test child process instead of forking a test thread.
+    let exe = std::env::current_exe().expect("current exe");
+    let output = std::process::Command::new(exe)
+        .arg("intake_accepts_bind_mounted_leaf_and_refuses_unsafe_leafs")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env(BIND_MOUNT_CHILD_ENV, "1")
+        .output()
+        .expect("spawn bind-mount child");
+    assert!(
+        output.status.success(),
+        "bind-mount child failed: status={} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("test result: ok"),
+        "bind-mount child harness did not report ok"
+    );
 }

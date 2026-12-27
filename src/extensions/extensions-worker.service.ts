@@ -317,9 +317,11 @@ export class ExtensionsWorkerService {
   }
 
   /**
-   * Claims one bounded attempt for an operation. A new attempt may resume an
-   * operation from a non-terminal pre-effect state (ADMITTED/STAGED) once the
-   * prior lease is expired or absent; attempts increment bounded. A live lease
+   * Claims one bounded attempt for an operation. A new attempt may resume only
+   * an `ADMITTED` operation (no durable stage or intent yet) once the prior
+   * lease is expired or absent; attempts increment bounded. `STAGED` and later
+   * states are refused `OPERATION_STALE`: a `STAGED` row belongs to the lease
+   * that staged it and an expired one is failed by the watchdog. A live lease
    * (another incarnation with an unexpired deadline) refuses LEASE_ACTIVE, and
    * drained hosts refuse HOST_DRAIN. Claiming is lease bookkeeping, not a state
    * transition, so it writes no audit/event.
@@ -405,6 +407,7 @@ export class ExtensionsWorkerService {
     }
     if (
       !isExtensionResumableState(lease.state) &&
+      lease.state !== 'STAGED' &&
       lease.state !== 'PUBLISH_INTENT' &&
       lease.state !== 'RUNNING'
     ) {

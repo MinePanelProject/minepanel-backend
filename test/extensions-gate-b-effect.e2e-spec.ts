@@ -87,6 +87,9 @@ interface MockContainer {
   exitCode: number;
   logs: string;
   waitError?: Error;
+  restartPolicyName: string;
+  startedAt: string;
+  finishedAt: string;
 }
 
 interface HelperResponderState {
@@ -106,6 +109,8 @@ interface HelperResponderState {
   publishMode: 'ok' | 'timeout' | { readonly refusal: string };
   /** Override for the post-effect prestart scan outcome. */
   scanRefusal: string | null;
+  /** Content-addressed store leaves already present (packageId:sha256). */
+  readonly intaken: Set<string>;
   counter: number;
 }
 
@@ -174,12 +179,17 @@ const makeDockerode = (state: HelperResponderState) => {
       return {
         Id: entry.id,
         Name: `/mc-${entry.id}`,
-        Config: { Image: entry.image },
+        Config: { Image: entry.image, Labels: { ...entry.labels } },
+        HostConfig: { RestartPolicy: { Name: entry.restartPolicyName } },
         State: {
           Status: entry.status,
           Running: entry.running,
-          StartedAt: '2026-01-01T00:00:00.000000000Z',
-          FinishedAt: '',
+          Paused: false,
+          Restarting: false,
+          Dead: false,
+          Pid: 0,
+          StartedAt: entry.startedAt,
+          FinishedAt: entry.finishedAt,
           ExitCode: 0,
           OOMKilled: false,
         },
@@ -202,6 +212,11 @@ const makeDockerode = (state: HelperResponderState) => {
   ): { exitCode: number; logs: string; waitError?: Error } => {
     helperRuns(cmd, env);
     if (cmd?.[0] === 'custody' && cmd[1] === 'intake') {
+      // Content-addressed store: the first intake seals the leaf, a repeat
+      // intake of the same digest verifies it without rewriting it.
+      const key = `${env.FS_CUSTODY_PACKAGE_ID}:${env.FS_CUSTODY_SHA256}`;
+      const repeat = state.intaken.has(key);
+      state.intaken.add(key);
       return {
         exitCode: 0,
         logs: jsonLine({
@@ -217,9 +232,51 @@ const makeDockerode = (state: HelperResponderState) => {
           bytes: Number(env.FS_CUSTODY_BYTES),
           inode: '11',
           device: '12',
-          store: 'created',
-          journal: 'written',
+          store: repeat ? 'verified' : 'created',
+          journal: repeat ? 'verified' : 'written',
           phase: env.FS_CUSTODY_PHASE,
+        }),
+      };
+    }
+    if (cmd?.[0] === 'custody' && cmd[1] === 'verify') {
+      return {
+        exitCode: 0,
+        logs: jsonLine({
+          version: 1,
+          status: 'OK',
+          verb: 'verify',
+          policy: 'extensions-custody-v1',
+          serverId: env.FS_CUSTODY_SERVER_ID,
+          enrollmentId: env.FS_CUSTODY_ENROLLMENT_ID,
+          operationId: env.FS_CUSTODY_OPERATION_ID,
+          packageId: env.FS_CUSTODY_PACKAGE_ID,
+          sha256: env.FS_CUSTODY_SHA256,
+          bytes: Number(env.FS_CUSTODY_BYTES),
+          inode: '11',
+          device: '12',
+          store: 'verified',
+        }),
+      };
+    }
+    if (cmd?.[0] === 'verify-pair') {
+      return {
+        exitCode: 0,
+        logs: jsonLine({
+          version: 1,
+          status: 'OK',
+          policy: env.FS_VERIFY_POLICY,
+          serverId: env.FS_VERIFY_SERVER_ID,
+          backupId: env.FS_VERIFY_BACKUP_ID,
+          enrollmentId: env.FS_VERIFY_ENROLLMENT_ID,
+          operationId: env.FS_VERIFY_OPERATION_ID,
+          archiveBytes: Number(env.FS_VERIFY_ARCHIVE_BYTES),
+          sourceBytes: Number(env.FS_VERIFY_SOURCE_BYTES),
+          largestFileBytes: Number(env.FS_VERIFY_LARGEST_FILE_BYTES),
+          entries: Number(env.FS_VERIFY_ENTRIES),
+          archiveDevice: '10',
+          archiveInode: '11',
+          manifestDevice: '10',
+          manifestInode: '12',
         }),
       };
     }
@@ -404,6 +461,13 @@ interface Fixture {
   readonly p3: { readonly packageId: string; readonly releaseId: string };
   readonly p4: { readonly packageId: string; readonly releaseId: string };
   readonly p5: { readonly packageId: string; readonly releaseId: string };
+  /** Rollback staircase: one package with two approved releases (A then B). */
+  readonly p6: {
+    readonly packageId: string;
+    readonly releaseId: string;
+    readonly nextReleaseId: string;
+  };
+  readonly p7: { readonly packageId: string; readonly releaseId: string };
   readonly catalogSha: string;
 }
 
@@ -436,6 +500,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       helperSpecs: [],
       publishMode: 'ok',
       scanRefusal: null,
+      intaken: new Set<string>(),
       counter: 0,
     };
     const configService = new ConfigService({
@@ -445,6 +510,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       SERVER_EXTENSIONS_CONTROL_DIR: snapshot.controlDir ?? '',
       SERVER_EXTENSIONS_STATE_DIR: fixture.stateRoot,
       SERVER_EXTENSIONS_INBOX_DIR: fixture.stateRoot.replace(/state$/u, 'inbox'),
+      FS_BACKUP_PATH_HOST: path.join(fixture.stateRoot, '..', 'backups'),
       EXTENSIONS_INSPECTOR_IMAGE: HELPER_IMAGE,
       FS_DEPLOYMENT_ID: INSTALLATION_ID,
       SWAGGER_ENABLED: 'true',
@@ -671,6 +737,8 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     const p3 = { packageId: uuid(), releaseId: uuid() };
     const p4 = { packageId: uuid(), releaseId: uuid() };
     const p5 = { packageId: uuid(), releaseId: uuid() };
+    const p6 = { packageId: uuid(), releaseId: uuid(), nextReleaseId: uuid() };
+    const p7 = { packageId: uuid(), releaseId: uuid() };
     const basePort = 34000 + Math.floor(Math.random() * 500);
     await ownerSql`
       INSERT INTO users (id, email, username, password_hash, role, status, must_change_password)
@@ -697,6 +765,9 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
         releaseFor(p3.packageId, p3.releaseId, [serverId], 'plugin-p3', '1.0.0'),
         releaseFor(p4.packageId, p4.releaseId, [serverId], 'plugin-p4', '1.0.0'),
         releaseFor(p5.packageId, p5.releaseId, [serverId], 'plugin-p5', '1.0.0'),
+        releaseFor(p6.packageId, p6.releaseId, [serverId], 'plugin-p6', '1.0.0'),
+        releaseFor(p6.packageId, p6.nextReleaseId, [serverId], 'plugin-p6b', '2.0.0'),
+        releaseFor(p7.packageId, p7.releaseId, [serverId], 'plugin-p7', '1.0.0'),
       ],
     };
     const catalogJson = JSON.stringify(catalog);
@@ -752,6 +823,8 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       p3,
       p4,
       p5,
+      p6,
+      p7,
       catalogSha: sha(catalogJson),
     };
     const writesOnSnapshot: ExtensionsBootSnapshot = {
@@ -773,11 +846,51 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       running: false,
       status: 'exited',
       image: PROFILE.image,
-      labels: {},
+      labels: { 'minepanel.managed': 'true', 'minepanel.server-id': fixture.serverId },
       mounts: [],
       exitCode: 0,
       logs: '',
+      restartPolicyName: 'no',
+      startedAt: '2026-01-01T00:00:00.000000000Z',
+      finishedAt: '2026-01-01T00:01:00.000000000Z',
     });
+  };
+
+  /** D-8 current-run evidence for the stopped managed container. */
+  const setRunWindow = (containerId: string, startedMsAgo: number, finishedMsAgo: number): void => {
+    const entry = writesOnApp.dockerState.containers.get(containerId);
+    if (entry === undefined) throw new Error('missing managed container fixture');
+    entry.startedAt = new Date(Date.now() - startedMsAgo).toISOString();
+    entry.finishedAt = new Date(Date.now() - finishedMsAgo).toISOString();
+  };
+
+  /** Seeds one SUCCEEDED same-server backup row for the D-8 evidence path. */
+  const seedD8Backup = async (
+    containerId: string,
+    offsets: {
+      readonly createdAtMs: number;
+      readonly startedAtMs: number;
+      readonly finishedAtMs: number;
+    },
+  ): Promise<string> => {
+    const id = uuid();
+    const createdAt = new Date(Date.now() - offsets.createdAtMs).toISOString();
+    const startedAt = new Date(Date.now() - offsets.startedAtMs).toISOString();
+    const finishedAt = new Date(Date.now() - offsets.finishedAtMs).toISOString();
+    await ownerSql`
+      INSERT INTO server_backups (
+        id, server_id, actor_id, idempotency_key, container_id_at_claim,
+        minecraft_version_at_claim, archive_budget_bytes, status, deadline_at,
+        created_at, started_at, finished_at, updated_at, archive_bytes, source_bytes,
+        largest_file_bytes, entry_count, archive_sha256, manifest_sha256
+      ) VALUES (
+        ${id}, ${fixture.serverId}, ${fixture.adminId}, ${uuid()}, ${containerId},
+        '1.21.1', 20000000000, 'SUCCEEDED', ${finishedAt},
+        ${createdAt}, ${startedAt}, ${finishedAt}, ${finishedAt}, 2048, 4096,
+        1024, 3, ${'c'.repeat(64)}, ${'d'.repeat(64)}
+      )
+    `;
+    return id;
   };
 
   beforeEach(() => {
@@ -1101,5 +1214,132 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     const [row] = await operationRow(operationId);
     expect(row).toMatchObject({ state: 'FAILED', reason: 'INSUFFICIENT_RESOURCES' });
     expect(await slotRow(fixture.p5.packageId)).toHaveLength(0);
+  });
+
+  it('installs A, updates to B and rolls back to A reusing the verified store leaf', async () => {
+    // 1) install A (disabled): the intake seals A's store leaf.
+    const installId = await admit({
+      action: 'install',
+      packageId: fixture.p6.packageId,
+      releaseId: fixture.p6.releaseId,
+      confirm: true,
+    });
+    const installed = await writesOnApp.effect.executeOperation(installId);
+    expect(installed).toMatchObject({ ok: true, state: 'SUCCEEDED', entries: 0 });
+    expect((await slotRow(fixture.p6.packageId))[0]).toMatchObject({
+      release_id: fixture.p6.releaseId,
+      state: 'disabled',
+      predecessor_release_id: null,
+    });
+    const digestA = sha(`${fixture.p6.releaseId}-bytes`);
+
+    // 2) update to B with real D-8 evidence (stopped run + SUCCEEDED backup).
+    const backupId = await seedD8Backup(SERVER_CONTAINER_ID, {
+      createdAtMs: 240_000,
+      startedAtMs: 120_000,
+      finishedAtMs: 60_000,
+    });
+    setRunWindow(SERVER_CONTAINER_ID, 300_000, 200_000);
+    const updateId = await admit({
+      action: 'update',
+      packageId: fixture.p6.packageId,
+      releaseId: fixture.p6.nextReleaseId,
+      backupId,
+      confirm: true,
+    });
+    const updated = await writesOnApp.effect.executeOperation(updateId);
+    expect(updated).toMatchObject({ ok: true, state: 'SUCCEEDED', entries: 0 });
+    const [updatedSlot] = await slotRow(fixture.p6.packageId);
+    expect(updatedSlot).toMatchObject({
+      release_id: fixture.p6.nextReleaseId,
+      digest: sha(`${fixture.p6.nextReleaseId}-bytes`),
+      state: 'disabled',
+      predecessor_release_id: fixture.p6.releaseId,
+      predecessor_backup_id: backupId,
+    });
+    expect(updatedSlot?.predecessor_receipt_sha256).toMatch(/^[0-9a-f]{64}$/u);
+
+    // 3) rollback to A: the re-intake of A's digest is a verified repeat.
+    writesOnApp.dockerState.helperSpecs.length = 0;
+    const rollbackId = await admit({
+      action: 'rollback',
+      packageId: fixture.p6.packageId,
+      releaseId: fixture.p6.releaseId,
+      backupId,
+      confirm: true,
+    });
+    const rolledBack = await writesOnApp.effect.executeOperation(rollbackId);
+    expect(rolledBack).toMatchObject({ ok: true, state: 'SUCCEEDED', entries: 0 });
+    const [finalSlot] = await slotRow(fixture.p6.packageId);
+    expect(finalSlot).toMatchObject({
+      release_id: fixture.p6.releaseId,
+      digest: digestA,
+      state: 'disabled',
+      predecessor_release_id: null,
+      predecessor_backup_id: null,
+      predecessor_receipt_sha256: null,
+    });
+    const rollbackIntake = helperSpecs(writesOnApp, 'intake')[0];
+    expect(envMap(rollbackIntake?.Env)).toMatchObject({
+      FS_CUSTODY_SHA256: digestA,
+      FS_CUSTODY_RELEASE_ID: fixture.p6.releaseId,
+    });
+    expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'custody intake',
+      'custody journal',
+      'custody publish',
+      'prestart',
+    ]);
+  });
+
+  it('retries an install after a refused publish using the verified store leaf', async () => {
+    const firstId = await admit({
+      action: 'install',
+      packageId: fixture.p7.packageId,
+      releaseId: fixture.p7.releaseId,
+      confirm: true,
+    });
+    writesOnApp.dockerState.publishMode = { refusal: 'LIVE_LEAF_UNEXPECTED' };
+    const failed = await writesOnApp.effect.executeOperation(firstId);
+    expect(failed).toMatchObject({
+      ok: false,
+      stage: 'effect',
+      refusal: 'LIVE_TREE_REFUSED',
+      state: 'FAILED',
+    });
+    const [failedRow] = await operationRow(firstId);
+    expect(failedRow).toMatchObject({ state: 'FAILED', reason: 'HOST_CUSTODY' });
+    expect(await slotRow(fixture.p7.packageId)).toHaveLength(0);
+    const digest = sha(`${fixture.p7.releaseId}-bytes`);
+    const intakeCalls = () =>
+      helperSpecs(writesOnApp, 'intake').filter(
+        (spec) => envMap(spec.Env).FS_CUSTODY_SHA256 === digest,
+      ).length;
+    expect(intakeCalls()).toBe(1);
+
+    writesOnApp.dockerState.publishMode = 'ok';
+    writesOnApp.dockerState.helperSpecs.length = 0;
+    const retryId = await admit({
+      action: 'install',
+      packageId: fixture.p7.packageId,
+      releaseId: fixture.p7.releaseId,
+      confirm: true,
+    });
+    const retried = await writesOnApp.effect.executeOperation(retryId);
+    expect(retried).toMatchObject({ ok: true, state: 'SUCCEEDED', entries: 0 });
+    expect((await slotRow(fixture.p7.packageId))[0]).toMatchObject({
+      release_id: fixture.p7.releaseId,
+      digest,
+      state: 'disabled',
+    });
+    // The retry re-intakes the same digest; the helper reports the verified
+    // leaf and the effect completes without a rewrite or a second seal.
+    expect(intakeCalls()).toBe(1);
+    expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'custody intake',
+      'custody journal',
+      'custody publish',
+      'prestart',
+    ]);
   });
 });

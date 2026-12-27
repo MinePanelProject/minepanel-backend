@@ -6,7 +6,13 @@
 //! validated canonical UUIDv4 IDs and a lowercase SHA-256. No request or
 //! receipt carries a filesystem path. Every lookup below the roots uses
 //! `openat2` with BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV through
-//! `crate::paths`; there is no realpath or reopen-by-string fallback.
+//! `crate::paths`; there is no realpath or reopen-by-string fallback. The one
+//! exception is the exact approved intake leaf `<inbox-root>/<releaseId>.jar`,
+//! which the operator binds read-only as a single file (design §2.1) and is
+//! therefore a mount point: only its final component may cross that mount
+//! (`open_beneath_with(..., allow_final_mount = true)`; the parent stays
+//! `open_beneath` with NO_XDEV and the final `openat` keeps O_NOFOLLOW). A
+//! directory bind is never allowed.
 //!
 //! Layout (design §2.1):
 //! - intake inbox leaf: `<inbox-root>/<releaseId>.jar` (operator file)
@@ -26,7 +32,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::paths::{
-    open_beneath, rename_exchange, rename_no_replace, rename_replace, PathError, RelativePath,
+    open_beneath, open_beneath_with, rename_exchange, rename_no_replace, rename_replace, PathError,
+    RelativePath,
 };
 use crate::protocol::is_canonical_uuid_v4;
 
@@ -1238,8 +1245,14 @@ fn intake(request: &CustodyRequest, deadline: Instant) -> Result<CustodyOutcome,
         CustodyRefusal::InboxUnsafe,
     )?;
     let inbox_rel = relative(&[&format!("{}.jar", request.release_id)])?;
-    let source_fd =
-        open_beneath(inbox_root.as_fd(), &inbox_rel, libc::O_RDONLY, 0).map_err(|error| {
+    // The operator binds the single approved file read-only at this exact leaf
+    // (design §2.1), so the final component is a mount point. Only that leaf
+    // may cross a mount (`allow_final_mount`); the parent stays under
+    // `open_beneath` with NO_XDEV and the final openat keeps O_NOFOLLOW. Every
+    // fstat check below (regular, one link, not group/other writable, exact
+    // length, before/after identity) is unchanged.
+    let source_fd = open_beneath_with(inbox_root.as_fd(), &inbox_rel, libc::O_RDONLY, 0, true)
+        .map_err(|error| {
             map_open(
                 error,
                 CustodyRefusal::InboxUnavailable,
@@ -1350,11 +1363,32 @@ fn intake(request: &CustodyRequest, deadline: Instant) -> Result<CustodyOutcome,
         return Err(error);
     }
     let target = store_path(request)?;
+    let mut store = "created";
+    let mut verified_leaf: Option<(String, String)> = None;
     match rename_no_replace(state_root.as_fd(), &tmp_rel, &target) {
-        Ok(()) => {}
+        Ok(()) => {
+            fsync_dir(
+                &state_root,
+                &relative(&[&request.server_id, "packages", &request.package_id])?,
+            )?;
+            fsync_dir(&state_root, &relative(&[&request.server_id, "packages"])?)?;
+        }
         Err(PathError::Io(std::io::ErrorKind::AlreadyExists)) => {
+            // Content-addressed store leaves are never overwritten. A repeat
+            // intake of an already stored digest (rollback, re-apply, retry
+            // after a failed publish) drops the staged copy and accepts the
+            // existing leaf only when it proves the exact sealed bytes; any
+            // mismatched, tampered or foreign leaf still refuses STORE_EXISTS.
             let _ = unlink_beneath(&state_root, &tmp_rel);
-            return Err(CustodyRefusal::StoreExists);
+            fsync_dir(
+                &state_root,
+                &relative(&[&request.server_id, ".minepanel-tmp", &request.operation_id])?,
+            )?;
+            verified_leaf = Some(
+                verify_store_leaf(&state_root, request, deadline)
+                    .map_err(|_| CustodyRefusal::StoreExists)?,
+            );
+            store = "verified";
         }
         Err(PathError::Unsupported) => {
             let _ = unlink_beneath(&state_root, &tmp_rel);
@@ -1367,14 +1401,12 @@ fn intake(request: &CustodyRequest, deadline: Instant) -> Result<CustodyOutcome,
     }
     fsync_dir(
         &state_root,
-        &relative(&[&request.server_id, "packages", &request.package_id])?,
-    )?;
-    fsync_dir(&state_root, &relative(&[&request.server_id, "packages"])?)?;
-    fsync_dir(
-        &state_root,
         &relative(&[&request.server_id, ".minepanel-tmp", &request.operation_id])?,
     )?;
-    let (inode, device) = verify_store_leaf(&state_root, request, deadline)?;
+    let (inode, device) = match verified_leaf {
+        Some(pair) => pair,
+        None => verify_store_leaf(&state_root, request, deadline)?,
+    };
     let journal = write_journal(&state_root, request, deadline)?;
     Ok(CustodyOutcome {
         verb: CustodyVerb::Intake,
@@ -1382,7 +1414,7 @@ fn intake(request: &CustodyRequest, deadline: Instant) -> Result<CustodyOutcome,
         bytes: request.bytes,
         inode,
         device,
-        store: "created",
+        store,
         journal: Some(journal),
         phase: Some(request.phase.clone()),
         entries: None,

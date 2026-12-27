@@ -16,6 +16,7 @@ import {
 import { isSupportedExtensionProfile } from './extensions.profiles';
 import { EXTENSIONS_MAX_JAR_BYTES } from './extensions.resources';
 import { ExtensionsControlStore, isCanonicalExtensionUuid } from './extensions-control';
+import type { ExtensionsCatalogSnapshot } from './extensions-control';
 import {
   EXTENSIONS_CUSTODY_MEMORY_BYTES,
   EXTENSIONS_CUSTODY_NANO_CPUS,
@@ -140,6 +141,8 @@ const isActiveState = (state: string): boolean =>
 export class ExtensionsCustodyService {
   private readonly logger = new Logger('ExtensionsCustody');
   private readonly boot: ExtensionsBootSnapshot;
+  private bootCatalog: ExtensionsCatalogSnapshot | null = null;
+  private bootCatalogLoaded = false;
 
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
@@ -152,6 +155,70 @@ export class ExtensionsCustodyService {
     @Optional() @Inject(AuditService) private readonly audit?: AuditService,
   ) {
     this.boot = boot ?? resolveExtensionsBootSnapshot(configService);
+  }
+
+  /**
+   * One validated catalog snapshot per process (design §2.1). The first call
+   * pins the snapshot; every later call reuses it, so a rotated catalog is
+   * never adopted live.
+   */
+  private async loadPinnedCatalog(): Promise<
+    | { readonly ok: true; readonly snapshot: ExtensionsCatalogSnapshot }
+    | { readonly ok: false; readonly refusal: ExtensionCustodyRefusal }
+  > {
+    if (this.bootCatalogLoaded) {
+      if (this.bootCatalog === null) return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
+      return { ok: true, snapshot: this.bootCatalog };
+    }
+    this.bootCatalogLoaded = true;
+    const installationIdRaw = this.configService.get<string>('FS_DEPLOYMENT_ID');
+    const installationId =
+      typeof installationIdRaw === 'string' &&
+      installationIdRaw.length > 0 &&
+      installationIdRaw === installationIdRaw.trim()
+        ? installationIdRaw
+        : null;
+    if (installationId === null) {
+      this.bootCatalog = null;
+      return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
+    }
+    try {
+      const control = new ExtensionsControlStore(this.boot.controlDir, { installationId });
+      this.bootCatalog = await control.loadCatalog();
+    } catch (error) {
+      this.bootCatalog = null;
+      this.logger.warn(`custody catalog pin failed: ${errorName(error)}`);
+      return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
+    }
+    return { ok: true, snapshot: this.bootCatalog };
+  }
+
+  /**
+   * Boot-pinned catalog + live drift refusal, the same rule
+   * `ExtensionsService` and `ExtensionsPrestartService` apply: a catalog
+   * rotated while the process runs refuses `CATALOG_STALE` and no helper (and
+   * therefore no store bytes) is touched for a release the boot snapshot did
+   * not approve.
+   */
+  private async verifyPinnedCatalog(
+    installationId: string,
+  ): Promise<
+    | { readonly ok: true; readonly snapshot: ExtensionsCatalogSnapshot }
+    | { readonly ok: false; readonly refusal: ExtensionCustodyRefusal }
+  > {
+    const pinned = await this.loadPinnedCatalog();
+    if (!pinned.ok) return pinned;
+    const control = new ExtensionsControlStore(this.boot.controlDir, { installationId });
+    let drift: 'stable' | 'drifted' | 'unavailable';
+    try {
+      drift = await control.verifyCatalogDrift(pinned.snapshot);
+    } catch (error) {
+      this.logger.warn(`custody catalog drift read failed: ${errorName(error)}`);
+      return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
+    }
+    if (drift === 'unavailable') return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
+    if (drift === 'drifted') return { ok: false, refusal: 'CATALOG_STALE' };
+    return pinned;
   }
 
   async run(input: ExtensionsCustodyRunInput): Promise<ExtensionCustodyResult> {
@@ -222,32 +289,16 @@ export class ExtensionsCustodyService {
       return { ok: false, refusal: 'HOST_CUSTODY' };
     }
 
-    // 3) Boot catalog approval for exactly this server/package/release.
-    let release:
-      | {
-          readonly releaseId: string;
-          readonly packageId: string;
-          readonly serverIds: readonly string[];
-          readonly profile: typeof record.profile;
-          readonly bytes: number;
-          readonly sha256: string;
-        }
-      | undefined;
-    try {
-      const control = new ExtensionsControlStore(this.boot.controlDir, {
-        installationId: record.installationId,
-      });
-      const snapshot = await control.loadCatalog();
-      release = snapshot.catalog.releases.find(
-        (candidate) =>
-          candidate.releaseId === releaseId &&
-          candidate.packageId === row.packageId &&
-          candidate.serverIds.includes(row.serverId),
-      );
-    } catch (error) {
-      this.logger.warn(`custody catalog read failed: ${errorName(error)}`);
-      return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
-    }
+    // 3) Boot-pinned catalog approval (drift-checked) for exactly this
+    //    server/package/release.
+    const pinned = await this.verifyPinnedCatalog(record.installationId);
+    if (!pinned.ok) return { ok: false, refusal: pinned.refusal };
+    const release = pinned.snapshot.catalog.releases.find(
+      (candidate) =>
+        candidate.releaseId === releaseId &&
+        candidate.packageId === row.packageId &&
+        candidate.serverIds.includes(row.serverId),
+    );
     if (release === undefined) return { ok: false, refusal: 'APPROVAL_REQUIRED' };
     if (
       release.profile.provider !== record.profile.provider ||
@@ -402,31 +453,14 @@ export class ExtensionsCustodyService {
       return { ok: false, refusal: 'HOST_CUSTODY' };
     }
 
-    let release:
-      | {
-          readonly releaseId: string;
-          readonly packageId: string;
-          readonly serverIds: readonly string[];
-          readonly profile: typeof record.profile;
-          readonly bytes: number;
-          readonly sha256: string;
-        }
-      | undefined;
-    try {
-      const control = new ExtensionsControlStore(this.boot.controlDir, {
-        installationId: record.installationId,
-      });
-      const snapshot = await control.loadCatalog();
-      release = snapshot.catalog.releases.find(
-        (candidate) =>
-          candidate.releaseId === input.releaseId &&
-          candidate.packageId === row.packageId &&
-          candidate.serverIds.includes(row.serverId),
-      );
-    } catch (error) {
-      this.logger.warn(`publish catalog read failed: ${errorName(error)}`);
-      return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
-    }
+    const pinned = await this.verifyPinnedCatalog(record.installationId);
+    if (!pinned.ok) return { ok: false, refusal: pinned.refusal };
+    const release = pinned.snapshot.catalog.releases.find(
+      (candidate) =>
+        candidate.releaseId === input.releaseId &&
+        candidate.packageId === row.packageId &&
+        candidate.serverIds.includes(row.serverId),
+    );
     if (release === undefined) return { ok: false, refusal: 'APPROVAL_REQUIRED' };
     if (
       release.profile.provider !== record.profile.provider ||

@@ -31,8 +31,15 @@ export const EXTENSION_OPERATION_PRE_EFFECT_STATES = [
   'PUBLISH_INTENT',
 ] as const;
 
-/** States a fresh worker attempt may resume (no durable intent yet). */
-export const EXTENSION_OPERATION_RESUMABLE_STATES = ['ADMITTED', 'STAGED'] as const;
+/**
+ * States a fresh worker attempt may resume. Only `ADMITTED` (no durable stage
+ * or intent yet) is resumable: `STAGED` already owns a lease-bound staging
+ * attempt whose custody intake/journal ran, so a second claim would have to
+ * re-enter the stage step with no ADMITTED->STAGED transition. A `STAGED` row
+ * is refused `OPERATION_STALE` and its expired lease is failed by the
+ * watchdog (`LEASE_EXPIRED`) exactly like any other pre-intent expiry.
+ */
+export const EXTENSION_OPERATION_RESUMABLE_STATES = ['ADMITTED'] as const;
 
 /** Bounded attempts per operation; each attempt is one worker incarnation. */
 export const EXTENSIONS_MAX_OPERATION_ATTEMPTS = 4;

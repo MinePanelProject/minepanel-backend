@@ -408,11 +408,16 @@ host realtime clock; clock/boot continuity is qualified by the operator, not by 
 service.
 
 `src/extensions/extensions.resources.ts` encodes the design §4 pilot ceilings as pure seams.
-Admission enforces the DB-known subset (`evaluateExtensionAdmissionResources`: ≤4 enrolled, ≤24
-slots, ≤16 active JARs, ≤32 MiB selected approved JAR, 24 admitted operations/rolling day); the
-artifact-expanded/loader-entry/project/host disk/inode/worker-lane ceilings stay with the
-dispatch/worker stages because they require host inspection. Gate A's broader
-`evaluateExtensionResourceBudget` remains available for those later checks.
+Admission enforces only the DB-known subset (`evaluateExtensionAdmissionResources`: ≤4 enrolled,
+≤24 slots, ≤16 active JARs, ≤32 MiB selected approved JAR, 24 admitted operations/rolling
+day), and the worker effect path re-checks the same DB-countable subset plus the host worker
+lane (`evaluateExtensionResourceBudget`). The artifact-expanded/entry/ZIP/descriptor caps are
+enforced at inspection/intake, and the ≤256 loader-entry ceiling is enforced by the prestart
+helper scan of the live loader directory (`LIVE_ENTRY_CAP` refusal). The project quota
+(512 MiB / 4,096 inodes) and the host disk/inode floors (≥1 GiB free / ≥1,024 free inodes) are
+**not measured by any backend probe yet** — there is no `statfs`/inode or directory-count probe
+in the tree, so those inputs are passed at the floor and the ceilings are not enforced at
+admission or effect time. They remain an enable-gate item.
 
 ## Verification
 
@@ -730,6 +735,35 @@ bounded seams delivered so far:
   durable drain end-to-end with the mocked Docker boundary, lock contention, crash fencing,
   CLI process exit codes; the CLI gate refuses flag-off). See "Operator maintenance" below.
 
+- **Independent-review fixes for the custody intake/publish boundary (increment 12, flag-off):**
+  - `custody intake` opens the single approved inbox leaf through the narrow final-component
+    mount exception (`open_beneath_with(..., allow_final_mount = true)`; the parent still
+    resolves with `NO_XDEV` and the final `openat` keeps `O_NOFOLLOW`), because the backend
+    binds exactly that file read-only (design §2.1) and the leaf is therefore a mount point.
+    Every `fstat` check (regular, `nlink == 1`, not group/other writable, exact length,
+    before/after identity) is unchanged; symlink, hardlink, cross-mount parent and directory
+    bind still refuse (`custody_fixture.rs` re-executes the fixture in a private user+mount
+    namespace and bind-mounts the leaf; documented skip when unprivileged user namespaces are
+    unavailable, as in `files_http.rs`).
+  - Intake is idempotent for a **verified identical** content-addressed leaf: on
+    `rename_no_replace` `AlreadyExists` the staged copy is dropped, the existing leaf is
+    verified (regular, `nlink == 1`, `0400`, euid-owned, exact length + SHA-256, stable
+    identity) and the receipt reports `store: "verified"` (journal `written|verified`); a
+    mismatched, tampered or foreign leaf still refuses `STORE_EXISTS`. Nothing is ever
+    overwritten, so rollback/re-apply and retry after a refused publish reuse the sealed copy
+    (`custody_publish_fixture.rs` install A → enable A → update B → rollback A and
+    retry-after-failed-publish cases; PG16 `extensions-gate-b-effect.e2e-spec.ts` install A →
+    update B → rollback A and retry cases). The backend receipt parser accepts
+    `store: created|verified` for intake.
+  - `STAGED` is no longer resumable: only `ADMITTED` can be claimed (`STAGED` refuses
+    `OPERATION_STALE` and its expired lease is failed by the watchdog). `advance` still accepts
+    a `STAGED` lease so the staged operation progresses within its own lease.
+  - `ExtensionsCustodyService` boot-pins the catalog and refuses drift exactly like
+    `ExtensionsService`/`ExtensionsPrestartService` (`CATALOG_STALE`, mapped to a proved
+    pre-effect refusal), instead of re-reading the approval catalog per helper call.
+  - Docs corrected: admission/effect time do not enforce a host or project filesystem floor
+    (see the ceilings paragraph above).
+
 - **Real worker effect dispatch, projection, effect-start freshness and quotas (increment 8,
   flag-off):** `fs-helper` extends the `custody` mode with one bounded `publish` verb driven
   only by the typed trusted-request payload (server/enrollment/op/package/release, expected
@@ -751,21 +785,28 @@ bounded seams delivered so far:
   `stage: 'custody'` audit row per verb; no digest, path or byte count enters audit/events.
   Proved no-change refusals settle `FAILED` with a typed reason; helper timeouts and
   post-verify failures fence `AMBIGUOUS EFFECT_UNCERTAIN`; terminal operations refuse replay.
-  Migration `0041_sticky_toxin.sql` adds `refresh_row_id` (journal row 42). Admission and
-  effect time both enforce the `extensions.resources.ts` ceilings (4 enrolled / 24 slots /
-  16 active JARs / 32 MiB JAR / 256 loader entries / host free+reserve); refusals are
-  pre-effect with zero helper calls. With the flags off the effect path performs zero
-  DB/control/Docker/helper work. Tests: Rust `custody_publish_fixture.rs` (9 cases),
+  Migration `0041_sticky_toxin.sql` adds `refresh_row_id` (journal row 42). Admission enforces
+  the DB-known subset (4 enrolled / 24 slots / 16 active JARs / 32 MiB JAR / 24 admitted
+  operations per rolling day) and the effect path re-checks the DB-countable subset plus the
+  host worker lane; refusals are pre-effect with zero helper/Docker calls. The 256
+  loader-entry ceiling is enforced by the prestart helper scan of the live loader directory,
+  and the project quota and host disk/inode floors are **not** measured by any backend probe
+  yet (`loaderEntries`, `projectUsed*` and `hostFree*` are passed at the floor; remaining
+  enable-gate item). With the flags off the effect path performs zero DB/control/Docker/helper
+  work. Tests: Rust `custody_publish_fixture.rs` (12 cases),
   `extensions-effect.spec.ts`, PG16 `extensions-gate-b-effect.e2e-spec.ts` (real
   bootstrap/runtime roles; only the Docker daemon/helper container boundary is mocked).
 
 Not installed yet in Gate B (remaining blockers): the real-Docker/Pi helper container
-fixtures (custody publish, inspector, real prestart scan and D-8 verify-pair) and
-independent Argus review. The durable operator drain,
+fixtures (custody publish, inspector, real prestart scan and D-8 verify-pair), the host /
+project filesystem probes for the design §4 disk and inode floors (no `statfs`/inode probe in
+the tree, so those ceilings are not enforced yet), and the focused re-review of the increment
+12 intake/publish fixes. The durable operator drain,
 the `extensions-maintenance` command/de-enrollment/tombstone flow (increment 9), the
 gated long-lived `extensions-worker` process with its loop/bounds/single-instance/shutdown
-and error/timeout/leak sentinel coverage (increment 10), and the PG17 e2e evidence plus real
-helper-lock coexistence drill (increment 11) are implemented flag-off.
+and error/timeout/leak sentinel coverage (increment 10), the PG17 e2e evidence plus real
+helper-lock coexistence drill (increment 11) and the independent-review fixes (increment 12)
+are implemented flag-off.
 
 ## Operator maintenance (`extensions-maintenance`, flag-off)
 

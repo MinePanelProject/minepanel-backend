@@ -109,6 +109,7 @@ const PROVED_NO_CHANGE_EFFECT_REFUSALS = [
   'OPERATION_STALE',
   'HOST_CUSTODY',
   'APPROVAL_REQUIRED',
+  'CATALOG_STALE',
   'CATALOG_UNAVAILABLE',
   'CUSTODY_DIRS_UNAVAILABLE',
   'DB_UNAVAILABLE',
@@ -511,12 +512,16 @@ export class ExtensionsEffectService {
   }
 
   /**
-   * Effect-time resource budget (design §4). Enforces the DB-countable host
-   * ceilings (enrolled servers, slots, active JARs, 32 MiB JAR cap), the
-   * proposed loader-entry count and the host worker lane. Artifact-expanded,
-   * entry, ZIP and descriptor caps are enforced at inspection/intake; the
-   * project/host disk and inode floors need a host filesystem probe, which
-   * this increment does not perform, so they are passed at the floor.
+   * Effect-time resource budget (design §4). Enforces only the DB-countable
+   * host ceilings: enrolled servers, slots, active JARs, the 32 MiB JAR cap
+   * and the host worker lane. Nothing here measures the host filesystem:
+   * there is no statfs/inode probe, so `projectUsed*` and `hostFree*` are
+   * passed at the floor and the project quota and host disk/inode floors are
+   * NOT enforced at admission or effect time. Artifact-expanded, entry, ZIP
+   * and descriptor caps are enforced at inspection/intake, and the loader
+   * entry ceiling is enforced by the prestart helper scan of the live loader
+   * directory (`prestart` refusal `LIVE_ENTRY_CAP` / 256 entries), not by
+   * this budget, so `loaderEntries` is left unmeasured here.
    */
   private async checkQuotaBudget(
     lease: ExtensionWorkerLease,
@@ -545,7 +550,7 @@ export class ExtensionsEffectService {
       enrolledServers: Number(counters?.enrolledServers ?? 0),
       slots: nextItems.length,
       activeJars: enabled,
-      loaderEntries: enabled,
+      loaderEntries: 0,
       jarBytes,
       expandedBytes: 0,
       largestEntryBytes: 0,
@@ -650,6 +655,7 @@ const custodyFailureReason = (refusal: ExtensionCustodyRefusal): ExtensionOperat
   if (refusal === 'INSUFFICIENT_RESOURCES') return 'INSUFFICIENT_RESOURCES';
   if (refusal === 'HOST_CUSTODY') return 'HOST_CUSTODY';
   if (refusal === 'APPROVAL_REQUIRED') return 'APPROVAL_REQUIRED';
+  if (refusal === 'CATALOG_STALE') return 'CATALOG_STALE';
   if (
     refusal === 'CATALOG_UNAVAILABLE' ||
     refusal === 'DB_UNAVAILABLE' ||

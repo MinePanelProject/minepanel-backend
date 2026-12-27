@@ -127,7 +127,10 @@ pub fn open_beneath(
 
 /// Same as open_beneath, but the caller may explicitly allow crossing a bind
 /// mount at the final component. Used only for the pre-provisioned restore
-/// stage slot, which is itself a Docker bind mount; archive paths keep NO_XDEV.
+/// stage slot and the single approved custody intake leaf, both of which are
+/// Docker bind mounts; the parent still resolves with NO_XDEV and the final
+/// `openat` keeps `O_NOFOLLOW`, so a symlink, hardlink or cross-mount parent
+/// is still refused. Archive paths keep NO_XDEV.
 pub fn open_beneath_with(
     root: BorrowedFd<'_>,
     relative: &RelativePath,
@@ -398,6 +401,22 @@ mod tests {
         symlink(&outside.path, root.path.join("escape")).expect("escape symlink");
         let path = RelativePath::parse("escape/slot").expect("valid path");
         assert!(open_beneath_with(root.file.as_fd(), &path, libc::O_RDONLY, 0, true).is_err());
+    }
+
+    #[test]
+    fn final_mount_exception_refuses_a_symlinked_final_leaf() {
+        let root = Root::new();
+        let outside = Root::new();
+        fs::write(outside.path.join("jar.txt"), b"outside").expect("outside file");
+        symlink(outside.path.join("jar.txt"), root.path.join("approved.jar"))
+            .expect("symlink leaf");
+        let path = RelativePath::parse("approved.jar").expect("valid path");
+        // The final openat keeps O_NOFOLLOW even when a final mount is allowed.
+        assert!(open_beneath_with(root.file.as_fd(), &path, libc::O_RDONLY, 0, true).is_err());
+        // A plain sibling file still opens through the same exception.
+        fs::write(root.path.join("plain.jar"), b"inside").expect("plain file");
+        let plain = RelativePath::parse("plain.jar").expect("valid path");
+        assert!(open_beneath_with(root.file.as_fd(), &plain, libc::O_RDONLY, 0, true).is_ok());
     }
 
     #[test]

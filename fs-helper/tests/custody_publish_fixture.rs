@@ -85,10 +85,14 @@ impl Fixture {
     }
 
     fn journal_path(&self) -> PathBuf {
+        self.journal_path_for(OPERATION_ID)
+    }
+
+    fn journal_path_for(&self, operation_id: &str) -> PathBuf {
         self.state
             .join(SERVER_ID)
             .join("ops")
-            .join(OPERATION_ID)
+            .join(operation_id)
             .join("journal.json")
     }
 
@@ -124,8 +128,23 @@ impl Fixture {
         parse_request(verb, &|name| env.get(name).cloned())
     }
 
-    fn custody_request(&self, verb: &str, sha256: &str, bytes: u64, phase: &str) -> CustodyRequest {
+    fn base_env_for(&self, operation_id: &str, release_id: &str) -> BTreeMap<&'static str, String> {
         let mut env = self.base_env();
+        env.insert("FS_CUSTODY_OPERATION_ID", operation_id.to_string());
+        env.insert("FS_CUSTODY_RELEASE_ID", release_id.to_string());
+        env
+    }
+
+    fn custody_request_for(
+        &self,
+        operation_id: &str,
+        release_id: &str,
+        verb: &str,
+        sha256: &str,
+        bytes: u64,
+        phase: &str,
+    ) -> CustodyRequest {
+        let mut env = self.base_env_for(operation_id, release_id);
         env.insert("FS_CUSTODY_SHA256", sha256.to_string());
         env.insert("FS_CUSTODY_BYTES", bytes.to_string());
         env.insert("FS_CUSTODY_PHASE", phase.to_string());
@@ -139,7 +158,26 @@ impl Fixture {
         payload: &[u8],
         previous: Option<&[u8]>,
     ) -> BTreeMap<&'static str, String> {
-        let mut env = self.base_env();
+        self.publish_env_for(
+            OPERATION_ID,
+            RELEASE_ID,
+            action,
+            target_enabled,
+            payload,
+            previous,
+        )
+    }
+
+    fn publish_env_for(
+        &self,
+        operation_id: &str,
+        release_id: &str,
+        action: &str,
+        target_enabled: bool,
+        payload: &[u8],
+        previous: Option<&[u8]>,
+    ) -> BTreeMap<&'static str, String> {
+        let mut env = self.base_env_for(operation_id, release_id);
         env.insert("FS_CUSTODY_SHA256", sha256_hex(payload));
         env.insert("FS_CUSTODY_BYTES", payload.len().to_string());
         env.insert("FS_CUSTODY_PHASE", "SUCCEEDED".to_string());
@@ -173,6 +211,52 @@ impl Fixture {
         self.request_from("publish", env).expect("publish request")
     }
 
+    fn publish_request_for(
+        &self,
+        operation_id: &str,
+        release_id: &str,
+        action: &str,
+        target_enabled: bool,
+        payload: &[u8],
+        previous: Option<&[u8]>,
+    ) -> CustodyRequest {
+        let env = self.publish_env_for(
+            operation_id,
+            release_id,
+            action,
+            target_enabled,
+            payload,
+            previous,
+        );
+        self.request_from("publish", env).expect("publish request")
+    }
+
+    fn journal_intent_for(&self, operation_id: &str, release_id: &str, payload: &[u8]) {
+        let intent = self.custody_request_for(
+            operation_id,
+            release_id,
+            "journal",
+            &sha256_hex(payload),
+            payload.len() as u64,
+            "PUBLISH_INTENT",
+        );
+        run(&intent).expect("journal intent");
+    }
+
+    fn stage_release_for(&self, operation_id: &str, release_id: &str, payload: &[u8]) {
+        self.write_inbox(release_id, payload);
+        let intake = self.custody_request_for(
+            operation_id,
+            release_id,
+            "intake",
+            &sha256_hex(payload),
+            payload.len() as u64,
+            "STAGED",
+        );
+        run(&intake).expect("intake");
+        self.journal_intent_for(operation_id, release_id, payload);
+    }
+
     /// Seeds one sealed off-tree store copy as an earlier retained release
     /// (its own earlier operation would have intaken it).
     fn seed_store(&self, payload: &[u8]) {
@@ -195,21 +279,7 @@ impl Fixture {
     /// Stores one payload off-tree through the real intake verb, leaving the
     /// journal at STAGED and then advancing it to PUBLISH_INTENT.
     fn stage_release(&self, payload: &[u8]) {
-        self.write_inbox(RELEASE_ID, payload);
-        let intake = self.custody_request(
-            "intake",
-            &sha256_hex(payload),
-            payload.len() as u64,
-            "STAGED",
-        );
-        run(&intake).expect("intake");
-        let intent = self.custody_request(
-            "journal",
-            &sha256_hex(payload),
-            payload.len() as u64,
-            "PUBLISH_INTENT",
-        );
-        run(&intent).expect("journal intent");
+        self.stage_release_for(OPERATION_ID, RELEASE_ID, payload);
     }
 
     fn seed_live(&self, payload: &[u8]) {
@@ -599,4 +669,166 @@ fn publish_refuses_wrong_live_root_and_cross_mount_lookup() {
     ));
     let traversal = open_confined(root.as_fd(), "etc/../../etc/passwd", libc::O_RDONLY, 0);
     assert_eq!(traversal.err(), Some(PathError::DotComponent));
+}
+
+/// Install A (disabled) -> enable A -> update to B (enabled) -> rollback to A.
+/// The rollback re-intakes a digest the content-addressed store already holds:
+/// intake verifies the existing sealed leaf (`store: "verified"`) without
+/// rewriting it and the rollback publish restores A from that sealed copy.
+#[test]
+fn publish_install_update_rollback_reuses_the_verified_store_leaf() {
+    const OP_INSTALL: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const OP_ENABLE: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const OP_UPDATE: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const OP_ROLLBACK: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const RELEASE_OLD: &str = "12121212-1212-4212-8212-121212121212";
+    const RELEASE_NEW: &str = "34343434-3434-4434-8434-343434343434";
+    let fixture = Fixture::new();
+
+    // 1) install A disabled: intake creates the sealed leaf, no live entry.
+    fixture.stage_release_for(OP_INSTALL, RELEASE_OLD, OLD_PAYLOAD);
+    let install =
+        fixture.publish_request_for(OP_INSTALL, RELEASE_OLD, "install", false, OLD_PAYLOAD, None);
+    let installed = run(&install).expect("install");
+    assert_eq!(installed.entries, Some(0));
+    assert!(!fixture.live_leaf_path().exists());
+    let old_store_leaf = fixture.store_leaf(&sha256_hex(OLD_PAYLOAD));
+    let old_meta_before = fs::symlink_metadata(&old_store_leaf).expect("old store metadata");
+
+    // 2) enable A: journal only (no intake), one live entry.
+    let enable_stage = fixture.custody_request_for(
+        OP_ENABLE,
+        RELEASE_OLD,
+        "journal",
+        &sha256_hex(OLD_PAYLOAD),
+        OLD_PAYLOAD.len() as u64,
+        "STAGED",
+    );
+    run(&enable_stage).expect("enable stage journal");
+    fixture.journal_intent_for(OP_ENABLE, RELEASE_OLD, OLD_PAYLOAD);
+    let enable =
+        fixture.publish_request_for(OP_ENABLE, RELEASE_OLD, "enable", true, OLD_PAYLOAD, None);
+    let enabled = run(&enable).expect("enable");
+    assert_eq!(enabled.entries, Some(1));
+    assert_eq!(
+        fs::read(fixture.live_leaf_path()).expect("live A"),
+        OLD_PAYLOAD
+    );
+
+    // 3) update to B: intake creates the second sealed leaf, exchange swaps the
+    //    live entry, both digests remain in the store.
+    fixture.stage_release_for(OP_UPDATE, RELEASE_NEW, NEW_PAYLOAD);
+    let update = fixture.publish_request_for(
+        OP_UPDATE,
+        RELEASE_NEW,
+        "update",
+        true,
+        NEW_PAYLOAD,
+        Some(OLD_PAYLOAD),
+    );
+    let updated = run(&update).expect("update");
+    assert_eq!(updated.entries, Some(1));
+    assert_eq!(
+        fs::read(fixture.live_leaf_path()).expect("live B"),
+        NEW_PAYLOAD
+    );
+    assert!(old_store_leaf.exists());
+    assert!(fixture.store_leaf(&sha256_hex(NEW_PAYLOAD)).exists());
+
+    // 4) rollback to A: the re-intake of the already stored digest verifies the
+    //    existing leaf instead of refusing STORE_EXISTS, and never rewrites it.
+    fixture.write_inbox(RELEASE_OLD, OLD_PAYLOAD);
+    let rollback_intake = fixture.custody_request_for(
+        OP_ROLLBACK,
+        RELEASE_OLD,
+        "intake",
+        &sha256_hex(OLD_PAYLOAD),
+        OLD_PAYLOAD.len() as u64,
+        "STAGED",
+    );
+    let reintaken = run(&rollback_intake).expect("rollback intake");
+    assert_eq!(reintaken.store, "verified");
+    assert_eq!(reintaken.phase.as_deref(), Some("STAGED"));
+    let old_meta_after = fs::symlink_metadata(&old_store_leaf).expect("old store metadata");
+    assert_eq!(old_meta_after.ino(), old_meta_before.ino());
+    assert_eq!(old_meta_after.dev(), old_meta_before.dev());
+    assert_eq!(
+        fs::read(&old_store_leaf).expect("sealed A intact"),
+        OLD_PAYLOAD
+    );
+    assert_eq!(mode_of(&old_store_leaf), 0o400);
+    fixture.journal_intent_for(OP_ROLLBACK, RELEASE_OLD, OLD_PAYLOAD);
+    let rollback = fixture.publish_request_for(
+        OP_ROLLBACK,
+        RELEASE_OLD,
+        "rollback",
+        true,
+        OLD_PAYLOAD,
+        Some(NEW_PAYLOAD),
+    );
+    let rolled_back = run(&rollback).expect("rollback");
+    assert_eq!(rolled_back.entries, Some(1));
+    assert_eq!(
+        fs::read(fixture.live_leaf_path()).expect("live A"),
+        OLD_PAYLOAD
+    );
+    assert_eq!(mode_of(&fixture.live_leaf_path()), 0o400);
+    fixture.assert_clean_live_tree();
+    let rollback_journal =
+        fs::read_to_string(fixture.journal_path_for(OP_ROLLBACK)).expect("rollback journal");
+    assert!(rollback_journal.contains("\"phase\":\"SUCCEEDED\""));
+}
+
+/// A publish refused pre-effect after a successful intake leaves the sealed
+/// store leaf in place; the retry with a new operation verifies that leaf and
+/// publishes without rewriting it.
+#[test]
+fn publish_retry_after_failed_publish_reuses_the_verified_store_leaf() {
+    const OP_FAILED: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    const OP_RETRY: &str = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    let fixture = Fixture::new();
+    let store_leaf = fixture.store_leaf(&sha256_hex(NEW_PAYLOAD));
+
+    // First attempt: intake succeeds, then publish refuses (foreign live entry).
+    fixture.stage_release_for(OP_FAILED, RELEASE_ID, NEW_PAYLOAD);
+    let foreign = fixture.live.join("foreign.jar");
+    fs::write(&foreign, b"foreign").expect("foreign live entry");
+    let failed =
+        fixture.publish_request_for(OP_FAILED, RELEASE_ID, "install", false, NEW_PAYLOAD, None);
+    assert_eq!(
+        run(&failed).expect_err("foreign live entry"),
+        CustodyRefusal::LiveLeafUnexpected
+    );
+    assert!(!fixture.live_leaf_path().exists());
+    assert_eq!(fs::read(&store_leaf).expect("store leaf"), NEW_PAYLOAD);
+    let meta_before = fs::symlink_metadata(&store_leaf).expect("store metadata before");
+    fs::remove_file(&foreign).expect("remove foreign");
+
+    // Retry with a new operation: intake reports the verified leaf and the
+    // publish completes the install.
+    fixture.write_inbox(RELEASE_ID, NEW_PAYLOAD);
+    let retry_intake = fixture.custody_request_for(
+        OP_RETRY,
+        RELEASE_ID,
+        "intake",
+        &sha256_hex(NEW_PAYLOAD),
+        NEW_PAYLOAD.len() as u64,
+        "STAGED",
+    );
+    let reintaken = run(&retry_intake).expect("retry intake");
+    assert_eq!(reintaken.store, "verified");
+    let meta_after = fs::symlink_metadata(&store_leaf).expect("store metadata after");
+    assert_eq!(meta_after.ino(), meta_before.ino());
+    assert_eq!(meta_after.dev(), meta_before.dev());
+    assert_eq!(
+        fs::read(&store_leaf).expect("store leaf intact"),
+        NEW_PAYLOAD
+    );
+    fixture.journal_intent_for(OP_RETRY, RELEASE_ID, NEW_PAYLOAD);
+    let retry =
+        fixture.publish_request_for(OP_RETRY, RELEASE_ID, "install", false, NEW_PAYLOAD, None);
+    let published = run(&retry).expect("retry publish");
+    assert_eq!(published.entries, Some(0));
+    assert!(!fixture.live_leaf_path().exists());
+    fixture.assert_clean_live_tree();
 }

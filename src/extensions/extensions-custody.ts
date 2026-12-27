@@ -62,6 +62,7 @@ export type ExtensionCustodyRefusal =
   | 'OPERATION_STALE'
   | 'HOST_CUSTODY'
   | 'APPROVAL_REQUIRED'
+  | 'CATALOG_STALE'
   | 'CATALOG_UNAVAILABLE'
   | 'CUSTODY_DIRS_UNAVAILABLE'
   | 'DB_UNAVAILABLE'
@@ -143,7 +144,12 @@ export interface ExtensionCustodyInboxReceipt {
   readonly bytes: number;
   readonly inode: string;
   readonly device: string;
-  readonly store: 'created';
+  /**
+   * `created` = this call sealed a new store leaf; `verified` = the exact
+   * content-addressed leaf already existed (rollback, re-apply, retry after a
+   * failed publish) and was verified without rewriting it. Nothing else.
+   */
+  readonly store: 'created' | 'verified';
   readonly journal: 'written' | 'verified';
   readonly phase: ExtensionCustodyPhase;
 }
@@ -622,7 +628,7 @@ export const parseExtensionCustodyReceipt = (
       !DIGITS_PATTERN.test(inode) ||
       device === null ||
       !DIGITS_PATTERN.test(device) ||
-      store !== 'created' ||
+      (store !== 'created' && store !== 'verified') ||
       (journal !== 'written' && journal !== 'verified') ||
       !isExtensionCustodyPhase(phase) ||
       phase !== request.phase
@@ -644,7 +650,7 @@ export const parseExtensionCustodyReceipt = (
         bytes,
         inode,
         device,
-        store: 'created',
+        store,
         journal,
         phase,
       },
