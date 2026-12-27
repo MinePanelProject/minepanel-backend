@@ -332,6 +332,44 @@ fresh/upgrade/double-regrant migration/privilege assertions. Service ordering re
 (restart refusal before stop; revalidation refusal before start) are also unit-tested in
 `servers.service.spec.ts`. Migration/roles/account-linking suites are updated for journal row 38.
 
+## Gate B foundation (flag-off, incomplete)
+
+Gate B write path is **not complete**; `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`, both
+flags remain default `false`, no write route, admission service, worker or deployment is
+installed. The bounded pure/foundation seams committed so far:
+
+- `src/extensions/extensions-artifact.ts`: bounded streaming ZIP validator (central/local header
+  and CRC checks, encryption/ZIP64/multidisk/method refusal, traversal/absolute/backslash/NUL,
+  unsafe mode/link/special refusals, duplicate/case-fold/path conflicts, nested-archive refusal,
+  entry/expanded/descriptor budgets, no extraction) plus strict Paper `plugin.yml` YAML subset
+  parser (no tags/anchors/aliases/duplicate keys/flow maps/block scalars) and Fabric
+  `fabric.mod.json` validation (loader IDs, requires/conflicts, server environment, entrypoint
+  class, rejects nested-JAR `jars` and client-only mods).
+- `src/extensions/extensions-transitions.ts`: pure dependency/transition validator enforcing one
+  release per package, one owner per loader-native ID (case-fold), exact release pins, full
+  proposed-enabled-set validation, reverse dependency/conflict/cycle checks, action field and
+  backup-checkpoint requirements for update/remove/rollback, and pilot slot/active caps.
+- `src/extensions/extensions-operation-state.ts`: bounded operation state machine
+  (`ADMITTED → STAGED → PUBLISH_INTENT → SUCCEEDED/FAILED/AMBIGUOUS/RESOLVED` with `RUNNING`)
+  and canonical request intent hashing for replay/conflict semantics.
+- `src/extensions/extensions-intake.ts`: bounded intake copy with exclusive `0600` store seal,
+  fsync of file and parent, source stability/size/hash approval checks, destination re-verification
+  on reuse, and sealed bounded v1 journal parser/writer (server/enrollment/op, orientation
+  inode/digest, phase, seal).
+- `src/extensions/extensions-prestart.ts`: bounded stopped-tree loader directory scanner (≤256
+  entries, no link following, per-file SHA-256 ≤32 MiB) and pure prestart evaluator covering
+  missing/mismatched bytes, unexpected/executable/symlink entries, scratch, hold, catalog drift,
+  custody/approval and target mismatch.
+
+Not installed yet in Gate B (remaining blockers): `POST P/operations` controller/admission
+service/idempotency/revision checks and operation persistence wiring (including the missing
+request-hash column/retention quota enforcement), inspector container/worker protocol, actual
+intake/store/journal invocation with host dirfds/openat2, real prestart verifier wiring into
+`assertStartInTx`/lifecycle (enrolled targets stay fail-closed `503`), D-8 receipt persistence and
+rollback checkpoint wiring, worker lane/quota admission enforcement, operator
+`extensions-maintenance` command and de-enrollment/tombstone production flow, real
+helper-lock/PG17/Docker fixtures and independent Argus review.
+
 ## Remaining gates (not started here)
 
 - **Gate B:** flag-off write path — ZIP/descriptor parser and inspector caps, artifact intake and
