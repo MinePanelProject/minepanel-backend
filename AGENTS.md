@@ -325,6 +325,16 @@ describe('ServersService', () => {
 
 Use an optional scope only when the change is clearly feature-local, for example `fix(auth):`. Keep subjects imperative and lowercase-initial. Keep history linear; rebase rather than create merge commits. Do not commit, push, publish, or alter the user's existing uncommitted changes without explicit approval.
 
+### Local pre-push validation and push batching
+
+- A tracked pre-push hook (`.githooks/pre-push` → `scripts/pre-push.mjs`) is mandatory. Install/check it with `bun run hooks:install` / `bun run hooks:check` (or `node scripts/install-git-hooks.mjs --install|--check`). The installer is idempotent, worktree-aware and never changes `core.hooksPath`; a pre-existing hooks path must be fixed explicitly, not bypassed. Agents must never use `git push --no-verify` or any bypass environment variable.
+- The hook validates the actual outgoing commit(s) from pre-push stdin, not `HEAD` or the working tree, and fails closed on missing/non-executable hooks or unsupported/malformed refs. Old branches predating the hook must merge or rebase onto `master` first; a docs-only fast path (`check:scripts` + `check:deployment`) is only for non-master branch updates. Every push to `master` (including docs-only) runs the full fast + integration gate; do not assume a docs-only `master` push is cheap.
+- Fast gate: `bun install --frozen-lockfile`, `check:scripts`, `check:deployment`, `test:scripts`, anti-slop tests, `lint:ci` + `build` in parallel, sealed-enrollment dist gate, `smoke:totp`, and related unit tests (full unit suite when the base is unknown). Integration tier: disposable local `postgres:16-alpine` migration chain + `migrate-cli` role provisioning and isolation assertions, related/all e2e suites, Rust fmt/clippy/test when `fs-helper/**` changes, and Docker lifecycle/backup smokes only where Docker reports memory-limit support.
+- On the Raspberry Pi (`cgroup_disable=memory`), the Docker lifecycle/backup smokes are explicitly `UNSUPPORTED`; do not weaken assertions, fake a skip, or change Pi boot without owner approval. CI `trusted-lifecycle` (or another memory-capable host) is authoritative for those smokes. Record unsupported coverage honestly in reports.
+- Successful tier results are cached under `${XDG_CACHE_HOME:-~/.cache}/minepanel-pre-push/` keyed by immutable commit OID, tier, validation scope, hook/script hash and tool/platform versions; cache hits are not a pass for changed OID/scope, and failures or unsupported coverage are never cached. Temporary worktrees, containers, volumes and temp roots must always be cleaned up.
+- Push coherent, independently verified increments. Before pushing `master`, check active CI (`gh run list` or Actions) and avoid starting another `master` push while `trusted-lifecycle` or `publish` is active; workflow concurrency cancels superseded PR runs but serialises `master`/tag runs. Agents never fetch/push, merge, tag, or rewrite history on their own; Aether owns merge and push for agent branches, and review agents remain read-only.
+- Details, timings and edge cases are documented in `DEVELOPMENT.md` §6.5–§6.6; this file is the repository workflow authority, `SPEC.md` is intended behaviour, and source/tests are actual behaviour.
+
 ## 12. Dependencies and Tooling
 
 ### TypeScript and JavaScript
