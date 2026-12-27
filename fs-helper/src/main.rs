@@ -56,6 +56,9 @@ async fn main() {
     if mode.as_deref() == Some("prestart") {
         std::process::exit(run_prestart(args.collect()));
     }
+    if mode.as_deref() == Some("verify-pair") {
+        std::process::exit(run_verify_pair(args.collect()));
+    }
     if mode.as_deref() == Some("files")
         || std::env::var("FS_HELPER_MODE").ok().as_deref() == Some("files")
     {
@@ -469,6 +472,47 @@ fn run_prestart(args: Vec<String>) -> i32 {
         },
         Err(refusal) => {
             println!("{}", prestart::refusal_json(refusal));
+            1
+        }
+    }
+}
+
+fn run_verify_pair(args: Vec<String>) -> i32 {
+    if !args.is_empty() {
+        eprintln!("verify-pair mode takes no arguments");
+        return 2;
+    }
+    if unsafe { libc::geteuid() } != 1000 || unsafe { libc::getegid() } != 1000 {
+        eprintln!("verify-pair mode requires uid:gid 1000:1000");
+        return 2;
+    }
+    let request = match minepanel_fs_helper::verify::parse_pair_verify_request(&|name| {
+        std::env::var(name).ok()
+    }) {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("verify-pair configuration error: {message}");
+            return 2;
+        }
+    };
+    match minepanel_fs_helper::verify::run_pair_verify(&request) {
+        Ok(outcome) => {
+            match minepanel_fs_helper::verify::pair_verify_receipt_ok_json(&request, &outcome) {
+                Ok(line) => {
+                    println!("{line}");
+                    0
+                }
+                Err(_) => {
+                    eprintln!("verify-pair receipt serialization failed");
+                    2
+                }
+            }
+        }
+        Err(refusal) => {
+            println!(
+                "{}",
+                minepanel_fs_helper::verify::pair_verify_refusal_json(&refusal)
+            );
             1
         }
     }
