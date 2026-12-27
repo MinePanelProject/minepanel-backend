@@ -499,7 +499,15 @@ real worker process, D-8 receipt, inventory
 projection or maintenance command exists yet. Gate B increment 6 wires the real prestart
 verifier into enrolled start/restart/restore-owned start (helper `prestart` stopped-tree scan
 plus final host/catalog/Docker/lease/authority recheck before Docker start, typed refusal
-reasons, create-path gate; works with both flags off; unenrolled lifecycle unchanged). Admission honours drain, the
+reasons, create-path gate; works with both flags off; unenrolled lifecycle unchanged). Gate B
+increment 7 adds the narrow D-8 pair verification (`fs-helper` `verify-pair` mode /
+`verify_pair_dirfd`, exact pair directory `:ro`, no `Store::open` or shared helper flock) and
+the flag-off `ExtensionsD8Service` gating for update/remove/rollback: predecessor/checkpoint
+proof, reverified sealed checkpoint bytes, verified historical-receipt rollback, predecessor
+protection inheritance, dispatch-time verified receipt persistence with the 250 ms freshness
+boundary, and migration `0040_whole_calypso.sql` (`d8_receipt`/`d8_receipt_sha256` and
+`server_extensions.predecessor_receipt` columns with object/size/pair/64-hex CHECKs; journal
+row 41, runtime grants unchanged). Admission honours drain, the
 worker lane ceiling and quarantine. Reciprocal fences still block lifecycle/backup, restore,
 file and RCON work on active extension operations, plus restore/file/delete refusal on enrolled
 targets. No default enrollment, no effective write path (admission code stays flag-off), no

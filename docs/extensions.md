@@ -120,7 +120,7 @@ returns `401`. `PLUGIN_MANAGEMENT`, ownership, roles and file-manager grants con
 |---|---|
 | `GET P` | `200 {version:1,profile,availability,inventoryRevision,items,approvedReleases}`. `profile` is `paper\|fabric\|null`; `availability` is `ready\|not_enrolled\|unsupported\|busy\|quarantined\|unavailable`. `items` `{packageId,releaseId,state,rollback}` (≤24, sorted by `packageId`), rollback null or `{releaseId,enabled,backupId}` only with checkpoint evidence; `approvedReleases` `{packageId,releaseId,version,bytes,requires,conflicts}` (≤24, sorted by IDs, base pins omitted). `inventoryRevision` is 64 lowercase hex bound to enrollment, binding generation, set revision and catalog SHA-256, or `null` without a reconciled baseline. |
 | `GET P/operations/:operationId` | `200 {operationId,action,state,reason,createdAt,finishedAt}` looked up by the same server **and** the original actor; foreign, different-server, expired (terminal older than 7 days) or missing IDs are indistinguishable `404`. Unresolved operations are never aged out. No admin browse/recovery API. |
-| `POST P/operations` | Flag-gated admission route (only registered when the boot snapshot has master + effective writes enabled; `EXTENSIONS_WRITE_PATH_INSTALLED=false` keeps that unreachable in shipped config). Requires cookie `JwtAuthGuard`, DB-fresh visible ACTIVE non-recovery ADMIN, and a live matching refresh cookie verified by `RefreshSessionVerifier` (invalid/expired refresh → `401`, state unavailable → `503`). Headers: canonical lowercase UUID `Idempotency-Key` and one strong `If-Match: "<64-hex inventory revision>"`. Exact body `{action,packageId,confirm:true}` plus `releaseId` only for install/update/rollback and `backupId` only for update/remove/rollback. Success `202 {operationId,state:'ADMITTED'}`; authorized exact replay (same actor/server/key and canonical intent hash) is `200` with the existing ID/state before mutable eligibility/proof checks and never redispatches; same key with changed canonical input/revision/scope is `409 ExtensionIdempotencyConflict`. Stale revision is `412 ExtensionRevisionStale`. Admission persists the operation row, immutable historical target/catalog/request fields, intent hash, audit `server.extension.intent` and system event `server.extension.operation.changed` in one transaction under the lifecycle fence. Update/remove remain fail-closed `409 ExtensionBackupRequired` until D-8 backup evidence/receipt wiring lands. |
+| `POST P/operations` | Flag-gated admission route (only registered when the boot snapshot has master + effective writes enabled; `EXTENSIONS_WRITE_PATH_INSTALLED=false` keeps that unreachable in shipped config). Requires cookie `JwtAuthGuard`, DB-fresh visible ACTIVE non-recovery ADMIN, and a live matching refresh cookie verified by `RefreshSessionVerifier` (invalid/expired refresh → `401`, state unavailable → `503`). Headers: canonical lowercase UUID `Idempotency-Key` and one strong `If-Match: "<64-hex inventory revision>"`. Exact body `{action,packageId,confirm:true}` plus `releaseId` only for install/update/rollback and `backupId` only for update/remove/rollback. Success `202 {operationId,state:'ADMITTED'}`; authorized exact replay (same actor/server/key and canonical intent hash) is `200` with the existing ID/state before mutable eligibility/proof checks and never redispatches; same key with changed canonical input/revision/scope is `409 ExtensionIdempotencyConflict`. Stale revision is `412 ExtensionRevisionStale`. Admission persists the operation row, immutable historical target/catalog/request fields, intent hash, audit `server.extension.intent` and system event `server.extension.operation.changed` in one transaction under the lifecycle fence. Update/remove/rollback require a `backupId` and a verified D-8 predecessor/checkpoint (increment 7); missing, stale, substituted or contradictory evidence refuses `409 ExtensionBackupRequired` without any effect. |
 
 Response bounds: compact JSON ≤18,688 bytes total (`EXTENSIONS_GET_BUDGET_BYTES`), ≤256 bytes
 per item, ≤512 bytes per release, 32 KiB hard cap; over-budget projections fail closed `503`.
@@ -629,29 +629,54 @@ bounded seams delivered so far:
   exercised by Rust offline fixtures and backend unit + PG16 e2e with the Docker daemon mocked;
   a real-Docker/Pi helper container run is not yet part of the evidence.
 
+- **D-8 pair receipt and verification/checkpoint/rollback transitions (increment 7, flag-off,
+  no effect dispatch):** `fs-helper` mode `verify-pair` and `verify_pair_dirfd` open only the
+  exact `<backupRoot>/v1/<serverId>/<backupId>` pair directory `:ro`, reuse the existing
+  `verify_pair_files` checks (regular/one-link, pinned descriptor fingerprints before and after
+  hashing, manifest and archive SHA-256, churn/missing-file refusal, 120 s deadline) and never
+  call `Store::open`, take the shared helper flock, mount game data or perform marker recovery;
+  the receipt is typed (no paths/digests) and existing long-lived helper invariants (a second
+  `Store::open` → `NotReady`) are untouched. `src/extensions/extensions-d8verify.ts` is the typed
+  helper contract (env, labels, single `:ro` `/pair` bind, container proof, strict receipt
+  binding). `ExtensionsD8Service` (`extensions-d8.service.ts`, registered in `ExtensionsModule`)
+  verifies the exact predecessor/checkpoint for update/remove/rollback outside any SQL
+  transaction or lock: stopped-run proof (or a historical checkpoint receipt for rollback),
+  trusted binding/run/id/ordering/clock/24 h age rules, the narrow pair verification, ancestor
+  predecessor-protection inheritance, and reverification of the sealed off-tree checkpoint leaf
+  through `custody verify` (no inbox/archive/other-release fallback; substitution or missing
+  bytes refuses `409 ExtensionBackupRequired`). Admission and the dispatch-time worker recheck
+  both run that verification under the same-server reservation; the dispatch recheck persists
+  the verified receipt (`d8_receipt` jsonb ≤ 2048 bytes + 64-hex `d8_receipt_sha256`, migration
+  `0040_whole_calypso.sql`, journal row 41) with a coarse audit/event in one short transaction,
+  and enforces the 250 ms freshness window at that real check boundary (`CATALOG_STALE`, no
+  effect). Rollback binds the stored predecessor identity (`predecessor_release_id`,
+  `predecessor_backup_id`, `predecessor_receipt_sha256`) and the verified boot CAS retires a
+  protected predecessor only for a fresh readiness proof on the exact revision. Existing typed
+  transitions/checkpoints stay pure and unchanged; terminal entries remain immutable. Not wired:
+  the effect dispatch itself (stage/publish/install) and its `RUNNING` effect-start 250 ms
+  check, live refresh-row recheck inside the effect.
+
 Not installed yet in Gate B (remaining blockers): wiring the custody intake/store/journal
 runner into the worker/effect dispatch (real worker process), the real-Docker/Pi inspector and
 custody container fixtures plus a real-Docker prestart scan fixture,
-terminal `PUBLISH_INTENT → SUCCEEDED` inventory projection and durable receipt/checkpoint
-evidence, live refresh-row recheck and 250 ms freshness enforcement at the real effect start;
-D-8 receipt persistence and rollback/update/remove wiring (update/remove stay `409
-ExtensionBackupRequired`, rollback requires existing checkpoint rows); durable operator drain and
-the operator `extensions-maintenance` command/de-enrollment/tombstone production flow; full
-artifact/host quota enforcement; real helper-lock/PG17/Docker fixtures and independent Argus
-review.
+terminal `PUBLISH_INTENT → SUCCEEDED` inventory projection, live refresh-row recheck and 250 ms
+freshness enforcement at the real effect start (increment 7 enforces the window at the
+dispatch-time recheck only, since no effect runs yet); durable operator drain and the operator
+`extensions-maintenance` command/de-enrollment/tombstone production flow; full artifact/host
+quota enforcement; real helper-lock/PG17/Docker fixtures and independent Argus review.
 
 ## Remaining gates (not started here)
 
 - **Gate B:** flag-off write path — remaining work: wiring the custody intake/store/journal mode
-  and inspector into a real worker/effect dispatch, terminal inventory projection, D-8 receipt
-  persistence/rollback/update/remove wiring, live refresh/250 ms freshness enforcement at the
-  effect start, durable operator drain and the operator `extensions-maintenance`
-  command/de-enrollment/tombstone flow, full artifact/host quota enforcement, full
-  error/timeout/leak sentinels, PG17/real helper-lock coexistence, real-Docker helper fixtures
-  (inspector, custody and prestart scan), independent Argus review. Operations admission
-  (increment 2), the service-level worker/dispatch/drain/watchdog enforcement (increment 3) and
-  the prestart verifier wiring (increment 6) are implemented behind the flag-off boot snapshot
-  and do not complete Gate B.
+  and inspector into a real worker/effect dispatch, terminal inventory projection, live
+  refresh/250 ms freshness enforcement at the effect start, durable operator drain and the
+  operator `extensions-maintenance` command/de-enrollment/tombstone flow, full artifact/host
+  quota enforcement, full error/timeout/leak sentinels, PG17/real helper-lock coexistence,
+  real-Docker helper fixtures (inspector, custody, prestart scan and D-8 verify-pair),
+  independent Argus review. Operations admission (increment 2), the service-level
+  worker/dispatch/drain/watchdog enforcement (increment 3), the prestart verifier wiring
+  (increment 6) and the D-8 pair receipt + verification/checkpoint/rollback transitions
+  (increment 7) are implemented behind the flag-off boot snapshot and do not complete Gate B.
 - **Gate C:** controlled integration on disposable real Docker with exact digests, Caddy/TLS,
   backup/restore refusal and quarantined recovery drills, EDQUOT/same-FS probes, crash/restart
   behavior.
