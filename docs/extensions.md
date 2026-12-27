@@ -6,10 +6,11 @@ adopted 2026-12-26
 0 P0/0 P1/5 P2). `SPEC.md` remains the contract authority; this document describes the Gate A
 seam plus the Gate B flag-off increments delivered so far. Gate B is **not complete**: the
 Operations write path admission (`POST P/operations`, replay/conflict, persistence, audit/event,
-budgets and retention cleanup) is implemented behind the flag-off boot snapshot, while
-dispatch/worker/publication/rollback, D-8 receipt wiring, the operator maintenance command and
-the real-Docker inspector/custody/prestart helper fixtures remain (increment 6 wires the real
-prestart verifier into the enrolled lifecycle). All flags default `false`;
+budgets and retention cleanup), the worker/effect state machine, prestart verifier, D-8 receipt
+wiring and the operator `extensions-maintenance` command with its durable out-of-process drain
+are implemented behind the flag-off boot snapshot, while a real long-lived worker process, the
+real-Docker inspector/custody/prestart helper fixtures, PG17/real-lock coexistence and the
+independent review remain. All flags default `false`;
 `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`; nothing is enabled, deployed or exposed.
 
 ## What Gate A installs and what it does not
@@ -656,6 +657,42 @@ bounded seams delivered so far:
   the effect dispatch itself (stage/publish/install) and its `RUNNING` effect-start 250 ms
   check, live refresh-row recheck inside the effect.
 
+- **Operator maintenance command and durable drain (increment 9, flag-off):**
+  `scripts/extensions-maintenance.mjs` (`bun run extensions:maintenance <verb>`) is the
+  version-matched, host-only operator command from design §2.1/§5/§6 with five verbs: `enroll`,
+  `rebaseline`, `retire`, `tombstone` and `drain`. It uses root for host custody and a separate
+  owner/break-glass database connection (`EXTENSIONS_MAINTENANCE_DATABASE_URL`, never the
+  API/runtime role), never exposes an HTTP route or daemon, and keeps both boot flags `false`.
+  Every control-record write is atomic (`0600` temp in the validated `enrollments/` directory,
+  fsync, `0440` + control-root GID, rename, directory fsync). `enroll`/`rebaseline` write the
+  host hold first, then insert/update the DB enrollment and baseline `server_extension_sets`
+  revision, append typed `server.extension.resolve` audit rows (`kind`/`phase`/operator `ticket`
+  and the identity fields, never digests/paths/bytes), then clear the DB hold before releasing
+  the host hold. `retire` preflights the stopped binding, final same-server `SUCCEEDED` backup
+  (container match, `started_at >= attestedAt`, `finished_at <= now`), empty loader directory,
+  private offline custody destination and retained-tree safety before writing the `retiring`
+  host hold, moves `<state>/<serverId>` into
+  `<custody-dir>/<serverId>/<retireId>/state` with a private `evidence.json`, then in one owner
+  transaction under `7332 → server row → operation rows` deletes extension projections,
+  set and enrollment rows and appends the retirement audit, preserving operation history/audit;
+  `tombstone` publishes the `retired` host record only after committed readback matches the
+  latest `server.extension.resolve` (`kind: retire`) identity. `drain` composes the real
+  extension services in a minimal Nest application context (no HTTP) and calls
+  `runExtensionsDurableDrain`: a bounded pass (1–16, default 4) that claims and runs pending
+  `ADMITTED` operations through the existing worker/effect state machine under the `7332`
+  fence and CAS/lease rules, then runs the bounded watchdog (expired `STAGED` → `FAILED
+  LEASE_EXPIRED`, expired `PUBLISH_INTENT`/`RUNNING` → `AMBIGUOUS LEASE_EXPIRED`). Terminal rows
+  and live leases are never selected, `PUBLISH_INTENT`/`RUNNING` are never re-executed, no
+  terminal state is overwritten and the command writes no SQL of its own. Refusals are typed
+  codes with exit `2` usage, `3` policy/precondition, `4` flag/write-path gate and `5`
+  environment/database/custody unavailable; `drain` refuses `WRITES_DISABLED` (exit 4) while
+  the effective write path is not installed. SQL/role/custody authorities stay with the owner
+  role; host custody refuses a non-root process. Tests: `extensions-maintenance.spec.ts`,
+  `extensions-maintenance-drain.spec.ts` and PG16
+  `test/extensions-gate-b-maintenance.e2e-spec.ts` (verb matrix, refusals, escrow tree,
+  durable drain end-to-end with the mocked Docker boundary, lock contention, crash fencing,
+  CLI process exit codes; the CLI gate refuses flag-off). See "Operator maintenance" below.
+
 - **Real worker effect dispatch, projection, effect-start freshness and quotas (increment 8,
   flag-off):** `fs-helper` extends the `custody` mode with one bounded `publish` verb driven
   only by the typed trusted-request payload (server/enrollment/op/package/release, expected
@@ -685,24 +722,125 @@ bounded seams delivered so far:
   `extensions-effect.spec.ts`, PG16 `extensions-gate-b-effect.e2e-spec.ts` (real
   bootstrap/runtime roles; only the Docker daemon/helper container boundary is mocked).
 
-Not installed yet in Gate B (remaining blockers): a real worker process running the effect
-outside DI, the real-Docker/Pi helper container fixtures (custody publish, inspector, real
-prestart scan and D-8 verify-pair), durable operator drain and the operator
-`extensions-maintenance` command/de-enrollment/tombstone production flow, the full
-error/timeout/leak sentinels, real helper-lock/PG17 coexistence and independent Argus review.
+Not installed yet in Gate B (remaining blockers): a real long-lived worker process running
+the effect outside the operator drain, the real-Docker/Pi helper container fixtures (custody
+publish, inspector, real prestart scan and D-8 verify-pair), the full error/timeout/leak
+sentinels, real helper-lock/PG17 coexistence and independent Argus review. The durable
+operator drain and the `extensions-maintenance` command/de-enrollment/tombstone flow are
+implemented flag-off (increment 9).
+
+## Operator maintenance (`extensions-maintenance`, flag-off)
+
+Version-matched, host-only runbook for design §2.1/§5/§6. There is **no HTTP endpoint and no
+daemon**: the command is a one-shot process run from the repository checkout whose version
+matches the database migrations (the runtime image ships only `dist/`, so run it on the host
+checkout). Run custody verbs as root with a separate owner/break-glass database URL; never the
+API/runtime role (the runtime role is refused `DATABASE_ROLE_INSUFFICIENT`).
+
+```
+EXTENSIONS_MAINTENANCE_DATABASE_URL=postgresql://<owner-role>:<password>@host:5432/<db> \
+FS_DEPLOYMENT_ID=<installation-id> \
+SERVER_EXTENSIONS_CONTROL_DIR=/var/lib/minepanel/extensions-v1/control \
+SERVER_EXTENSIONS_STATE_DIR=/var/lib/minepanel/extensions-v1/state \
+MC_DATA_BIND_SOURCE=/srv/mc-data \
+bun run extensions:maintenance <verb> [flags]
+```
+
+| Verb | Flags | Authority and preconditions | Effect |
+|---|---|---|---|
+| `enroll` | `--server <uuid> --ticket <id>` | Server exists, DB `STOPPED`, supported pinned profile (`paper`/`fabric` + MC version), managed stopped container with `RestartPolicy=no`, existing data dir and **empty** loader dir (`plugins/`/`mods/`), valid control root + deployment marker + absent enrollment leaf, `<state>/<serverId>` absent, no DB enrollment/sets/slots, four-server ceiling. | Writes the host record with `recoveryHold: true` (`state: active`) first, then in one `7332` owner transaction inserts the enrollment (`recovery_hold: true`) and the baseline set revision and appends a `server.extension.resolve` audit (`kind: enroll`, `phase: hold`); a second transaction clears the DB hold and audits `phase: release`; finally the host record is rewritten with `recoveryHold: false`. An interrupted bootstrap stays fenced. |
+| `rebaseline` | `--server <uuid> --ticket <id>` | Enrolled target with an `active` host record (hold allowed), DB `STOPPED`, stopped managed container, no active/unresolved operation, loader dir matching the DB enabled slots exactly (managed `mp-<uuid>.jar` leaf, no execute bit, size + SHA-256 match, no extra/disabled/removed files), valid state root. | New `bindingGeneration`, fresh container/data/loader binds, new set revision bound to the inventory; same host-hold → DB hold + audit (`kind: rebaseline`, `phase: hold`) → DB release + audit → host hold release. |
+| `retire` | `--server <uuid> --ticket <id> --backup-id <uuid> --custody-dir <dir>` | De-enrollment **for deletion only**: active host record without hold matching the DB enrollment (id/profile/binding/container), DB `STOPPED`, stopped managed container, **no active/unresolved operation** (`ADMITTED/STAGED/PUBLISH_INTENT/RUNNING/AMBIGUOUS` refuse `OPERATION_ACTIVE`), a final same-server `SUCCEEDED` backup for the bound container with `started_at >= attestedAt` and `finished_at <= now`, empty loader dir, private `0700` custody destination, safe retained state tree. | Preflights the custody destination (no side effect on refusal), fsyncs the `retiring` host hold, moves `<state>/<serverId>` to `<custody-dir>/<serverId>/<retireId>/state` beside a `0400 evidence.json` (identity, backup id, ticket, `stateMoved`), then one owner transaction under `7332 → server row → operation rows FOR UPDATE` re-checks everything, deletes `server_extensions`, `server_extension_sets`, `server_extension_enrollments` (never operations/history/audit) and appends the `server.extension.resolve` `kind: retire` audit with the identity fields; readback is asserted after commit. `stateMoved` rename requires the custody directory on the same filesystem (`ESCROW_FAILED` otherwise). |
+| `tombstone` | `--server <uuid> --ticket <id>` | Host record `retiring` with hold, no DB enrollment/sets/slots and no active operation, latest `server.extension.resolve` (`kind: retire`, `outcome: SUCCESS`) matching the record identity exactly. | Publishes the `retired` host record (`recoveryHold: false`) and appends a `phase: release` audit carrying `retirementAuditId`. The tombstone blocks start, restore, re-enrollment and recreation for that server ID and outlives server deletion; the delete fence then accepts a normal server delete. |
+| `drain` | `[--limit <1..16>]` (default 4) | Effective extension write path enabled (`SERVER_EXTENSIONS_ENABLED` + `SERVER_EXTENSIONS_WRITES_ENABLED` + installed write path); while `EXTENSIONS_WRITE_PATH_INSTALLED=false` it refuses `WRITES_DISABLED` (exit 4) before any DB/Docker work. | Builds a minimal Nest application context (no HTTP/controllers/guards) with the backend extension services against the maintenance database URL and the host Docker socket, then runs `runExtensionsDurableDrain`: bounded claim/effect pass over resumable `ADMITTED` operations, followed by the bounded watchdog. See below. |
+
+No path, digest, byte count, container ID, URL or credential is ever printed: success is one
+JSON line (`ok`, `verb`, `serverId`/`enrollmentId`/`state`, or the bounded drain counters and
+per-operation `{operationId, ok, state, stage, refusal}`), failures print
+`{"ok":false,"verb":"…","refusal":"<CODE>"}` on stderr. Refusal classes and exit codes:
+
+- `2` usage (`USAGE` + static reason: unknown verb, malformed/missing/duplicate flag, bad
+  UUID/ticket/limit/custody dir);
+- `3` policy/precondition (`CONFIG_REQUIRED`/`CONFIG_INVALID`, `CUSTODY_MISMATCH`,
+  `DATABASE_ROLE_INSUFFICIENT`,
+  `SERVER_NOT_FOUND`, `SERVER_NOT_STOPPED`, `PROFILE_UNSUPPORTED`, `TARGET_CHANGED`,
+  `ALREADY_ENROLLED`, `NOT_ENROLLED`, `ENROLLMENT_MISMATCH`, `LOADER_DIR_INVALID`,
+  `EXECUTABLE_INVENTORY_PRESENT`, `LOADER_INVENTORY_MISMATCH`, `OPERATION_ACTIVE`,
+  `BACKUP_REQUIRED`, `INSUFFICIENT_RESOURCES`, `STATE_DIR_UNSAFE`, `ESCROW_INVALID`,
+  `TOMBSTONE_PRESENT`, `RETIREMENT_REQUIRED`);
+- `4` flag/write-path gate (`WRITES_DISABLED`);
+- `5` environment/database/custody unavailable (`CUSTODY_NOT_ROOT`, `CUSTODY_UNAVAILABLE`,
+  `DATABASE_UNAVAILABLE`, `TARGET_UNAVAILABLE`, `ESCROW_FAILED`, `READBACK_MISMATCH`,
+  `IO_FAILED`, `UNKNOWN`).
+
+**Authority and operator protocol.** Host operator uses root for custody and the separate
+owner/break-glass DB connection for audited actions. Before any verb, fence ingress,
+supervised/direct starts and stale workers, verify the exact stopped binding and files, and
+preserve evidence; the command fsyncs every host change. Disagreement or interruption stays
+fenced (no silent repair): a host record with hold and no DB row, a DB enrollment without a
+host record, or a `retiring` record without committed retirement evidence all refuse further
+progress until inspected. Only a positively absent leaf under a valid `enrollments/`
+directory is `not enrolled`; a missing parent, mount or marker is `CUSTODY_UNAVAILABLE`.
+
+**Durable drain (out-of-process).** `drain` is the durable operator drain for design §2.1/§6
+rotation, kill-switch and rollback flows. One invocation is one bounded pass (no daemon, no
+scheduler, no queue): it selects up to `--limit` pending `ADMITTED` operations that are
+unclaimed or whose pre-intent lease expired (`ORDER BY created_at, id`), calls the existing
+`executeOperation` path for each (claim → dispatch recheck → effect → terminal CAS with
+audit/events as already documented), and then runs the bounded watchdog for any remaining
+expired leases. Guarantees: every transition keeps its own `7332` advisory fence, CAS and
+lease; the drain itself writes no SQL; a live lease is skipped; a post-intent
+`PUBLISH_INTENT`/`RUNNING` attempt is never re-executed (the watchdog fences it `AMBIGUOUS
+LEASE_EXPIRED`, only an audited operator disposition resolves it); terminal rows are never
+selected or overwritten; a second pass is a no-op once rows are terminal. Invoke it with the
+write-path flags enabled at the operator's decision time; monitor by the exit code, the JSON
+counters (`examined/succeeded/failed/ambiguous/refused/remaining`, `watchdog`) and the existing
+`server.extension.result` / `server.extension.operation.changed` rows. Under `7332` contention
+the claim uses the bounded lock budget and reports a typed refusal instead of a duplicate
+effect. The command composes its own application context; it is not a backend route or a
+long-lived worker.
+
+**Rollback and rollback-tree expectations.** `retire` leaves an offline rollback tree:
+`<custody-dir>/<serverId>/<retireId>/evidence.json` (identity, backup id, ticket, timestamp,
+`stateMoved`) plus `state/` with the moved retained bytes and journals (`0700` directories,
+`0400`/`0600` files). Nothing restores that tree automatically: recovery is an operator
+procedure (preserve it, verify against the current catalog/custody, reconstruct approved JARs
+through normal stopped transitions under a matching recovery hold, or keep the target stopped).
+The `retired` tombstone is not reversible by the panel: a re-run of `enroll` for that server
+ID refuses `TOMBSTONE_PRESENT`; only an explicit operator decision with a new enrollment
+identity can move forward, and the tombstone must never be deleted to clear a hold. Restoring
+an older database snapshot does not clear fences: a restored DB enrollment without a matching
+host record re-fences (`ExtensionQuarantined`), and a host `retiring`/`retired` record without
+the committed evidence refuses. To roll back the code, follow design §6: close write intake,
+drain/seal exact work with this command, restart with writes off (or both flags off), and keep
+the enrollment/boot fences, owned proof/helper, schema and recovery tools until safe
+disposition. Never run an older unfenced image while an enrolled or unknown target is
+reachable.
+
+**What stays flag-off.** Both boot flags remain `false`, `EXTENSIONS_WRITE_PATH_INSTALLED`
+remains `false`, the operator-provisioned custody mount stays unprovisioned in
+`docker-compose.yml`/`.env.example`, and `drain` refuses `WRITES_DISABLED` until enablement
+evidence and explicit owner approval exist. Unit tests prove the verb/refusal/exit-code matrix
+and the drain ordering/clamps/bounded stop; PG16 e2e proves enroll/rebaseline/retire/tombstone
+against real bootstrap/runtime roles (runtime role refused for operator verbs, non-root refused
+for custody), escrow/evidence tree, preserved operation history and the durable drain end to
+end with the mocked Docker boundary (`SUCCEEDED` projection, AMBIGUOUS crash fencing, live
+lease skip + resume, terminal immutability, `7332` contention, CLI exit codes and flag-off
+gate). A real long-lived worker process, real-Docker helper containers and the independent
+Argus review remain open Gate B items.
 
 ## Remaining gates (not started here)
 
-- **Gate B:** flag-off write path — remaining work: a real worker process for the effect
-  dispatch (currently service-level through DI), durable operator drain and the operator
-  `extensions-maintenance` command/de-enrollment/tombstone flow, full error/timeout/leak
-  sentinels, PG17/real helper-lock coexistence, real-Docker helper fixtures (inspector,
-  custody publish, prestart scan and D-8 verify-pair), independent Argus review. Operations
-  admission (increment 2), the service-level worker/dispatch/drain/watchdog enforcement
-  (increment 3), the prestart verifier wiring (increment 6), the D-8 pair receipt +
-  verification/checkpoint/rollback transitions (increment 7) and the real worker effect
-  dispatch with inventory projection, effect-start freshness and quota ceilings
-  (increment 8) are implemented behind the flag-off boot snapshot and do not complete
+- **Gate B:** flag-off write path — remaining work: a real long-lived worker process for the
+  effect dispatch (currently service-level through DI and the one-shot operator drain), full
+  error/timeout/leak sentinels, PG17/real helper-lock coexistence, real-Docker helper fixtures
+  (inspector, custody publish, prestart scan and D-8 verify-pair), independent Argus review.
+  Operations admission (increment 2), the service-level worker/dispatch/drain/watchdog
+  enforcement (increment 3), the prestart verifier wiring (increment 6), the D-8 pair receipt +
+  verification/checkpoint/rollback transitions (increment 7), the real worker effect dispatch
+  with inventory projection, effect-start freshness and quota ceilings (increment 8) and the
+  operator `extensions-maintenance` command with its durable out-of-process drain
+  (increment 9) are implemented behind the flag-off boot snapshot and do not complete
   Gate B.
 - **Gate C:** controlled integration on disposable real Docker with exact digests, Caddy/TLS,
   backup/restore refusal and quarantined recovery drills, EDQUOT/same-FS probes, crash/restart

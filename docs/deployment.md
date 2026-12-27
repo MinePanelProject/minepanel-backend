@@ -508,10 +508,58 @@ protection inheritance, dispatch-time verified receipt persistence with the 250 
 boundary, and migration `0040_whole_calypso.sql` (`d8_receipt`/`d8_receipt_sha256` and
 `server_extensions.predecessor_receipt` columns with object/size/pair/64-hex CHECKs; journal
 row 41, runtime grants unchanged). Admission honours drain, the
-worker lane ceiling and quarantine. Reciprocal fences still block lifecycle/backup, restore,
-file and RCON work on active extension operations, plus restore/file/delete refusal on enrolled
-targets. No default enrollment, no effective write path (admission code stays flag-off), no
-worker, no host maintenance command and no enablement: keep both flags `false` and
-leave `SERVER_EXTENSIONS_CONTROL_DIR`
-empty until Gate B–D evidence and explicit owner approval. Full Gate A contract, custody layout,
-pinned Paper/Fabric readiness proof and remaining gates: [docs/extensions.md](./extensions.md).
+worker lane ceiling and quarantine. Gate B increment 8 delivers the real (DI-level) effect
+dispatch with helper custody publish/rollback, post-effect live-tree verification, terminal
+inventory projection and quotas (migration `0041_sticky_toxin.sql`, journal row 42). Gate B
+increment 9 adds the host-only operator command `extensions-maintenance` (enroll, rebaseline,
+retire, tombstone, drain) with its durable out-of-process drain; durability uses the existing
+four relations (no new migration) and the command's own gate refuses `WRITES_DISABLED` while
+the effective write path is not installed. Reciprocal fences still block lifecycle/backup,
+restore, file and RCON work on active extension operations, plus restore/file/delete refusal on
+enrolled targets. No default enrollment, no effective write path (admission code stays
+flag-off), no long-lived worker and no enablement: keep both flags `false` and leave
+`SERVER_EXTENSIONS_CONTROL_DIR` empty until Gate B–D evidence and explicit owner approval.
+
+#### Extensions operator maintenance (proposed, flag-off)
+
+A version-matched, host-only command for design §2.1/§5/§6 (no HTTP route, no daemon, not in
+the runtime image — run from the repository checkout at the database migration version):
+
+```
+EXTENSIONS_MAINTENANCE_DATABASE_URL=postgresql://<owner-role>:<password>@host:5432/<db> \
+FS_DEPLOYMENT_ID=<installation-id> \
+SERVER_EXTENSIONS_CONTROL_DIR=/var/lib/minepanel/extensions-v1/control \
+SERVER_EXTENSIONS_STATE_DIR=/var/lib/minepanel/extensions-v1/state \
+MC_DATA_BIND_SOURCE=/srv/mc-data \
+bun run extensions:maintenance enroll|rebaseline|retire|tombstone --server <uuid> --ticket <id>
+bun run extensions:maintenance retire ... --backup-id <uuid> --custody-dir <dir>
+bun run extensions:maintenance drain [--limit <1..16>]
+```
+
+Use root for custody and the owner/break-glass database URL, never the runtime role. Fence
+ingress, supervised/direct starts and stale workers first, verify the exact stopped binding and
+files, preserve evidence; the command fsyncs host changes. `enroll` and `rebaseline` write a
+host hold first, then the DB enrollment/baseline `server_extension_sets` revision and
+`server.extension.resolve` audit rows, clear the DB hold and release the host hold.
+`retire` (de-enrollment for deletion only) requires a final same-server `SUCCEEDED` backup for
+the bound container, no active/unresolved operation, an empty loader directory and a private
+custody directory; it writes the `retiring` hold, moves the retained state tree to
+`<custody-dir>/<serverId>/<retireId>/state` with `evidence.json`, then deletes the extension
+projection/set/enrollment rows and audits the retirement in one owner transaction under the
+`7332` fence (operation history/audit stay). `tombstone` publishes the `retired` host record
+only after committed readback matches the retirement audit; the tombstone blocks start, restore,
+re-enrollment and recreation for that ID and outlives server deletion. `drain` is a bounded
+one-shot pass: it claims pending `ADMITTED` operations through the existing worker/effect path,
+then runs the bounded watchdog; it refuses `WRITES_DISABLED` while the write path is
+uninstalled, never re-executes `PUBLISH_INTENT`/`RUNNING`, never overwrites terminal rows and
+writes no SQL of its own. Exit codes: `0` ok, `2` usage, `3` policy/precondition refusal,
+`4` flag/write-path gate, `5` environment/database/custody unavailable; output is one JSON line
+with bounded codes only (no paths, digests, bytes or credentials). Disagreement, interruption
+or a refused preflight stays fenced; no silent repair. The offline rollback tree is preserved
+evidence, not an automatic restore; to roll back the code, close write intake, drain/seal with
+this command, restart with writes off (or both flags off) and keep the fences/schema/recovery
+tools until safe disposition. Both flags stay `false`, `EXTENSIONS_WRITE_PATH_INSTALLED` stays
+`false` and the custody mount stays unprovisioned in this file and `.env.example`. Full verb,
+precondition, refusal and rollback runbook: [docs/extensions.md](./extensions.md) ("Operator
+maintenance"). Full Gate A contract, custody layout, pinned Paper/Fabric readiness proof and
+remaining gates: [docs/extensions.md](./extensions.md).
