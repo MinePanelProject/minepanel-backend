@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { drizzle } from 'drizzle-orm/postgres-js';
@@ -23,13 +24,22 @@ import {
   ExtensionsMaintenanceError,
   resolveExtensionsMaintenanceEnv,
 } from '../src/extensions/extensions-maintenance';
-import { buildExtensionsMaintenanceModule } from '../src/extensions/extensions-maintenance-cli';
 import {
+  buildExtensionsDrainDependencies,
+  buildExtensionsMaintenanceModule,
+} from '../src/extensions/extensions-maintenance-cli';
+import {
+  type ExtensionsMaintenanceDrainResult,
   runExtensionsDurableDrain,
   runExtensionsMaintenance,
 } from '../src/extensions/extensions-maintenance-runner';
 import { extensionWorkerSlotKey } from '../src/extensions/extensions-operation-state';
 import { ExtensionsWorkerService } from '../src/extensions/extensions-worker.service';
+import {
+  acquireExtensionsWorkerGuard,
+  type ExtensionsWorkerGuard,
+  runExtensionsWorkerLane,
+} from '../src/extensions/extensions-worker-cli';
 import { assertSafeTestDatabase } from './test-database';
 
 jest.setTimeout(240_000);
@@ -236,11 +246,13 @@ interface MockContainer {
   mounts: Array<{ source: string; destination: string; rw: boolean }>;
   exitCode: number;
   logs: string;
+  waitError?: Error;
 }
 
 interface HelperState {
   readonly containers: Map<string, MockContainer>;
   helperSpecs: Array<{ Cmd?: string[]; Env?: string[] }>;
+  publishMode?: 'ok' | 'timeout';
   counter: number;
 }
 
@@ -279,7 +291,10 @@ const makeDockerode = (state: HelperState) => {
     remove: jest.fn(async () => {
       state.containers.delete(entry.id);
     }),
-    wait: jest.fn(async () => ({ StatusCode: entry.exitCode })),
+    wait: jest.fn(async () => {
+      if (entry.waitError !== undefined) throw entry.waitError;
+      return { StatusCode: entry.exitCode };
+    }),
     logs: jest.fn(async () => Buffer.from(entry.logs, 'utf8')),
     inspect: jest.fn(async () => {
       if (entry.helper) {
@@ -326,7 +341,10 @@ const makeDockerode = (state: HelperState) => {
     }
     return containerObject(entry);
   };
-  const helperOutcome = (cmd: string[] | undefined, env: Record<string, string>) => {
+  const helperOutcome = (
+    cmd: string[] | undefined,
+    env: Record<string, string>,
+  ): { exitCode: number; logs: string; waitError?: Error } => {
     if (cmd?.[0] === 'custody' && cmd[1] === 'intake') {
       return {
         exitCode: 0,
@@ -367,6 +385,13 @@ const makeDockerode = (state: HelperState) => {
       };
     }
     if (cmd?.[0] === 'custody' && cmd[1] === 'publish') {
+      if (state.publishMode === 'timeout') {
+        return {
+          exitCode: -1,
+          logs: '',
+          waitError: new ServiceUnavailableException('Container operation exceeded its deadline'),
+        };
+      }
       const enabled = env.FS_CUSTODY_TARGET_ENABLED === 'true';
       return {
         exitCode: 0,
@@ -429,6 +454,7 @@ const makeDockerode = (state: HelperState) => {
         exitCode: outcome.exitCode,
         logs: outcome.logs,
       };
+      if (outcome.waitError !== undefined) entry.waitError = outcome.waitError;
       state.containers.set(id, entry);
       state.helperSpecs.push({ Cmd: cmd, Env: spec.Env as string[] | undefined });
       return { id };
@@ -678,6 +704,8 @@ describe('Item 14 Gate B extensions maintenance and durable drain (PostgreSQL 16
   let partBEnrollmentId = '';
   let partBContainerId = '';
   let partBControlDir = '';
+  let partBStateRoot = '';
+  let partBBindSource = '';
   let partBCatalogSha = '';
   let partBAdminTokenRowId = '';
   const partBPackages: Array<{ packageId: string; releaseId: string }> = [];
@@ -1389,6 +1417,8 @@ describe('Item 14 Gate B extensions maintenance and durable drain (PostgreSQL 16
       const stateRoot = path.join(fixtures, 'b-state');
       const inbox = path.join(fixtures, 'b-inbox');
       const bindSource = path.join(fixtures, 'b-data');
+      partBStateRoot = stateRoot;
+      partBBindSource = bindSource;
       partBServerId = await createServerRow(partB, partBAdminId);
       partBContainerId = containerIdFor(partBServerId);
       partBEnrollmentId = uuid();
@@ -1418,7 +1448,7 @@ describe('Item 14 Gate B extensions maintenance and durable drain (PostgreSQL 16
         { mode: 0o440 },
       );
       await fsp.chmod(path.join(partBControlDir, 'deployment.json'), 0o440);
-      for (let index = 0; index < 4; index += 1) {
+      for (let index = 0; index < 8; index += 1) {
         partBPackages.push({ packageId: uuid(), releaseId: uuid() });
       }
       const catalog = {
@@ -1720,6 +1750,436 @@ describe('Item 14 Gate B extensions maintenance and durable drain (PostgreSQL 16
         (spec) => spec.Cmd?.[0] === 'custody' && spec.Cmd[1] === 'publish',
       ).length;
       expect(publishAfter).toBe(publishBefore + 1);
+    });
+  });
+
+  describe('long-lived worker lane (real roles, advisory guard, sentinels)', () => {
+    const publishCount = (): number =>
+      drainDockerState.helperSpecs.filter(
+        (spec) => spec.Cmd?.[0] === 'custody' && spec.Cmd[1] === 'publish',
+      ).length;
+
+    const listTree = async (root: string): Promise<string[]> => {
+      const entries: string[] = [];
+      const walk = async (dir: string, prefix: string): Promise<void> => {
+        let children: Array<{ name: string; isDirectory: () => boolean }> = [];
+        try {
+          const dirents = await fsp.readdir(dir, { withFileTypes: true });
+          children = dirents.map((entry) => ({
+            name: entry.name,
+            isDirectory: () => entry.isDirectory(),
+          }));
+        } catch {
+          return;
+        }
+        for (const child of [...children].sort((a, b) => a.name.localeCompare(b.name))) {
+          const relative = prefix.length === 0 ? child.name : `${prefix}/${child.name}`;
+          entries.push(child.isDirectory() ? `${relative}/` : relative);
+          if (child.isDirectory()) await walk(path.join(dir, child.name), relative);
+        }
+      };
+      await walk(root, '');
+      return entries;
+    };
+
+    const operationSnapshot = async (operationId: string) => {
+      const rows = await partB.ownerSql<
+        {
+          state: string;
+          reason: string | null;
+          finished_at: string | null;
+          attempts: number;
+          incarnation: string | null;
+          deadline_at: string | null;
+          updated_at: string;
+        }[]
+      >`SELECT state, reason, finished_at::text AS finished_at, attempts, incarnation,
+          deadline_at::text AS deadline_at, updated_at::text AS updated_at
+        FROM server_extension_operations WHERE id = ${operationId}`;
+      return rows[0];
+    };
+
+    const realPass = (): Promise<ExtensionsMaintenanceDrainResult> =>
+      runExtensionsDurableDrain(
+        buildExtensionsDrainDependencies({
+          db: drainDb,
+          worker: drainWorker,
+          effect: drainEffect,
+          limit: 4,
+        }),
+      );
+
+    const laneWithRealGuard = (input: {
+      readonly signal: AbortSignal;
+      readonly maxPasses: number;
+      readonly runPass?: () => Promise<ExtensionsMaintenanceDrainResult>;
+      readonly sleep?: (delayMs: number, signal: AbortSignal) => Promise<void>;
+    }) => {
+      let guard: ExtensionsWorkerGuard | null = null;
+      return runExtensionsWorkerLane({
+        runPass: input.runPass ?? realPass,
+        acquire: async () => {
+          const acquired = await acquireExtensionsWorkerGuard(partB.ownerUrl);
+          guard = acquired;
+          return acquired.kind;
+        },
+        release: async () => {
+          const active = guard;
+          guard = null;
+          if (active !== null) await active.release();
+        },
+        intervalMs: 1_000,
+        jitterMs: 0,
+        maxPasses: input.maxPasses,
+        signal: input.signal,
+        random: () => 0,
+        sleep: input.sleep ?? (async () => undefined),
+      });
+    };
+
+    it('runs one bounded worker loop pass and refuses a second instance', async () => {
+      const op = uuid();
+      await seedOperation(op, { action: 'install', packageIndex: 4, state: 'ADMITTED' });
+      const guard = await acquireExtensionsWorkerGuard(partB.ownerUrl);
+      expect(guard.kind).toBe('acquired');
+      const publishBefore = publishCount();
+      await expect(
+        laneWithRealGuard({ signal: new AbortController().signal, maxPasses: 1 }),
+      ).rejects.toMatchObject({ refusal: 'WORKER_ALREADY_RUNNING', exitCode: 3 });
+      expect(publishCount()).toBe(publishBefore);
+      expect(await operationRow(op)).toMatchObject({ state: 'ADMITTED', attempts: 0 });
+      await guard.release();
+      const first = await laneWithRealGuard({
+        signal: new AbortController().signal,
+        maxPasses: 1,
+      });
+      expect(first).toMatchObject({
+        ok: true,
+        verb: 'worker',
+        passes: 1,
+        examined: 1,
+        succeeded: 1,
+        failed: 0,
+        ambiguous: 0,
+        refused: 0,
+        remaining: 0,
+        stopped: 'max_passes',
+      });
+      expect(await operationRow(op)).toMatchObject({ state: 'SUCCEEDED', attempts: 1 });
+      expect(publishCount()).toBe(publishBefore + 1);
+      const second = await laneWithRealGuard({
+        signal: new AbortController().signal,
+        maxPasses: 1,
+      });
+      expect(second).toMatchObject({
+        passes: 1,
+        examined: 0,
+        succeeded: 0,
+        remaining: 0,
+        stopped: 'max_passes',
+      });
+      expect(publishCount()).toBe(publishBefore + 1);
+      const reacquired = await acquireExtensionsWorkerGuard(partB.ownerUrl);
+      expect(reacquired.kind).toBe('acquired');
+      await reacquired.release();
+    });
+
+    it('fences a crashed post-intent operation once and a restart never duplicates it', async () => {
+      const op = uuid();
+      await seedOperation(op, {
+        action: 'install',
+        packageIndex: 5,
+        state: 'PUBLISH_INTENT',
+        attempts: 1,
+        incarnation: 'd'.repeat(64),
+        deadlineInPast: true,
+      });
+      const publishBefore = publishCount();
+      const first = await laneWithRealGuard({
+        signal: new AbortController().signal,
+        maxPasses: 1,
+      });
+      expect(first).toMatchObject({
+        passes: 1,
+        examined: 0,
+        succeeded: 0,
+        ambiguous: 0,
+        remaining: 0,
+        stopped: 'max_passes',
+      });
+      expect(first.watchdog).toMatchObject({ examined: 1, failed: 0, ambiguous: 1 });
+      expect(await operationRow(op)).toMatchObject({
+        state: 'AMBIGUOUS',
+        reason: 'LEASE_EXPIRED',
+      });
+      expect(publishCount()).toBe(publishBefore);
+      const before = await operationSnapshot(op);
+      const second = await laneWithRealGuard({
+        signal: new AbortController().signal,
+        maxPasses: 1,
+      });
+      expect(second).toMatchObject({ examined: 0, stopped: 'max_passes' });
+      expect(second.watchdog).toMatchObject({ examined: 0, failed: 0, ambiguous: 0 });
+      expect(await operationSnapshot(op)).toEqual(before);
+      expect(publishCount()).toBe(publishBefore);
+      await partB.ownerSql`
+        UPDATE server_extension_operations SET state = 'RESOLVED', finished_at = now()
+        WHERE id = ${op}
+      `;
+    });
+
+    it('fences a helper timeout to AMBIGUOUS with no projection, residue or replay', async () => {
+      const op = uuid();
+      await seedOperation(op, { action: 'install', packageIndex: 6, state: 'ADMITTED' });
+      const treeBefore = {
+        state: await listTree(partBStateRoot),
+        data: await listTree(partBBindSource),
+      };
+      const publishBefore = publishCount();
+      drainDockerState.publishMode = 'timeout';
+      try {
+        const summary = await laneWithRealGuard({
+          signal: new AbortController().signal,
+          maxPasses: 1,
+        });
+        expect(summary).toMatchObject({
+          passes: 1,
+          examined: 1,
+          succeeded: 0,
+          failed: 0,
+          ambiguous: 1,
+          stopped: 'max_passes',
+        });
+        expect(await operationRow(op)).toMatchObject({
+          state: 'AMBIGUOUS',
+          reason: 'EFFECT_UNCERTAIN',
+          finished_at: null,
+        });
+        const pkg = partBPackages[6];
+        if (pkg === undefined) throw new Error('missing package fixture');
+        const slots = await partB.ownerSql<{ count: number }[]>`
+          SELECT count(*)::int AS count FROM server_extensions
+          WHERE server_id = ${partBServerId} AND package_id = ${pkg.packageId}`;
+        expect(Number(slots[0]?.count)).toBe(0);
+        expect(publishCount()).toBe(publishBefore + 1);
+        const retry = await laneWithRealGuard({
+          signal: new AbortController().signal,
+          maxPasses: 1,
+        });
+        expect(retry).toMatchObject({ examined: 0, ambiguous: 0, stopped: 'max_passes' });
+        expect(publishCount()).toBe(publishBefore + 1);
+      } finally {
+        drainDockerState.publishMode = 'ok';
+      }
+      const treeAfter = {
+        state: await listTree(partBStateRoot),
+        data: await listTree(partBBindSource),
+      };
+      expect(treeAfter).toEqual(treeBefore);
+      expect([...treeAfter.state, ...treeAfter.data].join('\n')).not.toMatch(
+        /\.tmp|\.stage|minepanel-tmp/u,
+      );
+      for (const container of drainDockerState.containers.values()) {
+        expect(container.running).toBe(false);
+      }
+      const auditRows = await partB.ownerSql<{ metadata: string }[]>`
+        SELECT metadata::text AS metadata FROM audit_log WHERE target_id = ${op} ORDER BY seq`;
+      const eventRows = await partB.ownerSql<{ payload: string }[]>`
+        SELECT payload::text AS payload FROM system_events WHERE target_id = ${op} ORDER BY seq`;
+      expect(auditRows.length).toBeGreaterThan(0);
+      expect(eventRows.length).toBeGreaterThan(0);
+      const evidenceText = [
+        ...auditRows.map((row) => row.metadata),
+        ...eventRows.map((row) => row.payload),
+      ].join('\n');
+      const password = new URL(partB.ownerUrl).password;
+      expect(password.length).toBeGreaterThan(0);
+      for (const forbidden of [
+        partBStateRoot,
+        partBBindSource,
+        partBControlDir,
+        fixtures,
+        password,
+        partB.ownerUrl,
+      ]) {
+        expect(evidenceText).not.toContain(forbidden);
+      }
+      expect(evidenceText).not.toMatch(/[0-9a-f]{64}/u);
+      expect(evidenceText).not.toMatch(/sha256|digest/u);
+      await partB.ownerSql`
+        UPDATE server_extension_operations SET state = 'RESOLVED', finished_at = now()
+        WHERE id = ${op}
+      `;
+    });
+
+    it('settles an operation after SIGTERM and a restart does not duplicate the effect', async () => {
+      const op = uuid();
+      await seedOperation(op, { action: 'install', packageIndex: 7, state: 'ADMITTED' });
+      const controller = new AbortController();
+      const publishBefore = publishCount();
+      let markStarted: () => void = () => undefined;
+      const started = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+      let abortedInFlight = false;
+      const sleep = jest.fn(async (): Promise<void> => {
+        throw new Error('sleep must not run after abort');
+      });
+      const lanePromise = laneWithRealGuard({
+        signal: controller.signal,
+        maxPasses: 0,
+        sleep,
+        runPass: async () => {
+          markStarted();
+          await new Promise<void>((resolve) => {
+            setImmediate(resolve);
+          });
+          const summary = await realPass();
+          abortedInFlight = controller.signal.aborted;
+          return summary;
+        },
+      });
+      await started;
+      controller.abort();
+      const result = await lanePromise;
+      expect(abortedInFlight).toBe(true);
+      expect(result).toMatchObject({
+        passes: 1,
+        examined: 1,
+        succeeded: 1,
+        stopped: 'signal',
+      });
+      expect(sleep).not.toHaveBeenCalled();
+      const row = await operationRow(op);
+      expect(row).toMatchObject({ state: 'SUCCEEDED', attempts: 1 });
+      expect(row?.finished_at).not.toBeNull();
+      expect(publishCount()).toBe(publishBefore + 1);
+      const snapshot = await operationSnapshot(op);
+      const restart = await laneWithRealGuard({
+        signal: new AbortController().signal,
+        maxPasses: 1,
+      });
+      expect(restart).toMatchObject({ examined: 0, succeeded: 0, stopped: 'max_passes' });
+      expect(publishCount()).toBe(publishBefore + 1);
+      expect(await operationSnapshot(op)).toEqual(snapshot);
+      const transitions = await partB.ownerSql<{ to_state: string | null }[]>`
+        SELECT metadata->>'to' AS to_state FROM audit_log
+        WHERE target_id = ${op} AND metadata ? 'from' ORDER BY seq`;
+      expect(transitions.map((entry) => entry.to_state)).toEqual([
+        'STAGED',
+        'PUBLISH_INTENT',
+        'RUNNING',
+        'SUCCEEDED',
+      ]);
+    });
+
+    it('leaves live leases and terminal rows untouched during a worker pass', async () => {
+      const liveAdmitted = uuid();
+      const terminal = uuid();
+      await seedOperation(liveAdmitted, {
+        action: 'install',
+        packageIndex: 4,
+        state: 'ADMITTED',
+        attempts: 1,
+        incarnation: 'e'.repeat(64),
+        deadlineOffsetSeconds: 60,
+      });
+      await seedOperation(terminal, {
+        action: 'install',
+        packageIndex: 4,
+        state: 'SUCCEEDED',
+        finishedAt: '2026-01-01T00:00:00.000Z',
+      });
+      const admittedBefore = await operationSnapshot(liveAdmitted);
+      const terminalBefore = await operationSnapshot(terminal);
+      const publishBefore = publishCount();
+      const first = await laneWithRealGuard({
+        signal: new AbortController().signal,
+        maxPasses: 1,
+      });
+      expect(first).toMatchObject({
+        passes: 1,
+        examined: 0,
+        succeeded: 0,
+        stopped: 'max_passes',
+      });
+      expect(first.watchdog).toEqual({ examined: 0, failed: 0, ambiguous: 0 });
+      expect(await operationSnapshot(liveAdmitted)).toEqual(admittedBefore);
+      expect(await operationSnapshot(terminal)).toEqual(terminalBefore);
+      expect(publishCount()).toBe(publishBefore);
+      await partB.ownerSql`
+        UPDATE server_extension_operations SET state = 'RESOLVED', finished_at = now()
+        WHERE id = ${liveAdmitted}
+      `;
+      const liveIntent = uuid();
+      await seedOperation(liveIntent, {
+        action: 'install',
+        packageIndex: 4,
+        state: 'PUBLISH_INTENT',
+        attempts: 1,
+        incarnation: 'f'.repeat(64),
+        deadlineOffsetSeconds: 60,
+      });
+      const intentBefore = await operationSnapshot(liveIntent);
+      const second = await laneWithRealGuard({
+        signal: new AbortController().signal,
+        maxPasses: 1,
+      });
+      expect(second).toMatchObject({ passes: 1, examined: 0, stopped: 'max_passes' });
+      expect(second.watchdog).toEqual({ examined: 0, failed: 0, ambiguous: 0 });
+      expect(await operationSnapshot(liveIntent)).toEqual(intentBefore);
+      expect(await operationSnapshot(terminal)).toEqual(terminalBefore);
+      expect(publishCount()).toBe(publishBefore);
+      await partB.ownerSql`
+        UPDATE server_extension_operations SET state = 'RESOLVED', finished_at = now()
+        WHERE id = ${liveIntent}
+      `;
+    });
+
+    it('worker CLI refuses the flag-off gate and usage without leaking env', () => {
+      const spawnWorker = (args: string[], env: Record<string, string | undefined>) =>
+        spawnSync('bun', ['scripts/extensions-worker.mjs', ...args], {
+          cwd: process.cwd(),
+          env: { ...process.env, ...env },
+          encoding: 'utf8',
+          timeout: 30_000,
+        });
+      const help = spawnWorker(['--help'], {});
+      expect(help.status).toBe(0);
+      expect(help.stdout).toContain('usage: bun run extensions:worker');
+      const bad = spawnWorker(['--limit', '0'], {});
+      expect(bad.status).toBe(2);
+      expect(JSON.parse(bad.stderr.trim())).toEqual({
+        ok: false,
+        refusal: 'USAGE',
+        reason: 'invalid_limit',
+      });
+      const password = new URL(partB.ownerUrl).password;
+      expect(password.length).toBeGreaterThan(0);
+      const gate = spawnWorker([], {
+        EXTENSIONS_MAINTENANCE_DATABASE_URL: partB.ownerUrl,
+        FS_DEPLOYMENT_ID: INSTALLATION_ID,
+        SERVER_EXTENSIONS_CONTROL_DIR: partBControlDir,
+        SERVER_EXTENSIONS_STATE_DIR: partBStateRoot,
+        MC_DATA_BIND_SOURCE: partBBindSource,
+        SERVER_EXTENSIONS_ENABLED: 'true',
+        SERVER_EXTENSIONS_WRITES_ENABLED: 'true',
+      });
+      expect(gate.status).toBe(4);
+      expect(JSON.parse(gate.stderr.trim())).toEqual({
+        ok: false,
+        verb: 'worker',
+        refusal: 'WRITES_DISABLED',
+      });
+      expect(gate.stdout).toBe('');
+      expect(gate.stderr.trim().split('\n')).toHaveLength(1);
+      for (const text of [help.stdout, bad.stderr, gate.stdout, gate.stderr]) {
+        expect(text).not.toContain(password);
+        expect(text).not.toContain(partB.ownerUrl);
+        expect(text).not.toContain(partBStateRoot);
+        expect(text).not.toContain(partBControlDir);
+        expect(text).not.toMatch(/[0-9a-f]{64}/u);
+      }
     });
   });
 
