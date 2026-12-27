@@ -25,25 +25,45 @@ forbidden(workflow, 'needs: [test, rust, migration, e2e, image, trusted-lifecycl
 required(workflow, 'trusted-lifecycle:', 'trusted lifecycle job');
 required(workflow, 'Run trusted real-Docker lifecycle', 'trusted lifecycle');
 required(workflow, 'Run trusted stopped-server backup smoke', 'trusted backup smoke');
-required(workflow, 'cache-from: type=gha,scope=backend', 'backend image cache read');
-required(workflow, 'cache-to: type=gha,scope=backend,mode=max', 'backend image cache write');
-required(workflow, 'cache-from: type=gha,scope=fs-helper', 'filesystem helper cache read');
-required(workflow, 'cache-to: type=gha,scope=fs-helper,mode=max', 'filesystem helper cache write');
-if (
-  /^\s*cache-from:\s*type=gha\s*$/mu.test(workflow) ||
-  /^\s*cache-to:\s*type=gha(?:,mode=\w+)?\s*$/mu.test(workflow)
-) {
-  throw new Error('workflow: unscoped GHA cache entry');
-}
+// Release ordering: trusted publish smoke -> per-platform digest builds ->
+// manifest merge. No GHCR write happens before the trusted smoke passes.
+required(workflow, 'needs: [changes, publish]', 'publish image build gate');
+required(workflow, 'needs: [changes, publish-images]', 'publish manifest gate');
 required(workflow, 'Rust format, clippy and unit tests', 'rust gate');
-required(workflow, 'platforms: linux/amd64,linux/arm64', 'publish platforms');
 required(workflow, 'provenance: mode=max', 'publish provenance');
 required(workflow, 'sbom: true', 'publish SBOM');
+forbidden(workflow, 'platforms: linux/amd64,linux/arm64', 'single-run emulated multi-arch build');
+required(workflow, 'platforms: linux/${{ matrix.platform }}', 'publish per-platform build platform');
 required(workflow, 'docker run -d --name minepanel-release-smoke', 'trusted smoke');
-required(workflow, 'Run trusted real-Docker lifecycle', 'trusted lifecycle');
-required(workflow, 'Run trusted stopped-server backup smoke', 'trusted backup smoke');
 required(workflow, 'filesystem helper digest:', 'helper digest evidence');
 required(workflow, 'file: ./fs-helper/Dockerfile', 'helper image build');
+
+// Cache scopes are per platform: the single-platform CI jobs own the amd64
+// scopes and the publish matrix owns one scope per platform, so no job writes a
+// scope another platform's layers live in. A shared scope let amd64-only jobs
+// replace the index and drop the arm64 layers publish needed.
+const allowedCacheScopes = new Set([
+  'backend-amd64',
+  'fs-helper-amd64',
+  'backend-${{ matrix.platform }}',
+  'fs-helper-${{ matrix.platform }}',
+]);
+const cacheWriters = [];
+for (const line of workflow.split('\n')) {
+  const entry = /^\s*(cache-from|cache-to):\s*(.+?)\s*$/u.exec(line);
+  if (!entry) continue;
+  const [, kind, value] = entry;
+  const scoped = /^type=gha,scope=(.+?)(?:,mode=(\w+))?$/u.exec(value);
+  if (!scoped) throw new Error(`workflow: unscoped or malformed GHA cache entry: ${value}`);
+  const [, scope, mode] = scoped;
+  if (!allowedCacheScopes.has(scope)) throw new Error(`workflow: unexpected cache scope ${scope}`);
+  if (kind === 'cache-to' && mode !== 'max') throw new Error(`workflow: cache write without mode=max: ${value}`);
+  if (kind === 'cache-to') cacheWriters.push(scope);
+}
+if (cacheWriters.length === 0) throw new Error('workflow: missing cache writes');
+if (new Set(cacheWriters).size !== cacheWriters.length) {
+  throw new Error(`workflow: duplicate cache writer scope: ${cacheWriters.join(', ')}`);
+}
 
 const workflowLines = workflow.split('\n');
 const jobBlock = (name) => {
@@ -89,6 +109,54 @@ for (const prJob of ['image', 'dockerfile-build']) {
   forbidden(block, '--volume /var/run/docker.sock', `${prJob} Docker socket mount`);
 }
 required(jobBlock('publish'), '--network host', 'publish trusted smoke host network');
+
+// Cache ownership and release topology. The single-platform CI jobs own the
+// amd64 scopes; the publish matrix builds each platform on its native runner
+// and owns one scope per platform; publish-manifest merges the digests.
+const imageJob = jobBlock('image');
+required(imageJob, 'cache-from: type=gha,scope=backend-amd64', 'amd64 backend cache read');
+required(imageJob, 'cache-to: type=gha,scope=backend-amd64,mode=max', 'amd64 backend cache owner');
+required(imageJob, 'cache-from: type=gha,scope=fs-helper-amd64', 'amd64 helper cache read');
+required(imageJob, 'cache-to: type=gha,scope=fs-helper-amd64,mode=max', 'amd64 helper cache owner');
+forbidden(jobBlock('dockerfile-build'), 'cache-to:', 'dockerfile-build duplicate cache write');
+required(jobBlock('dockerfile-build'), 'cache-from: type=gha,scope=backend-amd64', 'dockerfile-build cache read');
+forbidden(jobBlock('publish'), 'cache-to:', 'publish smoke cache write');
+required(jobBlock('publish'), 'cache-from: type=gha,scope=backend-amd64', 'publish smoke cache read');
+forbidden(jobBlock('publish'), 'setup-qemu-action', 'publish emulated build');
+
+const publishImages = jobBlock('publish-images');
+required(publishImages, '- platform: amd64', 'publish amd64 matrix leg');
+required(publishImages, 'runner: ubuntu-latest', 'publish amd64 runner');
+required(publishImages, '- platform: arm64', 'publish arm64 matrix leg');
+required(publishImages, 'runner: ubuntu-24.04-arm', 'publish native arm64 runner');
+required(publishImages, 'runs-on: ${{ matrix.runner }}', 'publish matrix runner');
+required(publishImages, 'platforms: linux/${{ matrix.platform }}', 'publish per-platform platform');
+required(publishImages, 'push-by-digest=true', 'publish per-platform digest push');
+required(publishImages, 'provenance: mode=max', 'publish image provenance');
+required(publishImages, 'sbom: true', 'publish image SBOM');
+required(publishImages, 'cache-from: type=gha,scope=backend-${{ matrix.platform }}', 'publish backend cache read');
+required(publishImages, 'cache-to: type=gha,scope=backend-${{ matrix.platform }},mode=max', 'publish backend cache write');
+required(publishImages, 'cache-from: type=gha,scope=fs-helper-${{ matrix.platform }}', 'publish helper cache read');
+required(publishImages, 'cache-to: type=gha,scope=fs-helper-${{ matrix.platform }},mode=max', 'publish helper cache write');
+required(publishImages, 'file: ./fs-helper/Dockerfile', 'publish helper build');
+required(publishImages, 'if-no-files-found: error', 'publish digest artifact');
+forbidden(publishImages, 'setup-qemu-action', 'publish emulated build');
+forbidden(publishImages, '--network host', 'publish image build host network');
+forbidden(publishImages, 'docker.sock', 'publish image build Docker socket');
+required(publishImages, 'packages: write', 'publish image build registry write');
+
+const publishManifest = jobBlock('publish-manifest');
+required(publishManifest, 'docker buildx imagetools create', 'publish manifest merge');
+required(publishManifest, 'for platform in linux/amd64 linux/arm64', 'publish dual-arch verification');
+required(publishManifest, 'attestation-manifest', 'publish attestation verification');
+required(publishManifest, 'filesystem helper digest:', 'helper digest evidence');
+required(publishManifest, 'packages: write', 'publish manifest registry write');
+forbidden(publishManifest, 'docker.sock', 'publish manifest Docker socket');
+
+// Only the jobs that push to GHCR hold packages: write.
+for (const readOnlyJob of ['image', 'dockerfile-build', 'publish', 'docs-contract']) {
+  forbidden(jobBlock(readOnlyJob), 'packages: write', `${readOnlyJob} registry write permission`);
+}
 
 const compose = read('docker-compose.yml');
 required(compose, 'image: ${MINEPANEL_IMAGE:-ghcr.io/minepanelproject/minepanel-backend:latest}', 'compose image');

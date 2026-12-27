@@ -212,6 +212,7 @@ WebSocket clients. The success line is emitted only after cleanup completes.
 | `package.json` scripts | `bun run check:scripts` |
 | Anything touching `README.md` or `docs/deployment.md` deployment claims | `bun run check:deployment` |
 | Pre-push hook, installer or local-gates scripts | `bun run test:scripts` + `bun run check:scripts` + `bun run check:deployment` |
+| CI workflow (`.github/workflows/ci.yml`) | `bun run check:deployment` + `bun run test:scripts` |
 
 `check:scripts` and `check:deployment` assert that the documented workflow, image channels, Compose
 flags and asset-download instructions still match the repository. Editing `README.md`,
@@ -238,9 +239,26 @@ runner-published PostgreSQL service via `host.docker.internal:host-gateway`, pub
 so a newer push cannot cancel an in-flight `trusted-lifecycle` or `publish` run. `trusted-lifecycle`
 waits only on the fast gates (`test`, `migration`), not on `e2e`/`image`; `publish` waits on every
 required gate including `dockerfile-build`, `trusted-lifecycle`, `image` (with Trivy), `migration`,
-`e2e`, `rust` and `test`, and only runs when all of them succeed. Buildx cache scopes are explicit
-(`backend` for the backend image, `fs-helper` for the helper) to prevent cross-image cache
-collisions. Adding a new canonical Markdown file at the repository root means adding it to the
+`e2e`, `rust` and `test`, and only runs when all of them succeed. The push-only release path is
+three stages. `publish` builds the amd64 release image, runs the migration and daemon-backed smokes
+and is the only job with host networking and the runner Docker socket; it holds no registry write
+permission and nothing is pushed to GHCR before it passes. `publish-images` then builds both images
+natively in a matrix (`amd64` on `ubuntu-latest`, `arm64` on `ubuntu-24.04-arm`, no QEMU), pushes
+each platform by digest (`push-by-digest=true`) with `provenance: mode=max` and `sbom: true`, and
+uploads the digests as artifacts. `publish-manifest` verifies every source digest carries its
+platform image plus attestation manifest, merges both platforms with
+`docker buildx imagetools create` under the existing `metadata-action` tags, and re-checks that the
+published `sha-<commit>` index has exactly one `linux/amd64` and one `linux/arm64` manifest, each
+with an attestation. Buildx cache scopes are per platform: the single-platform `image` job owns
+`backend-amd64` and `fs-helper-amd64`, each `publish-images` leg owns `backend-<platform>` and
+`fs-helper-<platform>`, and `dockerfile-build` plus the `publish` smoke only read `backend-amd64`.
+A single shared scope let the amd64-only jobs replace the cache index and drop the arm64 layers the
+release build needed. If the `ubuntu-24.04-arm` runner label ever becomes unavailable, the
+documented fallback is to restore `docker/setup-qemu-action` and one
+`platforms: linux/amd64,linux/arm64` build-push step per image (scopes `backend-multiarch` and
+`fs-helper-multiarch`, written only by that job and read in addition to the amd64 scopes): QEMU
+emulation returns, but the manifest, attestation and smoke gates stay identical. Adding a new
+canonical Markdown file at the repository root means adding it to the
 `changes` classifier's documentation pattern; otherwise a documentation commit falls into the
 conservative `all=true` full CI run.
 
