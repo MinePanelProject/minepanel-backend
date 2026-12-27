@@ -1,8 +1,18 @@
-/* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof */
+/* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type */
 import crypto from 'node:crypto';
 import { promises as fs, constants as fsConstants } from 'node:fs';
 import path from 'node:path';
-import { EXTENSIONS_MAX_JAR_BYTES, EXTENSIONS_MAX_LOADER_ENTRIES } from './extensions.resources';
+import {
+  EXTENSIONS_MAX_ACTIVE_JARS,
+  EXTENSIONS_MAX_JAR_BYTES,
+  EXTENSIONS_MAX_LOADER_ENTRIES,
+} from './extensions.resources';
+import {
+  type ExtensionFileIdentity,
+  type ExtensionHostRecord,
+  isCanonicalExtensionUuid,
+} from './extensions-control';
+import { parseExtensionStrictJson } from './extensions-strict-json';
 
 export const extensionLiveLeaf = (packageId: string): string => `mp-${packageId}.jar`;
 
@@ -24,7 +34,21 @@ export type ExtensionPrestartReason =
   | 'EXECUTABLE_ENTRY'
   | 'MISSING_ARTIFACT'
   | 'DIGEST_MISMATCH'
-  | 'APPROVAL_REQUIRED';
+  | 'APPROVAL_REQUIRED'
+  | 'HOST_BINDING_MISMATCH'
+  | 'ENROLLMENT_MISMATCH'
+  | 'INVENTORY_MISMATCH'
+  | 'INVENTORY_UNAVAILABLE'
+  | 'WORKER_LANE'
+  | 'HELPER_UNAVAILABLE'
+  | 'SCAN_TIMEOUT'
+  | 'AUTHORITY_LOST'
+  | 'PROOF_EXPIRED'
+  | 'PROOF_INVALID'
+  | 'ACTIVE_OPERATION'
+  | 'TARGET_CHANGED'
+  | 'CONTAINER_UNAVAILABLE'
+  | 'CONTAINER_FAILED';
 
 export interface ExtensionExpectedEnabled {
   readonly packageId: string;
@@ -240,3 +264,470 @@ export const evaluateExtensionPrestart = (input: {
   }
   return reasons.length === 0 ? { ok: true } : { ok: false, reasons: [...new Set(reasons)].sort() };
 };
+
+// ---------------------------------------------------------------------------
+// Gate B increment 6: prestart verifier contract (helper `prestart` mode)
+// ---------------------------------------------------------------------------
+
+export const EXTENSIONS_PRESTART_POLICY = 'extensions-prestart-v1';
+/** Design §4: start scan ≤30 s; the deadline is a hard refusal bound. */
+export const EXTENSIONS_PRESTART_TIMEOUT_MS = 30_000;
+export const EXTENSIONS_PRESTART_TIMEOUT_SECONDS = 25;
+export const EXTENSIONS_PRESTART_MEMORY_BYTES = 128 * 1024 * 1024;
+export const EXTENSIONS_PRESTART_NANO_CPUS = 500_000_000;
+export const EXTENSIONS_PRESTART_PIDS = 32;
+export const EXTENSIONS_PRESTART_RECEIPT_MAX_BYTES = 4_096;
+export const EXTENSIONS_PRESTART_LOADER_TARGET = '/loader';
+export const EXTENSIONS_PRESTART_PROOF_TTL_MS = 30_000;
+export const EXTENSIONS_PRESTART_MAX_EXPECTED = EXTENSIONS_MAX_ACTIVE_JARS;
+
+export const EXTENSIONS_LOADER_SUBDIR: Readonly<Record<'paper' | 'fabric', string>> = Object.freeze(
+  {
+    paper: 'plugins',
+    fabric: 'mods',
+  },
+);
+
+export const parseExtensionPrestartBindSource = (raw: string | undefined): string | null => {
+  if (raw === undefined) return null;
+  const value = raw.trim();
+  if (value.length === 0 || value !== raw) return null;
+  if (!path.isAbsolute(value)) return null;
+  if (value.split(/[\\/]+/u).some((segment) => segment === '.' || segment === '..')) return null;
+  return value;
+};
+
+export interface ExtensionPrestartExpectedItem {
+  readonly leaf: string;
+  readonly sha256: string;
+  readonly bytes: number;
+}
+
+export interface ExtensionPrestartRequest {
+  readonly serverId: string;
+  readonly enrollmentId: string;
+  readonly expected: readonly ExtensionPrestartExpectedItem[];
+}
+
+export const isValidExtensionPrestartRequest = (request: ExtensionPrestartRequest): boolean => {
+  if (
+    !isCanonicalExtensionUuid(request.serverId) ||
+    !isCanonicalExtensionUuid(request.enrollmentId)
+  ) {
+    return false;
+  }
+  if (
+    !Array.isArray(request.expected) ||
+    request.expected.length > EXTENSIONS_PRESTART_MAX_EXPECTED
+  ) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const item of request.expected) {
+    if (!isManagedExtensionLeaf(item.leaf)) return false;
+    if (!SHA256_PATTERN.test(item.sha256)) return false;
+    if (
+      !Number.isSafeInteger(item.bytes) ||
+      item.bytes <= 0 ||
+      item.bytes > EXTENSIONS_MAX_JAR_BYTES
+    ) {
+      return false;
+    }
+    if (seen.has(item.leaf)) return false;
+    seen.add(item.leaf);
+  }
+  return true;
+};
+
+export const extensionPrestartContainerName = (serverId: string): string =>
+  `minepanel-ext-prestart-${serverId}`;
+
+export const extensionPrestartLabels = (serverId: string): Readonly<Record<string, string>> =>
+  Object.freeze({
+    'minepanel.ops': 'extensions:prestart',
+    'minepanel.extension-server': serverId,
+    'minepanel.extension-policy': EXTENSIONS_PRESTART_POLICY,
+    'minepanel.extension-verb': 'prestart',
+  });
+
+export const extensionPrestartEnv = (
+  request: ExtensionPrestartRequest,
+): Readonly<Record<string, string>> => {
+  const entries: [string, string][] = [
+    ['FS_PRESTART_POLICY', EXTENSIONS_PRESTART_POLICY],
+    ['FS_PRESTART_SERVER_ID', request.serverId],
+    ['FS_PRESTART_ENROLLMENT_ID', request.enrollmentId],
+    ['FS_PRESTART_ROOT', EXTENSIONS_PRESTART_LOADER_TARGET],
+    ['FS_PRESTART_EXPECTED_COUNT', String(request.expected.length)],
+    ['FS_PRESTART_DEADLINE_SECONDS', String(EXTENSIONS_PRESTART_TIMEOUT_SECONDS)],
+  ];
+  request.expected.forEach((item, index) => {
+    entries.push([`FS_PRESTART_EXPECTED_${index}_LEAF`, item.leaf]);
+    entries.push([`FS_PRESTART_EXPECTED_${index}_SHA256`, item.sha256]);
+    entries.push([`FS_PRESTART_EXPECTED_${index}_BYTES`, String(item.bytes)]);
+  });
+  return Object.freeze(Object.fromEntries(entries));
+};
+
+export const extensionPrestartLoaderBind = (loaderDirHost: string): string =>
+  `${loaderDirHost}:${EXTENSIONS_PRESTART_LOADER_TARGET}:ro`;
+
+export const extensionPrestartLoaderDir = (input: {
+  readonly bindSource: string;
+  readonly serverId: string;
+  readonly provider: 'paper' | 'fabric';
+}): string =>
+  `${input.bindSource.replace(/[\\/]+$/u, '')}/${input.serverId}/${EXTENSIONS_LOADER_SUBDIR[input.provider]}`;
+
+export interface ExtensionPrestartReceipt {
+  readonly version: 1;
+  readonly status: 'OK';
+  readonly policy: string;
+  readonly serverId: string;
+  readonly enrollmentId: string;
+  readonly entries: number;
+  readonly rootDevice: string;
+  readonly rootInode: string;
+}
+
+export type ExtensionPrestartReceiptParse =
+  | { readonly kind: 'ok'; readonly receipt: ExtensionPrestartReceipt }
+  | { readonly kind: 'refused'; readonly reason: string }
+  | { readonly kind: 'invalid' };
+
+const PRESTART_RECEIPT_KEYS = [
+  'version',
+  'status',
+  'policy',
+  'serverId',
+  'enrollmentId',
+  'entries',
+  'rootDevice',
+  'rootInode',
+];
+const DIGITS_PATTERN = /^[0-9]{1,20}$/u;
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const hasExactKeys = (value: Record<string, unknown>, keys: readonly string[]): boolean => {
+  const actual = Object.keys(value);
+  return actual.length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+};
+
+export const parseExtensionPrestartReceiptLine = (text: string): string | null => {
+  if (text.length > EXTENSIONS_PRESTART_RECEIPT_MAX_BYTES) return null;
+  const line = text
+    .split('\n')
+    .map((value) => value.replace(/^\d{4}-\d\d-\d\dT\S+\s/u, '').trim())
+    .filter((value) => value.startsWith('{'))
+    .at(-1);
+  return line ?? null;
+};
+
+export const parseExtensionPrestartPolicyRefusal = (text: string): string | null => {
+  const line = parseExtensionPrestartReceiptLine(text);
+  if (line === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = parseExtensionStrictJson(line);
+  } catch {
+    return null;
+  }
+  if (!isPlainRecord(parsed)) return null;
+  if (parsed.status !== 'REFUSED') return null;
+  const reason = parsed.reason;
+  if (typeof reason !== 'string' || !/^[A-Z0-9_]{1,64}$/u.test(reason)) return null;
+  return reason;
+};
+
+export const parseExtensionPrestartReceipt = (
+  line: string,
+  request: ExtensionPrestartRequest,
+): ExtensionPrestartReceiptParse => {
+  let parsed: unknown;
+  try {
+    parsed = parseExtensionStrictJson(line);
+  } catch {
+    return { kind: 'invalid' };
+  }
+  if (!isPlainRecord(parsed)) return { kind: 'invalid' };
+  const status = typeof parsed.status === 'string' ? parsed.status : null;
+  if (status === 'REFUSED') {
+    const reason = parsed.reason;
+    if (typeof reason !== 'string' || !/^[A-Z0-9_]{1,64}$/u.test(reason)) {
+      return { kind: 'invalid' };
+    }
+    return { kind: 'refused', reason };
+  }
+  if (status !== 'OK') return { kind: 'invalid' };
+  if (!hasExactKeys(parsed, PRESTART_RECEIPT_KEYS)) return { kind: 'invalid' };
+  if (parsed.version !== 1 || parsed.policy !== EXTENSIONS_PRESTART_POLICY) {
+    return { kind: 'invalid' };
+  }
+  if (parsed.serverId !== request.serverId || parsed.enrollmentId !== request.enrollmentId) {
+    return { kind: 'invalid' };
+  }
+  const entries = parsed.entries;
+  if (typeof entries !== 'number' || !Number.isSafeInteger(entries) || entries < 0) {
+    return { kind: 'invalid' };
+  }
+  if (entries !== request.expected.length) return { kind: 'invalid' };
+  const rootDevice = parsed.rootDevice;
+  const rootInode = parsed.rootInode;
+  if (
+    typeof rootDevice !== 'string' ||
+    typeof rootInode !== 'string' ||
+    !DIGITS_PATTERN.test(rootDevice) ||
+    !DIGITS_PATTERN.test(rootInode)
+  ) {
+    return { kind: 'invalid' };
+  }
+  return {
+    kind: 'ok',
+    receipt: {
+      version: 1,
+      status: 'OK',
+      policy: EXTENSIONS_PRESTART_POLICY,
+      serverId: request.serverId,
+      enrollmentId: request.enrollmentId,
+      entries,
+      rootDevice,
+      rootInode,
+    },
+  };
+};
+
+export const EXTENSIONS_PRESTART_HELPER_REFUSALS = [
+  'INVALID_REQUEST',
+  'CONFINEMENT_UNAVAILABLE',
+  'LOADER_UNAVAILABLE',
+  'LOADER_UNSAFE',
+  'LOADER_ENTRY_CAP',
+  'SCRATCH_PRESENT',
+  'UNEXPECTED_ENTRY',
+  'BAD_ENTRY',
+  'EXECUTABLE_ENTRY',
+  'MISSING_ARTIFACT',
+  'DIGEST_MISMATCH',
+  'READ_FAILED',
+  'SCAN_TIMEOUT',
+] as const;
+
+export const isKnownPrestartHelperRefusal = (reason: string): boolean =>
+  EXTENSIONS_PRESTART_HELPER_REFUSALS.some((candidate) => candidate === reason);
+
+export const mapPrestartHelperRefusal = (
+  reason: string,
+): Extract<
+  ExtensionPrestartReason,
+  | 'BAD_ENTRY'
+  | 'DIGEST_MISMATCH'
+  | 'EXECUTABLE_ENTRY'
+  | 'LOADER_ENTRY_CAP'
+  | 'LOADER_UNAVAILABLE'
+  | 'MISSING_ARTIFACT'
+  | 'SCAN_TIMEOUT'
+  | 'SCRATCH_PRESENT'
+  | 'UNEXPECTED_ENTRY'
+  | 'TARGET_MISMATCH'
+> => {
+  switch (reason) {
+    case 'SCRATCH_PRESENT':
+      return 'SCRATCH_PRESENT';
+    case 'UNEXPECTED_ENTRY':
+      return 'UNEXPECTED_ENTRY';
+    case 'BAD_ENTRY':
+    case 'READ_FAILED':
+      return 'BAD_ENTRY';
+    case 'EXECUTABLE_ENTRY':
+      return 'EXECUTABLE_ENTRY';
+    case 'MISSING_ARTIFACT':
+      return 'MISSING_ARTIFACT';
+    case 'DIGEST_MISMATCH':
+      return 'DIGEST_MISMATCH';
+    case 'LOADER_ENTRY_CAP':
+      return 'LOADER_ENTRY_CAP';
+    case 'SCAN_TIMEOUT':
+      return 'SCAN_TIMEOUT';
+    case 'INVALID_REQUEST':
+      return 'TARGET_MISMATCH';
+    default:
+      return 'LOADER_UNAVAILABLE';
+  }
+};
+
+export interface ExtensionInventoryRow {
+  readonly packageId: string;
+  readonly releaseId: string;
+  readonly digest: string;
+  readonly sizeBytes: number;
+  readonly state: string;
+  readonly liveLeaf: string;
+}
+
+export const extensionInventoryDigest = (input: {
+  readonly enrollmentId: string;
+  readonly bindingGeneration: string;
+  readonly profile: string;
+  readonly setRevision: string | null;
+  readonly items: readonly ExtensionInventoryRow[];
+}): string => {
+  const lines = [...input.items]
+    .sort((a, b) =>
+      a.packageId === b.packageId
+        ? a.liveLeaf.localeCompare(b.liveLeaf)
+        : a.packageId.localeCompare(b.packageId),
+    )
+    .map(
+      (item) =>
+        `${item.packageId}\t${item.releaseId}\t${item.digest}\t${item.sizeBytes}\t${item.state}\t${item.liveLeaf}`,
+    );
+  return crypto
+    .createHash('sha256')
+    .update(
+      [
+        'minepanel.extension-inventory.v1',
+        input.enrollmentId,
+        input.bindingGeneration,
+        input.profile,
+        input.setRevision ?? '',
+        ...lines,
+      ].join('\n'),
+      'utf8',
+    )
+    .digest('hex');
+};
+
+export interface ExtensionPrestartProof {
+  readonly id: string;
+  readonly serverId: string;
+  readonly enrollmentId: string;
+  readonly containerId: string;
+  readonly bindingGeneration: string;
+  readonly catalogSha256: string;
+  readonly catalogFileIdentity: ExtensionFileIdentity;
+  readonly inventoryDigest: string;
+  readonly rootDevice: string;
+  readonly rootInode: string;
+  readonly expectedEntries: number;
+  readonly verifiedAtMs: number;
+}
+
+export interface ExtensionPrestartPreflight {
+  readonly id: string;
+  readonly serverId: string;
+  readonly enrollmentId: string;
+  readonly containerId: string;
+  readonly bindingGeneration: string;
+  readonly catalogSha256: string;
+  readonly catalogFileIdentity: ExtensionFileIdentity;
+  readonly inventoryDigest: string;
+  readonly rootDevice: string;
+  readonly rootInode: string;
+  readonly verifiedAtMs: number;
+}
+
+export type ExtensionPrestartAdmission =
+  | { readonly kind: 'verified-start'; readonly proof: ExtensionPrestartProof }
+  | { readonly kind: 'restart-preflight'; readonly preflight: ExtensionPrestartPreflight };
+
+const issuedProofs = new WeakSet<object>();
+const issuedPreflights = new WeakSet<object>();
+
+export const issueExtensionPrestartProof = (
+  fields: Omit<ExtensionPrestartProof, 'id'> & { readonly id?: string },
+): ExtensionPrestartProof => {
+  const proof: ExtensionPrestartProof = Object.freeze({
+    id: fields.id ?? crypto.randomUUID(),
+    serverId: fields.serverId,
+    enrollmentId: fields.enrollmentId,
+    containerId: fields.containerId,
+    bindingGeneration: fields.bindingGeneration,
+    catalogSha256: fields.catalogSha256,
+    catalogFileIdentity: fields.catalogFileIdentity,
+    inventoryDigest: fields.inventoryDigest,
+    rootDevice: fields.rootDevice,
+    rootInode: fields.rootInode,
+    expectedEntries: fields.expectedEntries,
+    verifiedAtMs: fields.verifiedAtMs,
+  });
+  issuedProofs.add(proof);
+  return proof;
+};
+
+export const issueExtensionPrestartPreflight = (
+  fields: Omit<ExtensionPrestartPreflight, 'id'> & { readonly id?: string },
+): ExtensionPrestartPreflight => {
+  const preflight: ExtensionPrestartPreflight = Object.freeze({
+    id: fields.id ?? crypto.randomUUID(),
+    serverId: fields.serverId,
+    enrollmentId: fields.enrollmentId,
+    containerId: fields.containerId,
+    bindingGeneration: fields.bindingGeneration,
+    catalogSha256: fields.catalogSha256,
+    catalogFileIdentity: fields.catalogFileIdentity,
+    inventoryDigest: fields.inventoryDigest,
+    rootDevice: fields.rootDevice,
+    rootInode: fields.rootInode,
+    verifiedAtMs: fields.verifiedAtMs,
+  });
+  issuedPreflights.add(preflight);
+  return preflight;
+};
+
+export const isIssuedExtensionPrestartProof = (value: unknown): value is ExtensionPrestartProof =>
+  typeof value === 'object' && value !== null && issuedProofs.has(value);
+
+export const isIssuedExtensionPrestartPreflight = (
+  value: unknown,
+): value is ExtensionPrestartPreflight =>
+  typeof value === 'object' && value !== null && issuedPreflights.has(value);
+
+export const isPrestartBindingFresh = (verifiedAtMs: number, nowMs: number): boolean =>
+  Number.isFinite(verifiedAtMs) &&
+  Number.isFinite(nowMs) &&
+  verifiedAtMs <= nowMs &&
+  nowMs - verifiedAtMs <= EXTENSIONS_PRESTART_PROOF_TTL_MS;
+
+export const prestartIdentityMatches = (input: {
+  readonly serverId: string;
+  readonly enrollmentId: string;
+  readonly containerId: string;
+  readonly bindingGeneration: string;
+  readonly rootDevice: string;
+  readonly rootInode: string;
+  readonly record: ExtensionHostRecord;
+  readonly expectedServerId: string;
+  readonly expectedContainerId: string;
+}): boolean =>
+  input.serverId === input.expectedServerId &&
+  input.expectedContainerId === input.record.containerId &&
+  input.containerId === input.record.containerId &&
+  input.enrollmentId === input.record.enrollmentId &&
+  input.bindingGeneration === input.record.bindingGeneration &&
+  input.rootDevice === input.record.loaderBind.device &&
+  input.rootInode === input.record.loaderBind.inode;
+
+/**
+ * Host-global one-lane guard for scoped start scans (design §4: one lane per
+ * trusted installation, no parallel heavy scan). Single-instance semantics
+ * match the earlier worker-lane increments.
+ */
+export class ExtensionsPrestartLane {
+  private active = false;
+
+  tryAcquire(): boolean {
+    if (this.active) return false;
+    this.active = true;
+    return true;
+  }
+
+  release(): void {
+    this.active = false;
+  }
+
+  get busy(): boolean {
+    return this.active;
+  }
+}

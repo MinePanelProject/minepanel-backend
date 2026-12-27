@@ -7,8 +7,9 @@ adopted 2026-12-26
 seam plus the Gate B flag-off increments delivered so far. Gate B is **not complete**: the
 Operations write path admission (`POST P/operations`, replay/conflict, persistence, audit/event,
 budgets and retention cleanup) is implemented behind the flag-off boot snapshot, while
-dispatch/worker/publication/rollback, D-8 receipt wiring, prestart verifier wiring, the operator
-maintenance command and the real-Docker inspector fixture remain. All flags default `false`;
+dispatch/worker/publication/rollback, D-8 receipt wiring, the operator maintenance command and
+the real-Docker inspector/custody/prestart helper fixtures remain (increment 6 wires the real
+prestart verifier into the enrolled lifecycle). All flags default `false`;
 `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`; nothing is enabled, deployed or exposed.
 
 ## What Gate A installs and what it does not
@@ -334,9 +335,11 @@ lookup otherwise) enforces:
 
 - Start/restart/restore-owned start (`servers.service.startServer`, `restartServer`,
   `startRestoreOwned`): custody checked outside the transaction and rechecked in-tx. Hold or
-  non-active record → `409 ExtensionQuarantined`; host/DB disagreement → `409`; enrolled+active in
-  Gate A fails closed `503 ExtensionUnavailable` because no prestart verifier exists yet (Gate B
-  installs it). Positively unenrolled targets keep existing behavior.
+  non-active record → `409 ExtensionQuarantined`; host/DB disagreement → `409`. Enrolled
+  targets run the real prestart verifier (Gate B increment 6): the stopped-tree helper scan and
+  final pre-Docker-start recheck, refusing with a typed `reason` before Docker start; the
+  create path is gated too (`assertCreateStartAllowed`). Positively unenrolled targets keep
+  existing behavior.
 - Restore admission (`restores.service`): enrolled/quarantined/unavailable refuses with
   `409 ExtensionQuarantined`/`503` even with flags off, before extraction/exchange/replay.
 - Backup (`backups.service` manual; `scheduler-backup.service` admission and final permit):
@@ -352,10 +355,15 @@ lookup otherwise) enforces:
 - RCON reservation/start (`rcon-admission.service`) treats an active extension operation as
   fenced (`RconTargetBusyError`).
 
-Start/restart ordering: `restartServer` runs the same custody and in-tx enrollment guard inside
-the `RUNNING → STOPPING` transaction before any Docker stop, so an enrolled/hold/mismatched
-target is refused (503/409) with the container still running; the start path revalidates custody
-again immediately before Docker start.
+Start/restart ordering: `restartServer` runs the custody guard and, for enrolled targets, the
+outside-lock prestart preflight (host record, DB inventory digest, boot-pinned catalog/drift,
+approvals, worker lane, helper availability) inside the `RUNNING → STOPPING` transaction before
+any Docker stop, so a refusal leaves the container running; the stopped-tree scan runs only
+after the stop and, on refusal, settles `STOPPED` without starting Docker. The start path
+revalidates custody and runs the final pre-Docker-start recheck (fresh host record, catalog
+identity/drift, stopped container state, then the `7332 → server row` transaction checking
+enrollment/inventory digest, reservation/lease and fresh actor authority, with no FS/Docker I/O
+inside SQL locks) before Docker start.
 
 Delete tombstone contract: a `retired` host record (`recoveryHold` false) permits delete only
 when the DB has no enrollment row, no live `server_extension_sets`/`server_extensions`
@@ -585,13 +593,48 @@ bounded seams delivered so far:
   (one bounded read completes first), is not wired into the worker/effect path and returns
   `WRITES_DISABLED` with zero DB/control-dir/Docker/audit work while the flags are off.
 
+- **Prestart verifier and lifecycle wiring (increment 6, flag-off):** `fs-helper` `prestart`
+  mode (one-shot, `1000:1000`, networkless, only the exact loader subtree `:ro` at `/loader`;
+  lists ≤256 entries via the root dirfd, refuses `.minepanel-tmp`, unexpected/non-regular/
+  executable entries, missing artifacts and digest/size mismatches for every expected enabled
+  `mp-<uuid>.jar`, hashing in 64 KiB chunks under a bounded deadline; prints one JSON receipt
+  with `rootDevice`/`rootInode`, no paths). `src/extensions/extensions-prestart.ts` adds the
+  typed request/env/labels/bind/receipt contract, inventory digest and issued proof/preflight
+  tokens; `extensions-prestart.service.ts` (`ExtensionsPrestartService`, registered in
+  `ExtensionsModule`) runs the verifier for enrolled targets even while both flags are off:
+  bounded DB reads (enrollment, set revision, ≤24 slots, ≤16 enabled, live-leaf/digest/size
+  checks), boot-pinned catalog drift and exact release/profile approvals, host-global worker
+  lane (in-process one-lane guard plus active host worker count), helper identity proof
+  (image/labels/single `:ro` `/loader` mount), receipt binding and `rootDevice`/`rootInode`
+  match against the host record `loaderBind`. A 30 s scan deadline and missing proof fail
+  stopped. `finalRecheck` runs fresh host custody, catalog identity/drift, a Docker inspect
+  proving the target container is stopped, then a transaction in fence order `7332 → server row`
+  checking the proof freshness, enrollment/inventory digest, server STARTING/container identity,
+  DB-fresh actor ACTIVE/non-recovery/role authority, active backup/file/extension reservation
+  and other restore rows (its own restore allowed for restore-owned start). No FS/Docker I/O
+  happens inside SQL locks. Refusals are stable typed codes: `409 ExtensionQuarantined`
+  (`CUSTODY_MISMATCH`, `HOLD_ACTIVE`, `TARGET_MISMATCH`, `ENROLLMENT_MISMATCH`,
+  `INVENTORY_MISMATCH`, `SCRATCH_PRESENT`, `UNEXPECTED_ENTRY`, `BAD_ENTRY`, `EXECUTABLE_ENTRY`,
+  `MISSING_ARTIFACT`, `DIGEST_MISMATCH`, `LOADER_ENTRY_CAP`, `HOST_BINDING_MISMATCH`,
+  `TARGET_CHANGED`), `409 ExtensionApprovalRequired`, `412 ExtensionRevisionStale`
+  (`CATALOG_DRIFT`), `409 ExtensionBusy` (`WORKER_LANE`, `ACTIVE_OPERATION`), `403 FORBIDDEN`
+  (`AUTHORITY_LOST`) and `503 ExtensionUnavailable` (`CUSTODY_UNAVAILABLE`,
+  `INVENTORY_UNAVAILABLE`, `CATALOG_UNAVAILABLE`, `LOADER_UNAVAILABLE`, `HELPER_UNAVAILABLE`,
+  `SCAN_TIMEOUT`, `CONTAINER_UNAVAILABLE`, `PROOF_INVALID`/`PROOF_EXPIRED`). Wiring covers
+  `startServer`, `restartServer` (preflight before stop, scan after stop), `startRestoreOwned`
+  and the `createServer` start gate; boot reconciliation already skips enrolled rows.
+  `assertStartInTx` remains fail-closed for an enrolled target without a fresh issued proof,
+  and `assertRestartPreflightInTx` accepts only a preflight token. Positively unenrolled
+  targets bypass the verifier with no helper container or extra DB work. The helper scan is
+  exercised by Rust offline fixtures and backend unit + PG16 e2e with the Docker daemon mocked;
+  a real-Docker/Pi helper container run is not yet part of the evidence.
+
 Not installed yet in Gate B (remaining blockers): wiring the custody intake/store/journal
 runner into the worker/effect dispatch (real worker process), the real-Docker/Pi inspector and
-custody container fixtures,
+custody container fixtures plus a real-Docker prestart scan fixture,
 terminal `PUBLISH_INTENT → SUCCEEDED` inventory projection and durable receipt/checkpoint
 evidence, live refresh-row recheck and 250 ms freshness enforcement at the real effect start;
-real prestart verifier wiring into `assertStartInTx`/lifecycle (enrolled targets stay fail-closed
-`503`); D-8 receipt persistence and rollback/update/remove wiring (update/remove stay `409
+D-8 receipt persistence and rollback/update/remove wiring (update/remove stay `409
 ExtensionBackupRequired`, rollback requires existing checkpoint rows); durable operator drain and
 the operator `extensions-maintenance` command/de-enrollment/tombstone production flow; full
 artifact/host quota enforcement; real helper-lock/PG17/Docker fixtures and independent Argus
@@ -600,14 +643,15 @@ review.
 ## Remaining gates (not started here)
 
 - **Gate B:** flag-off write path — remaining work: wiring the custody intake/store/journal mode
-  and inspector into a real worker/effect dispatch, terminal inventory projection, real
-  prestart verifier wiring and lifecycle start gates, D-8 receipt persistence/rollback/update/remove
-  wiring, live refresh/250 ms freshness enforcement at the effect start, durable operator drain and
-  the operator `extensions-maintenance` command/de-enrollment/tombstone flow, full artifact/host
-  quota enforcement, full error/timeout/leak sentinels, PG17/real helper-lock coexistence,
-  independent Argus review. Operations admission (increment 2) and the service-level worker/
-  dispatch/drain/watchdog enforcement (increment 3) are implemented behind the flag-off boot
-  snapshot and do not complete Gate B.
+  and inspector into a real worker/effect dispatch, terminal inventory projection, D-8 receipt
+  persistence/rollback/update/remove wiring, live refresh/250 ms freshness enforcement at the
+  effect start, durable operator drain and the operator `extensions-maintenance`
+  command/de-enrollment/tombstone flow, full artifact/host quota enforcement, full
+  error/timeout/leak sentinels, PG17/real helper-lock coexistence, real-Docker helper fixtures
+  (inspector, custody and prestart scan), independent Argus review. Operations admission
+  (increment 2), the service-level worker/dispatch/drain/watchdog enforcement (increment 3) and
+  the prestart verifier wiring (increment 6) are implemented behind the flag-off boot snapshot
+  and do not complete Gate B.
 - **Gate C:** controlled integration on disposable real Docker with exact digests, Caddy/TLS,
   backup/restore refusal and quarantined recovery drills, EDQUOT/same-FS probes, crash/restart
   behavior.

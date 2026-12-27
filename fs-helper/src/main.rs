@@ -22,6 +22,7 @@ use minepanel_fs_helper::download::{
 use minepanel_fs_helper::extract::{self, TrustedExtract};
 use minepanel_fs_helper::hostverify::{self, HostVerifyRequest};
 use minepanel_fs_helper::inspect;
+use minepanel_fs_helper::prestart;
 use minepanel_fs_helper::probe::{healthz, probe, startup_readiness, version, AppState};
 use minepanel_fs_helper::store::Store;
 use std::sync::Arc;
@@ -51,6 +52,9 @@ async fn main() {
     }
     if mode.as_deref() == Some("custody") {
         std::process::exit(run_custody(args.collect()));
+    }
+    if mode.as_deref() == Some("prestart") {
+        std::process::exit(run_prestart(args.collect()));
     }
     if mode.as_deref() == Some("files")
         || std::env::var("FS_HELPER_MODE").ok().as_deref() == Some("files")
@@ -431,6 +435,40 @@ fn run_custody(args: Vec<String>) -> i32 {
         },
         Err(refusal) => {
             println!("{}", custody::refusal_json(refusal));
+            1
+        }
+    }
+}
+
+fn run_prestart(args: Vec<String>) -> i32 {
+    if !args.is_empty() {
+        eprintln!("prestart mode takes no arguments");
+        return 2;
+    }
+    if unsafe { libc::geteuid() } != 1000 || unsafe { libc::getegid() } != 1000 {
+        eprintln!("prestart mode requires uid:gid 1000:1000");
+        return 2;
+    }
+    let request = match prestart::parse_request(&|name| std::env::var(name).ok()) {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("prestart configuration error: {message}");
+            return 2;
+        }
+    };
+    match prestart::run(&request) {
+        Ok(outcome) => match prestart::receipt_ok_json(&request, &outcome) {
+            Ok(line) => {
+                println!("{line}");
+                0
+            }
+            Err(_) => {
+                eprintln!("prestart receipt serialization failed");
+                2
+            }
+        },
+        Err(refusal) => {
+            println!("{}", prestart::refusal_json(refusal));
             1
         }
     }

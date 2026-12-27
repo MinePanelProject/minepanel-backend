@@ -24,6 +24,15 @@ import {
   type ExtensionHostRecord,
   ExtensionsControlStore,
 } from './extensions-control';
+import {
+  type ExtensionInventoryRow,
+  type ExtensionPrestartAdmission,
+  extensionInventoryDigest,
+  isIssuedExtensionPrestartPreflight,
+  isIssuedExtensionPrestartProof,
+  isPrestartBindingFresh,
+  prestartIdentityMatches,
+} from './extensions-prestart';
 
 const unavailable = (): ServiceUnavailableException =>
   new ServiceUnavailableException({
@@ -173,6 +182,7 @@ export class ExtensionsFenceService {
     tx: FenceTx,
     serverId: string,
     custody: ExtensionCustodyView,
+    admission?: ExtensionPrestartAdmission,
   ): Promise<void> {
     if (custody.kind === 'unavailable') throw unavailable();
     if (custody.kind === 'quarantined') throw quarantined();
@@ -182,11 +192,170 @@ export class ExtensionsFenceService {
       if (custody.record.state !== 'active' || custody.record.recoveryHold) {
         throw quarantined();
       }
-      // Gate A has no prestart verifier; an enrolled target stays fail-closed
-      // until Gate B installs the stopped-tree prestart check.
-      throw unavailable();
+      if (
+        admission === undefined ||
+        admission.kind !== 'verified-start' ||
+        !isIssuedExtensionPrestartProof(admission.proof)
+      ) {
+        throw unavailable();
+      }
+      const proof = admission.proof;
+      if (
+        !prestartIdentityMatches({
+          serverId: proof.serverId,
+          enrollmentId: proof.enrollmentId,
+          containerId: proof.containerId,
+          bindingGeneration: proof.bindingGeneration,
+          rootDevice: proof.rootDevice,
+          rootInode: proof.rootInode,
+          record: custody.record,
+          expectedServerId: serverId,
+          expectedContainerId: proof.containerId,
+        }) ||
+        !isPrestartBindingFresh(proof.verifiedAtMs, Date.now())
+      ) {
+        throw unavailable();
+      }
+      await this.assertPrestartDbBinding(tx, serverId, custody, proof);
+      return;
     }
     if (enrolled) throw quarantined();
+  }
+
+  /**
+   * Restart pre-stop guard (Gate B increment 6). Only a preflight issued by
+   * the prestart verifier before the stop side effect is accepted here; the
+   * stopped-tree proof is still required at the post-stop start transition.
+   */
+  async assertRestartPreflightInTx(
+    tx: FenceTx,
+    serverId: string,
+    custody: ExtensionCustodyView,
+    admission: ExtensionPrestartAdmission,
+  ): Promise<void> {
+    if (custody.kind === 'unavailable') throw unavailable();
+    if (custody.kind === 'quarantined') throw quarantined();
+    if (custody.kind !== 'enrolled') {
+      await this.assertStartInTx(tx, serverId, custody);
+      return;
+    }
+    if (custody.record.state !== 'active' || custody.record.recoveryHold) {
+      throw quarantined();
+    }
+    if (
+      admission.kind !== 'restart-preflight' ||
+      !isIssuedExtensionPrestartPreflight(admission.preflight)
+    ) {
+      throw unavailable();
+    }
+    const preflight = admission.preflight;
+    if (
+      !prestartIdentityMatches({
+        serverId: preflight.serverId,
+        enrollmentId: preflight.enrollmentId,
+        containerId: preflight.containerId,
+        bindingGeneration: preflight.bindingGeneration,
+        rootDevice: preflight.rootDevice,
+        rootInode: preflight.rootInode,
+        record: custody.record,
+        expectedServerId: serverId,
+        expectedContainerId: preflight.containerId,
+      }) ||
+      !isPrestartBindingFresh(preflight.verifiedAtMs, Date.now())
+    ) {
+      throw unavailable();
+    }
+    await this.assertPrestartDbBinding(tx, serverId, custody, preflight);
+  }
+
+  private async assertPrestartDbBinding(
+    tx: FenceTx,
+    serverId: string,
+    custody: ExtensionCustodyView,
+    binding: {
+      readonly enrollmentId: string;
+      readonly containerId: string;
+      readonly bindingGeneration: string;
+      readonly inventoryDigest: string;
+      readonly catalogSha256: string;
+      readonly rootDevice: string;
+      readonly rootInode: string;
+    },
+  ): Promise<void> {
+    if (custody.kind !== 'enrolled') throw quarantined();
+    if (await hasActiveExtensionOperation(tx, serverId)) throw busy();
+    const enrollmentRows = await tx.execute<{
+      enrollment_id: string;
+      profile: string;
+      binding_generation: string;
+      recovery_hold: boolean;
+    }>(sql`
+      SELECT enrollment_id::text AS enrollment_id, profile, binding_generation, recovery_hold
+      FROM server_extension_enrollments
+      WHERE server_id = ${serverId}
+      LIMIT 1
+    `);
+    const enrollment = enrollmentRows?.[0];
+    if (enrollment === undefined) throw quarantined();
+    if (
+      enrollment.enrollment_id !== custody.record.enrollmentId ||
+      enrollment.enrollment_id !== binding.enrollmentId ||
+      enrollment.binding_generation !== custody.record.bindingGeneration ||
+      enrollment.binding_generation !== binding.bindingGeneration ||
+      enrollment.profile !== custody.record.profile.provider ||
+      enrollment.recovery_hold
+    ) {
+      throw quarantined();
+    }
+    const serverRows = await tx.execute<{ container_id: string | null }>(sql`
+      SELECT container_id FROM servers WHERE id = ${serverId} LIMIT 1
+    `);
+    const serverRow = serverRows?.[0];
+    if (serverRow === undefined || serverRow.container_id !== binding.containerId) {
+      throw quarantined();
+    }
+    const setRows = await tx.execute<{ revision: string }>(sql`
+      SELECT revision FROM server_extension_sets WHERE server_id = ${serverId} LIMIT 1
+    `);
+    const setRow = setRows?.[0];
+    if (setRow === undefined) throw unavailable();
+    const itemRows = await tx.execute<{
+      package_id: string;
+      release_id: string;
+      digest: string;
+      size_bytes: string;
+      state: string;
+      live_leaf: string;
+    }>(sql`
+      SELECT package_id::text AS package_id, release_id::text AS release_id, digest,
+             size_bytes::text AS size_bytes, state, live_leaf
+      FROM server_extensions
+      WHERE server_id = ${serverId}
+      ORDER BY package_id, live_leaf
+      LIMIT 25
+    `);
+    if ((itemRows?.length ?? 0) > 24) throw quarantined();
+    const items: ExtensionInventoryRow[] = [];
+    for (const row of itemRows ?? []) {
+      const sizeBytes = Number(row.size_bytes);
+      if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0) throw unavailable();
+      items.push({
+        packageId: row.package_id,
+        releaseId: row.release_id,
+        digest: row.digest,
+        sizeBytes,
+        state: row.state,
+        liveLeaf: row.live_leaf,
+      });
+    }
+    const digest = extensionInventoryDigest({
+      enrollmentId: enrollment.enrollment_id,
+      bindingGeneration: enrollment.binding_generation,
+      profile: enrollment.profile,
+      setRevision: setRow.revision,
+      items,
+    });
+    if (digest !== binding.inventoryDigest) throw unavailable();
   }
 
   async assertRestoreCustody(serverId: string): Promise<ExtensionCustodyView> {

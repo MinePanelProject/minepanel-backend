@@ -15,6 +15,7 @@ import { ExtensionsFenceService } from './extensions-fence.service';
 import { ExtensionsInspectorService } from './extensions-inspector.service';
 import { ExtensionsOperationsController } from './extensions-operations.controller';
 import { ExtensionsOperationsService } from './extensions-operations.service';
+import { ExtensionsPrestartService } from './extensions-prestart.service';
 import { ExtensionsReadBudget } from './extensions-read-budget';
 import { ExtensionsWorkerService } from './extensions-worker.service';
 
@@ -42,6 +43,7 @@ export class ExtensionsModule {
         ExtensionsWorkerService,
         ExtensionsInspectorService,
         ExtensionsCustodyService,
+        ExtensionsPrestartService,
         RefreshSessionVerifier,
       ],
       exports: [
@@ -52,6 +54,7 @@ export class ExtensionsModule {
         ExtensionsWorkerService,
         ExtensionsInspectorService,
         ExtensionsCustodyService,
+        ExtensionsPrestartService,
       ],
     };
   }

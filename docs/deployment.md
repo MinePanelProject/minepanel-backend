@@ -496,11 +496,14 @@ store copy, strict bounded v1 journal with the backend seal) plus the flag-off
 networkless one-shot helper container and writes one coarse audit row (no digests/paths/bytes),
 holding no SQL lock across the helper call. It is not wired to any worker/effect path; no
 real worker process, D-8 receipt, inventory
-projection, prestart verifier or maintenance command exists yet. Admission honours drain, the
-worker lane ceiling and quarantine. Reciprocal fences still block lifecycle/
-backup, restore, file and RCON work on active extension operations, plus restore/file/delete
-refusal on enrolled targets. No default enrollment, no effective write path (admission code stays
-flag-off), no worker, no host maintenance command and no enablement: keep both flags `false` and
+projection or maintenance command exists yet. Gate B increment 6 wires the real prestart
+verifier into enrolled start/restart/restore-owned start (helper `prestart` stopped-tree scan
+plus final host/catalog/Docker/lease/authority recheck before Docker start, typed refusal
+reasons, create-path gate; works with both flags off; unenrolled lifecycle unchanged). Admission honours drain, the
+worker lane ceiling and quarantine. Reciprocal fences still block lifecycle/backup, restore,
+file and RCON work on active extension operations, plus restore/file/delete refusal on enrolled
+targets. No default enrollment, no effective write path (admission code stays flag-off), no
+worker, no host maintenance command and no enablement: keep both flags `false` and
 leave `SERVER_EXTENSIONS_CONTROL_DIR`
 empty until Gate B–D evidence and explicit owner approval. Full Gate A contract, custody layout,
 pinned Paper/Fabric readiness proof and remaining gates: [docs/extensions.md](./extensions.md).

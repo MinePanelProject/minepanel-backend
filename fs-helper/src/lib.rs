@@ -11,6 +11,7 @@ pub mod hostverify;
 pub mod inspect;
 pub mod manifest;
 pub mod paths;
+pub mod prestart;
 pub mod probe;
 pub mod protocol;
 pub mod quota;
