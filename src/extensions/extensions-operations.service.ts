@@ -51,10 +51,16 @@ import {
   extensionValidation,
   insufficientResources,
 } from './extensions.errors';
-import { evaluateExtensionAdmissionResources } from './extensions.resources';
-import { ExtensionsService } from './extensions.service';
 import {
+  evaluateExtensionAdmissionResources,
+  evaluateExtensionWorkerSlot,
+} from './extensions.resources';
+import { ExtensionsService } from './extensions.service';
+import { ExtensionsDrainState } from './extensions-drain';
+import {
+  EXTENSIONS_WORKER_LEASE_MS,
   type ExtensionOperationIntentInput,
+  extensionWorkerSlotKey,
   hashExtensionOperationIntent,
 } from './extensions-operation-state';
 import { type ExtensionOperationRequest } from './extensions-operations.input';
@@ -109,11 +115,7 @@ const NO_STORE_HEADERS = Object.freeze({
   'Content-Type': 'application/json; charset=utf-8',
 });
 
-export const extensionWorkerSlotKey = (installationId: string): string =>
-  crypto
-    .createHash('sha256')
-    .update(`minepanel.extension-worker-slot.v1\n${installationId}`, 'utf8')
-    .digest('hex');
+export { extensionWorkerSlotKey } from './extensions-operation-state';
 
 const parsePostgresError = (
   error: unknown,
@@ -177,6 +179,8 @@ export class ExtensionsOperationsService implements OnModuleInit {
     @Optional()
     @Inject(EXTENSIONS_BOOT_SNAPSHOT)
     boot?: ExtensionsBootSnapshot,
+    @Optional()
+    private readonly drain?: ExtensionsDrainState,
   ) {
     this.boot = boot ?? resolveExtensionsBootSnapshot(configService);
   }
@@ -246,6 +250,9 @@ export class ExtensionsOperationsService implements OnModuleInit {
 
   async admit(input: ExtensionsOperationAdmitInput): Promise<ExtensionsOperationAdmitResult> {
     if (!this.boot.writesEnabled) throw extensionNotFound();
+    // Host drain closes admission (design §4): refuse before auth, DB or
+    // Docker work so a draining host performs no new-operation SQL at all.
+    if (this.drain?.isDrained() === true) throw extensionUnavailable();
     const { serverId, userId, request } = input;
     const intentInput: ExtensionOperationIntentInput = {
       ...request,
@@ -363,13 +370,14 @@ export class ExtensionsOperationsService implements OnModuleInit {
           LIMIT 1
         `);
         if ((activeActor?.length ?? 0) > 0) throw extensionBusy();
-        const activeLane = await tx.execute<{ present: number }>(sql`
-          SELECT 1 AS present FROM server_extension_operations
+        const activeLane = await tx.execute<{ count: number }>(sql`
+          SELECT count(*)::int AS count FROM server_extension_operations
           WHERE worker_slot_key = ${workerSlotKey}
             AND state IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')
-          LIMIT 1
         `);
-        if ((activeLane?.length ?? 0) > 0) throw extensionBusy();
+        if (!evaluateExtensionWorkerSlot(Number(activeLane[0]?.count ?? 0)).ok) {
+          throw extensionBusy();
+        }
 
         const dailyRows = await tx.execute<{ count: number; retryAfter: number }>(sql`
           SELECT
@@ -403,19 +411,25 @@ export class ExtensionsOperationsService implements OnModuleInit {
           throw insufficientResources();
         }
 
+        // A drain flipped while this transaction was acquiring fences must not
+        // admit new work; nothing has been written yet, so the throw rolls
+        // back an empty transaction (no audit/event is discarded).
+        if (this.drain?.isDrained() === true) throw extensionUnavailable();
+
         const operationId = crypto.randomUUID();
         await tx.execute(sql`
           INSERT INTO server_extension_operations (
             id, server_id, enrollment_id, actor_id, idempotency_key, action,
             package_id, release_id, backup_id, state, reason, request_id,
             intent_hash, catalog_revision, target_container_id, worker_slot_key,
-            created_at, updated_at
+            deadline_at, created_at, updated_at
           ) VALUES (
             ${operationId}, ${serverId}, ${context.enrollmentId}, ${userId},
             ${request.idempotencyKey}, ${request.action}, ${request.packageId},
             ${request.releaseId ?? null}, ${request.backupId ?? null}, 'ADMITTED',
             NULL, ${requestId}, ${intentHash}, ${context.catalogSha256},
             ${context.targetContainerId}, ${workerSlotKey},
+            clock_timestamp() + (${EXTENSIONS_WORKER_LEASE_MS} * interval '1 millisecond'),
             clock_timestamp(), clock_timestamp()
           )
         `);

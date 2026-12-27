@@ -54,6 +54,72 @@ export type ExtensionAdmissionResourceDecision =
   | { readonly ok: true }
   | { readonly ok: false; readonly reasons: readonly ExtensionAdmissionResourceRefusal[] };
 
+export type ExtensionWorkerSlotRefusal = 'WORKER_LANE';
+
+export type ExtensionWorkerSlotDecision =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reasons: readonly ExtensionWorkerSlotRefusal[] };
+
+/**
+ * Host-global worker lane ceiling (design §4: one lane per trusted
+ * installation). `activeWorkers` counts other live worker attempts holding the
+ * same host worker slot key; the lane refuses once the ceiling is reached.
+ */
+export const evaluateExtensionWorkerSlot = (activeWorkers: number): ExtensionWorkerSlotDecision => {
+  if (!isNonNegative(activeWorkers)) {
+    return { ok: false, reasons: ['WORKER_LANE'] };
+  }
+  if (activeWorkers >= EXTENSIONS_WORKER_LANES) return { ok: false, reasons: ['WORKER_LANE'] };
+  return { ok: true };
+};
+
+export interface ExtensionDispatchResourceInput {
+  readonly enrolledServers: number;
+  readonly slots: number;
+  readonly activeJars: number;
+  readonly jarBytes: number;
+  readonly activeWorkers: number;
+}
+
+export type ExtensionDispatchResourceRefusal =
+  | 'ENROLLED_CAP'
+  | 'SLOT_CAP'
+  | 'ACTIVE_JAR_CAP'
+  | 'JAR_SIZE'
+  | 'WORKER_LANE';
+
+export type ExtensionDispatchResourceDecision =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reasons: readonly ExtensionDispatchResourceRefusal[] };
+
+/**
+ * Dispatch-time subset of the same Gate A ceilings: the DB-known inventory
+ * counters plus the host worker lane. Host/filesystem inspection ceilings stay
+ * with the future effect worker that can measure them; no second source of
+ * truth for the numeric ceilings.
+ */
+export const evaluateExtensionDispatchResources = (
+  input: ExtensionDispatchResourceInput,
+): ExtensionDispatchResourceDecision => {
+  const fields = [
+    input.enrolledServers,
+    input.slots,
+    input.activeJars,
+    input.jarBytes,
+    input.activeWorkers,
+  ];
+  if (!fields.every(isNonNegative)) {
+    return { ok: false, reasons: ['JAR_SIZE'] };
+  }
+  const reasons: ExtensionDispatchResourceRefusal[] = [];
+  if (input.enrolledServers > EXTENSIONS_MAX_ENROLLED) reasons.push('ENROLLED_CAP');
+  if (input.slots > EXTENSIONS_MAX_SLOTS) reasons.push('SLOT_CAP');
+  if (input.activeJars > EXTENSIONS_MAX_ACTIVE_JARS) reasons.push('ACTIVE_JAR_CAP');
+  if (input.jarBytes > EXTENSIONS_MAX_JAR_BYTES) reasons.push('JAR_SIZE');
+  if (!evaluateExtensionWorkerSlot(input.activeWorkers).ok) reasons.push('WORKER_LANE');
+  return reasons.length === 0 ? { ok: true } : { ok: false, reasons };
+};
+
 /**
  * Admission-time subset of the design §4 ceilings. Artifact-expanded, loader
  * entry, project/host disk/inode and worker lane ceilings stay enforced by the

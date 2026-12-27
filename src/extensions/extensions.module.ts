@@ -8,10 +8,12 @@ import { SystemEventsModule } from 'src/system-events/system-events.module';
 import { EXTENSIONS_BOOT_SNAPSHOT, type ExtensionsBootSnapshot } from './extensions.config';
 import { ExtensionsController } from './extensions.controller';
 import { ExtensionsService } from './extensions.service';
+import { ExtensionsDrainState } from './extensions-drain';
 import { ExtensionsFenceService } from './extensions-fence.service';
 import { ExtensionsOperationsController } from './extensions-operations.controller';
 import { ExtensionsOperationsService } from './extensions-operations.service';
 import { ExtensionsReadBudget } from './extensions-read-budget';
+import { ExtensionsWorkerService } from './extensions-worker.service';
 
 @Module({})
 export class ExtensionsModule {
@@ -32,10 +34,18 @@ export class ExtensionsModule {
         ExtensionsService,
         ExtensionsFenceService,
         ExtensionsReadBudget,
+        ExtensionsDrainState,
         ExtensionsOperationsService,
+        ExtensionsWorkerService,
         RefreshSessionVerifier,
       ],
-      exports: [EXTENSIONS_BOOT_SNAPSHOT, ExtensionsService, ExtensionsFenceService],
+      exports: [
+        EXTENSIONS_BOOT_SNAPSHOT,
+        ExtensionsService,
+        ExtensionsFenceService,
+        ExtensionsDrainState,
+        ExtensionsWorkerService,
+      ],
     };
   }
 }

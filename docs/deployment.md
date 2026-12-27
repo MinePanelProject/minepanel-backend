@@ -470,9 +470,17 @@ active-actor unique and terminal `(finished_at,id)` retention indexes; runtime g
 and the flag-gated `POST /api/servers/:id/extensions/operations` admission implementation behind
 the still-false boot snapshot. Admission enforces ADMIN + live refresh visibility ordering,
 canonical UUID `Idempotency-Key`/strong `If-Match`, exact body shape, replay/conflict, stale
-revision, fences/budgets and persists `ADMITTED` with audit/event in one transaction; no worker,
-dispatch, publication, submission/activation, prestart verifier or maintenance command exists
-yet. Reciprocal fences still block lifecycle/
+revision, fences/budgets and persists `ADMITTED` with audit/event in one transaction. Gate B
+increment 3 adds `0039_even_speedball.sql` (operations `attempts` integer default 0 with `0..8`
+CHECK and the partial `(deadline_at,id)` watchdog index; runtime grants unchanged) plus the
+service-level worker state machine (`claim`/`advance`/`failPreEffect` strict CAS under the `7332`
+lifecycle fence with audit/event per transition), the dispatch-time pre-effect recheck and
+committed `FAILED` refusal recording, the host drain flag (`503` on new admission, `HOST_DRAIN`
+for new claims, existing work settles), the bounded watchdog (`FAILED LEASE_EXPIRED` before
+publish intent, `AMBIGUOUS LEASE_EXPIRED` after) and worker-lane/quarantine enforcement. No
+real worker process, intake/store/journal invocation, inspector, D-8 receipt, inventory
+projection, prestart verifier or maintenance command exists yet. Admission honours drain, the
+worker lane ceiling and quarantine. Reciprocal fences still block lifecycle/
 backup, restore, file and RCON work on active extension operations, plus restore/file/delete
 refusal on enrolled targets. No default enrollment, no effective write path (admission code stays
 flag-off), no worker, no host maintenance command and no enablement: keep both flags `false` and

@@ -24,6 +24,75 @@ export const EXTENSION_OPERATION_ACTIVE_STATES = [
   'AMBIGUOUS',
 ] as const;
 
+/** States before any effect-capable dispatch; a proved refusal may FAIL them. */
+export const EXTENSION_OPERATION_PRE_EFFECT_STATES = [
+  'ADMITTED',
+  'STAGED',
+  'PUBLISH_INTENT',
+] as const;
+
+/** States a fresh worker attempt may resume (no durable intent yet). */
+export const EXTENSION_OPERATION_RESUMABLE_STATES = ['ADMITTED', 'STAGED'] as const;
+
+/** Bounded attempts per operation; each attempt is one worker incarnation. */
+export const EXTENSIONS_MAX_OPERATION_ATTEMPTS = 4;
+
+/** Worker lease/deadline window for one attempt (design §4: stage ≤90 s). */
+export const EXTENSIONS_WORKER_LEASE_MS = 90_000;
+
+/**
+ * Bounded post-202 reason codes recorded on terminal rows (column CHECK
+ * `^[A-Z][A-Z0-9_]{0,63}$`). Design §5 requires CATALOG_STALE,
+ * CATALOG_UNAVAILABLE, APPROVAL_REQUIRED, HOST_CUSTODY and BACKUP_REQUIRED;
+ * the rest cover the remaining proved pre-effect refusals and watchdog expiry.
+ */
+export const EXTENSION_OPERATION_REASONS = [
+  'CATALOG_STALE',
+  'CATALOG_UNAVAILABLE',
+  'APPROVAL_REQUIRED',
+  'HOST_CUSTODY',
+  'BACKUP_REQUIRED',
+  'TARGET_CHANGED',
+  'TARGET_BUSY',
+  'WORKER_LANE',
+  'INSUFFICIENT_RESOURCES',
+  'HOST_DRAIN',
+  'AUTHORITY_LOST',
+  'LEASE_EXPIRED',
+  'UNKNOWN',
+] as const;
+export type ExtensionOperationReason = (typeof EXTENSION_OPERATION_REASONS)[number];
+
+export const isExtensionOperationReason = (value: string): value is ExtensionOperationReason =>
+  EXTENSION_OPERATION_REASONS.some((reason) => reason === value);
+
+/** Durable host-global worker slot key derived from the trusted installation ID. */
+export const extensionWorkerSlotKey = (installationId: string): string =>
+  crypto
+    .createHash('sha256')
+    .update(`minepanel.extension-worker-slot.v1\n${installationId}`, 'utf8')
+    .digest('hex');
+
+export const isExtensionPreEffectState = (state: ExtensionOperationState): boolean =>
+  EXTENSION_OPERATION_PRE_EFFECT_STATES.some((candidate) => candidate === state);
+
+export const isExtensionResumableState = (state: ExtensionOperationState): boolean =>
+  EXTENSION_OPERATION_RESUMABLE_STATES.some((candidate) => candidate === state);
+
+/**
+ * Watchdog classification for an expired lease/deadline. Before a durable
+ * publish intent the only possible outcome is a proved no-change FAILED;
+ * `PUBLISH_INTENT`/`RUNNING` may already have dispatched an effect in later
+ * increments and therefore fence to AMBIGUOUS (design §3 recovery).
+ */
+export const classifyExpiredOperationState = (
+  state: ExtensionOperationState,
+): 'FAILED' | 'AMBIGUOUS' | null => {
+  if (state === 'ADMITTED' || state === 'STAGED') return 'FAILED';
+  if (state === 'PUBLISH_INTENT' || state === 'RUNNING') return 'AMBIGUOUS';
+  return null;
+};
+
 const TRANSITIONS = {
   ADMITTED: ['STAGED', 'FAILED', 'AMBIGUOUS'],
   STAGED: ['PUBLISH_INTENT', 'FAILED', 'AMBIGUOUS'],

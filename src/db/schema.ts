@@ -1632,6 +1632,7 @@ export const serverExtensionOperations = pgTable(
     targetContainerId: text('target_container_id'),
     workerSlotKey: text('worker_slot_key'),
     incarnation: text('incarnation'),
+    attempts: integer('attempts').notNull().default(0),
     deadlineAt: timestamp('deadline_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     finishedAt: timestamp('finished_at', { withTimezone: true }),
@@ -1670,6 +1671,11 @@ export const serverExtensionOperations = pgTable(
     ),
     index('server_extension_operations_created_idx').on(table.createdAt, table.id),
     index('server_extension_operations_state_idx').on(table.state),
+    index('server_extension_operations_watchdog_idx')
+      .on(table.deadlineAt, table.id)
+      .where(
+        sql`${table.deadlineAt} IS NOT NULL AND ${table.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING')`,
+      ),
     check(
       'server_extension_operations_server_id_check',
       sql`${table.serverId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`,
@@ -1717,6 +1723,10 @@ export const serverExtensionOperations = pgTable(
     check(
       'server_extension_operations_incarnation_check',
       sql`${table.incarnation} IS NULL OR ${table.incarnation} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'server_extension_operations_attempts_check',
+      sql`${table.attempts} >= 0 AND ${table.attempts} <= 8`,
     ),
     check(
       'server_extension_operations_finished_check',

@@ -1,0 +1,859 @@
+/* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/require-safety-comment-for-type-assertion */
+import crypto from 'node:crypto';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { sql } from 'drizzle-orm';
+import { AuditService } from 'src/audit/audit.service';
+import {
+  AUDIT_ACTIONS,
+  AUDIT_TARGET_TYPES,
+  SYSTEM_EVENT_TYPES,
+  userActor,
+} from 'src/audit/audit-actions';
+import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
+import { type AuditOutcome, type EventMetadata } from 'src/db/schema';
+import {
+  type FenceTx,
+  hasActiveBackup,
+  hasActiveFileOperation,
+  hasActiveRestore,
+  lockLifecycle,
+  lockServerRowForUpdate,
+  setClaimLockBudget,
+} from 'src/servers/lifecycle-fence';
+import {
+  RconAdmissionService,
+  RconStateUnavailableError,
+  RconTargetBusyError,
+} from 'src/servers/rcon-admission.service';
+import { SystemEventsService } from 'src/system-events/system-events.service';
+import {
+  EXTENSIONS_BOOT_SNAPSHOT,
+  type ExtensionsBootSnapshot,
+  resolveExtensionsBootSnapshot,
+} from './extensions.config';
+import { ExtensionDomainError } from './extensions.errors';
+import { evaluateExtensionDispatchResources } from './extensions.resources';
+import {
+  type ExtensionAuthorizedCaller,
+  type ExtensionMutationContext,
+  ExtensionsService,
+} from './extensions.service';
+import { isCanonicalExtensionUuid } from './extensions-control';
+import {
+  canFailPreEffect,
+  dispatchRefusalForCustody,
+  dispatchRefusalForResources,
+  dispatchRefusalForTransition,
+  dispatchRefusalReason,
+  type ExtensionDispatchRefusal,
+  evaluateExtensionOperationLease,
+  evaluateWorkerTransition,
+} from './extensions-dispatch';
+import { ExtensionsDrainState } from './extensions-drain';
+import { ExtensionsFenceService } from './extensions-fence.service';
+import {
+  classifyExpiredOperationState,
+  EXTENSIONS_MAX_OPERATION_ATTEMPTS,
+  EXTENSIONS_WORKER_LEASE_MS,
+  type ExtensionOperationReason,
+  type ExtensionOperationState,
+  extensionWorkerSlotKey,
+  isExtensionOperationReason,
+  isExtensionPreEffectState,
+  isExtensionResumableState,
+} from './extensions-operation-state';
+import {
+  EXTENSION_ACTIONS,
+  type ExtensionAction,
+  type ExtensionTransitionInput,
+  evaluateExtensionTransition,
+} from './extensions-transitions';
+
+interface MutableDispatchTransitionInput {
+  action: ExtensionTransitionInput['action'];
+  serverId: string;
+  profile: ExtensionTransitionInput['profile'];
+  packageId: string;
+  releaseId?: string;
+  backupId?: string;
+  items: ExtensionTransitionInput['items'];
+  approvedReleases: ExtensionTransitionInput['approvedReleases'];
+}
+
+/** Bounded watchdog batch per pass (design §4 cleanup ≤100; scan is lighter). */
+export const EXTENSIONS_WATCHDOG_BATCH = 32;
+
+const ACTIVE_STATE_LIST = sql`('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')`;
+
+export interface ExtensionWorkerLease {
+  readonly operationId: string;
+  readonly serverId: string;
+  readonly actorId: string;
+  readonly state: ExtensionOperationState;
+  readonly incarnation: string;
+  readonly attempts: number;
+  readonly expiresAt: string | null;
+}
+
+export const EXTENSION_CLAIM_REFUSALS = [
+  'WRITES_DISABLED',
+  'HOST_DRAIN',
+  'OPERATION_STALE',
+  'LEASE_ACTIVE',
+  'ATTEMPTS_EXHAUSTED',
+  'WORKER_LANE',
+  'UNKNOWN',
+] as const;
+export type ExtensionClaimRefusal = (typeof EXTENSION_CLAIM_REFUSALS)[number];
+
+export type ExtensionWorkerClaimResult =
+  | { readonly ok: true; readonly lease: ExtensionWorkerLease }
+  | { readonly ok: false; readonly refusal: ExtensionClaimRefusal };
+
+export type ExtensionTransitionRefusal =
+  | 'WRITES_DISABLED'
+  | 'OPERATION_STALE'
+  | 'LEASE_EXPIRED'
+  | 'INVALID_TRANSITION'
+  | 'HOST_CUSTODY'
+  | 'TARGET_CHANGED'
+  | 'TARGET_BUSY'
+  | 'UNKNOWN';
+
+export type ExtensionTransitionOutcome =
+  | {
+      readonly ok: true;
+      readonly operationId: string;
+      readonly from: ExtensionOperationState;
+      readonly to: ExtensionOperationState;
+      readonly attempts: number;
+      /** Lease with the expected state advanced, for the next CAS step. */
+      readonly nextLease: ExtensionWorkerLease;
+    }
+  | { readonly ok: false; readonly refusal: ExtensionTransitionRefusal };
+
+export type ExtensionDispatchRecheck =
+  | {
+      readonly ok: true;
+      readonly evidence: {
+        readonly operationId: string;
+        readonly catalogSha256: string;
+        readonly inventoryRevision: string;
+        readonly checkedAtMs: number;
+        readonly attempts: number;
+      };
+    }
+  | { readonly ok: false; readonly refusal: ExtensionDispatchRefusal };
+
+export interface ExtensionRefusalSettlement {
+  /** Null when the dispatch recheck passed and nothing was settled. */
+  readonly refusal: ExtensionDispatchRefusal | null;
+  readonly settled: boolean;
+  readonly state: 'FAILED' | null;
+  readonly reason: ExtensionOperationReason | null;
+}
+
+export interface ExtensionWatchdogResult {
+  readonly examined: number;
+  readonly failed: number;
+  readonly ambiguous: number;
+}
+
+export type ExtensionAdvanceTarget = 'STAGED' | 'PUBLISH_INTENT' | 'RUNNING' | 'SUCCEEDED';
+
+interface OperationRow {
+  readonly id: string;
+  readonly serverId: string;
+  readonly enrollmentId: string;
+  readonly actorId: string;
+  readonly action: string;
+  readonly packageId: string | null;
+  readonly releaseId: string | null;
+  readonly backupId: string | null;
+  readonly state: ExtensionOperationState;
+  readonly attempts: number;
+  readonly incarnation: string | null;
+  readonly live: boolean;
+  readonly deadlineAt: Date | string | null;
+  readonly requestId: string | null;
+  readonly catalogRevision: string | null;
+  readonly targetContainerId: string | null;
+  readonly workerSlotKey: string | null;
+}
+
+type OperationRowRecord = OperationRow & Record<string, unknown>;
+
+const toIso = (value: Date | string | null): string | null => {
+  if (value === null) return null;
+  if (value instanceof Date) return value.toISOString();
+  return value;
+};
+
+/**
+ * Gate B worker state machine and dispatch boundary (flag-off, service level).
+ *
+ * Every transition runs in a short transaction holding the lifecycle fence
+ * order `pg_advisory_xact_lock(7332) -> server row FOR UPDATE -> operation row
+ * FOR UPDATE`, and persists the row with a strict CAS
+ * (`WHERE id = $1 AND state = $expected AND attempts = $attempts AND
+ * incarnation = $incarnation RETURNING`). No filesystem, helper or Docker I/O
+ * runs inside or across these transactions. Each committed transition writes
+ * the `server.extension.result` audit row and the
+ * `server.extension.operation.changed` system event in the same transaction.
+ * Terminal states are never matched by any update and therefore immutable.
+ */
+@Injectable()
+export class ExtensionsWorkerService {
+  private readonly logger = new Logger(ExtensionsWorkerService.name);
+  private readonly boot: ExtensionsBootSnapshot;
+
+  constructor(
+    @Inject(DRIZZLE) private readonly db: DrizzleDB,
+    configService: ConfigService,
+    private readonly extensions: ExtensionsService,
+    private readonly fence: ExtensionsFenceService,
+    private readonly drain: ExtensionsDrainState,
+    private readonly audit: AuditService,
+    private readonly events: SystemEventsService,
+    @Optional()
+    @Inject(EXTENSIONS_BOOT_SNAPSHOT)
+    boot?: ExtensionsBootSnapshot,
+    @Optional()
+    private readonly admission?: RconAdmissionService,
+  ) {
+    this.boot = boot ?? resolveExtensionsBootSnapshot(configService);
+  }
+
+  private operationSelect(operationId: string, lock: boolean) {
+    return sql`
+      SELECT id::text AS "id", server_id AS "serverId",
+             enrollment_id::text AS "enrollmentId", actor_id AS "actorId",
+             action, package_id::text AS "packageId", release_id::text AS "releaseId",
+             backup_id::text AS "backupId", state, attempts, incarnation,
+             (deadline_at IS NOT NULL AND deadline_at > clock_timestamp()) AS "live",
+             deadline_at AS "deadlineAt", request_id AS "requestId",
+             catalog_revision AS "catalogRevision",
+             target_container_id AS "targetContainerId",
+             worker_slot_key AS "workerSlotKey"
+      FROM server_extension_operations
+      WHERE id = ${operationId}
+      ${lock ? sql`FOR UPDATE` : sql``}
+    `;
+  }
+
+  private async lockOperation(tx: FenceTx, operationId: string): Promise<OperationRow | undefined> {
+    const rows = await tx.execute<OperationRowRecord>(this.operationSelect(operationId, true));
+    return rows[0];
+  }
+
+  private async serverIdFor(tx: FenceTx, operationId: string): Promise<string | undefined> {
+    const rows = await tx.execute<{ serverId: string }>(sql`
+      SELECT server_id AS "serverId"
+      FROM server_extension_operations
+      WHERE id = ${operationId}
+    `);
+    return rows[0]?.serverId;
+  }
+
+  private async activeWorkerCount(
+    executor: Pick<DrizzleDB, 'execute'>,
+    workerSlotKey: string | null,
+    excludeOperationId: string,
+  ): Promise<number> {
+    if (workerSlotKey === null) return 0;
+    const rows = await executor.execute<{ count: number }>(sql`
+      SELECT count(*)::int AS count
+      FROM server_extension_operations
+      WHERE worker_slot_key = ${workerSlotKey}
+        AND id <> ${excludeOperationId}
+        AND state IN ${ACTIVE_STATE_LIST}
+    `);
+    return Number(rows[0]?.count ?? 0);
+  }
+
+  /**
+   * Claims one bounded attempt for an operation. A new attempt may resume an
+   * operation from a non-terminal pre-effect state (ADMITTED/STAGED) once the
+   * prior lease is expired or absent; attempts increment bounded. A live lease
+   * (another incarnation with an unexpired deadline) refuses LEASE_ACTIVE, and
+   * drained hosts refuse HOST_DRAIN. Claiming is lease bookkeeping, not a state
+   * transition, so it writes no audit/event.
+   */
+  async claim(operationId: string): Promise<ExtensionWorkerClaimResult> {
+    if (!this.boot.writesEnabled) return { ok: false, refusal: 'WRITES_DISABLED' };
+    if (this.drain.isDrained()) return { ok: false, refusal: 'HOST_DRAIN' };
+    if (!isCanonicalExtensionUuid(operationId)) return { ok: false, refusal: 'OPERATION_STALE' };
+    try {
+      return await this.db.transaction(async (tx) => {
+        await setClaimLockBudget(tx);
+        await lockLifecycle(tx);
+        const serverId = await this.serverIdFor(tx, operationId);
+        if (serverId === undefined)
+          return { ok: false as const, refusal: 'OPERATION_STALE' as const };
+        await lockServerRowForUpdate(tx, serverId);
+        const row = await this.lockOperation(tx, operationId);
+        if (row === undefined) return { ok: false as const, refusal: 'OPERATION_STALE' as const };
+        if (!isExtensionResumableState(row.state)) {
+          return { ok: false as const, refusal: 'OPERATION_STALE' as const };
+        }
+        if (row.attempts >= EXTENSIONS_MAX_OPERATION_ATTEMPTS) {
+          return { ok: false as const, refusal: 'ATTEMPTS_EXHAUSTED' as const };
+        }
+        if (row.incarnation !== null && row.live) {
+          return { ok: false as const, refusal: 'LEASE_ACTIVE' as const };
+        }
+        const lane = await this.activeWorkerCount(tx, row.workerSlotKey, row.id);
+        if (lane > 0) return { ok: false as const, refusal: 'WORKER_LANE' as const };
+        const incarnation = crypto.randomBytes(32).toString('hex');
+        const updated = await tx.execute<{
+          attempts: number;
+          deadlineAt: Date | string | null;
+        }>(sql`
+          UPDATE server_extension_operations
+          SET incarnation = ${incarnation},
+              attempts = attempts + 1,
+              deadline_at = clock_timestamp() + (${EXTENSIONS_WORKER_LEASE_MS} * interval '1 millisecond'),
+              updated_at = clock_timestamp()
+          WHERE id = ${operationId}
+            AND state = ${row.state}
+            AND attempts = ${row.attempts}
+          RETURNING attempts, deadline_at AS "deadlineAt"
+        `);
+        const applied = updated[0];
+        if (applied === undefined)
+          return { ok: false as const, refusal: 'OPERATION_STALE' as const };
+        return {
+          ok: true as const,
+          lease: {
+            operationId: row.id,
+            serverId: row.serverId,
+            actorId: row.actorId,
+            state: row.state,
+            incarnation,
+            attempts: Number(applied.attempts),
+            expiresAt: toIso(applied.deadlineAt),
+          },
+        };
+      });
+    } catch {
+      this.logger.warn('Extension operation claim failed on database access');
+      return { ok: false, refusal: 'UNKNOWN' };
+    }
+  }
+
+  /**
+   * Workers a pre-effect progression step (or terminal completion) with the
+   * strict CAS. `STAGED`, `PUBLISH_INTENT` and `RUNNING` require the in-tx
+   * target preconditions (server stopped, same container, matching enrollment
+   * without hold, no active backup/restore/file operation); `SUCCEEDED` is the
+   * short postcondition settlement. Catalog/approval freshness is the dispatch
+   * recheck boundary, not this transition.
+   */
+  async advance(
+    lease: ExtensionWorkerLease,
+    to: ExtensionAdvanceTarget,
+  ): Promise<ExtensionTransitionOutcome> {
+    if (!this.boot.writesEnabled) return { ok: false, refusal: 'WRITES_DISABLED' };
+    if (!isCanonicalExtensionUuid(lease.operationId)) {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+    if (
+      !isExtensionResumableState(lease.state) &&
+      lease.state !== 'PUBLISH_INTENT' &&
+      lease.state !== 'RUNNING'
+    ) {
+      return { ok: false, refusal: 'INVALID_TRANSITION' };
+    }
+    try {
+      return await this.db.transaction(async (tx) => {
+        await setClaimLockBudget(tx);
+        await lockLifecycle(tx);
+        await lockServerRowForUpdate(tx, lease.serverId);
+        const row = await this.lockOperation(tx, lease.operationId);
+        if (row === undefined || row.serverId !== lease.serverId) {
+          return { ok: false as const, refusal: 'OPERATION_STALE' as const };
+        }
+        const ownership = evaluateExtensionOperationLease(lease, row);
+        if (!ownership.ok) return { ok: false as const, refusal: ownership.refusal };
+        const transition = evaluateWorkerTransition(row.state, to);
+        if (!transition.ok) return { ok: false as const, refusal: transition.refusal };
+        if (to !== 'SUCCEEDED') {
+          const gate = await this.assertTargetAdvanceableInTx(tx, row);
+          if (gate !== null) return { ok: false as const, refusal: gate };
+        }
+        const finishedAt = to === 'SUCCEEDED' ? sql`clock_timestamp()` : sql`finished_at`;
+        const updated = await tx.execute<{ state: ExtensionOperationState }>(sql`
+          UPDATE server_extension_operations
+          SET state = ${to},
+              reason = NULL,
+              finished_at = ${finishedAt},
+              updated_at = clock_timestamp()
+          WHERE id = ${row.id}
+            AND state = ${lease.state}
+            AND attempts = ${lease.attempts}
+            AND incarnation = ${lease.incarnation}
+          RETURNING state
+        `);
+        if (updated[0] === undefined) {
+          return { ok: false as const, refusal: 'OPERATION_STALE' as const };
+        }
+        await this.recordTransition(tx, row, row.state, to, null);
+        return {
+          ok: true as const,
+          operationId: row.id,
+          from: row.state,
+          to,
+          attempts: row.attempts,
+          nextLease: { ...lease, state: to },
+        };
+      });
+    } catch {
+      this.logger.warn('Extension operation advance failed on database access');
+      return { ok: false, refusal: 'UNKNOWN' };
+    }
+  }
+
+  /**
+   * Records a proved pre-effect refusal as terminal FAILED with a stable
+   * reason code, audit and system event in one short committed transaction.
+   * The refusal is returned from the transaction (never thrown), so the audit
+   * and status are never rolled back. Only a live lease may settle; a terminal
+   * row is never updated again, and AMBIGUOUS is never set here.
+   */
+  async failPreEffect(
+    lease: ExtensionWorkerLease,
+    reason: ExtensionOperationReason,
+  ): Promise<ExtensionTransitionOutcome> {
+    if (!this.boot.writesEnabled) return { ok: false, refusal: 'WRITES_DISABLED' };
+    if (!isExtensionOperationReason(reason)) return { ok: false, refusal: 'INVALID_TRANSITION' };
+    if (!isExtensionPreEffectState(lease.state)) {
+      return { ok: false, refusal: 'INVALID_TRANSITION' };
+    }
+    if (!isCanonicalExtensionUuid(lease.operationId)) {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+    try {
+      return await this.db.transaction(async (tx) => {
+        await setClaimLockBudget(tx);
+        await lockLifecycle(tx);
+        await lockServerRowForUpdate(tx, lease.serverId);
+        const row = await this.lockOperation(tx, lease.operationId);
+        if (row === undefined || row.serverId !== lease.serverId) {
+          return { ok: false as const, refusal: 'OPERATION_STALE' as const };
+        }
+        const ownership = evaluateExtensionOperationLease(lease, row);
+        if (!ownership.ok) return { ok: false as const, refusal: ownership.refusal };
+        if (!canFailPreEffect(row.state)) {
+          return { ok: false as const, refusal: 'INVALID_TRANSITION' as const };
+        }
+        const updated = await tx.execute<{ state: ExtensionOperationState }>(sql`
+          UPDATE server_extension_operations
+          SET state = 'FAILED',
+              reason = ${reason},
+              finished_at = clock_timestamp(),
+              updated_at = clock_timestamp()
+          WHERE id = ${row.id}
+            AND state = ${lease.state}
+            AND attempts = ${lease.attempts}
+            AND incarnation = ${lease.incarnation}
+          RETURNING state
+        `);
+        if (updated[0] === undefined) {
+          return { ok: false as const, refusal: 'OPERATION_STALE' as const };
+        }
+        await this.recordTransition(tx, row, row.state, 'FAILED', reason);
+        return {
+          ok: true as const,
+          operationId: row.id,
+          from: row.state,
+          to: 'FAILED',
+          attempts: row.attempts,
+          nextLease: { ...lease, state: 'FAILED' },
+        };
+      });
+    } catch {
+      this.logger.warn('Extension operation failure recording failed on database access');
+      return { ok: false, refusal: 'UNKNOWN' };
+    }
+  }
+
+  /**
+   * Dispatch-time pre-effect recheck boundary (design §2.1/§3). Re-reads
+   * DB-fresh plus the host custody record: boot flag snapshot, drain, live
+   * lease/attempt, ADMIN/visibility authority, catalog revision and exact
+   * release approval (via the shared resolver and transition evaluator),
+   * enrollment/custody hold, target server stopped state and container
+   * identity, active slot ownership and host + worker lane counters through
+   * the Gate A resource seam. Fails closed with typed refusal codes. No
+   * Docker, helper or network call happens here.
+   */
+  async recheckDispatch(lease: ExtensionWorkerLease): Promise<ExtensionDispatchRecheck> {
+    if (!this.boot.writesEnabled) return { ok: false, refusal: 'WRITES_DISABLED' };
+    if (!isCanonicalExtensionUuid(lease.operationId)) {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+    if (this.drain.isDrained()) return { ok: false, refusal: 'HOST_DRAIN' };
+    const checkedAtMs = Date.now();
+    let row: OperationRow | undefined;
+    try {
+      const rows = await this.db.execute<OperationRowRecord>(
+        this.operationSelect(lease.operationId, false),
+      );
+      row = rows[0];
+    } catch {
+      this.logger.warn('Extension dispatch recheck could not read operation state');
+      return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
+    }
+    if (row === undefined) return { ok: false, refusal: 'OPERATION_STALE' };
+    if (
+      row.state !== lease.state ||
+      row.attempts !== lease.attempts ||
+      row.incarnation !== lease.incarnation
+    ) {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+    if (!row.live) return { ok: false, refusal: 'LEASE_EXPIRED' };
+    if (!isExtensionPreEffectState(row.state) && row.state !== 'RUNNING') {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+
+    const custody = await this.fence.custody(row.serverId);
+    const custodyRefusal = dispatchRefusalForCustody(custody);
+    if (custodyRefusal !== null) return { ok: false, refusal: custodyRefusal };
+    if (custody.kind !== 'enrolled') return { ok: false, refusal: 'HOST_CUSTODY' };
+    const record = custody.record;
+    if (
+      record.serverId !== row.serverId ||
+      record.enrollmentId !== row.enrollmentId ||
+      record.containerId !== row.targetContainerId ||
+      extensionWorkerSlotKey(record.installationId) !== row.workerSlotKey
+    ) {
+      return { ok: false, refusal: 'HOST_CUSTODY' };
+    }
+
+    let serverRow: { status: string; containerId: string | null } | undefined;
+    let enrollmentRow: { enrollmentId: string; recoveryHold: boolean } | undefined;
+    let otherActive: { present: number }[];
+    let counters: { enrolledServers: number; activeWorkers: number } | undefined;
+    try {
+      const serverRows = await this.db.execute<{ status: string; containerId: string | null }>(sql`
+        SELECT status, container_id AS "containerId" FROM servers WHERE id = ${row.serverId}
+      `);
+      serverRow = serverRows[0];
+      const enrollmentRows = await this.db.execute<{
+        enrollmentId: string;
+        recoveryHold: boolean;
+      }>(sql`
+        SELECT enrollment_id::text AS "enrollmentId", recovery_hold AS "recoveryHold"
+        FROM server_extension_enrollments WHERE server_id = ${row.serverId}
+      `);
+      enrollmentRow = enrollmentRows[0];
+      otherActive = await this.db.execute<{ present: number }>(sql`
+        SELECT 1 AS present FROM server_extension_operations
+        WHERE server_id = ${row.serverId}
+          AND id <> ${row.id}
+          AND state IN ${ACTIVE_STATE_LIST}
+        LIMIT 1
+      `);
+      const counterRows = await this.db.execute<{
+        enrolledServers: number;
+        activeWorkers: number;
+      }>(sql`
+        SELECT
+          (SELECT count(*)::int FROM server_extension_enrollments) AS "enrolledServers",
+          (SELECT count(*)::int FROM server_extension_operations
+           WHERE worker_slot_key = ${row.workerSlotKey}
+             AND id <> ${row.id}
+             AND state IN ${ACTIVE_STATE_LIST}) AS "activeWorkers"
+      `);
+      counters = counterRows[0];
+    } catch {
+      this.logger.warn('Extension dispatch recheck could not read target state');
+      return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
+    }
+    if (serverRow === undefined || serverRow.containerId !== row.targetContainerId) {
+      return { ok: false, refusal: 'TARGET_CHANGED' };
+    }
+    if (serverRow.status !== 'STOPPED') return { ok: false, refusal: 'TARGET_BUSY' };
+    if (
+      enrollmentRow === undefined ||
+      enrollmentRow.enrollmentId !== row.enrollmentId ||
+      enrollmentRow.recoveryHold
+    ) {
+      return { ok: false, refusal: 'HOST_CUSTODY' };
+    }
+    if (otherActive.length > 0) return { ok: false, refusal: 'TARGET_BUSY' };
+
+    let caller: ExtensionAuthorizedCaller;
+    try {
+      caller = await this.extensions.authorizeAdminCaller(row.serverId, row.actorId);
+    } catch (error) {
+      return { ok: false, refusal: this.authorityRefusal(error) };
+    }
+    if (caller.status !== 'STOPPED') return { ok: false, refusal: 'TARGET_BUSY' };
+    if (caller.containerId !== row.targetContainerId) {
+      return { ok: false, refusal: 'TARGET_CHANGED' };
+    }
+    let context: ExtensionMutationContext;
+    try {
+      context = await this.extensions.resolveMutationContext(row.serverId, caller);
+    } catch (error) {
+      return { ok: false, refusal: this.contextRefusal(error) };
+    }
+    if (context.catalogSha256 !== row.catalogRevision) {
+      return { ok: false, refusal: 'CATALOG_STALE' };
+    }
+    if (context.targetContainerId !== row.targetContainerId) {
+      return { ok: false, refusal: 'TARGET_CHANGED' };
+    }
+    if (context.enrollmentId !== row.enrollmentId) {
+      return { ok: false, refusal: 'HOST_CUSTODY' };
+    }
+    if (extensionWorkerSlotKey(context.installationId) !== row.workerSlotKey) {
+      return { ok: false, refusal: 'HOST_CUSTODY' };
+    }
+    if (!EXTENSION_ACTIONS.some((candidate) => candidate === row.action)) {
+      return { ok: false, refusal: 'TARGET_CHANGED' };
+    }
+    if (row.packageId === null) return { ok: false, refusal: 'TARGET_CHANGED' };
+    // SAFETY: the membership check above constrains the persisted action column
+    // to the schema CHECK's six canonical actions.
+    const action = row.action as ExtensionAction;
+    const transitionInput: MutableDispatchTransitionInput = {
+      action,
+      serverId: row.serverId,
+      profile: context.profile,
+      packageId: row.packageId,
+      items: context.items,
+      approvedReleases: context.catalogReleases,
+    };
+    if (row.releaseId !== null) transitionInput.releaseId = row.releaseId;
+    if (row.backupId !== null) transitionInput.backupId = row.backupId;
+    const transition = evaluateExtensionTransition(transitionInput);
+    if (!transition.ok) {
+      return { ok: false, refusal: dispatchRefusalForTransition(transition.reasons) };
+    }
+
+    const selectedRelease =
+      row.releaseId === null
+        ? undefined
+        : context.catalogReleases.find((release) => release.releaseId === row.releaseId);
+    const resources = evaluateExtensionDispatchResources({
+      enrolledServers: Number(counters?.enrolledServers ?? 0),
+      slots: context.items.length,
+      activeJars: context.items.filter((item) => item.state === 'enabled').length,
+      jarBytes: selectedRelease?.bytes ?? 0,
+      activeWorkers: Number(counters?.activeWorkers ?? 0),
+    });
+    const resourceRefusal = dispatchRefusalForResources(resources);
+    if (resourceRefusal !== null) return { ok: false, refusal: resourceRefusal };
+
+    return {
+      ok: true,
+      evidence: {
+        operationId: row.id,
+        catalogSha256: context.catalogSha256,
+        inventoryRevision: context.inventoryRevision,
+        checkedAtMs,
+        attempts: row.attempts,
+      },
+    };
+  }
+
+  /**
+   * Combined pre-effect refusal handling after `202`: run the dispatch recheck
+   * and, when it refuses with a settleable code, commit the terminal FAILED
+   * row with its audit/event in a separate short transaction. Writes-off,
+   * expired/stale lease refusals cannot settle (the write path is off or the
+   * attempt lost ownership; the watchdog or operator disposition handles it).
+   */
+  async settlePreEffectRefusal(lease: ExtensionWorkerLease): Promise<ExtensionRefusalSettlement> {
+    const recheck = await this.recheckDispatch(lease);
+    if (recheck.ok) return { refusal: null, settled: false, state: null, reason: null };
+    const reason = dispatchRefusalReason(recheck.refusal);
+    if (reason === null) {
+      return { refusal: recheck.refusal, settled: false, state: null, reason: null };
+    }
+    const outcome = await this.failPreEffect(lease, reason);
+    if (outcome.ok) {
+      return { refusal: recheck.refusal, settled: true, state: 'FAILED', reason };
+    }
+    return { refusal: recheck.refusal, settled: false, state: null, reason: null };
+  }
+
+  /**
+   * Bounded stale-operation watchdog: scans active operations whose deadline
+   * expired and settles each in its own short transaction with audit/event.
+   * Expired ADMITTED/STAGED (no durable intent, so no effect could have been
+   * attempted) become FAILED `LEASE_EXPIRED`; expired PUBLISH_INTENT/RUNNING
+   * fence to AMBIGUOUS `LEASE_EXPIRED` (unknown outcome, resolved only by an
+   * audited operator disposition). Terminal rows are never touched.
+   */
+  async runWatchdog(limit: number = EXTENSIONS_WATCHDOG_BATCH): Promise<ExtensionWatchdogResult> {
+    if (!this.boot.writesEnabled) return { examined: 0, failed: 0, ambiguous: 0 };
+    const bounded =
+      Number.isSafeInteger(limit) && limit > 0
+        ? Math.min(limit, EXTENSIONS_WATCHDOG_BATCH)
+        : EXTENSIONS_WATCHDOG_BATCH;
+    let candidates: { id: string }[];
+    try {
+      candidates = await this.db.execute<{ id: string }>(sql`
+        SELECT id::text AS id FROM server_extension_operations
+        WHERE state IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING')
+          AND deadline_at IS NOT NULL
+          AND deadline_at <= clock_timestamp()
+        ORDER BY deadline_at, id
+        LIMIT ${bounded}
+      `);
+    } catch {
+      this.logger.warn('Extension watchdog scan failed on database access');
+      return { examined: 0, failed: 0, ambiguous: 0 };
+    }
+    let failed = 0;
+    let ambiguous = 0;
+    for (const candidate of candidates) {
+      const outcome = await this.expireOperation(candidate.id);
+      if (outcome === 'FAILED') failed += 1;
+      if (outcome === 'AMBIGUOUS') ambiguous += 1;
+    }
+    return { examined: candidates.length, failed, ambiguous };
+  }
+
+  private async expireOperation(operationId: string): Promise<'FAILED' | 'AMBIGUOUS' | null> {
+    try {
+      return await this.db.transaction(async (tx) => {
+        await setClaimLockBudget(tx);
+        await lockLifecycle(tx);
+        const serverId = await this.serverIdFor(tx, operationId);
+        if (serverId === undefined) return null;
+        await lockServerRowForUpdate(tx, serverId);
+        const row = await this.lockOperation(tx, operationId);
+        if (row === undefined || row.deadlineAt === null || row.live) return null;
+        const target = classifyExpiredOperationState(row.state);
+        if (target === null) return null;
+        const finishedAt = target === 'FAILED' ? sql`clock_timestamp()` : sql`finished_at`;
+        const updated = await tx.execute<{ state: ExtensionOperationState }>(sql`
+          UPDATE server_extension_operations
+          SET state = ${target},
+              reason = 'LEASE_EXPIRED',
+              finished_at = ${finishedAt},
+              updated_at = clock_timestamp()
+          WHERE id = ${row.id}
+            AND state = ${row.state}
+            AND attempts = ${row.attempts}
+            AND incarnation IS NOT DISTINCT FROM ${row.incarnation}
+            AND deadline_at IS NOT NULL
+            AND deadline_at <= clock_timestamp()
+          RETURNING state
+        `);
+        if (updated[0] === undefined) return null;
+        await this.recordTransition(tx, row, row.state, target, 'LEASE_EXPIRED');
+        return target;
+      });
+    } catch {
+      this.logger.warn('Extension watchdog could not settle an expired operation');
+      return null;
+    }
+  }
+
+  private async assertTargetAdvanceableInTx(
+    tx: FenceTx,
+    row: OperationRow,
+  ): Promise<'TARGET_CHANGED' | 'TARGET_BUSY' | 'HOST_CUSTODY' | 'UNKNOWN' | null> {
+    if (this.admission !== undefined) {
+      try {
+        this.admission.assertTargetIdleInTx(tx, row.serverId);
+      } catch (error) {
+        if (error instanceof RconTargetBusyError) return 'TARGET_BUSY';
+        if (error instanceof RconStateUnavailableError) return 'UNKNOWN';
+        throw error;
+      }
+    }
+    const serverRows = await tx.execute<{ status: string; containerId: string | null }>(sql`
+      SELECT status, container_id AS "containerId" FROM servers WHERE id = ${row.serverId}
+    `);
+    const server = serverRows[0];
+    if (server === undefined || server.containerId !== row.targetContainerId) {
+      return 'TARGET_CHANGED';
+    }
+    if (server.status !== 'STOPPED') return 'TARGET_BUSY';
+    const enrollmentRows = await tx.execute<{ enrollmentId: string; recoveryHold: boolean }>(sql`
+      SELECT enrollment_id::text AS "enrollmentId", recovery_hold AS "recoveryHold"
+      FROM server_extension_enrollments WHERE server_id = ${row.serverId}
+    `);
+    const enrollment = enrollmentRows[0];
+    if (
+      enrollment === undefined ||
+      enrollment.enrollmentId !== row.enrollmentId ||
+      enrollment.recoveryHold
+    ) {
+      return 'HOST_CUSTODY';
+    }
+    const setRows = await tx.execute<{ revision: string }>(sql`
+      SELECT revision FROM server_extension_sets WHERE server_id = ${row.serverId} FOR UPDATE
+    `);
+    if (setRows[0] === undefined) return 'TARGET_CHANGED';
+    if (await hasActiveBackup(tx, row.serverId)) return 'TARGET_BUSY';
+    if (await hasActiveRestore(tx, row.serverId)) return 'TARGET_BUSY';
+    if (await hasActiveFileOperation(tx, row.serverId)) return 'TARGET_BUSY';
+    return null;
+  }
+
+  private async recordTransition(
+    tx: FenceTx,
+    row: OperationRow,
+    from: ExtensionOperationState,
+    to: ExtensionOperationState,
+    reason: ExtensionOperationReason | null,
+  ): Promise<void> {
+    const metadata: EventMetadata = { action: row.action, from, to };
+    if (reason !== null) metadata.reason = reason;
+    const outcome: AuditOutcome = to === 'FAILED' || to === 'AMBIGUOUS' ? 'FAILURE' : 'SUCCESS';
+    await this.audit.record(
+      {
+        actor: userActor(row.actorId),
+        action: AUDIT_ACTIONS.serverExtensionResult,
+        targetType: AUDIT_TARGET_TYPES.serverExtensionOperation,
+        targetId: row.id,
+        outcome,
+        requestId: row.requestId,
+        metadata,
+      },
+      tx,
+    );
+    await this.events.emit(
+      {
+        type: SYSTEM_EVENT_TYPES.serverExtensionOperationChanged,
+        targetType: AUDIT_TARGET_TYPES.serverExtensionOperation,
+        targetId: row.id,
+        actor: userActor(row.actorId),
+        requestId: row.requestId,
+        payload: metadata,
+      },
+      tx,
+    );
+  }
+
+  private authorityRefusal(error: unknown): ExtensionDispatchRefusal {
+    if (error instanceof ExtensionDomainError) {
+      if (error.code === 'ExtensionUnavailable') return 'CATALOG_UNAVAILABLE';
+      if (error.code === 'ExtensionQuarantined') return 'HOST_CUSTODY';
+    }
+    return 'AUTHORITY_LOST';
+  }
+
+  private contextRefusal(error: unknown): ExtensionDispatchRefusal {
+    if (error instanceof ExtensionDomainError) {
+      if (error.code === 'ExtensionRevisionStale') return 'CATALOG_STALE';
+      if (error.code === 'ExtensionQuarantined') return 'HOST_CUSTODY';
+      if (error.code === 'ExtensionApprovalRequired') return 'APPROVAL_REQUIRED';
+      if (error.code === 'ExtensionProfileUnsupported') return 'TARGET_CHANGED';
+      if (error.code === 'ExtensionTargetChanged') return 'TARGET_CHANGED';
+      if (error.code === 'ExtensionBusy') return 'TARGET_BUSY';
+      if (error.code === 'InsufficientResources') return 'INSUFFICIENT_RESOURCES';
+      if (error.code === 'ExtensionUnavailable') return 'CATALOG_UNAVAILABLE';
+    }
+    return 'CATALOG_UNAVAILABLE';
+  }
+}

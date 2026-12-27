@@ -305,7 +305,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(39);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(40);
     await expect(serversTableExists(databaseUrl)).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'audit_log')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'server_backups')).resolves.toBe(true);
@@ -369,6 +369,19 @@ describe('Database migrations (PostgreSQL e2e)', () => {
         'server_extension_operations_intent_hash_check',
       ),
     ).resolves.toBe(true);
+    await expect(
+      columnExists(databaseUrl, 'server_extension_operations', 'attempts'),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'server_extension_operations',
+        'server_extension_operations_attempts_check',
+      ),
+    ).resolves.toBe(true);
+    await expect(hasIndex(databaseUrl, 'server_extension_operations_watchdog_idx')).resolves.toBe(
+      true,
+    );
     await expect(
       columnExists(databaseUrl, 'offline_player_links', 'ascii_fold_name'),
     ).resolves.toBe(true);
@@ -485,6 +498,31 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       true,
     );
     await expect(hasModPermissionEnumValue(databaseUrl, 'SERVER_CONSOLE_READ')).resolves.toBe(true);
+  });
+
+  it('enforces the extension operation attempts bound with a check constraint', async () => {
+    const databaseUrl = await createBlankDatabase('extension_attempts');
+
+    await runProductionMigrations(databaseUrl, realMigrationsFolder);
+
+    await withDatabaseConnection(databaseUrl, async (sql) => {
+      const insert = (attempts: number) => sql`
+        INSERT INTO server_extension_operations (
+          id, server_id, enrollment_id, actor_id, idempotency_key, action,
+          package_id, release_id, state, reason, intent_hash, attempts
+        ) VALUES (
+          ${crypto.randomUUID()}, ${crypto.randomUUID()},
+          ${crypto.randomUUID()}, ${crypto.randomUUID()}, ${crypto.randomUUID()},
+          'install', ${crypto.randomUUID()}, ${crypto.randomUUID()}, 'ADMITTED',
+          NULL, ${'a'.repeat(64)}, ${attempts}
+        )
+      `;
+      await expect(insert(9)).rejects.toMatchObject({ code: '23514' });
+      await expect(insert(-1)).rejects.toMatchObject({ code: '23514' });
+      await insert(0);
+      await insert(8);
+      await sql`DELETE FROM server_extension_operations`;
+    });
   });
 
   it('enforces append-only audit_log and system_events at the database', async () => {
@@ -669,7 +707,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(39);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(40);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -681,7 +719,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       runProductionMigrations(databaseUrl, realMigrationsFolder),
     ]);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(39);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(40);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -711,7 +749,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(countRefreshTokens(databaseUrl)).resolves.toBe(1);
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(39);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(40);
     await expect(readServerAccessType(databaseUrl, serverId)).resolves.toBe('OPEN');
     await expect(hasAccessTypeEnum(databaseUrl)).resolves.toBe(true);
     await expect(hasServerAccessCheck(databaseUrl)).resolves.toBe(true);
@@ -734,7 +772,8 @@ describe('Database migrations (PostgreSQL e2e)', () => {
         !entry.tag.startsWith('0035_') &&
         !entry.tag.startsWith('0036_') &&
         !entry.tag.startsWith('0037_') &&
-        !entry.tag.startsWith('0038_'),
+        !entry.tag.startsWith('0038_') &&
+        !entry.tag.startsWith('0039_'),
     );
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-smtp-'));
     tempFolders.push(folder);
@@ -850,7 +889,8 @@ describe('Database migrations (PostgreSQL e2e)', () => {
         !entry.tag.startsWith('0035_') &&
         !entry.tag.startsWith('0036_') &&
         !entry.tag.startsWith('0037_') &&
-        !entry.tag.startsWith('0038_'),
+        !entry.tag.startsWith('0038_') &&
+        !entry.tag.startsWith('0039_'),
     );
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-webhook-'));
     tempFolders.push(folder);
