@@ -462,7 +462,8 @@ approval; keep all notification flags false.
 | `SERVER_EXTENSIONS_ENABLED` | `false` | exact `true`/`false` | Boot-only. Invalid disables and logs a static warning. Installs the exact-subtree `/api/servers/:id/extensions` pre-parser ingress, the ADMIN-only read routes, Swagger paths and `/api/info` `capabilities.servers.extensions` (`version: 1, manage: true, writes: boolean`). While off, every method/alias/encoding/preflight/HEAD under that subtree is a uniform bodyless `Cache-Control: no-store` 404 before body parsing/auth/throttle/DB/Docker/network. |
 | `SERVER_EXTENSIONS_WRITES_ENABLED` | `false` | exact `true`/`false` | Boot-only; requires the master flag. `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`, so effective writes stay `false` even when requested (static warning; every mutation shape including `POST /operations` remains a bodyless 404). Gate B increment 2 ships the flag-gated admission implementation in code only; keep both flags off. |
 | `SERVER_EXTENSIONS_CONTROL_DIR` | empty | canonical absolute path | Host custody mount (design `/run/minepanel/extensions-v1` from `/var/lib/minepanel/extensions-v1/control`), read-only for the backend. Empty leaves custody unconfigured (`not_enrolled`/`unavailable`); relative, `.`/`..` or trailing-slash values warn and disable custody. The base `docker-compose.yml` passes the variable through but must not mount the custody tree until Gates B–D pass (`check-deployment-contract.mjs` currently forbids `extensions-v1` there). |
-| `SERVER_EXTENSIONS_STATE_DIR` | empty | canonical absolute path | Host root of the private off-tree extension store (`<root>/<serverId>/packages/<packageId>/<sha256>.jar`, design §2.1). The networkless inspector binds only the exact sealed slot read-only; empty refuses inspection (`INSPECTOR_UNAVAILABLE`/`INVALID_REQUEST`). Base compose passes it through only; no mount is added while the flags stay off. |
+| `SERVER_EXTENSIONS_STATE_DIR` | empty | canonical absolute path | Host root of the private off-tree extension store (`<root>/<serverId>/packages/<packageId>/<sha256>.jar` and `<root>/<serverId>/ops/<opId>/journal.json`, design §2.1). The networkless inspector binds only the exact sealed slot read-only; the custody helper uses it as `/state:rw`; empty refuses inspection (`INSPECTOR_UNAVAILABLE`/`INVALID_REQUEST`) and intake (`CUSTODY_DIRS_UNAVAILABLE`). Base compose passes it through only; no mount is added while the flags stay off. |
+| `SERVER_EXTENSIONS_INBOX_DIR` | empty | canonical absolute path | Host root of the operator-curated read-only inbox (`<root>/<releaseId>.jar`, design `/var/lib/minepanel/extensions-v1/inbox`, root:minepanel-ext-ro `0440`). The custody helper binds only the exact approved leaf read-only during intake; empty refuses intake (`CUSTODY_DIRS_UNAVAILABLE`). Base compose passes it through only; no mount is added while the flags stay off. |
 | `EXTENSIONS_INSPECTOR_IMAGE` | empty | `<repo>@sha256:<64 hex>` | Digest-pinned helper image used for the one-shot networkless inspector container (`inspect` mode of the fs-helper binary). Tags, missing digests or whitespace are refused. Empty leaves the inspector unavailable; nothing runs while the flags are off. |
 
 Gate A ships migration `0037_extensions_gate_a.sql` (four tables: enrollments, sets, extensions,
@@ -486,8 +487,15 @@ digest-pinned networkless one-shot helper container (`inspect` mode, `:ro` slot 
 `1000:1000`, caps dropped, no-new-privileges, read-only rootfs, 16 MiB /tmp, 128 MiB / 0.5 vCPU /
 32 PIDs, 25 s hard deadline), proves image/labels/mounts and binds the bounded receipt to
 server/op/slot/digest/policy. With the flags off it returns `WRITES_DISABLED` before any
-filesystem, Docker or database work. No
-real worker process, intake/store/journal invocation, D-8 receipt, inventory
+filesystem, Docker or database work. Gate B increment 5 adds the host custody layout and the
+networkless helper `custody <intake|verify|journal>` mode (anchored dirfds under
+BENEATH/NO_SYMLINKS/NO_MAGICLINKS/NO_XDEV, exclusive `0600` staging, sealed `0400` off-tree
+store copy, strict bounded v1 journal with the backend seal) plus the flag-off
+`ExtensionsCustodyService` boundary, which derives the trusted request from committed DB state
+(operation row, host custody record, boot catalog approval, configured roots), invokes one
+networkless one-shot helper container and writes one coarse audit row (no digests/paths/bytes),
+holding no SQL lock across the helper call. It is not wired to any worker/effect path; no
+real worker process, D-8 receipt, inventory
 projection, prestart verifier or maintenance command exists yet. Admission honours drain, the
 worker lane ceiling and quarantine. Reciprocal fences still block lifecycle/
 backup, restore, file and RCON work on active extension operations, plus restore/file/delete

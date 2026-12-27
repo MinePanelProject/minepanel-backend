@@ -31,6 +31,13 @@ import {
 } from '../src/extensions/extensions.config';
 import { extensionsCorsDelegate, extensionsIngress } from '../src/extensions/extensions.ingress';
 import { SUPPORTED_EXTENSION_PROFILES } from '../src/extensions/extensions.profiles';
+import {
+  EXTENSIONS_CUSTODY_POLICY,
+  type ExtensionCustodyRequest,
+  extensionCustodyBinds,
+  extensionCustodyLabels,
+} from '../src/extensions/extensions-custody';
+import { ExtensionsCustodyService } from '../src/extensions/extensions-custody.service';
 import { ExtensionsDrainState } from '../src/extensions/extensions-drain';
 import { ExtensionsInspectorService } from '../src/extensions/extensions-inspector.service';
 import {
@@ -132,6 +139,9 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
   let writesOnApp: BuiltApp;
   let catalogApp: BuiltApp;
   let ipCounter = 0;
+  let custodyStateRoot = '/srv/minepanel/extensions-v1/state';
+  let custodyInboxRoot = '/srv/minepanel/extensions-v1/inbox';
+  const CUSTODY_HELPER_IMAGE = `ghcr.io/minepanelproject/minepanel-fs-helper@sha256:${'c'.repeat(64)}`;
 
   const nextIp = (): string => {
     ipCounter += 1;
@@ -144,6 +154,9 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       SERVER_EXTENSIONS_ENABLED: snapshot.enabled ? 'true' : 'false',
       SERVER_EXTENSIONS_WRITES_ENABLED: snapshot.writesEnabled ? 'true' : 'false',
       SERVER_EXTENSIONS_CONTROL_DIR: snapshot.controlDir ?? '',
+      SERVER_EXTENSIONS_STATE_DIR: custodyStateRoot,
+      SERVER_EXTENSIONS_INBOX_DIR: custodyInboxRoot,
+      EXTENSIONS_INSPECTOR_IMAGE: CUSTODY_HELPER_IMAGE,
       FS_DEPLOYMENT_ID: INSTALLATION_ID,
       SWAGGER_ENABLED: 'true',
       NODE_ENV: 'test',
@@ -550,6 +563,12 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
     };
     const catalogJson = JSON.stringify(catalog);
     const fixtureParent = await fsp.mkdtemp(path.join(os.tmpdir(), 'extensions-gate-bw-'));
+    custodyStateRoot = path.join(fixtureParent, 'state');
+    custodyInboxRoot = path.join(fixtureParent, 'inbox');
+    await fsp.mkdir(custodyStateRoot, { mode: 0o700 });
+    await fsp.chmod(custodyStateRoot, 0o700);
+    await fsp.mkdir(custodyInboxRoot, { mode: 0o711 });
+    await fsp.chmod(custodyInboxRoot, 0o711);
     const rootFor = async (name: string): Promise<string> => {
       const root = path.join(fixtureParent, name);
       await fsp.mkdir(root, { mode: 0o750 });
@@ -1376,5 +1395,188 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       SELECT state, reason FROM server_extension_operations WHERE id = ${operationId}
     `;
     expect(preserved[0]).toEqual({ state: 'FAILED', reason: 'HOST_DRAIN' });
+  });
+
+  it('builds the custody helper request from DB state and does zero work while flags are off', async () => {
+    // Flag-off: zero helper, DB, filesystem and audit work.
+    const staleId = uuid();
+    const offDocker = offApp.app.get(DockerService);
+    const offCreate = jest.spyOn(offDocker, 'createRestoreContainer');
+    const offResult = await offApp.app
+      .get(ExtensionsCustodyService)
+      .run({ operationId: staleId, verb: 'intake' });
+    expect(offResult).toEqual({ ok: false, refusal: 'WRITES_DISABLED' });
+    expect(offCreate).not.toHaveBeenCalled();
+    offApp.expectDbAndDockerSilent();
+    offCreate.mockRestore();
+
+    const writesOffDocker = writesOffApp.app.get(DockerService);
+    const writesOffCreate = jest.spyOn(writesOffDocker, 'createRestoreContainer');
+    const writesOffResult = await writesOffApp.app
+      .get(ExtensionsCustodyService)
+      .run({ operationId: staleId, verb: 'intake' });
+    expect(writesOffResult).toEqual({ ok: false, refusal: 'WRITES_DISABLED' });
+    expect(writesOffCreate).not.toHaveBeenCalled();
+    writesOffApp.expectDbAndDockerSilent();
+    writesOffCreate.mockRestore();
+    const offAudit = await ownerSql`SELECT 1 FROM audit_log WHERE target_id = ${staleId}`;
+    expect(offAudit.length).toBe(0);
+
+    // Admitted operation (real runtime-role app + real PG rows): the request is
+    // derived from committed DB state, host custody and the boot catalog.
+    const operationId = await admit();
+    const expectedRequest: ExtensionCustodyRequest = {
+      verb: 'intake',
+      serverId: fixture.serverId,
+      enrollmentId: fixture.enrollmentId,
+      operationId,
+      packageId: fixture.p1PackageId,
+      releaseId: fixture.p1ReleaseId,
+      sha256: sha(`${fixture.p1ReleaseId}-bytes`),
+      bytes: 1024,
+      phase: 'STAGED',
+      expected: null,
+      actual: null,
+      inboxRoot: custodyInboxRoot,
+      stateRoot: custodyStateRoot,
+    };
+    const docker = writesOnApp.app.get(DockerService);
+    const createSpy = jest
+      .spyOn(docker, 'createRestoreContainer')
+      .mockResolvedValue('custody-container-id');
+    const startSpy = jest.spyOn(docker, 'startContainer').mockResolvedValue(undefined);
+    const waitSpy = jest.spyOn(docker, 'waitRestoreContainer').mockResolvedValue({ exitCode: 0 });
+    const inspectSpy = jest.spyOn(docker, 'inspectRestoreContainer').mockResolvedValue({
+      id: 'custody-container-id',
+      image: CUSTODY_HELPER_IMAGE,
+      labels: { ...extensionCustodyLabels(expectedRequest) },
+      mounts: extensionCustodyBinds(expectedRequest).map((bind) => {
+        const first = bind.indexOf(':');
+        const last = bind.lastIndexOf(':');
+        return {
+          source: bind.slice(0, first),
+          destination: bind.slice(first + 1, last),
+          rw: bind.slice(last + 1) === 'rw',
+        };
+      }),
+      running: false,
+      status: 'exited',
+      startedAt: '2026-01-01T00:00:00.000000000Z',
+      pid: 0,
+      exitCode: 0,
+    });
+    const receipt = {
+      version: 1,
+      status: 'OK',
+      verb: 'intake',
+      policy: EXTENSIONS_CUSTODY_POLICY,
+      serverId: fixture.serverId,
+      enrollmentId: fixture.enrollmentId,
+      operationId,
+      packageId: fixture.p1PackageId,
+      sha256: expectedRequest.sha256,
+      bytes: expectedRequest.bytes,
+      inode: '12345',
+      device: '2049',
+      store: 'created',
+      journal: 'written',
+      phase: 'STAGED',
+    };
+    const logsSpy = jest
+      .spyOn(docker, 'readRestoreContainerLogs')
+      .mockResolvedValue(`2026-01-01T00:00:00Z ${JSON.stringify(receipt)}\n`);
+    const removeSpy = jest.spyOn(docker, 'removeContainer').mockResolvedValue(undefined);
+    const db = writesOnApp.app.get<DrizzleDB>(DRIZZLE);
+    const execSpy = jest.spyOn(db, 'execute');
+    const txSpy = jest.spyOn(db, 'transaction');
+    const execBefore = execSpy.mock.calls.length;
+    const txBefore = txSpy.mock.calls.length;
+    try {
+      const result = await writesOnApp.app
+        .get(ExtensionsCustodyService)
+        .run({ operationId, verb: 'intake' });
+      expect(result.ok).toBe(true);
+      if (result.ok && result.receipt.kind === 'intake') {
+        expect(result.receipt.sha256).toBe(expectedRequest.sha256);
+        expect(result.receipt.bytes).toBe(1024);
+        expect(result.receipt.inode).toBe('12345');
+        expect(result.receipt.store).toBe('created');
+        expect(result.receipt.journal).toBe('written');
+        expect(result.receipt.phase).toBe('STAGED');
+      }
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      // SAFETY: the custody service's only createRestoreContainer call passes a
+      // RestoreContainerSpec; the spy records the spec as the first argument.
+      const spec = createSpy.mock.calls[0]?.[0] as {
+        name: string;
+        image: string;
+        cmd: readonly string[];
+        env: Readonly<Record<string, string>>;
+        labels: Readonly<Record<string, string>>;
+        binds: readonly string[];
+        memoryBytes: number;
+        nanoCpus: number;
+        pidsLimit: number;
+      };
+      expect(spec.name).toBe(`minepanel-ext-custody-${operationId}`);
+      expect(spec.image).toBe(CUSTODY_HELPER_IMAGE);
+      expect(spec.cmd).toEqual(['custody', 'intake']);
+      expect(spec.binds).toEqual([
+        `${custodyInboxRoot}/${fixture.p1ReleaseId}.jar:/inbox/${fixture.p1ReleaseId}.jar:ro`,
+        `${custodyStateRoot}:/state:rw`,
+      ]);
+      expect(spec.labels).toEqual({ ...extensionCustodyLabels(expectedRequest) });
+      expect(spec.env.FS_CUSTODY_POLICY).toBe(EXTENSIONS_CUSTODY_POLICY);
+      expect(spec.env.FS_CUSTODY_SERVER_ID).toBe(fixture.serverId);
+      expect(spec.env.FS_CUSTODY_ENROLLMENT_ID).toBe(fixture.enrollmentId);
+      expect(spec.env.FS_CUSTODY_OPERATION_ID).toBe(operationId);
+      expect(spec.env.FS_CUSTODY_PACKAGE_ID).toBe(fixture.p1PackageId);
+      expect(spec.env.FS_CUSTODY_RELEASE_ID).toBe(fixture.p1ReleaseId);
+      expect(spec.env.FS_CUSTODY_SHA256).toBe(sha(`${fixture.p1ReleaseId}-bytes`));
+      expect(spec.env.FS_CUSTODY_BYTES).toBe('1024');
+      expect(spec.env.FS_CUSTODY_PHASE).toBe('STAGED');
+      expect(spec.env.FS_CUSTODY_DEADLINE_SECONDS).toBe('20');
+      expect(startSpy).toHaveBeenCalledWith('custody-container-id');
+      expect(waitSpy).toHaveBeenCalledWith('custody-container-id', 20_000);
+      expect(inspectSpy).toHaveBeenCalledWith('custody-container-id');
+      expect(logsSpy).toHaveBeenCalledWith(
+        'custody-container-id',
+        '2026-01-01T00:00:00.000000000Z',
+        4_096,
+      );
+      expect(removeSpy).toHaveBeenCalledWith('custody-container-id', true);
+      // No SQL transaction/lock is open across the helper call: exactly one
+      // bounded read completed before the helper was created.
+      expect(txSpy.mock.calls.length).toBe(txBefore);
+      expect(execSpy.mock.calls.length).toBe(execBefore + 1);
+      expect(execSpy.mock.invocationCallOrder[execBefore]).toBeLessThan(
+        createSpy.mock.invocationCallOrder[0],
+      );
+      // The audit projection is coarse: no digest, inode, path or byte count.
+      const auditRowsResult = await ownerSql<{ outcome: string; metadata: string }[]>`
+        SELECT outcome, metadata::text AS metadata FROM audit_log
+        WHERE target_id = ${operationId} AND action = 'server.extension.result'
+      `;
+      expect(auditRowsResult.length).toBe(1);
+      expect(auditRowsResult[0]?.outcome).toBe('SUCCESS');
+      expect(JSON.parse(auditRowsResult[0]?.metadata ?? '{}')).toEqual({
+        stage: 'custody',
+        verb: 'intake',
+        outcome: 'SUCCESS',
+        phase: 'STAGED',
+      });
+      const metadataText = auditRowsResult[0]?.metadata ?? '';
+      expect(metadataText).not.toContain(expectedRequest.sha256);
+      expect(metadataText).not.toContain('12345');
+      expect(metadataText).not.toContain(custodyStateRoot);
+      expect(metadataText).not.toContain('1024');
+    } finally {
+      createSpy.mockRestore();
+      startSpy.mockRestore();
+      waitSpy.mockRestore();
+      inspectSpy.mockRestore();
+      logsSpy.mockRestore();
+      removeSpy.mockRestore();
+    }
   });
 });

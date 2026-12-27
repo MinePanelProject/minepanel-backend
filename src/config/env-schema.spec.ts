@@ -95,6 +95,7 @@ describe('envSchema', () => {
       MINECRAFT_OFFLINE_PLAYER_LINKING_SERVER_IDS: '',
       SERVER_EXTENSIONS_CONTROL_DIR: '',
       SERVER_EXTENSIONS_STATE_DIR: '',
+      SERVER_EXTENSIONS_INBOX_DIR: '',
       EXTENSIONS_INSPECTOR_IMAGE: '',
     };
     expect(Object.keys(parseEnv(allProvided)).sort()).toEqual([...CONSUMED_ENV_KEYS].sort());

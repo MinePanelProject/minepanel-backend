@@ -3,6 +3,7 @@ pub mod archive;
 pub mod auth;
 pub mod backup;
 pub mod config;
+pub mod custody;
 pub mod download;
 pub mod extract;
 pub mod files;

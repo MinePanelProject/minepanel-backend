@@ -217,6 +217,18 @@ pub fn rename_no_replace(
     rename_with_flags(root, source, destination, libc::RENAME_NOREPLACE)
 }
 
+/// Atomically replaces `destination` with `source`. Callers must have proved
+/// the existing destination is theirs to replace (the custody journal path
+/// validates the existing sealed journal before any replace); nothing else in
+/// the helper may publish with a replacing rename.
+pub fn rename_replace(
+    root: BorrowedFd<'_>,
+    source: &RelativePath,
+    destination: &RelativePath,
+) -> Result<(), PathError> {
+    rename_with_flags(root, source, destination, 0)
+}
+
 fn rename_with_flags(
     root: BorrowedFd<'_>,
     first: &RelativePath,
@@ -441,6 +453,21 @@ mod tests {
         assert_eq!(
             fs::read(root.path.join("absent")).expect("published"),
             b"source"
+        );
+        assert!(!root.path.join("source").exists());
+    }
+
+    #[test]
+    fn rename_replace_atomically_replaces_an_existing_destination() {
+        let root = Root::new();
+        fs::write(root.path.join("source"), b"new").expect("source");
+        fs::write(root.path.join("destination"), b"old").expect("destination");
+        let source = RelativePath::parse("source").expect("source path");
+        let destination = RelativePath::parse("destination").expect("destination path");
+        rename_replace(root.file.as_fd(), &source, &destination).expect("replace");
+        assert_eq!(
+            fs::read(root.path.join("destination")).expect("destination"),
+            b"new"
         );
         assert!(!root.path.join("source").exists());
     }

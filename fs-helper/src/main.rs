@@ -14,6 +14,7 @@ use minepanel_fs_helper::agent::{self, AgentRequest, AgentVerb};
 use minepanel_fs_helper::auth::is_authorized;
 use minepanel_fs_helper::backup::{cancel, capacity, create, status as backup_status};
 use minepanel_fs_helper::config::Config;
+use minepanel_fs_helper::custody;
 use minepanel_fs_helper::download::DownloadState;
 use minepanel_fs_helper::download::{
     archive, capabilities as download_capabilities, verify as verify_artifact,
@@ -47,6 +48,9 @@ async fn main() {
     }
     if mode.as_deref() == Some("inspect") {
         std::process::exit(run_inspect(args.collect()));
+    }
+    if mode.as_deref() == Some("custody") {
+        std::process::exit(run_custody(args.collect()));
     }
     if mode.as_deref() == Some("files")
         || std::env::var("FS_HELPER_MODE").ok().as_deref() == Some("files")
@@ -392,6 +396,41 @@ fn run_inspect(args: Vec<String>) -> i32 {
         }
         Err(refusal) => {
             println!("{}", inspect::refusal_json(refusal));
+            1
+        }
+    }
+}
+
+fn run_custody(args: Vec<String>) -> i32 {
+    if args.len() != 1 {
+        eprintln!("custody mode requires exactly one verb (intake, verify, journal)");
+        return 2;
+    }
+    if unsafe { libc::geteuid() } != 1000 || unsafe { libc::getegid() } != 1000 {
+        eprintln!("custody mode requires uid:gid 1000:1000");
+        return 2;
+    }
+    let verb = args[0].as_str();
+    let request = match custody::parse_request(verb, &|name| std::env::var(name).ok()) {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("custody configuration error: {message}");
+            return 2;
+        }
+    };
+    match custody::run(&request) {
+        Ok(outcome) => match custody::receipt_ok_json(&request, &outcome) {
+            Ok(line) => {
+                println!("{line}");
+                0
+            }
+            Err(_) => {
+                eprintln!("custody receipt serialization failed");
+                2
+            }
+        },
+        Err(refusal) => {
+            println!("{}", custody::refusal_json(refusal));
             1
         }
     }

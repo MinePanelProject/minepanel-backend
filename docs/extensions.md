@@ -55,8 +55,9 @@ Not installed in Gate A (Gates B–D):
 | `SERVER_EXTENSIONS_ENABLED` | `false` | Exact `true`/`false` master flag for the subtree, controller, Swagger, capability and custody checks. Any other value disables the feature and logs a static warning. |
 | `SERVER_EXTENSIONS_WRITES_ENABLED` | `false` | Exact `true`/`false` write request. Requires the master flag; `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`, so effective `writesEnabled` stays `false` even when requested (static warning; all mutation shapes remain a bodyless 404). Any invalid value disables writes with a static warning. |
 | `SERVER_EXTENSIONS_CONTROL_DIR` | empty | Canonical absolute host path mounted read-only for custody (design: `/run/minepanel/extensions-v1`, host source `/var/lib/minepanel/extensions-v1/control`). Relative, non-canonical (`.`, `..`, trailing slash, surrounding whitespace) values warn and leave custody `unavailable` (`503 ExtensionUnavailable`). |
-| `SERVER_EXTENSIONS_STATE_DIR` | empty | Canonical absolute host root of the private off-tree store (`<root>/<serverId>/packages/<packageId>/<sha256>.jar`). Used only to derive the exact sealed slot path the inspector runner mounts read-only; passthrough only in Compose, no mount while the flags stay off. |
-| `EXTENSIONS_INSPECTOR_IMAGE` | empty | Digest-pinned helper image `<repo>@sha256:<64 hex>` for the one-shot networkless inspector container (`inspect` mode). Tags/uppercase digests/whitespace are refused; empty leaves the runner `INSPECTOR_UNAVAILABLE`. |
+| `SERVER_EXTENSIONS_STATE_DIR` | empty | Canonical absolute host root of the private off-tree store (`<root>/<serverId>/packages/<packageId>/<sha256>.jar` and `<root>/<serverId>/ops/<opId>/journal.json`). Used to derive the exact sealed slot the inspector runner mounts read-only and, for the custody helper, as the `/state:rw` root. Passthrough only in Compose, no mount while the flags stay off. |
+| `SERVER_EXTENSIONS_INBOX_DIR` | empty | Canonical absolute host root of the operator-curated read-only inbox (`<root>/<releaseId>.jar`, design `/var/lib/minepanel/extensions-v1/inbox`). The custody helper binds only the exact approved leaf read-only during intake; empty refuses intake (`CUSTODY_DIRS_UNAVAILABLE`). Passthrough only in Compose, no mount while the flags stay off. |
+| `EXTENSIONS_INSPECTOR_IMAGE` | empty | Digest-pinned helper image `<repo>@sha256:<64 hex>` for the one-shot networkless helper containers (`inspect` mode and the `custody intake|verify|journal` mode). Tags/uppercase digests/whitespace are refused; empty leaves the runners `INSPECTOR_UNAVAILABLE` / `HELPER_UNAVAILABLE`. |
 
 `resolveExtensionsBootSnapshot` freezes `enabled`, `writesRequested`, effective `writesEnabled`,
 `controlDir` and static warnings once at boot and is shared by `main.ts`, `AppModule`,
@@ -552,10 +553,41 @@ bounded seams delivered so far:
   Real Docker invocation of the inspector image (built helper image + Pi container run) is NOT
   yet exercised: the runner is unit-tested with the Docker seam mocked, and the helper
   inspection mode is covered by Rust offline fixtures (`fs-helper/tests/inspect_fixture.rs`).
+- **Host custody intake/store/journal (increment 5, flag-off, NOT wired to any effect path):**
+  `fs-helper/src/custody.rs` adds one-shot mode `custody <intake|verify|journal>` (same
+  `minepanel-fs-helper` binary; no network, socket, DB or game mounts; requires uid:gid
+  `1000:1000`). Every path is derived from validated canonical roots (`FS_CUSTODY_INBOX_ROOT`
+  default `/inbox`, `FS_CUSTODY_STATE_ROOT` default `/state`) plus canonical UUIDv4 IDs and a
+  lowercase SHA-256; every lookup uses the shared `openat2` BENEATH|NO_SYMLINKS|NO_MAGICLINKS|
+  NO_XDEV wrapper, `fstat` identity/one-link/mode checks, `mkdirat`-created `0700` worker dirs
+  and `renameat2` (`RENAME_NOREPLACE` publish, validated replace for journal phase updates).
+  Intake opens `<releaseId>.jar` by dirfd, validates length/regular/one-link/no-write before
+  copying, streams into the exclusive `0600` staging slot
+  `<state>/<serverId>/.minepanel-tmp/<opId>/package.jar` while counting SHA-256, refuses
+  mismatch/drift/churn, fsyncs and seals `0400`, publishes by `renameat2 NOREPLACE` to
+  `<state>/<serverId>/packages/<packageId>/<sha256>.jar` (never overwrites) and rehashes the
+  published leaf; `verify` re-hashes the retained sealed copy with no inbox/archive fallback;
+  `journal` writes the strict bounded v1 JSON journal (`<state>/<serverId>/ops/<opId>/
+  journal.json`, `0600`) with server/enrollment/op, expected/actual orientation inode+digest,
+  durable phase and the same seal payload as the backend
+  (`createSealedJournal`/`parseExtensionJournal`), refusing over-size, malformed, non-canonical,
+  bad-seal, foreign-identity and phase-regressing journals, with fsync of the file and both
+  parents. The shared fixture `fs-helper/tests/fixtures/extensions-custody-journal-v1.json`
+  locks the Rust writer to the backend parser. `src/extensions/extensions-custody.ts` is the
+  typed contract (env, labels, binds, container proof, strict per-verb receipt parser, helper
+  refusal map); `ExtensionsCustodyService` builds the request from committed DB state
+  (operation row: server/enrollment/operation/package/release), the host custody record, the
+  boot catalog approval and the configured roots, runs one networkless one-shot helper container
+  (`custody <verb>`; `intake` binds only `<inbox>/<releaseId>.jar:/inbox/<releaseId>.jar:ro`
+  plus `<state>:/state:rw`, `verify`/`journal` only the state root) and writes one coarse
+  audit row (`server.extension.result`, metadata `stage/verb/outcome/phase|reason`) with no
+  digest, inode, path or byte count. It holds no SQL transaction or lock across the helper call
+  (one bounded read completes first), is not wired into the worker/effect path and returns
+  `WRITES_DISABLED` with zero DB/control-dir/Docker/audit work while the flags are off.
 
-Not installed yet in Gate B (remaining blockers): real worker/effect dispatch that invokes the
-intake/store/journal with host dirfds/openat2, the runner from the worker effect path and a real
-Docker/Pi inspector container fixture,
+Not installed yet in Gate B (remaining blockers): wiring the custody intake/store/journal
+runner into the worker/effect dispatch (real worker process), the real-Docker/Pi inspector and
+custody container fixtures,
 terminal `PUBLISH_INTENT → SUCCEEDED` inventory projection and durable receipt/checkpoint
 evidence, live refresh-row recheck and 250 ms freshness enforcement at the real effect start;
 real prestart verifier wiring into `assertStartInTx`/lifecycle (enrolled targets stay fail-closed
@@ -567,8 +599,8 @@ review.
 
 ## Remaining gates (not started here)
 
-- **Gate B:** flag-off write path — remaining work: worker/effect dispatch that actually executes
-  intake/store/journal/inspector and D-8 verification, terminal inventory projection, real
+- **Gate B:** flag-off write path — remaining work: wiring the custody intake/store/journal mode
+  and inspector into a real worker/effect dispatch, terminal inventory projection, real
   prestart verifier wiring and lifecycle start gates, D-8 receipt persistence/rollback/update/remove
   wiring, live refresh/250 ms freshness enforcement at the effect start, durable operator drain and
   the operator `extensions-maintenance` command/de-enrollment/tombstone flow, full artifact/host

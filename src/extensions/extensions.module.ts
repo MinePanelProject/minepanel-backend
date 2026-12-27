@@ -9,6 +9,7 @@ import { SystemEventsModule } from 'src/system-events/system-events.module';
 import { EXTENSIONS_BOOT_SNAPSHOT, type ExtensionsBootSnapshot } from './extensions.config';
 import { ExtensionsController } from './extensions.controller';
 import { ExtensionsService } from './extensions.service';
+import { ExtensionsCustodyService } from './extensions-custody.service';
 import { ExtensionsDrainState } from './extensions-drain';
 import { ExtensionsFenceService } from './extensions-fence.service';
 import { ExtensionsInspectorService } from './extensions-inspector.service';
@@ -40,6 +41,7 @@ export class ExtensionsModule {
         ExtensionsOperationsService,
         ExtensionsWorkerService,
         ExtensionsInspectorService,
+        ExtensionsCustodyService,
         RefreshSessionVerifier,
       ],
       exports: [
@@ -49,6 +51,7 @@ export class ExtensionsModule {
         ExtensionsDrainState,
         ExtensionsWorkerService,
         ExtensionsInspectorService,
+        ExtensionsCustodyService,
       ],
     };
   }
