@@ -25,6 +25,7 @@ const requiredScripts = [
   'hooks:install',
   'hooks:check',
   'extensions:maintenance',
+  'extensions:worker',
   'db:migrate',
 ];
 

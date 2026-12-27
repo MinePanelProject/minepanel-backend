@@ -33,6 +33,7 @@ import {
   resolveExtensionsMaintenanceEnv,
 } from './extensions-maintenance';
 import {
+  type ExtensionsDrainDependencies,
   type ExtensionsMaintenanceDrainResult,
   type ExtensionsMaintenanceTargetResult,
   runExtensionsDurableDrain,
@@ -181,6 +182,35 @@ const defaultRunTarget = async (
   }
 };
 
+export interface ExtensionsDrainRuntimeDependencies {
+  readonly db: DrizzleDB;
+  readonly worker: Pick<ExtensionsWorkerService, 'runWatchdog'>;
+  readonly effect: Pick<ExtensionsEffectService, 'executeOperation'>;
+  readonly limit: number;
+}
+
+/**
+ * Adapts the landed worker/effect services to the durable drain contract so
+ * both the one-shot maintenance command and the long-lived worker lane call
+ * exactly the same effect path.
+ */
+export const buildExtensionsDrainDependencies = (
+  input: ExtensionsDrainRuntimeDependencies,
+): ExtensionsDrainDependencies => ({
+  db: input.db,
+  worker: {
+    runWatchdog: (limit?: number) => input.worker.runWatchdog(limit),
+  },
+  effect: {
+    executeOperation: async (operationId: string) => {
+      const outcome = await input.effect.executeOperation(operationId);
+      if (outcome.ok) return { ...outcome, state: 'SUCCEEDED' as const };
+      return outcome;
+    },
+  },
+  limit: input.limit,
+});
+
 const defaultRunDrain = async (
   command: ExtensionsMaintenanceDrainCommand,
   source: ExtensionsMaintenanceEnvSource,
@@ -196,20 +226,9 @@ const defaultRunDrain = async (
     const db = app.get<DrizzleDB>(DRIZZLE);
     const worker = app.get(ExtensionsWorkerService);
     const effect = app.get(ExtensionsEffectService);
-    return await runExtensionsDurableDrain({
-      db,
-      worker: {
-        runWatchdog: (limit?: number) => worker.runWatchdog(limit),
-      },
-      effect: {
-        executeOperation: async (operationId: string) => {
-          const outcome = await effect.executeOperation(operationId);
-          if (outcome.ok) return { ...outcome, state: 'SUCCEEDED' as const };
-          return outcome;
-        },
-      },
-      limit: command.limit,
-    });
+    return await runExtensionsDurableDrain(
+      buildExtensionsDrainDependencies({ db, worker, effect, limit: command.limit }),
+    );
   } finally {
     await app.close().catch(() => undefined);
   }
