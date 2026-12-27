@@ -336,6 +336,9 @@ const envFields = {
     .default('false')
     .catch('false'),
   SERVER_EXTENSIONS_CONTROL_DIR: z.string().optional(),
+  SERVER_EXTENSIONS_STATE_DIR: z.string().optional(),
+  SERVER_EXTENSIONS_INBOX_DIR: z.string().optional(),
+  EXTENSIONS_INSPECTOR_IMAGE: z.string().optional(),
   SERVER_FILE_MANAGER_ENABLED: z
     .enum(['true', 'false'], {
       message: 'SERVER_FILE_MANAGER_ENABLED must be exactly "true" or "false"',
@@ -429,6 +432,9 @@ export const CONSUMED_ENV_KEYS = [
   'SERVER_EXTENSIONS_ENABLED',
   'SERVER_EXTENSIONS_WRITES_ENABLED',
   'SERVER_EXTENSIONS_CONTROL_DIR',
+  'SERVER_EXTENSIONS_STATE_DIR',
+  'SERVER_EXTENSIONS_INBOX_DIR',
+  'EXTENSIONS_INSPECTOR_IMAGE',
   'SERVER_NOTIFICATIONS_ENABLED',
   'SERVER_NOTIFICATIONS_SMTP_ENABLED',
   'SERVER_NOTIFICATIONS_WEBHOOK_ENABLED',

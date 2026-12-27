@@ -14,12 +14,15 @@ use minepanel_fs_helper::agent::{self, AgentRequest, AgentVerb};
 use minepanel_fs_helper::auth::is_authorized;
 use minepanel_fs_helper::backup::{cancel, capacity, create, status as backup_status};
 use minepanel_fs_helper::config::Config;
+use minepanel_fs_helper::custody;
 use minepanel_fs_helper::download::DownloadState;
 use minepanel_fs_helper::download::{
     archive, capabilities as download_capabilities, verify as verify_artifact,
 };
 use minepanel_fs_helper::extract::{self, TrustedExtract};
 use minepanel_fs_helper::hostverify::{self, HostVerifyRequest};
+use minepanel_fs_helper::inspect;
+use minepanel_fs_helper::prestart;
 use minepanel_fs_helper::probe::{healthz, probe, startup_readiness, version, AppState};
 use minepanel_fs_helper::store::Store;
 use std::sync::Arc;
@@ -43,6 +46,18 @@ async fn main() {
     }
     if mode.as_deref() == Some("host-verify") {
         std::process::exit(run_host_verify(args.collect()));
+    }
+    if mode.as_deref() == Some("inspect") {
+        std::process::exit(run_inspect(args.collect()));
+    }
+    if mode.as_deref() == Some("custody") {
+        std::process::exit(run_custody(args.collect()));
+    }
+    if mode.as_deref() == Some("prestart") {
+        std::process::exit(run_prestart(args.collect()));
+    }
+    if mode.as_deref() == Some("verify-pair") {
+        std::process::exit(run_verify_pair(args.collect()));
     }
     if mode.as_deref() == Some("files")
         || std::env::var("FS_HELPER_MODE").ok().as_deref() == Some("files")
@@ -344,6 +359,163 @@ fn root_path(name: &str, default: &str) -> Result<std::path::PathBuf, String> {
         return Err(format!("{name} is invalid"));
     }
     Ok(std::path::PathBuf::from(value))
+}
+
+fn run_inspect(args: Vec<String>) -> i32 {
+    if !args.is_empty() {
+        eprintln!("inspect mode takes no arguments");
+        return 2;
+    }
+    if unsafe { libc::geteuid() } != 1000 || unsafe { libc::getegid() } != 1000 {
+        eprintln!("inspect mode requires uid:gid 1000:1000");
+        return 2;
+    }
+    let request = match inspect::parse_request(&|name| std::env::var(name).ok()) {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("inspect configuration error: {message}");
+            return 2;
+        }
+    };
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(inspect::parse_deadline_seconds(
+            std::env::var("FS_INSPECT_DEADLINE_SECONDS").ok(),
+        ));
+    match inspect::inspect_request(&request) {
+        Ok(outcome) => {
+            if std::time::Instant::now() > deadline {
+                println!(
+                    "{}",
+                    inspect::refusal_json(inspect::InspectRefusal::SlotChanged)
+                );
+                return 1;
+            }
+            match inspect::receipt_ok_json(&request, &outcome) {
+                Ok(line) => {
+                    println!("{line}");
+                    0
+                }
+                Err(_) => {
+                    eprintln!("inspect receipt serialization failed");
+                    2
+                }
+            }
+        }
+        Err(refusal) => {
+            println!("{}", inspect::refusal_json(refusal));
+            1
+        }
+    }
+}
+
+fn run_custody(args: Vec<String>) -> i32 {
+    if args.len() != 1 {
+        eprintln!("custody mode requires exactly one verb (intake, verify, journal, publish)");
+        return 2;
+    }
+    if unsafe { libc::geteuid() } != 1000 || unsafe { libc::getegid() } != 1000 {
+        eprintln!("custody mode requires uid:gid 1000:1000");
+        return 2;
+    }
+    let verb = args[0].as_str();
+    let request = match custody::parse_request(verb, &|name| std::env::var(name).ok()) {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("custody configuration error: {message}");
+            return 2;
+        }
+    };
+    match custody::run(&request) {
+        Ok(outcome) => match custody::receipt_ok_json(&request, &outcome) {
+            Ok(line) => {
+                println!("{line}");
+                0
+            }
+            Err(_) => {
+                eprintln!("custody receipt serialization failed");
+                2
+            }
+        },
+        Err(refusal) => {
+            println!("{}", custody::refusal_json(refusal));
+            1
+        }
+    }
+}
+
+fn run_prestart(args: Vec<String>) -> i32 {
+    if !args.is_empty() {
+        eprintln!("prestart mode takes no arguments");
+        return 2;
+    }
+    if unsafe { libc::geteuid() } != 1000 || unsafe { libc::getegid() } != 1000 {
+        eprintln!("prestart mode requires uid:gid 1000:1000");
+        return 2;
+    }
+    let request = match prestart::parse_request(&|name| std::env::var(name).ok()) {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("prestart configuration error: {message}");
+            return 2;
+        }
+    };
+    match prestart::run(&request) {
+        Ok(outcome) => match prestart::receipt_ok_json(&request, &outcome) {
+            Ok(line) => {
+                println!("{line}");
+                0
+            }
+            Err(_) => {
+                eprintln!("prestart receipt serialization failed");
+                2
+            }
+        },
+        Err(refusal) => {
+            println!("{}", prestart::refusal_json(refusal));
+            1
+        }
+    }
+}
+
+fn run_verify_pair(args: Vec<String>) -> i32 {
+    if !args.is_empty() {
+        eprintln!("verify-pair mode takes no arguments");
+        return 2;
+    }
+    if unsafe { libc::geteuid() } != 1000 || unsafe { libc::getegid() } != 1000 {
+        eprintln!("verify-pair mode requires uid:gid 1000:1000");
+        return 2;
+    }
+    let request = match minepanel_fs_helper::verify::parse_pair_verify_request(&|name| {
+        std::env::var(name).ok()
+    }) {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("verify-pair configuration error: {message}");
+            return 2;
+        }
+    };
+    match minepanel_fs_helper::verify::run_pair_verify(&request) {
+        Ok(outcome) => {
+            match minepanel_fs_helper::verify::pair_verify_receipt_ok_json(&request, &outcome) {
+                Ok(line) => {
+                    println!("{line}");
+                    0
+                }
+                Err(_) => {
+                    eprintln!("verify-pair receipt serialization failed");
+                    2
+                }
+            }
+        }
+        Err(refusal) => {
+            println!(
+                "{}",
+                minepanel_fs_helper::verify::pair_verify_refusal_json(&refusal)
+            );
+            1
+        }
+    }
 }
 
 fn run_agent(args: Vec<String>) -> i32 {

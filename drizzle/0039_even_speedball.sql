@@ -1,0 +1,3 @@
+ALTER TABLE "server_extension_operations" ADD COLUMN "attempts" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
+CREATE INDEX "server_extension_operations_watchdog_idx" ON "server_extension_operations" USING btree ("deadline_at","id") WHERE "server_extension_operations"."deadline_at" IS NOT NULL AND "server_extension_operations"."state" IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING');--> statement-breakpoint
+ALTER TABLE "server_extension_operations" ADD CONSTRAINT "server_extension_operations_attempts_check" CHECK ("server_extension_operations"."attempts" >= 0 AND "server_extension_operations"."attempts" <= 8);

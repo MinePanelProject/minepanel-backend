@@ -506,6 +506,15 @@ export class BackupsService implements OnModuleInit {
     });
     if (started === undefined) return;
 
+    if (this.extensionsFence !== undefined) {
+      try {
+        await this.extensionsFence.assertBackupCustody(row.serverId);
+      } catch {
+        await this.finalizeFailure(backupId, 'EXTENSION_REFUSED', ['RUNNING']);
+        return;
+      }
+    }
+
     let status: BackupStatusPayload;
     try {
       status = await this.helperClient.create({

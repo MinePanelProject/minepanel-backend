@@ -2,6 +2,7 @@
 export const EXTENSIONS_READ_USER_LIMIT = 6;
 export const EXTENSIONS_READ_HOST_LIMIT = 12;
 export const EXTENSIONS_READ_SOURCE_LIMIT = 12;
+export const EXTENSIONS_WRITE_USER_LIMIT = 3;
 export const EXTENSIONS_RATE_WINDOW_MS = 60_000;
 export const EXTENSIONS_MAX_RATE_BUCKETS = 1024;
 
@@ -63,5 +64,19 @@ export class ExtensionsReadBudget {
     const host = this.chargeOne(`host:${hostKey}`, EXTENSIONS_READ_HOST_LIMIT, now);
     if (!host.allowed) return host;
     return this.chargeOne(`source:${sourceKey}`, EXTENSIONS_READ_SOURCE_LIMIT, now);
+  }
+
+  /**
+   * Mutation HTTP budget: 3 writes/min per authenticated user plus the shared
+   * 12/min/source total bucket (design §5). Replays consume this budget only;
+   * no bucket is evicted while live (bounded 1,024 keys).
+   */
+  chargeWrite(userId: string, hostKey: string, sourceKey: string): ExtensionsReadBudgetResult {
+    const now = this.monotonicNow();
+    const user = this.chargeOne(`write-user:${userId}`, EXTENSIONS_WRITE_USER_LIMIT, now);
+    if (!user.allowed) return user;
+    const source = this.chargeOne(`source:${sourceKey}`, EXTENSIONS_READ_SOURCE_LIMIT, now);
+    if (!source.allowed) return source;
+    return this.chargeOne(`host:${hostKey}`, EXTENSIONS_READ_HOST_LIMIT, now);
   }
 }

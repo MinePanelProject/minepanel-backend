@@ -225,9 +225,15 @@ persistence, evidence, budgets and runbooks: [docs/offline-player-uuid-linking.m
 Item 14 plugin/mod management is behind boot-only `SERVER_EXTENSIONS_ENABLED=false` and
 `SERVER_EXTENSIONS_WRITES_ENABLED=false` (exact `true`/`false`; invalid disables with a static
 warning). Gate A installs the flag-off contract only: schema/grants, host custody reader,
-pre-parser ingress, ADMIN-only read routes and reciprocal fences. No write path, intake, worker or
-enrollment exists yet; effective writes stay disabled and every mutation shape is a bodyless
-`no-store` 404, even if the writes flag is requested.
+pre-parser ingress, ADMIN-only read routes and reciprocal fences. Gate B increment 2 adds the
+flag-gated `POST /api/servers/:id/extensions/operations` admission code behind the boot snapshot;
+`EXTENSIONS_WRITE_PATH_INSTALLED=false` keeps effective writes disabled in shipped config, so no
+effective write path/intake/worker/enrollment exists and every mutation shape is still a bodyless
+`no-store` `404` even if the writes flag is requested. When a test snapshot enables the write path,
+the mutation route additionally requires a live matching refresh cookie (`RefreshSessionVerifier`,
+invalid/expired → `401`) before DB-fresh ADMIN/visibility and canonical UUID `Idempotency-Key` /
+strong `If-Match` admission; authorization ordering remains hidden/absent `404` before non-ADMIN
+`403` and the same transaction records `server.extension.intent` + `operation.changed`.
 
 Authorization is **ADMIN only**, even for reads, with the existing DB-current ACTIVE/non-recovery
 authority and shared visibility ordering (`queryCallerPolicySnapshot`, no MOD permission):
@@ -240,7 +246,7 @@ inventory and approved release projections (no digest/path/source), and
 (no admin browse/recovery). The `/api/servers/:id/extensions` subtree is intercepted before body
 parsers/auth/throttle/DB/Docker; while master is off it is a uniform bodyless `no-store` `404`
 with zero route-attributable work, and `/api/info` omits `capabilities.servers.extensions`
-(advertised only when master is on; `writes` is the effective flag, `false` in Gate A).
+(advertised only when master is on; `writes` is the effective flag, `false` in shipped config).
 
 Reciprocal fences block conflicting work on an active extension operation (lifecycle start/
 restart, restore-owned start, manual/scheduled backup, restore, file enrollment/create/delete,

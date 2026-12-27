@@ -1,12 +1,17 @@
 # Extensions (plugin/mod management, Item 14) — Gate A flag-off contract
 
-Status: **Gate A implementation in progress, flag-off, not merged, not VERIFIED**. Design rev 2
+Status: **Gate A merged, Gate B in progress (flag-off, not merged, not VERIFIED)**. Design rev 2
 adopted 2026-12-26
 (`plans/minepanel-phase3-item14-plugin-mod-management-design-20261226.md`; Argus re-review ADOPT
 0 P0/0 P1/5 P2). `SPEC.md` remains the contract authority; this document describes the Gate A
-seam only (proof seams, schema/grants, policy, ingress/status and reciprocal fences). No write
-path, operation admission, artifact intake, worker or deployment exists yet: Gates B–D are
-remaining. All flags default `false`; nothing is enabled, deployed or exposed.
+seam plus the Gate B flag-off increments delivered so far. Gate B is **not complete**: the
+Operations write path admission (`POST P/operations`, replay/conflict, persistence, audit/event,
+budgets and retention cleanup), the worker/effect state machine, prestart verifier, D-8 receipt
+wiring and the operator `extensions-maintenance` command with its durable out-of-process drain
+are implemented behind the flag-off boot snapshot (increments 2–10), while the real-Docker
+inspector/custody/prestart helper fixtures and the independent review remain; PG17 e2e
+evidence and real helper-lock coexistence are recorded in increment 11. All flags default `false`;
+`EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`; nothing is enabled, deployed or exposed.
 
 ## What Gate A installs and what it does not
 
@@ -50,8 +55,11 @@ Not installed in Gate A (Gates B–D):
 | Variable | Default | Notes |
 |---|---|---|
 | `SERVER_EXTENSIONS_ENABLED` | `false` | Exact `true`/`false` master flag for the subtree, controller, Swagger, capability and custody checks. Any other value disables the feature and logs a static warning. |
-| `SERVER_EXTENSIONS_WRITES_ENABLED` | `false` | Exact `true`/`false` write request. Requires the master flag; in Gate A it is parsed and warns that no write path is installed, and effective `writesEnabled` remains `false`. Any invalid value disables writes with a static warning. |
+| `SERVER_EXTENSIONS_WRITES_ENABLED` | `false` | Exact `true`/`false` write request. Requires the master flag; `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`, so effective `writesEnabled` stays `false` even when requested (static warning; all mutation shapes remain a bodyless 404). Any invalid value disables writes with a static warning. |
 | `SERVER_EXTENSIONS_CONTROL_DIR` | empty | Canonical absolute host path mounted read-only for custody (design: `/run/minepanel/extensions-v1`, host source `/var/lib/minepanel/extensions-v1/control`). Relative, non-canonical (`.`, `..`, trailing slash, surrounding whitespace) values warn and leave custody `unavailable` (`503 ExtensionUnavailable`). |
+| `SERVER_EXTENSIONS_STATE_DIR` | empty | Canonical absolute host root of the private off-tree store (`<root>/<serverId>/packages/<packageId>/<sha256>.jar` and `<root>/<serverId>/ops/<opId>/journal.json`). Used to derive the exact sealed slot the inspector runner mounts read-only and, for the custody helper, as the `/state:rw` root. Passthrough only in Compose, no mount while the flags stay off. |
+| `SERVER_EXTENSIONS_INBOX_DIR` | empty | Canonical absolute host root of the operator-curated read-only inbox (`<root>/<releaseId>.jar`, design `/var/lib/minepanel/extensions-v1/inbox`). The custody helper binds only the exact approved leaf read-only during intake; empty refuses intake (`CUSTODY_DIRS_UNAVAILABLE`). Passthrough only in Compose, no mount while the flags stay off. |
+| `EXTENSIONS_INSPECTOR_IMAGE` | empty | Digest-pinned helper image `<repo>@sha256:<64 hex>` for the one-shot networkless helper containers (`inspect` mode and the `custody intake|verify|journal` mode). Tags/uppercase digests/whitespace are refused; empty leaves the runners `INSPECTOR_UNAVAILABLE` / `HELPER_UNAVAILABLE`. |
 
 `resolveExtensionsBootSnapshot` freezes `enabled`, `writesRequested`, effective `writesEnabled`,
 `controlDir` and static warnings once at boot and is shared by `main.ts`, `AppModule`,
@@ -113,6 +121,7 @@ returns `401`. `PLUGIN_MANAGEMENT`, ownership, roles and file-manager grants con
 |---|---|
 | `GET P` | `200 {version:1,profile,availability,inventoryRevision,items,approvedReleases}`. `profile` is `paper\|fabric\|null`; `availability` is `ready\|not_enrolled\|unsupported\|busy\|quarantined\|unavailable`. `items` `{packageId,releaseId,state,rollback}` (≤24, sorted by `packageId`), rollback null or `{releaseId,enabled,backupId}` only with checkpoint evidence; `approvedReleases` `{packageId,releaseId,version,bytes,requires,conflicts}` (≤24, sorted by IDs, base pins omitted). `inventoryRevision` is 64 lowercase hex bound to enrollment, binding generation, set revision and catalog SHA-256, or `null` without a reconciled baseline. |
 | `GET P/operations/:operationId` | `200 {operationId,action,state,reason,createdAt,finishedAt}` looked up by the same server **and** the original actor; foreign, different-server, expired (terminal older than 7 days) or missing IDs are indistinguishable `404`. Unresolved operations are never aged out. No admin browse/recovery API. |
+| `POST P/operations` | Flag-gated admission route (only registered when the boot snapshot has master + effective writes enabled; `EXTENSIONS_WRITE_PATH_INSTALLED=false` keeps that unreachable in shipped config). Requires cookie `JwtAuthGuard`, DB-fresh visible ACTIVE non-recovery ADMIN, and a live matching refresh cookie verified by `RefreshSessionVerifier` (invalid/expired refresh → `401`, state unavailable → `503`). Headers: canonical lowercase UUID `Idempotency-Key` and one strong `If-Match: "<64-hex inventory revision>"`. Exact body `{action,packageId,confirm:true}` plus `releaseId` only for install/update/rollback and `backupId` only for update/remove/rollback. Success `202 {operationId,state:'ADMITTED'}`; authorized exact replay (same actor/server/key and canonical intent hash) is `200` with the existing ID/state before mutable eligibility/proof checks and never redispatches; same key with changed canonical input/revision/scope is `409 ExtensionIdempotencyConflict`. Stale revision is `412 ExtensionRevisionStale`. Admission persists the operation row, immutable historical target/catalog/request fields, intent hash, audit `server.extension.intent` and system event `server.extension.operation.changed` in one transaction under the lifecycle fence. Update/remove/rollback require a `backupId` and a verified D-8 predecessor/checkpoint (increment 7); missing, stale, substituted or contradictory evidence refuses `409 ExtensionBackupRequired` without any effect. |
 
 Response bounds: compact JSON ≤18,688 bytes total (`EXTENSIONS_GET_BUDGET_BYTES`), ≤256 bytes
 per item, ≤512 bytes per release, 32 KiB hard cap; over-budget projections fail closed `503`.
@@ -214,7 +223,77 @@ forward-only, no legacy backfill, no backup schema change:
 | `server_extension_enrollments` | `server_id` PK/FK → `servers.id` ON DELETE RESTRICT; unique `enrollment_id`, canonical UUID/profile/generation CHECKs, `recovery_hold` | `SELECT` only |
 | `server_extension_sets` | `server_id` PK/FK → enrollments ON DELETE RESTRICT; 64-hex `revision`, optional `verified_boot_generation`, `last_finalized_at` | `SELECT, INSERT, UPDATE` |
 | `server_extensions` | `(server_id, package_id)` PK, FK → sets ON DELETE RESTRICT; `release_id`, `digest`, `size_bytes` ≤32 MiB, `state IN (enabled,disabled,removed)`, unique `(server_id, live_leaf)` with `live_leaf = 'mp-'||package_id||'.jar'`, predecessor triple/checkpoint CHECKs, `protected_until_boot`, `last_operation_id` | `SELECT, INSERT, UPDATE` (no DELETE) |
-| `server_extension_operations` | `id` UUID PK, no FKs to servers/enrollments/actors/backups (historical, survives deletes); unique `(actor_id, server_id, idempotency_key)`, partial unique active target per server, partial unique `worker_slot_key`, actor/created/state indexes, action/state/reason/UUID/hex/timestamp CHECKs | `SELECT, INSERT, UPDATE, DELETE` (DELETE only for indexed terminal cleanup) |
+| `server_extension_operations` | `id` UUID PK, no FKs to servers/enrollments/actors/backups (historical, survives deletes); unique `(actor_id, server_id, idempotency_key)`, partial unique active target per server, partial unique active actor, partial unique `worker_slot_key`, indexed `(finished_at,id)` terminal retention index, partial `(deadline_at,id)` watchdog index, actor/created/state indexes, action/state/reason/UUID/hex/timestamp CHECKs plus `intent_hash` 64-hex CHECK and bounded `attempts` CHECK (`0..8`, default `0`) | `SELECT, INSERT, UPDATE, DELETE` (DELETE only for indexed terminal cleanup) |
+
+Migration `drizzle/0038_extensions_gate_b_operations.sql` (journal row 39) is forward-only and
+adds `server_extension_operations.intent_hash` (canonical request hash, NOT NULL + 64-hex CHECK;
+no legacy rows exist because Gate A installed no write path), `active_actor_unique` and the
+partial `(finished_at,id)` terminal cleanup index. No table-level grant change was needed (the
+runtime role already has SELECT/INSERT/UPDATE/DELETE on the operations table; TRUNCATE/REFERENCES/
+TRIGGER remain revoked). Admission persists `request_id`, `catalog_revision`, `target_container_id`,
+`worker_slot_key`, `intent_hash`, action/package/release/backup and enrollment/actor/server IDs;
+bounded retention cleanup deletes terminal rows older than 7 days (and trims terminal rows beyond
+256/host) in batches of 100 while never deleting active or `AMBIGUOUS` unresolved rows.
+
+Migration `drizzle/0039_even_speedball.sql` (journal row 40) is forward-only and adds
+`server_extension_operations.attempts` (`integer NOT NULL DEFAULT 0`, CHECK `attempts >= 0 AND
+attempts <= 8`; the code bound is `EXTENSIONS_MAX_OPERATION_ATTEMPTS = 4`) plus the partial
+`server_extension_operations_watchdog_idx` on `(deadline_at, id)` for the active states
+`ADMITTED, STAGED, PUBLISH_INTENT, RUNNING`. No grant change (same runtime privileges; TRUNCATE
+remains revoked). Admission stamps `deadline_at` with the worker lease window (`90 s`) and the
+worker CAS increments `attempts` per claimed incarnation.
+
+Worker progression (Gate B increment 3, flag-off, service level only) keeps every transition in
+a short transaction under the lifecycle fence (`pg_advisory_xact_lock(7332) -> server row FOR
+UPDATE -> operation row FOR UPDATE`) with a strict CAS (`WHERE id = $1 AND state = $expected AND
+attempts = $attempts AND incarnation = $incarnation RETURNING`); no filesystem, helper or Docker
+I/O runs inside or across those transactions. `ADMITTED -> STAGED -> PUBLISH_INTENT -> RUNNING ->
+SUCCEEDED` (or `FAILED` / `AMBIGUOUS`) is enforced by the shared state machine; terminal rows
+(`SUCCEEDED`, `FAILED`, `RESOLVED`) are never matched by an update. Progression into
+`STAGED`/`PUBLISH_INTENT`/`RUNNING` re-checks the target inside the same transaction (server
+`STOPPED`, same container, matching enrollment without hold, no active backup/restore/file
+operation and target idle per `RconAdmissionService.assertTargetIdleInTx`). Each committed transition
+writes the `server.extension.result` audit row (`outcome FAILURE` for `FAILED`/`AMBIGUOUS`,
+`SUCCESS` otherwise, `metadata {action, from, to, reason?}`; no paths, digests or payloads) and
+the `server.extension.operation.changed` system event in the **same** transaction. `incarnation`
+(64-hex per attempt) is the worker identity/lease token and `deadline_at` its expiry; a stale or
+expired lease cannot advance or settle, and a new attempt may resume only `ADMITTED` (`STAGED`,
+`PUBLISH_INTENT`, `RUNNING` and `AMBIGUOUS` refuse `OPERATION_STALE`). A `STAGED` lease belongs to
+the attempt that staged it: it still advances within its own lease, and when it expires the
+watchdog fails it `LEASE_EXPIRED`; `PUBLISH_INTENT`/`RUNNING`/`AMBIGUOUS` are reconcile/operator
+disposition. No inventory projection or publication happens in this increment: `SUCCEEDED` only
+records the verified-terminal operation state.
+
+Pre-effect refusal after `202`: the dispatch recheck (`recheckDispatch`) re-reads DB-fresh and
+from the host custody record: boot flag snapshot, drain, live lease/attempt, ADMIN/visibility
+authority, catalog revision and exact release approval (shared resolver + transition evaluator),
+enrollment/custody hold, target stopped state and container identity, active slot ownership and
+the Gate A resource seam counters (`enrollments`, slots, enabled jars, JAR bytes, worker lane).
+It fails closed with typed refusal codes `WRITES_DISABLED`, `HOST_DRAIN`, `OPERATION_STALE`,
+`LEASE_EXPIRED`, `AUTHORITY_LOST`, `CATALOG_STALE`, `CATALOG_UNAVAILABLE`, `APPROVAL_REQUIRED`,
+`HOST_CUSTODY`, `BACKUP_REQUIRED`, `TARGET_CHANGED`, `TARGET_BUSY`, `WORKER_LANE`,
+`INSUFFICIENT_RESOURCES` and makes no Docker/helper/network call. `settlePreEffectRefusal` maps a
+settleable refusal to a bounded `reason` code and records terminal `FAILED` plus audit and event
+in a **separate committed short transaction** (the refusal is returned from the transaction, never
+thrown inside it, so the evidence is never rolled back); a pre-effect refusal never sets
+`AMBIGUOUS`. `WRITES_DISABLED`, `LEASE_EXPIRED` and `OPERATION_STALE` cannot settle (the write
+path is off, or ownership is lost and the watchdog/operator path applies). A terminal row releases
+the active actor/target/worker-slot unique indexes so a new admission succeeds immediately.
+
+Worker lane, drain, watchdog and quarantine (admission-side, single-instance pilot): the
+host-global lane keyed by trusted `installationId` is the existing `worker_slot_key` partial
+unique plus `evaluateExtensionWorkerSlot`/`evaluateExtensionDispatchResources` on the Gate A
+ceiling seam (`EXTENSIONS_WORKER_LANES = 1`). `ExtensionsDrainState` is an in-process host drain
+flag: while drained, new admissions return `503 ExtensionUnavailable` before any admission DB/Docker
+work, new claims return `HOST_DRAIN`, and existing operations still advance/settle (terminal
+evidence is never mutated); resume reopens admission. `runWatchdog` is a bounded (`32`) explicit
+service pass over expired active deadlines: `ADMITTED`/`STAGED` become `FAILED LEASE_EXPIRED`
+(proved pre-effect), `PUBLISH_INTENT`/`RUNNING` become `AMBIGUOUS LEASE_EXPIRED` (durable intent,
+unknown outcome; `finished_at` stays null), each via strict CAS with audit/event in the same
+transaction; terminal rows and unexpired/undeadlined rows are untouched. No scheduler or
+background loop is registered. Quarantine is fail-closed at admission (`409 ExtensionQuarantined`
+on DB hold/custody mismatch) and at dispatch (`HOST_CUSTODY` on hold, non-active/missing/mismatched
+host record, enrollment mismatch or installation/worker-slot mismatch).
 
 `applyRuntimeGrants` re-applies the least-privilege grants **after** the blanket table/default
 sweeps and verifies them with `has_table_privilege` checks that raise if the runtime role retains
@@ -224,9 +303,27 @@ only enforces RESTRICT on server delete while enrolled and blocks delete unless 
 host tombstone plus `server.extension.resolve` (`kind: 'retire'`) audit exists.
 
 Audit/event vocabulary added (append-only): `server.extension.intent`,
-`server.extension.result`, `server.extension.resolve` audit actions, target types
-`server_extension_enrollment`/`server_extension_operation`, and system event
-`server.extension.operation.changed`. No evidence rows are emitted by Gate A read routes.
+`server.extension.result`, `server.extension.resolve` audit actions and
+`server.extension.operation.changed` system event; the admission route
+emits `intent` + `operation.changed` in the same transaction as the operation row (operations
+history/retention never deletes audit/events). Gate A read routes emit no evidence rows.
+
+Mutation ingress additions (still pre-parser): when the boot snapshot enables the write path, the
+exact collection path `POST /api/servers/<uuid>/extensions/operations` is accepted only with
+strict `application/json` identity framing (`Content-Length` 1..2048 bytes, no
+`Transfer-Encoding`, no non-identity `Content-Encoding`, no method override, no query, no
+duplicate sensitive headers including `If-Match`/`Idempotency-Key`/`Content-Type`), strict JSON
+syntax (duplicate keys/control characters/trailing content rejected before Nest parsing), CORS
+headers only for the exact configured origin and no browser-marked missing Origin (browser
+requests without an Origin or with a foreign/null/same-host non-canonical Origin are `403`;
+Origin-less CLI requests pass prior to CSRF checks). Mutations carry `6 reads/min/user` unchanged
+plus `3 writes/min/user`, the shared `12/min/source` total, `12 reads/min/host` reads and the
+global Nest 10/min/IP/handler throttle; `429 RATE_LIMITED` returns real `Retry-After`. Admission
+also enforces one host-global worker slot keyed by trusted installation, one active operation per
+server and per actor, and 24 newly admitted operations per rolling 24 hours (DB clock, `429` with
+derived `Retry-After`). A second operation while one is active or while backup/restore/file/RCON
+work is present returns `409 ExtensionBusy` (unique conflicts map to the same code). No dispatch,
+worker, effect or publication is performed by admission.
 
 ## Reciprocal fences and unenrolled behavior
 
@@ -241,9 +338,11 @@ lookup otherwise) enforces:
 
 - Start/restart/restore-owned start (`servers.service.startServer`, `restartServer`,
   `startRestoreOwned`): custody checked outside the transaction and rechecked in-tx. Hold or
-  non-active record → `409 ExtensionQuarantined`; host/DB disagreement → `409`; enrolled+active in
-  Gate A fails closed `503 ExtensionUnavailable` because no prestart verifier exists yet (Gate B
-  installs it). Positively unenrolled targets keep existing behavior.
+  non-active record → `409 ExtensionQuarantined`; host/DB disagreement → `409`. Enrolled
+  targets run the real prestart verifier (Gate B increment 6): the stopped-tree helper scan and
+  final pre-Docker-start recheck, refusing with a typed `reason` before Docker start; the
+  create path is gated too (`assertCreateStartAllowed`). Positively unenrolled targets keep
+  existing behavior.
 - Restore admission (`restores.service`): enrolled/quarantined/unavailable refuses with
   `409 ExtensionQuarantined`/`503` even with flags off, before extraction/exchange/replay.
 - Backup (`backups.service` manual; `scheduler-backup.service` admission and final permit):
@@ -253,9 +352,40 @@ lookup otherwise) enforces:
   tombstone and matching retirement audit, else `409 ExtensionQuarantined`.
 - Reconciliation on boot skips transitions for enrolled targets.
 - File enrollment/create/delete (`file-enrollment.service`, `file-create.service`) refuse
-  enrolled targets and active extension operations (`ExtensionQuarantined`/`ExtensionBusy`).
+  enrolled targets and active extension operations (`ExtensionQuarantined`/`ExtensionBusy`);
+  `FileEnrollmentService.retire` checks host custody outside the transaction and the in-tx
+  enrollment/active-operation guards before any DB update (no partial retirement).
 - RCON reservation/start (`rcon-admission.service`) treats an active extension operation as
   fenced (`RconTargetBusyError`).
+
+Start/restart ordering: `restartServer` runs the custody guard and, for enrolled targets, the
+outside-lock prestart preflight (host record, DB inventory digest, boot-pinned catalog/drift,
+approvals, worker lane, helper availability) inside the `RUNNING → STOPPING` transaction before
+any Docker stop, so a refusal leaves the container running; the stopped-tree scan runs only
+after the stop and, on refusal, settles `STOPPED` without starting Docker. The start path
+revalidates custody and runs the final pre-Docker-start recheck (fresh host record, catalog
+identity/drift, stopped container state, then the `7332 → server row` transaction checking
+enrollment/inventory digest, reservation/lease and fresh actor authority, with no FS/Docker I/O
+inside SQL locks) before Docker start.
+
+Delete tombstone contract: a `retired` host record (`recoveryHold` false) permits delete only
+when the DB has no enrollment row, no live `server_extension_sets`/`server_extensions`
+projections and no active/unresolved `server_extension_operations`, and the latest committed
+`server.extension.resolve` audit row (`outcome: SUCCESS`, `metadata.kind: retire`) matches the
+tombstone identity fields: `serverId`, `installationId`, `enrollmentId`, `bindingGeneration`,
+`containerId` and `profile`. Missing or mismatched evidence (including a different binding
+generation) refuses `409 ExtensionQuarantined`.
+
+Custody revalidation (TOCTOU): every effect seat performs the outside-transaction custody read,
+then the bounded in-tx DB guard, then a fresh fail-closed host revalidation
+(`ExtensionsFenceService.revalidateCustody` or a fresh `assertBackupCustody` dispatch check)
+immediately before the external effect — never filesystem I/O under SQL locks. Changed,
+missing or malformed custody refuses before the effect (`409 ExtensionQuarantined`, unknown →
+`503 ExtensionUnavailable`). The residual gap between that final host read and the Docker/helper
+call is inherently bounded (the host rotation protocol creates the closed window; a host
+operator bypassing rotation during those milliseconds is outside the panel's assurance, as SPEC
+§17.2.1 already bounds revocation TOCTOU). Restore execution's later helper effect remains
+gated through restore admission until Gate B wires the verifier/worker seat.
 
 Target-changing configuration/replacement endpoints do not exist in this backend revision; the
 fences are placed on every existing lifecycle/backup/restore/file/RCON path that can conflict.
@@ -279,36 +409,592 @@ STOPPED row or manifest timestamp. Assumption (pilot): Docker, backend and Postg
 host realtime clock; clock/boot continuity is qualified by the operator, not by a new clock
 service.
 
-`src/extensions/extensions.resources.ts` (`evaluateExtensionResourceBudget`) encodes the design
-§4 pilot ceilings as a pure seam: ≤4 enrolled, ≤24 slots, ≤16 active JARs, ≤256 loader entries,
-≤32 MiB/JAR, ≤256 MiB expanded, ≤64 MiB single entry, ≤8,192 ZIP entries, ≤64 KiB descriptor,
-≤512 MiB/4,096 inodes per server with ≥16 MiB/64 inode reserve, ≥1 GiB/1,024 inode host floor,
-one host-global worker lane and 24 admitted operations/day. Nothing enforces these yet; Gate B
-wires them into admission/worker checks.
+`src/extensions/extensions.resources.ts` encodes the design §4 pilot ceilings as pure seams.
+Admission enforces only the DB-known subset (`evaluateExtensionAdmissionResources`: ≤4 enrolled,
+≤24 slots, ≤16 active JARs, ≤32 MiB selected approved JAR, 24 admitted operations/rolling
+day), and the worker effect path re-checks the same DB-countable subset plus the host worker
+lane (`evaluateExtensionResourceBudget`). The artifact-expanded/entry/ZIP/descriptor caps are
+enforced at inspection/intake, and the ≤256 loader-entry ceiling is enforced by the prestart
+helper scan of the live loader directory (`LIVE_ENTRY_CAP` refusal). The project quota
+(512 MiB / 4,096 inodes) and the host disk/inode floors (≥1 GiB free / ≥1,024 free inodes) are
+**not measured by any backend probe yet** — there is no `statfs`/inode or directory-count probe
+in the tree, so those inputs are passed at the floor and the ceilings are not enforced at
+admission or effect time. They remain an enable-gate item.
 
 ## Verification
 
 Gate A acceptance evidence is recorded in
 `workspaces/hephaestus/minepanel-item14-extensions-a-GateA-20261227.md` (base/HEAD, commands,
-results, residual risks). Unit suites under `src/extensions/` cover flags/control-dir parsing,
-strict JSON/catalog/host-record parsing, anchored custody (mode/hardlink/symlink/mismatch),
-ingress off/on behavior, Swagger/capability gating, readiness/D-8/resource/read-budget seams.
+results, residual risks). Gate B increment 1/2 evidence is recorded in
+`workspaces/hephaestus/minepanel-item14-extensions-b-GateB-20261227.md`. Unit suites under
+`src/extensions/` cover flags/control-dir parsing, strict JSON/catalog/host-record parsing,
+anchored custody (mode/hardlink/symlink/mismatch), ingress off/on behavior (including the
+operations-collection POST framing/origin/duplicate-header gates), Swagger/capability gating,
+readiness/D-8/resource/read-budget seams, operation state/hash canonicalization (including
+rollback fields), admission ordering (authorization → refresh → exact replay/conflict before
+mutable context; flag-off fail-closed) and ZIP/descriptor/intake/prestart foundations.
 `test/extensions-gate-a.e2e-spec.ts` runs against disposable PostgreSQL 16 through the real
 bootstrap/runtime roles covering: disabled uniform 404 with zero DB/Docker/network work, enabled
 bounded read surface (24 slots/24 releases/≤18,688 bytes), capability/Swagger gating, auth/
 visibility/role/query/HEAD/preflight/origin behavior, catalog drift 412 and missing 503,
-same-server/same-actor operation visibility with 7-day terminal retention, reciprocal fences, and
-fresh/upgrade/double-regrant migration/privilege assertions. Migration/roles/account-linking
-suites are updated for journal row 38.
+same-server/same-actor operation visibility with 7-day terminal retention, reciprocal fences,
+in-tx refusal paths (enrolled active start/restart 503 with no Docker side effect, hold/custody
+mismatch across start/backup/restore/file/delete `assert*InTx`, file-enrollment retire refusal
+without partial DB update, delete requiring retired tombstone + matching committed retirement
+audit/binding + no unresolved operations, changed custody between reads failing closed), and
+fresh/upgrade/double-regrant migration/privilege assertions. `test/extensions-gate-b-operations.e2e-spec.ts`
+uses a fresh role-separated PostgreSQL 16 database (owner/app roles, migration chain row 39,
+runtime `TRUNCATE` denial) and a real root-owned custody fixture to cover: master-off and
+writes-off bodyless 404 with zero DB/Docker/network work while reads remain; ADMIN/visibility/
+refresh-session ordering; missing/duplicate/invalid headers and body-shape 400 envelopes;
+202 admission persistence of immutable fields + audit/intent + operation.changed; exact replay
+200 with one row; changed-input 409 `ExtensionIdempotencyConflict`; stale If-Match 412; 422 slot
+ceiling; 503 unreadable custody; 409 busy for active target, actor/worker slot and non-stopped
+target; same-server/same-actor GET visibility; write and rolling daily 429 budgets with
+`Retry-After`; indexed retention cleanup (7-day expiry, unresolved preserved, 256-row cap) and
+mutation-route Swagger gating. Service ordering regressions (restart refusal before stop;
+revalidation refusal before start) are also unit-tested in `servers.service.spec.ts`.
+`test/extensions-gate-b-worker.e2e-spec.ts` uses a second fresh role-separated PostgreSQL 16
+database (migration chain row 40, runtime `TRUNCATE` denial) plus two root-owned custody roots to
+cover: flag-off uniform 404 with zero worker DB/Docker/network work and unchanged capability and
+Swagger surface; the happy path `ADMITTED → STAGED → PUBLISH_INTENT → SUCCEEDED` with the
+`server.extension.result` audit and `server.extension.operation.changed` event written per
+transition and terminal immutability; concurrent two-connection claim/advance races with one
+winner and no duplicate audit; expired leases refused before CAS, watchdog `FAILED LEASE_EXPIRED`
+(`ADMITTED`/`STAGED`) and `AMBIGUOUS LEASE_EXPIRED` (`PUBLISH_INTENT`), and the bounded attempts
+limit; post-202 custody refusal committed as `FAILED` with audit/event and immediate slot reuse;
+the dispatch refusal matrix (`AUTHORITY_LOST`, `TARGET_BUSY`, `TARGET_CHANGED`,
+`INSUFFICIENT_RESOURCES`, `APPROVAL_REQUIRED`, `CATALOG_STALE`, `CATALOG_UNAVAILABLE`) each
+settled pre-effect; quarantine admission refusal with no operation row; and drain refusing new
+admission with zero admission SQL while the existing operation settles to `FAILED HOST_DRAIN`.
+Unit `extensions-worker.spec.ts` covers the pure state machine, lease/CAS ownership, terminal
+immutability, dispatch refusal matrix, Gate A ceiling seam, drain state and service fail-closed
+paths. Increment 4 adds `extensions-inspector.spec.ts` (digest-pinned image/state-root/slot-path
+parsing, container bind/labels/env, image/label/single-readonly-mount/stopped proof, bounded
+receipt parsing and binding, flag-off `WRITES_DISABLED` with zero Docker calls, invalid
+request/missing image/missing Docker refusals without side effects, slot rehash refusal before
+any container start, networkless one-shot spec assertions — `cmd: ['inspect']`, only
+`<slot>:/inspect/artifact.jar:ro`, 128 MiB / 0.5 vCPU / 32 PIDs, 25 s wait — and helper refusal
+receipt, timeout and extra-mount identity mismatch mapped to refusals with container removal),
+new artifact approval/ASCII-name/path-conflict/duplicate-JSON-key cases in
+`extensions-artifact.spec.ts`, and a flag-off `ExtensionsInspectorService.inspectSealedSlot`
+assertion in
+`test/extensions-gate-b-worker.e2e-spec.ts` proving `WRITES_DISABLED` with zero DB/Docker/network
+work. Rust `fs-helper/tests/inspect_fixture.rs` (7 tests) builds hostile archives in-test
+(traversal, absolute, backslash, NUL, non-ASCII, symlink, executable mode, duplicate, case-fold,
+nested archive, file/dir conflict, encrypted, unsupported method, bad CRC, truncated EOCD,
+over-cap entry/descriptor, wrong size, custom YAML tags/anchors/aliases, duplicate YAML/JSON
+keys, tab, `libraries`, wrong api-version, client-only Fabric, nested `jars`, approval
+profile/ID/version/dependency/conflict mismatches, slot hash/size/unavailable) and covers
+`cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test`.
+Migration/roles/account-linking suites are updated for journal row 40, the `attempts`
+column/CHECK/index and rejection of out-of-range attempts.
+
+## Gate B progress (flag-off, incomplete)
+
+Gate B write path is **not complete**; `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`, both
+flags remain default `false`, and the operator provisioned custody mount stays unprovisioned. The
+bounded seams delivered so far:
+
+- `src/extensions/extensions-artifact.ts`: bounded streaming ZIP validator (central/local header
+  and CRC checks, encryption/ZIP64/multidisk/method refusal, traversal/absolute/backslash/NUL,
+  unsafe mode/link/special refusals, duplicate/case-fold/path conflicts, nested-archive refusal,
+  entry/expanded/descriptor budgets, no extraction) plus strict Paper `plugin.yml` YAML subset
+  parser (no tags/anchors/aliases/duplicate keys/flow maps/block scalars) and Fabric
+  `fabric.mod.json` validation (loader IDs, requires/conflicts, server environment, entrypoint
+  class, rejects nested-JAR `jars` and client-only mods). Entry names are ASCII-only in both
+  the panel library and the helper inspector so no Unicode normalization/case-fold ambiguity
+  can hide a duplicate. `verifyExtensionArtifactApproval` cross-checks the descriptor against
+  the supplied approval metadata (profile tuple, loader-native IDs, version, required loader
+  IDs supplied by the exact pins, declared conflicts); any mismatch is a refusal
+  (`ARTIFACT_PROFILE_MISMATCH`, `ARTIFACT_ID_MISMATCH`, `ARTIFACT_VERSION_MISMATCH`,
+  `ARTIFACT_DEPENDENCY_MISMATCH`, `ARTIFACT_CONFLICT_MISMATCH`). All inspection limits live in
+  `EXTENSIONS_ARTIFACT_LIMITS` (no spread magic numbers).
+- **Networkless inspector execution path (increment 4):** `fs-helper` gains an `inspect`
+  one-shot mode (`fs-helper/src/inspect.rs`) that requires uid:gid `1000:1000`, opens the single
+  sealed slot with `O_NOFOLLOW`, rehashes it against the approved digest with before/after
+  `fstat`, runs the bounded ZIP/descriptor/approval validation (ASCII-only names, CRC/size/
+  inflate budgets, encrypted/ZIP64/multidisk/method refusal, strict YAML subset or strict JSON
+  with duplicate-key rejection) and prints one bounded JSON receipt line (`OK` or `REFUSED`
+  with a fixed code). `ExtensionsInspectorService` (`extensions-inspector.ts` policy +
+  `extensions-inspector.service.ts`, no DB, no route, no fallback) returns `WRITES_DISABLED`
+  before any filesystem/Docker work while the flags are off; otherwise it validates the
+  request, requires a digest-pinned `EXTENSIONS_INSPECTOR_IMAGE`, rehashes the sealed slot
+  (`verifySealedExtensionArtifact`), starts one networkless one-shot container through the
+  existing restore-ephemeral `DockerService.createRestoreContainer` pattern (slot bind
+  `<slot>:/inspect/artifact.jar:ro` only, `NetworkMode: none`, `CapDrop: ALL`,
+  `no-new-privileges`, read-only rootfs, 16 MiB `/tmp` ≤ 32 MiB design bound, 128 MiB memory,
+  0.5 vCPU, 32 PIDs, 25 s hard deadline), proves image/labels/single read-only mount/stopped
+  state, reads the bounded receipt line and binds it to server/op/slot/digest/policy plus the
+  approval cross-check. Worker failure, timeout, identity mismatch and receipt tampering are
+  refusals; the container is always removed. New env vars: `EXTENSIONS_INSPECTOR_IMAGE`,
+  `SERVER_EXTENSIONS_STATE_DIR` (off/empty defaults in Compose and `.env.example`).
+- `src/extensions/extensions-transitions.ts`: pure dependency/transition validator enforcing one
+  release per package, one owner per loader-native ID (case-fold), exact release pins, full
+  proposed-enabled-set validation, reverse dependency/conflict/cycle checks, action field and
+  backup-checkpoint requirements for update/remove/rollback, and pilot slot/active caps.
+- `src/extensions/extensions-operation-state.ts`: bounded operation state machine
+  (`ADMITTED → STAGED → PUBLISH_INTENT → SUCCEEDED/FAILED/AMBIGUOUS/RESOLVED` with `RUNNING`)
+  and canonical request intent hashing for replay/conflict semantics (release/backup required
+  sets match design §5, including rollback).
+- `src/extensions/extensions-intake.ts`: bounded intake copy with exclusive `0600` store seal,
+  fsync of file and parent, source stability/size/hash approval checks, destination re-verification
+  on reuse, and sealed bounded v1 journal parser/writer (server/enrollment/op, orientation
+  inode/digest, phase, seal).
+- `src/extensions/extensions-prestart.ts`: bounded stopped-tree loader directory scanner (≤256
+  entries, no link following, per-file SHA-256 ≤32 MiB) and pure prestart evaluator covering
+  missing/mismatched bytes, unexpected/executable/symlink entries, scratch, hold, catalog drift,
+  custody/approval and target mismatch.
+- **Operations admission (increment 2):** `extensions-operations.controller.ts`,
+  `extensions-operations.service.ts` and `extensions-operations.input.ts` wire the flag-gated
+  `POST P/operations` route to `ExtensionsService` authorization/catalog/custody/revision,
+  `ExtensionsFenceService` and lifecycle fence (`7332 → server row → operation rows`), profile
+  tuple, transition/dependency validator, admission resource subset, canonical intent hash,
+  replay/conflict (`200`/`409`), unique-violation mapping (`409 ExtensionBusy`), audit/event in
+  the admission transaction, write/read/daily budgets, one active actor/target host-global slot
+  and bounded `cleanupRetention`. Migration `0038` adds `intent_hash`, active-actor unique and the
+  terminal `(finished_at,id)` cleanup index. The route/controller exists only when the boot
+  snapshot's effective writes flag is true (production snapshot stays false via
+  `EXTENSIONS_WRITE_PATH_INSTALLED=false`).
+- **Operation worker and dispatch boundary (increment 3, service level only):**
+  `extensions-worker.service.ts`, `extensions-dispatch.ts`, `extensions-drain.ts` and the
+  `extensions.resources.ts` dispatch/worker-lane seam implement the bounded CAS state machine
+  (`claim`/`advance`/`failPreEffect`), the dispatch-time recheck and post-202 refusal settlement,
+  the bounded watchdog pass, the host drain flag and worker lane accounting. Admission now honours
+  drain (`503`), the worker lane ceiling (same `409 ExtensionBusy`) and stamps `deadline_at`;
+  migration `0039` adds `attempts` + the watchdog index. No real worker process, filesystem
+  intake/store/journal or Docker/helper/D-8 effect is invoked.
+- **Inspector container (increment 4, flag-off):** the helper `inspect` mode, the
+  `ExtensionsInspectorService` runner and the artifact approval cross-check described above.
+  Real Docker invocation of the inspector image (built helper image + Pi container run) is NOT
+  yet exercised: the runner is unit-tested with the Docker seam mocked, and the helper
+  inspection mode is covered by Rust offline fixtures (`fs-helper/tests/inspect_fixture.rs`).
+- **Host custody intake/store/journal (increment 5, flag-off, NOT wired to any effect path):**
+  `fs-helper/src/custody.rs` adds one-shot mode `custody <intake|verify|journal>` (same
+  `minepanel-fs-helper` binary; no network, socket, DB or game mounts; requires uid:gid
+  `1000:1000`). Every path is derived from validated canonical roots (`FS_CUSTODY_INBOX_ROOT`
+  default `/inbox`, `FS_CUSTODY_STATE_ROOT` default `/state`) plus canonical UUIDv4 IDs and a
+  lowercase SHA-256; every lookup uses the shared `openat2` BENEATH|NO_SYMLINKS|NO_MAGICLINKS|
+  NO_XDEV wrapper, `fstat` identity/one-link/mode checks, `mkdirat`-created `0700` worker dirs
+  and `renameat2` (`RENAME_NOREPLACE` publish, validated replace for journal phase updates).
+  Intake opens `<releaseId>.jar` by dirfd, validates length/regular/one-link/no-write before
+  copying, streams into the exclusive `0600` staging slot
+  `<state>/<serverId>/.minepanel-tmp/<opId>/package.jar` while counting SHA-256, refuses
+  mismatch/drift/churn, fsyncs and seals `0400`, publishes by `renameat2 NOREPLACE` to
+  `<state>/<serverId>/packages/<packageId>/<sha256>.jar` (never overwrites) and rehashes the
+  published leaf; `verify` re-hashes the retained sealed copy with no inbox/archive fallback;
+  `journal` writes the strict bounded v1 JSON journal (`<state>/<serverId>/ops/<opId>/
+  journal.json`, `0600`) with server/enrollment/op, expected/actual orientation inode+digest,
+  durable phase and the same seal payload as the backend
+  (`createSealedJournal`/`parseExtensionJournal`), refusing over-size, malformed, non-canonical,
+  bad-seal, foreign-identity and phase-regressing journals, with fsync of the file and both
+  parents. The shared fixture `fs-helper/tests/fixtures/extensions-custody-journal-v1.json`
+  locks the Rust writer to the backend parser. `src/extensions/extensions-custody.ts` is the
+  typed contract (env, labels, binds, container proof, strict per-verb receipt parser, helper
+  refusal map); `ExtensionsCustodyService` builds the request from committed DB state
+  (operation row: server/enrollment/operation/package/release), the host custody record, the
+  boot catalog approval and the configured roots, runs one networkless one-shot helper container
+  (`custody <verb>`; `intake` binds only `<inbox>/<releaseId>.jar:/inbox/<releaseId>.jar:ro`
+  plus `<state>:/state:rw`, `verify`/`journal` only the state root) and writes one coarse
+  audit row (`server.extension.result`, metadata `stage/verb/outcome/phase|reason`) with no
+  digest, inode, path or byte count. It holds no SQL transaction or lock across the helper call
+  (one bounded read completes first), is not wired into the worker/effect path and returns
+  `WRITES_DISABLED` with zero DB/control-dir/Docker/audit work while the flags are off.
+
+- **Prestart verifier and lifecycle wiring (increment 6, flag-off):** `fs-helper` `prestart`
+  mode (one-shot, `1000:1000`, networkless, only the exact loader subtree `:ro` at `/loader`;
+  lists ≤256 entries via the root dirfd, refuses `.minepanel-tmp`, unexpected/non-regular/
+  executable entries, missing artifacts and digest/size mismatches for every expected enabled
+  `mp-<uuid>.jar`, hashing in 64 KiB chunks under a bounded deadline; prints one JSON receipt
+  with `rootDevice`/`rootInode`, no paths). `src/extensions/extensions-prestart.ts` adds the
+  typed request/env/labels/bind/receipt contract, inventory digest and issued proof/preflight
+  tokens; `extensions-prestart.service.ts` (`ExtensionsPrestartService`, registered in
+  `ExtensionsModule`) runs the verifier for enrolled targets even while both flags are off:
+  bounded DB reads (enrollment, set revision, ≤24 slots, ≤16 enabled, live-leaf/digest/size
+  checks), boot-pinned catalog drift and exact release/profile approvals, host-global worker
+  lane (in-process one-lane guard plus active host worker count), helper identity proof
+  (image/labels/single `:ro` `/loader` mount), receipt binding and `rootDevice`/`rootInode`
+  match against the host record `loaderBind`. A 30 s scan deadline and missing proof fail
+  stopped. `finalRecheck` runs fresh host custody, catalog identity/drift, a Docker inspect
+  proving the target container is stopped, then a transaction in fence order `7332 → server row`
+  checking the proof freshness, enrollment/inventory digest, server STARTING/container identity,
+  DB-fresh actor ACTIVE/non-recovery/role authority, active backup/file/extension reservation
+  and other restore rows (its own restore allowed for restore-owned start). No FS/Docker I/O
+  happens inside SQL locks. Refusals are stable typed codes: `409 ExtensionQuarantined`
+  (`CUSTODY_MISMATCH`, `HOLD_ACTIVE`, `TARGET_MISMATCH`, `ENROLLMENT_MISMATCH`,
+  `INVENTORY_MISMATCH`, `SCRATCH_PRESENT`, `UNEXPECTED_ENTRY`, `BAD_ENTRY`, `EXECUTABLE_ENTRY`,
+  `MISSING_ARTIFACT`, `DIGEST_MISMATCH`, `LOADER_ENTRY_CAP`, `HOST_BINDING_MISMATCH`,
+  `TARGET_CHANGED`), `409 ExtensionApprovalRequired`, `412 ExtensionRevisionStale`
+  (`CATALOG_DRIFT`), `409 ExtensionBusy` (`WORKER_LANE`, `ACTIVE_OPERATION`), `403 FORBIDDEN`
+  (`AUTHORITY_LOST`) and `503 ExtensionUnavailable` (`CUSTODY_UNAVAILABLE`,
+  `INVENTORY_UNAVAILABLE`, `CATALOG_UNAVAILABLE`, `LOADER_UNAVAILABLE`, `HELPER_UNAVAILABLE`,
+  `SCAN_TIMEOUT`, `CONTAINER_UNAVAILABLE`, `PROOF_INVALID`/`PROOF_EXPIRED`). Wiring covers
+  `startServer`, `restartServer` (preflight before stop, scan after stop), `startRestoreOwned`
+  and the `createServer` start gate; boot reconciliation already skips enrolled rows.
+  `assertStartInTx` remains fail-closed for an enrolled target without a fresh issued proof,
+  and `assertRestartPreflightInTx` accepts only a preflight token. Positively unenrolled
+  targets bypass the verifier with no helper container or extra DB work. The helper scan is
+  exercised by Rust offline fixtures and backend unit + PG16 e2e with the Docker daemon mocked;
+  a real-Docker/Pi helper container run is not yet part of the evidence.
+
+- **D-8 pair receipt and verification/checkpoint/rollback transitions (increment 7, flag-off,
+  no effect dispatch):** `fs-helper` mode `verify-pair` and `verify_pair_dirfd` open only the
+  exact `<backupRoot>/v1/<serverId>/<backupId>` pair directory `:ro`, reuse the existing
+  `verify_pair_files` checks (regular/one-link, pinned descriptor fingerprints before and after
+  hashing, manifest and archive SHA-256, churn/missing-file refusal, 120 s deadline) and never
+  call `Store::open`, take the shared helper flock, mount game data or perform marker recovery;
+  the receipt is typed (no paths/digests) and existing long-lived helper invariants (a second
+  `Store::open` → `NotReady`) are untouched. `src/extensions/extensions-d8verify.ts` is the typed
+  helper contract (env, labels, single `:ro` `/pair` bind, container proof, strict receipt
+  binding). `ExtensionsD8Service` (`extensions-d8.service.ts`, registered in `ExtensionsModule`)
+  verifies the exact predecessor/checkpoint for update/remove/rollback outside any SQL
+  transaction or lock: stopped-run proof (or a historical checkpoint receipt for rollback),
+  trusted binding/run/id/ordering/clock/24 h age rules, the narrow pair verification, ancestor
+  predecessor-protection inheritance, and reverification of the sealed off-tree checkpoint leaf
+  through `custody verify` (no inbox/archive/other-release fallback; substitution or missing
+  bytes refuses `409 ExtensionBackupRequired`). Admission and the dispatch-time worker recheck
+  both run that verification under the same-server reservation; the dispatch recheck persists
+  the verified receipt (`d8_receipt` jsonb ≤ 2048 bytes + 64-hex `d8_receipt_sha256`, migration
+  `0040_whole_calypso.sql`, journal row 41) with a coarse audit/event in one short transaction,
+  and enforces the 250 ms freshness window at that real check boundary (`CATALOG_STALE`, no
+  effect). Rollback binds the stored predecessor identity (`predecessor_release_id`,
+  `predecessor_backup_id`, `predecessor_receipt_sha256`) and the verified boot CAS retires a
+  protected predecessor only for a fresh readiness proof on the exact revision. Existing typed
+  transitions/checkpoints stay pure and unchanged; terminal entries remain immutable. Not wired:
+  the effect dispatch itself (stage/publish/install) and its `RUNNING` effect-start 250 ms
+  check, live refresh-row recheck inside the effect.
+
+- **Long-lived worker process and error/timeout/leak sentinels (increment 10, flag-off):**
+  `scripts/extensions-worker.mjs` (`bun run extensions:worker`) is the host-only long-lived
+  worker entrypoint wired like the maintenance command: it resolves the same CLI policy and
+  boot snapshot, refuses `WRITES_DISABLED` (exit 4) before any DB/Docker work while the
+  effective write path is not installed, then runs a bounded loop of the landed durable
+  drain + watchdog pass with configurable interval/jitter (`--interval-ms`, `--jitter-ms`,
+  `--limit`, optional `--passes` bound; 0 = until signal). Single-instance is a dedicated
+  PostgreSQL session advisory lock (key `7333`); a second process exits `WORKER_ALREADY_RUNNING`
+  (exit 3). SIGTERM/SIGINT abort only between passes, so the in-flight pass settles its
+  operation before exit; the guard is released in `finally` and is dropped automatically if
+  the process dies. Output is one JSON line with bounded counters only (`passes`, `examined`,
+  `succeeded`, `failed`, `ambiguous`, `refused`, `remaining`, `watchdog`, `stopped`), never
+  a path, digest, byte count, URL or credential. No new SQL, schema, queue or state machine:
+  the pass calls the same `runExtensionsDurableDrain`/effect path as `drain`. Flag-off
+  evidence: `extensions-worker-cli.spec.ts` (argv/defaults/refusal matrix, loop bounds,
+  jitter, abort-after-settle, guard busy/unavailable, release on failure, no secret/path in
+  output) and PG16 `extensions-gate-b-maintenance.e2e-spec.ts` worker-lane cases (real
+  bootstrap/owner/runtime roles, real advisory-lock single-instance refusal, one loop pass,
+  crash/restart idempotency, helper timeout uncertain fencing to `AMBIGUOUS` with no
+  projection or temp/journal residue, SIGTERM during an operation leaving a terminal row and
+  no duplicate effect on restart, watchdog untouched live leases/terminal rows, audit/events
+  free of digests/paths/credentials). Runbook and systemd example: "Extensions worker"
+  below and `docs/deployment.md`.
+
+- **PG17 e2e evidence and real helper-lock coexistence (increment 11, flag-off):** the full
+  Gate B e2e surface (migrate + `test/extensions-gate-*.e2e-spec.ts` + `database-migration`,
+  `database-roles`, `servers-lifecycle`) runs green on a disposable `postgres:17-alpine`
+  container with no code, migration or test change and the same suite/test counts as PG16.
+  `fs-helper/tests/lock_coexistence_fixture.rs` is the deterministic real-process drill: a
+  live helper server holding `<backup-root>/.ops/helper.lock` refuses a second helper on the
+  same roots (`fs-helper backup store is not ready`, exit 1) and leaves the backup root
+  unchanged, keeps serving authenticated `/healthz` and `/v1/capacity`, and the one-shot
+  `verify-pair` mode verifies a real `v1/<serverId>/<backupId>` pair tree while the store
+  flock is held without opening the store, mutating the tree or disturbing the holder; after
+  SIGTERM the lock is released and a fresh helper takes it on the same roots. Flags stay
+  `false`; no route, schema, migration or activation change.
+
+- **Operator maintenance command and durable drain (increment 9, flag-off):**
+  `scripts/extensions-maintenance.mjs` (`bun run extensions:maintenance <verb>`) is the
+  version-matched, host-only operator command from design §2.1/§5/§6 with five verbs: `enroll`,
+  `rebaseline`, `retire`, `tombstone` and `drain`. It uses root for host custody and a separate
+  owner/break-glass database connection (`EXTENSIONS_MAINTENANCE_DATABASE_URL`, never the
+  API/runtime role), never exposes an HTTP route or daemon, and keeps both boot flags `false`.
+  Every control-record write is atomic (`0600` temp in the validated `enrollments/` directory,
+  fsync, `0440` + control-root GID, rename, directory fsync). `enroll`/`rebaseline` write the
+  host hold first, then insert/update the DB enrollment and baseline `server_extension_sets`
+  revision, append typed `server.extension.resolve` audit rows (`kind`/`phase`/operator `ticket`
+  and the identity fields, never digests/paths/bytes), then clear the DB hold before releasing
+  the host hold. `retire` preflights the stopped binding, final same-server `SUCCEEDED` backup
+  (container match, `started_at >= attestedAt`, `finished_at <= now`), empty loader directory,
+  private offline custody destination and retained-tree safety before writing the `retiring`
+  host hold, moves `<state>/<serverId>` into
+  `<custody-dir>/<serverId>/<retireId>/state` with a private `evidence.json`, then in one owner
+  transaction under `7332 → server row → operation rows` deletes extension projections,
+  set and enrollment rows and appends the retirement audit, preserving operation history/audit;
+  `tombstone` publishes the `retired` host record only after committed readback matches the
+  latest `server.extension.resolve` (`kind: retire`) identity. `drain` composes the real
+  extension services in a minimal Nest application context (no HTTP) and calls
+  `runExtensionsDurableDrain`: a bounded pass (1–16, default 4) that claims and runs pending
+  `ADMITTED` operations through the existing worker/effect state machine under the `7332`
+  fence and CAS/lease rules, then runs the bounded watchdog (expired `STAGED` → `FAILED
+  LEASE_EXPIRED`, expired `PUBLISH_INTENT`/`RUNNING` → `AMBIGUOUS LEASE_EXPIRED`). Terminal rows
+  and live leases are never selected, `PUBLISH_INTENT`/`RUNNING` are never re-executed, no
+  terminal state is overwritten and the command writes no SQL of its own. Refusals are typed
+  codes with exit `2` usage, `3` policy/precondition, `4` flag/write-path gate and `5`
+  environment/database/custody unavailable; `drain` refuses `WRITES_DISABLED` (exit 4) while
+  the effective write path is not installed. SQL/role/custody authorities stay with the owner
+  role; host custody refuses a non-root process. Tests: `extensions-maintenance.spec.ts`,
+  `extensions-maintenance-drain.spec.ts` and PG16
+  `test/extensions-gate-b-maintenance.e2e-spec.ts` (verb matrix, refusals, escrow tree,
+  durable drain end-to-end with the mocked Docker boundary, lock contention, crash fencing,
+  CLI process exit codes; the CLI gate refuses flag-off). See "Operator maintenance" below.
+
+- **Independent-review fixes for the custody intake/publish boundary (increment 12, flag-off):**
+  - `custody intake` opens the single approved inbox leaf through the narrow final-component
+    mount exception (`open_beneath_with(..., allow_final_mount = true)`; the parent still
+    resolves with `NO_XDEV` and the final `openat` keeps `O_NOFOLLOW`), because the backend
+    binds exactly that file read-only (design §2.1) and the leaf is therefore a mount point.
+    Every `fstat` check (regular, `nlink == 1`, not group/other writable, exact length,
+    before/after identity) is unchanged; symlink, hardlink, cross-mount parent and directory
+    bind still refuse (`custody_bind_mount.rs` is a harness-less test binary that re-executes
+    itself and enters a private user+mount namespace from `main`, since `unshare(CLONE_NEWUSER)`
+    is refused on libtest's worker thread; the parent parses the child output and fails on the
+    `skip:` sentinel or a missing verified marker, so an unavailable user namespace fails the
+    run instead of passing vacuous).
+  - Intake is idempotent for a **verified identical** content-addressed leaf: on
+    `rename_no_replace` `AlreadyExists` the staged copy is dropped, the existing leaf is
+    verified (regular, `nlink == 1`, `0400`, euid-owned, exact length + SHA-256, stable
+    identity) and the receipt reports `store: "verified"` (journal `written|verified`); a
+    mismatched, tampered or foreign leaf still refuses `STORE_EXISTS`. Nothing is ever
+    overwritten, so rollback/re-apply and retry after a refused publish reuse the sealed copy
+    (`custody_publish_fixture.rs` install A → enable A → update B → rollback A and
+    retry-after-failed-publish cases; PG16 `extensions-gate-b-effect.e2e-spec.ts` install A →
+    update B → rollback A and retry cases). The backend receipt parser accepts
+    `store: created|verified` for intake.
+  - `STAGED` is no longer resumable: only `ADMITTED` can be claimed (`STAGED` refuses
+    `OPERATION_STALE` and its expired lease is failed by the watchdog). `advance` still accepts
+    a `STAGED` lease so the staged operation progresses within its own lease.
+  - `ExtensionsCustodyService` boot-pins the catalog and refuses drift exactly like
+    `ExtensionsService`/`ExtensionsPrestartService` (`CATALOG_STALE`, mapped to a proved
+    pre-effect refusal), instead of re-reading the approval catalog per helper call.
+  - Docs corrected: admission/effect time do not enforce a host or project filesystem floor
+    (see the ceilings paragraph above).
+
+- **Real worker effect dispatch, projection, effect-start freshness and quotas (increment 8,
+  flag-off):** `fs-helper` extends the `custody` mode with one bounded `publish` verb driven
+  only by the typed trusted-request payload (server/enrollment/op/package/release, expected
+  digest+size, previous digest+size, action): it places verified bytes into the enrolled
+  loader layout under fixed `mp-<packageId>.jar` names with root-managed ancestors and
+  `0400`/`0600` leaf modes, atomically (`renameat2` exchange/no-replace, fsync of files and
+  parents), writes the op journal phase in the same sequence, reverifies the retained store
+  bytes before use (no inbox/archive/other-release fallback) and refuses traversal/symlink/
+  magiclink/XDEV, unexpected entries, scratch, size/entry ceilings, byte mismatch/churn or a
+  non-stopped target. Rollback restores the verified off-tree checkpoint. Typed receipts only
+  (no paths/bytes). `ExtensionsEffectService` (`extensions-effect.service.ts`, registered in
+  `ExtensionsModule`) runs the admitted operation through the real effect: claim → dispatch
+  recheck → effect-time quota budget → `STAGED` + custody intake/journal → `PUBLISH_INTENT` +
+  journal → live refresh-row recheck and 250 ms freshness at the `RUNNING` boundary → custody
+  publish/rollback → post-effect prestart live-tree scan → terminal `SUCCEEDED` with the
+  inventory projection (`server_extensions` release/digest/size/state/live leaf/predecessor
+  binding, set revision bump) and coarse audit `server.extension.result` +
+  `server.extension.operation.changed` event in the same transaction. Custody writes one
+  `stage: 'custody'` audit row per verb; no digest, path or byte count enters audit/events.
+  Proved no-change refusals settle `FAILED` with a typed reason; helper timeouts and
+  post-verify failures fence `AMBIGUOUS EFFECT_UNCERTAIN`; terminal operations refuse replay.
+  Migration `0041_sticky_toxin.sql` adds `refresh_row_id` (journal row 42). Admission enforces
+  the DB-known subset (4 enrolled / 24 slots / 16 active JARs / 32 MiB JAR / 24 admitted
+  operations per rolling day) and the effect path re-checks the DB-countable subset plus the
+  host worker lane; refusals are pre-effect with zero helper/Docker calls. The 256
+  loader-entry ceiling is enforced by the prestart helper scan of the live loader directory,
+  and the project quota and host disk/inode floors are **not** measured by any backend probe
+  yet (`loaderEntries`, `projectUsed*` and `hostFree*` are passed at the floor; remaining
+  enable-gate item). With the flags off the effect path performs zero DB/control/Docker/helper
+  work. Tests: Rust `custody_publish_fixture.rs` (12 cases),
+  `extensions-effect.spec.ts`, PG16 `extensions-gate-b-effect.e2e-spec.ts` (real
+  bootstrap/runtime roles; only the Docker daemon/helper container boundary is mocked).
+
+Not installed yet in Gate B (remaining blockers): the real-Docker/Pi helper container
+fixtures (custody publish, inspector, real prestart scan and D-8 verify-pair), the host /
+project filesystem probes for the design §4 disk and inode floors (no `statfs`/inode probe in
+the tree, so those ceilings are not enforced yet), and the focused re-review of the increment
+12 intake/publish fixes. The durable operator drain,
+the `extensions-maintenance` command/de-enrollment/tombstone flow (increment 9), the
+gated long-lived `extensions-worker` process with its loop/bounds/single-instance/shutdown
+and error/timeout/leak sentinel coverage (increment 10), the PG17 e2e evidence plus real
+helper-lock coexistence drill (increment 11) and the independent-review fixes (increment 12)
+are implemented flag-off.
+
+## Operator maintenance (`extensions-maintenance`, flag-off)
+
+Version-matched, host-only runbook for design §2.1/§5/§6. There is **no HTTP endpoint and no
+daemon**: the command is a one-shot process run from the repository checkout whose version
+matches the database migrations (the runtime image ships only `dist/`, so run it on the host
+checkout). Run custody verbs as root with a separate owner/break-glass database URL; never the
+API/runtime role (the runtime role is refused `DATABASE_ROLE_INSUFFICIENT`).
+
+```
+EXTENSIONS_MAINTENANCE_DATABASE_URL=postgresql://<owner-role>:<password>@host:5432/<db> \
+FS_DEPLOYMENT_ID=<installation-id> \
+SERVER_EXTENSIONS_CONTROL_DIR=/var/lib/minepanel/extensions-v1/control \
+SERVER_EXTENSIONS_STATE_DIR=/var/lib/minepanel/extensions-v1/state \
+MC_DATA_BIND_SOURCE=/srv/mc-data \
+bun run extensions:maintenance <verb> [flags]
+```
+
+| Verb | Flags | Authority and preconditions | Effect |
+|---|---|---|---|
+| `enroll` | `--server <uuid> --ticket <id>` | Server exists, DB `STOPPED`, supported pinned profile (`paper`/`fabric` + MC version), managed stopped container with `RestartPolicy=no`, existing data dir and **empty** loader dir (`plugins/`/`mods/`), valid control root + deployment marker + absent enrollment leaf, `<state>/<serverId>` absent, no DB enrollment/sets/slots, four-server ceiling. | Writes the host record with `recoveryHold: true` (`state: active`) first, then in one `7332` owner transaction inserts the enrollment (`recovery_hold: true`) and the baseline set revision and appends a `server.extension.resolve` audit (`kind: enroll`, `phase: hold`); a second transaction clears the DB hold and audits `phase: release`; finally the host record is rewritten with `recoveryHold: false`. An interrupted bootstrap stays fenced. |
+| `rebaseline` | `--server <uuid> --ticket <id>` | Enrolled target with an `active` host record (hold allowed), DB `STOPPED`, stopped managed container, no active/unresolved operation, loader dir matching the DB enabled slots exactly (managed `mp-<uuid>.jar` leaf, no execute bit, size + SHA-256 match, no extra/disabled/removed files), valid state root. | New `bindingGeneration`, fresh container/data/loader binds, new set revision bound to the inventory; same host-hold → DB hold + audit (`kind: rebaseline`, `phase: hold`) → DB release + audit → host hold release. |
+| `retire` | `--server <uuid> --ticket <id> --backup-id <uuid> --custody-dir <dir>` | De-enrollment **for deletion only**: active host record without hold matching the DB enrollment (id/profile/binding/container), DB `STOPPED`, stopped managed container, **no active/unresolved operation** (`ADMITTED/STAGED/PUBLISH_INTENT/RUNNING/AMBIGUOUS` refuse `OPERATION_ACTIVE`), a final same-server `SUCCEEDED` backup for the bound container with `started_at >= attestedAt` and `finished_at <= now`, empty loader dir, private `0700` custody destination, safe retained state tree. | Preflights the custody destination (no side effect on refusal), fsyncs the `retiring` host hold, moves `<state>/<serverId>` to `<custody-dir>/<serverId>/<retireId>/state` beside a `0400 evidence.json` (identity, backup id, ticket, `stateMoved`), then one owner transaction under `7332 → server row → operation rows FOR UPDATE` re-checks everything, deletes `server_extensions`, `server_extension_sets`, `server_extension_enrollments` (never operations/history/audit) and appends the `server.extension.resolve` `kind: retire` audit with the identity fields; readback is asserted after commit. `stateMoved` rename requires the custody directory on the same filesystem (`ESCROW_FAILED` otherwise). |
+| `tombstone` | `--server <uuid> --ticket <id>` | Host record `retiring` with hold, no DB enrollment/sets/slots and no active operation, latest `server.extension.resolve` (`kind: retire`, `outcome: SUCCESS`) matching the record identity exactly. | Publishes the `retired` host record (`recoveryHold: false`) and appends a `phase: release` audit carrying `retirementAuditId`. The tombstone blocks start, restore, re-enrollment and recreation for that server ID and outlives server deletion; the delete fence then accepts a normal server delete. |
+| `drain` | `[--limit <1..16>]` (default 4) | Effective extension write path enabled (`SERVER_EXTENSIONS_ENABLED` + `SERVER_EXTENSIONS_WRITES_ENABLED` + installed write path); while `EXTENSIONS_WRITE_PATH_INSTALLED=false` it refuses `WRITES_DISABLED` (exit 4) before any DB/Docker work. | Builds a minimal Nest application context (no HTTP/controllers/guards) with the backend extension services against the maintenance database URL and the host Docker socket, then runs `runExtensionsDurableDrain`: bounded claim/effect pass over resumable `ADMITTED` operations, followed by the bounded watchdog. See below. |
+
+No path, digest, byte count, container ID, URL or credential is ever printed: success is one
+JSON line (`ok`, `verb`, `serverId`/`enrollmentId`/`state`, or the bounded drain counters and
+per-operation `{operationId, ok, state, stage, refusal}`), failures print
+`{"ok":false,"verb":"…","refusal":"<CODE>"}` on stderr. Refusal classes and exit codes:
+
+- `2` usage (`USAGE` + static reason: unknown verb, malformed/missing/duplicate flag, bad
+  UUID/ticket/limit/custody dir);
+- `3` policy/precondition (`CONFIG_REQUIRED`/`CONFIG_INVALID`, `CUSTODY_MISMATCH`,
+  `DATABASE_ROLE_INSUFFICIENT`,
+  `SERVER_NOT_FOUND`, `SERVER_NOT_STOPPED`, `PROFILE_UNSUPPORTED`, `TARGET_CHANGED`,
+  `ALREADY_ENROLLED`, `NOT_ENROLLED`, `ENROLLMENT_MISMATCH`, `LOADER_DIR_INVALID`,
+  `EXECUTABLE_INVENTORY_PRESENT`, `LOADER_INVENTORY_MISMATCH`, `OPERATION_ACTIVE`,
+  `BACKUP_REQUIRED`, `INSUFFICIENT_RESOURCES`, `STATE_DIR_UNSAFE`, `ESCROW_INVALID`,
+  `TOMBSTONE_PRESENT`, `RETIREMENT_REQUIRED`);
+- `4` flag/write-path gate (`WRITES_DISABLED`);
+- `5` environment/database/custody unavailable (`CUSTODY_NOT_ROOT`, `CUSTODY_UNAVAILABLE`,
+  `DATABASE_UNAVAILABLE`, `TARGET_UNAVAILABLE`, `ESCROW_FAILED`, `READBACK_MISMATCH`,
+  `IO_FAILED`, `UNKNOWN`).
+
+**Authority and operator protocol.** Host operator uses root for custody and the separate
+owner/break-glass DB connection for audited actions. Before any verb, fence ingress,
+supervised/direct starts and stale workers, verify the exact stopped binding and files, and
+preserve evidence; the command fsyncs every host change. Disagreement or interruption stays
+fenced (no silent repair): a host record with hold and no DB row, a DB enrollment without a
+host record, or a `retiring` record without committed retirement evidence all refuse further
+progress until inspected. Only a positively absent leaf under a valid `enrollments/`
+directory is `not enrolled`; a missing parent, mount or marker is `CUSTODY_UNAVAILABLE`.
+
+**Durable drain (out-of-process).** `drain` is the durable operator drain for design §2.1/§6
+rotation, kill-switch and rollback flows. One invocation is one bounded pass (no daemon, no
+scheduler, no queue): it selects up to `--limit` pending `ADMITTED` operations that are
+unclaimed or whose pre-intent lease expired (`ORDER BY created_at, id`), calls the existing
+`executeOperation` path for each (claim → dispatch recheck → effect → terminal CAS with
+audit/events as already documented), and then runs the bounded watchdog for any remaining
+expired leases. Guarantees: every transition keeps its own `7332` advisory fence, CAS and
+lease; the drain itself writes no SQL; a live lease is skipped; a post-intent
+`PUBLISH_INTENT`/`RUNNING` attempt is never re-executed (the watchdog fences it `AMBIGUOUS
+LEASE_EXPIRED`, only an audited operator disposition resolves it); terminal rows are never
+selected or overwritten; a second pass is a no-op once rows are terminal. Invoke it with the
+write-path flags enabled at the operator's decision time; monitor by the exit code, the JSON
+counters (`examined/succeeded/failed/ambiguous/refused/remaining`, `watchdog`) and the existing
+`server.extension.result` / `server.extension.operation.changed` rows. Under `7332` contention
+the claim uses the bounded lock budget and reports a typed refusal instead of a duplicate
+effect. The command composes its own application context; it is not a backend route or a
+long-lived worker.
+
+**Rollback and rollback-tree expectations.** `retire` leaves an offline rollback tree:
+`<custody-dir>/<serverId>/<retireId>/evidence.json` (identity, backup id, ticket, timestamp,
+`stateMoved`) plus `state/` with the moved retained bytes and journals (`0700` directories,
+`0400`/`0600` files). Nothing restores that tree automatically: recovery is an operator
+procedure (preserve it, verify against the current catalog/custody, reconstruct approved JARs
+through normal stopped transitions under a matching recovery hold, or keep the target stopped).
+The `retired` tombstone is not reversible by the panel: a re-run of `enroll` for that server
+ID refuses `TOMBSTONE_PRESENT`; only an explicit operator decision with a new enrollment
+identity can move forward, and the tombstone must never be deleted to clear a hold. Restoring
+an older database snapshot does not clear fences: a restored DB enrollment without a matching
+host record re-fences (`ExtensionQuarantined`), and a host `retiring`/`retired` record without
+the committed evidence refuses. To roll back the code, follow design §6: close write intake,
+drain/seal exact work with this command, restart with writes off (or both flags off), and keep
+the enrollment/boot fences, owned proof/helper, schema and recovery tools until safe
+disposition. Never run an older unfenced image while an enrolled or unknown target is
+reachable.
+
+**What stays flag-off.** Both boot flags remain `false`, `EXTENSIONS_WRITE_PATH_INSTALLED`
+remains `false`, the operator-provisioned custody mount stays unprovisioned in
+`docker-compose.yml`/`.env.example`, and `drain` refuses `WRITES_DISABLED` until enablement
+evidence and explicit owner approval exist. Unit tests prove the verb/refusal/exit-code matrix
+and the drain ordering/clamps/bounded stop; PG16 e2e proves enroll/rebaseline/retire/tombstone
+against real bootstrap/runtime roles (runtime role refused for operator verbs, non-root refused
+for custody), escrow/evidence tree, preserved operation history and the durable drain end to
+end with the mocked Docker boundary (`SUCCEEDED` projection, AMBIGUOUS crash fencing, live
+lease skip + resume, terminal immutability, `7332` contention, CLI exit codes and flag-off
+gate). Real-Docker helper containers and the independent Argus review remain open Gate B
+items; the gated long-lived worker process is increment 10 below.
+
+## Extensions worker (`extensions-worker`, flag-off)
+
+Host-only, version-matched long-lived worker process for design §6. It uses the same
+operator environment and write-path gate as the maintenance command (owner/break-glass
+`EXTENSIONS_MAINTENANCE_DATABASE_URL`, never the runtime role; `FS_DEPLOYMENT_ID`,
+`SERVER_EXTENSIONS_CONTROL_DIR`, `SERVER_EXTENSIONS_STATE_DIR`,
+`MC_DATA_BIND_SOURCE`/`MC_DATA_PATH`). While the effective extension write path is not
+installed (`EXTENSIONS_WRITE_PATH_INSTALLED=false`) it refuses `WRITES_DISABLED` (exit 4)
+before any database or Docker work, exactly like `drain`; both boot flags stay `false`.
+
+```
+bun run extensions:worker [--interval-ms <100..3600000>] [--jitter-ms <0..600000>] \
+  [--limit <1..16>] [--passes <0..9999>]
+```
+
+- **Loop:** each pass is one `runExtensionsDurableDrain` call (bounded batch + bounded
+  watchdog); the next pass starts only after `interval + jitter` (jitter must not exceed the
+  interval), so an idle pass never spins. `--passes 0` (default) runs until a signal; a
+  positive value bounds the loop. No queue, no new SQL, no schema and no second state machine.
+- **Single instance:** a session advisory lock (PostgreSQL key `7333`) is held on a dedicated
+  connection for the process lifetime. A second worker exits with the typed refusal
+  `WORKER_ALREADY_RUNNING` (exit 3) before any pass; the lock is released on shutdown and
+  automatically dropped if the process dies.
+- **Shutdown:** `SIGTERM`/`SIGINT` stop the loop between passes so the in-flight pass settles
+  its operation (resumable `ADMITTED` or terminal/`AMBIGUOUS`, never half-written). A restart
+  after a crash does not duplicate an effect: terminal rows and live leases are never
+  selected, and post-intent attempts fence `AMBIGUOUS LEASE_EXPIRED`.
+- **Output and exit codes:** one JSON line on stdout
+  (`ok`, `verb: "worker"`, `passes`, `examined`, `succeeded`, `failed`, `ambiguous`,
+  `refused`, `remaining`, `watchdog`, `stopped`); refusals print
+  `{"ok":false,"verb":"worker","refusal":"<CODE>"}` on stderr. Exit codes match the
+  maintenance command: `0` ok, `2` usage, `3` policy/precondition (including
+  `WORKER_ALREADY_RUNNING`, `DATABASE_ROLE_INSUFFICIENT`), `4` flag/write-path gate
+  (`WRITES_DISABLED`), `5` environment/database unavailable (`DATABASE_UNAVAILABLE`,
+  `UNKNOWN`). No path, digest, byte count, URL or credential is ever printed, and audit/event
+  rows stay coarse (`action`/`from`/`to`/`reason`).
+- **Gating:** keep both extension flags `false` and the custody mount unprovisioned. The
+  worker is inert until enablement evidence and owner approval exist; it is a host process
+  run from the repository checkout (the runtime image ships only `dist/`), not an HTTP route.
+
+Suggested systemd unit (example only; do not enable while the flags stay off):
+
+```ini
+[Unit]
+Description=MinePanel extensions worker (Item 14, flag-off)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/minepanel-backend
+EnvironmentFile=/etc/minepanel/extensions-worker.env
+ExecStart=/usr/local/bin/bun run extensions:worker --interval-ms 5000 --jitter-ms 1000 --limit 4
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=120
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The environment file carries the same operator variables as the maintenance runbook plus
+`SERVER_EXTENSIONS_ENABLED=false` and `SERVER_EXTENSIONS_WRITES_ENABLED=false` until
+enablement; never place the URL in a command line.
 
 ## Remaining gates (not started here)
 
-- **Gate B:** flag-off write path — ZIP/descriptor parser and inspector caps, artifact intake and
-  store/journal, operation admission/idempotency/If-Match/state machine, dependency resolution
-  and reverse-dependency checks, prestart verifier, dispatch-time catalog/approval recheck and
-  revocation fixtures, D-8 receipt persistence/rollback, custody quarantine/delete/tombstone
-  operator flow, worker lane/quota enforcement, full error/timeouts/leak sentinels, PG17/real
-  helper-lock coexistence, independent Argus review.
+- **Gate B:** flag-off write path — remaining work: real-Docker helper fixtures (inspector,
+  custody publish, prestart scan and D-8 verify-pair) and independent Argus review.
+  Operations admission (increment 2), the service-level
+  worker/dispatch/drain/watchdog enforcement (increment 3), the prestart verifier wiring
+  (increment 6), the D-8 pair receipt + verification/checkpoint/rollback transitions
+  (increment 7), the real worker effect dispatch with inventory projection, effect-start
+  freshness and quota ceilings (increment 8), the operator `extensions-maintenance` command
+  with its durable out-of-process drain (increment 9), the gated long-lived
+  `extensions-worker` process with error/timeout/leak sentinel coverage (increment 10) and
+  the PG17 e2e evidence plus real helper-lock coexistence drill (increment 11) are
+  implemented behind the flag-off boot snapshot and do not complete Gate B.
 - **Gate C:** controlled integration on disposable real Docker with exact digests, Caddy/TLS,
   backup/restore refusal and quarantined recovery drills, EDQUOT/same-FS probes, crash/restart
   behavior.

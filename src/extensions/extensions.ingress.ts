@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { Request, RequestHandler, Response } from 'express';
 import { getCanonicalCorsOrigin } from 'src/common/cors-origin';
 import { REQUEST_ID_HEADER, REQUEST_ID_PATTERN } from 'src/common/request-id.middleware';
+import { parseExtensionStrictJson } from './extensions-strict-json';
 
 const HEX_PAIR_PATTERN = /^[0-9A-Fa-f]{2}$/u;
 const CANONICAL_UUID_V4 = '([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})';
@@ -11,6 +12,11 @@ const EXACT_OPERATION_PATH = new RegExp(
   `^/api/servers/${CANONICAL_UUID_V4}/extensions/operations/${CANONICAL_UUID_V4}$`,
   'u',
 );
+const EXACT_OPERATIONS_COLLECTION_PATH = new RegExp(
+  `^/api/servers/${CANONICAL_UUID_V4}/extensions/operations$`,
+  'u',
+);
+export const EXTENSIONS_WRITE_BODY_MAX_BYTES = 2 * 1024;
 const FIXED_METHOD_OVERRIDE_HEADERS = [
   'x-http-method-override',
   'x-http-method',
@@ -18,10 +24,13 @@ const FIXED_METHOD_OVERRIDE_HEADERS = [
 ] as const;
 const SENSITIVE_SINGLE_HEADERS = [
   'content-length',
+  'content-type',
   'transfer-encoding',
   'content-encoding',
   'origin',
   'host',
+  'if-match',
+  'idempotency-key',
   ...FIXED_METHOD_OVERRIDE_HEADERS,
 ] as const;
 
@@ -244,6 +253,92 @@ const handleGet = (
   next();
 };
 
+const hasStrictMutationFraming = (req: Request): boolean => {
+  const contentLength = req.get('Content-Length');
+  if (contentLength === undefined || !/^[0-9]{1,6}$/u.test(contentLength)) return false;
+  const length = Number.parseInt(contentLength, 10);
+  if (!Number.isSafeInteger(length) || length <= 0 || length > EXTENSIONS_WRITE_BODY_MAX_BYTES) {
+    return false;
+  }
+  if (req.get('Transfer-Encoding') !== undefined) return false;
+  const contentEncoding = req.get('Content-Encoding');
+  if (contentEncoding !== undefined && contentEncoding.toLowerCase() !== 'identity') return false;
+  const contentType = req.get('Content-Type');
+  if (contentType === undefined) return false;
+  const mediaType = contentType.split(';')[0]?.trim().toLowerCase();
+  if (mediaType !== 'application/json') return false;
+  for (const header of FIXED_METHOD_OVERRIDE_HEADERS) {
+    if (req.get(header) !== undefined) return false;
+  }
+  return true;
+};
+
+const handleMutation = (
+  req: Request,
+  res: Response,
+  next: () => void,
+  canonicalOrigin: string,
+  rawQuery: string,
+): void => {
+  if (rawQuery.length > 0 || !hasStrictMutationFraming(req) || hasDuplicateSensitiveHeaders(req)) {
+    writeFixedJson(req, res, 400, 'ValidationError', 'Validation failed');
+    return;
+  }
+  const origin = req.get('Origin');
+  if (origin !== undefined) {
+    if (origin !== canonicalOrigin) {
+      writeFixedJson(req, res, 403, 'FORBIDDEN', 'Extension write forbidden');
+      return;
+    }
+    grantCorsHeaders(res, canonicalOrigin);
+  } else if (req.get('Sec-Fetch-Site') !== undefined || req.get('Sec-Fetch-Mode') !== undefined) {
+    writeFixedJson(req, res, 403, 'FORBIDDEN', 'Extension write forbidden');
+    return;
+  }
+  const expectedLength = Number.parseInt(req.get('Content-Length') ?? '0', 10);
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let settled = false;
+  const fail = (): void => {
+    if (settled) return;
+    settled = true;
+    writeFixedJson(req, res, 400, 'ValidationError', 'Validation failed');
+  };
+  req.on('data', (chunk: Buffer | string) => {
+    if (settled) return;
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buffer.length;
+    if (size > EXTENSIONS_WRITE_BODY_MAX_BYTES) {
+      fail();
+      req.resume();
+      return;
+    }
+    chunks.push(buffer);
+  });
+  req.on('end', () => {
+    if (settled) return;
+    settled = true;
+    if (size !== expectedLength) {
+      writeFixedJson(req, res, 400, 'ValidationError', 'Validation failed');
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = parseExtensionStrictJson(Buffer.concat(chunks).toString('utf8'));
+    } catch {
+      writeFixedJson(req, res, 400, 'ValidationError', 'Validation failed');
+      return;
+    }
+    // SAFETY: Express Request.body is the parsed JSON slot read by the controller;
+    // _body marks the stream consumed so Nest's default parser does not re-read it.
+    const bodyRequest = req as Request & { _body?: boolean };
+    bodyRequest.body = parsed;
+    bodyRequest._body = true;
+    next();
+  });
+  req.on('error', fail);
+};
+
 export interface ExtensionsIngressOptions {
   readonly enabled: boolean;
   readonly writesEnabled: boolean;
@@ -272,6 +367,27 @@ export const extensionsIngress = (options: ExtensionsIngressOptions): RequestHan
     baseHeaders(res);
     const exactInventory = EXACT_INVENTORY_PATH.test(rawPath);
     const exactOperation = EXACT_OPERATION_PATH.test(rawPath);
+    const exactOperationsCollection = EXACT_OPERATIONS_COLLECTION_PATH.test(rawPath);
+    if (exactOperationsCollection) {
+      if (!options.writesEnabled) {
+        writeBodyless404(res);
+        return;
+      }
+      if (req.method === 'OPTIONS') {
+        if (req.get('Access-Control-Request-Method') !== 'POST') {
+          writeBodyless404(res);
+          return;
+        }
+        handlePreflight(req, res, canonicalOrigin, true);
+        return;
+      }
+      if (req.method !== 'POST') {
+        writeBodyless404(res);
+        return;
+      }
+      handleMutation(req, res, next, canonicalOrigin, rawQuery);
+      return;
+    }
     if (!exactInventory && !exactOperation) {
       writeBodyless404(res);
       return;

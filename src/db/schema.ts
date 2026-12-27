@@ -1568,6 +1568,7 @@ export const serverExtensions = pgTable(
     predecessorEnabled: boolean('predecessor_enabled'),
     predecessorBackupId: uuid('predecessor_backup_id'),
     predecessorReceiptSha256: text('predecessor_receipt_sha256'),
+    predecessorReceipt: jsonb('predecessor_receipt'),
     protectedUntilBoot: boolean('protected_until_boot').default(false).notNull(),
     lastOperationId: uuid('last_operation_id'),
     updatedAt: timestamp('updated_at', { withTimezone: true })
@@ -1606,6 +1607,14 @@ export const serverExtensions = pgTable(
       sql`${table.predecessorReceiptSha256} IS NULL OR ${table.predecessorReceiptSha256} ~ '^[0-9a-f]{64}$'`,
     ),
     check(
+      'server_extensions_predecessor_receipt_object_check',
+      sql`${table.predecessorReceipt} IS NULL OR jsonb_typeof(${table.predecessorReceipt}) = 'object'`,
+    ),
+    check(
+      'server_extensions_predecessor_receipt_size_check',
+      sql`${table.predecessorReceipt} IS NULL OR octet_length(${table.predecessorReceipt}::text) <= 2048`,
+    ),
+    check(
       'server_extensions_removed_checkpoint_check',
       sql`${table.state} <> 'removed' OR ${table.predecessorReleaseId} IS NOT NULL`,
     ),
@@ -1627,10 +1636,15 @@ export const serverExtensionOperations = pgTable(
     state: text('state').notNull(),
     reason: text('reason'),
     requestId: text('request_id'),
+    refreshRowId: text('refresh_row_id'),
+    intentHash: text('intent_hash').notNull(),
     catalogRevision: text('catalog_revision'),
+    d8Receipt: jsonb('d8_receipt'),
+    d8ReceiptSha256: text('d8_receipt_sha256'),
     targetContainerId: text('target_container_id'),
     workerSlotKey: text('worker_slot_key'),
     incarnation: text('incarnation'),
+    attempts: integer('attempts').notNull().default(0),
     deadlineAt: timestamp('deadline_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     finishedAt: timestamp('finished_at', { withTimezone: true }),
@@ -1648,10 +1662,18 @@ export const serverExtensionOperations = pgTable(
     uniqueIndex('server_extension_operations_active_target_unique')
       .on(table.serverId)
       .where(sql`${table.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')`),
+    uniqueIndex('server_extension_operations_active_actor_unique')
+      .on(table.actorId)
+      .where(sql`${table.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')`),
     uniqueIndex('server_extension_operations_worker_slot_unique')
       .on(table.workerSlotKey)
       .where(
         sql`${table.workerSlotKey} IS NOT NULL AND ${table.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')`,
+      ),
+    index('server_extension_operations_terminal_finished_idx')
+      .on(table.finishedAt, table.id)
+      .where(
+        sql`${table.state} IN ('SUCCEEDED','FAILED','RESOLVED') AND ${table.finishedAt} IS NOT NULL`,
       ),
     index('server_extension_operations_server_actor_created_idx').on(
       table.serverId,
@@ -1661,6 +1683,11 @@ export const serverExtensionOperations = pgTable(
     ),
     index('server_extension_operations_created_idx').on(table.createdAt, table.id),
     index('server_extension_operations_state_idx').on(table.state),
+    index('server_extension_operations_watchdog_idx')
+      .on(table.deadlineAt, table.id)
+      .where(
+        sql`${table.deadlineAt} IS NOT NULL AND ${table.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING')`,
+      ),
     check(
       'server_extension_operations_server_id_check',
       sql`${table.serverId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`,
@@ -1694,8 +1721,32 @@ export const serverExtensionOperations = pgTable(
       sql`${table.reason} IS NULL OR ${table.reason} ~ '^[A-Z][A-Z0-9_]{0,63}$'`,
     ),
     check(
+      'server_extension_operations_intent_hash_check',
+      sql`${table.intentHash} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'server_extension_operations_refresh_row_check',
+      sql`${table.refreshRowId} IS NULL OR ${table.refreshRowId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`,
+    ),
+    check(
       'server_extension_operations_catalog_revision_check',
       sql`${table.catalogRevision} IS NULL OR ${table.catalogRevision} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'server_extension_operations_d8_receipt_object_check',
+      sql`${table.d8Receipt} IS NULL OR jsonb_typeof(${table.d8Receipt}) = 'object'`,
+    ),
+    check(
+      'server_extension_operations_d8_receipt_size_check',
+      sql`${table.d8Receipt} IS NULL OR octet_length(${table.d8Receipt}::text) <= 2048`,
+    ),
+    check(
+      'server_extension_operations_d8_receipt_pair_check',
+      sql`(${table.d8Receipt} IS NULL) = (${table.d8ReceiptSha256} IS NULL)`,
+    ),
+    check(
+      'server_extension_operations_d8_receipt_sha_check',
+      sql`${table.d8ReceiptSha256} IS NULL OR ${table.d8ReceiptSha256} ~ '^[0-9a-f]{64}$'`,
     ),
     check(
       'server_extension_operations_target_container_check',
@@ -1704,6 +1755,10 @@ export const serverExtensionOperations = pgTable(
     check(
       'server_extension_operations_incarnation_check',
       sql`${table.incarnation} IS NULL OR ${table.incarnation} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'server_extension_operations_attempts_check',
+      sql`${table.attempts} >= 0 AND ${table.attempts} <= 8`,
     ),
     check(
       'server_extension_operations_finished_check',

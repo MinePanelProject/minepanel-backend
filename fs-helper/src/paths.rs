@@ -127,7 +127,10 @@ pub fn open_beneath(
 
 /// Same as open_beneath, but the caller may explicitly allow crossing a bind
 /// mount at the final component. Used only for the pre-provisioned restore
-/// stage slot, which is itself a Docker bind mount; archive paths keep NO_XDEV.
+/// stage slot and the single approved custody intake leaf, both of which are
+/// Docker bind mounts; the parent still resolves with NO_XDEV and the final
+/// `openat` keeps `O_NOFOLLOW`, so a symlink, hardlink or cross-mount parent
+/// is still refused. Archive paths keep NO_XDEV.
 pub fn open_beneath_with(
     root: BorrowedFd<'_>,
     relative: &RelativePath,
@@ -215,6 +218,18 @@ pub fn rename_no_replace(
     destination: &RelativePath,
 ) -> Result<(), PathError> {
     rename_with_flags(root, source, destination, libc::RENAME_NOREPLACE)
+}
+
+/// Atomically replaces `destination` with `source`. Callers must have proved
+/// the existing destination is theirs to replace (the custody journal path
+/// validates the existing sealed journal before any replace); nothing else in
+/// the helper may publish with a replacing rename.
+pub fn rename_replace(
+    root: BorrowedFd<'_>,
+    source: &RelativePath,
+    destination: &RelativePath,
+) -> Result<(), PathError> {
+    rename_with_flags(root, source, destination, 0)
 }
 
 fn rename_with_flags(
@@ -389,6 +404,22 @@ mod tests {
     }
 
     #[test]
+    fn final_mount_exception_refuses_a_symlinked_final_leaf() {
+        let root = Root::new();
+        let outside = Root::new();
+        fs::write(outside.path.join("jar.txt"), b"outside").expect("outside file");
+        symlink(outside.path.join("jar.txt"), root.path.join("approved.jar"))
+            .expect("symlink leaf");
+        let path = RelativePath::parse("approved.jar").expect("valid path");
+        // The final openat keeps O_NOFOLLOW even when a final mount is allowed.
+        assert!(open_beneath_with(root.file.as_fd(), &path, libc::O_RDONLY, 0, true).is_err());
+        // A plain sibling file still opens through the same exception.
+        fs::write(root.path.join("plain.jar"), b"inside").expect("plain file");
+        let plain = RelativePath::parse("plain.jar").expect("valid path");
+        assert!(open_beneath_with(root.file.as_fd(), &plain, libc::O_RDONLY, 0, true).is_ok());
+    }
+
+    #[test]
     fn rename_exchange_swaps_two_entries_without_a_copy_fallback() {
         let root = Root::new();
         fs::write(root.path.join("first"), b"first").expect("first");
@@ -441,6 +472,21 @@ mod tests {
         assert_eq!(
             fs::read(root.path.join("absent")).expect("published"),
             b"source"
+        );
+        assert!(!root.path.join("source").exists());
+    }
+
+    #[test]
+    fn rename_replace_atomically_replaces_an_existing_destination() {
+        let root = Root::new();
+        fs::write(root.path.join("source"), b"new").expect("source");
+        fs::write(root.path.join("destination"), b"old").expect("destination");
+        let source = RelativePath::parse("source").expect("source path");
+        let destination = RelativePath::parse("destination").expect("destination path");
+        rename_replace(root.file.as_fd(), &source, &destination).expect("replace");
+        assert_eq!(
+            fs::read(root.path.join("destination")).expect("destination"),
+            b"new"
         );
         assert!(!root.path.join("source").exists());
     }

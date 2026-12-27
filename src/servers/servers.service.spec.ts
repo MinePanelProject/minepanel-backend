@@ -38,6 +38,8 @@ import {
   type HostInfo,
   RconUnavailableError,
 } from 'src/docker/docker.service';
+import { ExtensionsFenceService } from 'src/extensions/extensions-fence.service';
+import { ExtensionsPrestartService } from 'src/extensions/extensions-prestart.service';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { trustedExecutionReceipt } from '../../test/support/trusted-receipt-factory';
 import { CreateServerDto } from './dto/create-server.dto';
@@ -274,6 +276,45 @@ describe('ServersService', () => {
     admission = module.get<RconAdmissionService>(RconAdmissionService);
     admission.markProvisionedAfterBoot('server-1');
   });
+
+  const buildServiceWithFence = async (
+    fence: {
+      assertStartCustody: jest.Mock;
+      assertStartInTx: jest.Mock;
+      revalidateCustody: jest.Mock;
+      assertDeleteCustody: jest.Mock;
+      assertDeleteInTx: jest.Mock;
+      assertRestartPreflightInTx?: jest.Mock;
+    },
+    prestart?: {
+      prepareStart: jest.Mock;
+      preflightStart: jest.Mock;
+      finalRecheck: jest.Mock;
+      assertCreateStartAllowed: jest.Mock;
+    },
+  ): Promise<ServersService> => {
+    const module = await Test.createTestingModule({
+      providers: [
+        ServersService,
+        RconAdmissionService,
+        { provide: PROCESS_OWNERSHIP, useValue: { canAdmit: () => true, ownerEpoch: 1 } },
+        { provide: DRIZZLE, useValue: db },
+        { provide: DockerService, useValue: docker },
+        { provide: ConfigService, useValue: config },
+        { provide: AuditService, useValue: audit },
+        { provide: SystemEventsService, useValue: systemEvents },
+        { provide: RCON_ADMISSION_OPTIONS, useValue: { allowLegacyUnorderedReserve: true } },
+        { provide: ExtensionsFenceService, useValue: fence },
+        ...(prestart === undefined
+          ? []
+          : [{ provide: ExtensionsPrestartService, useValue: prestart }]),
+      ],
+    }).compile();
+    const built = module.get<ServersService>(ServersService);
+    const builtAdmission = module.get<RconAdmissionService>(RconAdmissionService);
+    builtAdmission.markProvisionedAfterBoot('server-1');
+    return built;
+  };
 
   describe('visibility and requester propagation', () => {
     it('lets ADMIN list and count all non-CREATING rows', async () => {
@@ -531,6 +572,64 @@ describe('ServersService', () => {
       await expect(service.createServer(makeDto(), adminPrincipal)).resolves.toEqual(
         expect.objectContaining({ status: 'RUNNING' }),
       );
+    });
+
+    it('gates the create start path on the extension prestart verifier', async () => {
+      const prestart = {
+        prepareStart: jest.fn(),
+        preflightStart: jest.fn(),
+        finalRecheck: jest.fn(),
+        assertCreateStartAllowed: jest.fn().mockRejectedValue(
+          new ConflictException({
+            error: 'ExtensionQuarantined',
+            message: 'Extension target is quarantined',
+            reason: 'ENROLLMENT_MISMATCH',
+          }),
+        ),
+      };
+      const fence = {
+        assertStartCustody: jest.fn(),
+        assertStartInTx: jest.fn(),
+        revalidateCustody: jest.fn(),
+        assertDeleteCustody: jest.fn(),
+        assertDeleteInTx: jest.fn(),
+      };
+      const fenced = await buildServiceWithFence(fence, prestart);
+      selectResults.push([]);
+      insertResults.push(makeServer({ status: 'CREATING', containerId: null }));
+      updateResults.push([makeServer({ status: 'CREATING', containerId: 'container-1' })]);
+
+      await expect(fenced.createServer(makeDto(), adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({
+          error: 'ExtensionQuarantined',
+          reason: 'ENROLLMENT_MISMATCH',
+        }),
+      });
+      expect(prestart.assertCreateStartAllowed).toHaveBeenCalledWith('server-1');
+      expect(docker.startContainer).not.toHaveBeenCalled();
+    });
+
+    it('refuses a create start when only the extension fence reports an enrolled host record', async () => {
+      const fence = {
+        assertStartCustody: jest
+          .fn()
+          .mockResolvedValue({ kind: 'enrolled', state: 'active', hold: false, record: {} }),
+        assertStartInTx: jest.fn(),
+        revalidateCustody: jest.fn(),
+        assertDeleteCustody: jest.fn(),
+        assertDeleteInTx: jest.fn(),
+      };
+      const fenced = await buildServiceWithFence(fence);
+      selectResults.push([]);
+      insertResults.push(makeServer({ status: 'CREATING', containerId: null }));
+      updateResults.push([makeServer({ status: 'CREATING', containerId: 'container-1' })]);
+
+      await expect(fenced.createServer(makeDto(), adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+      });
+      expect(docker.startContainer).not.toHaveBeenCalled();
     });
 
     it('filters the excluded server and stopped servers in start allocation queries', async () => {
@@ -916,6 +1015,158 @@ describe('ServersService', () => {
       expect(docker.startContainer).toHaveBeenCalledTimes(1);
       expect(updatedValues.map((value) => value.status)).toEqual(['STARTING', 'RUNNING', 'ERROR']);
     });
+
+    it('does not start the container when custody changes before the effect', async () => {
+      const fence = {
+        assertStartCustody: jest.fn().mockResolvedValue({ kind: 'unenrolled' }),
+        assertStartInTx: jest.fn().mockResolvedValue(undefined),
+        revalidateCustody: jest
+          .fn()
+          .mockRejectedValue(new ConflictException({ error: 'ExtensionQuarantined' })),
+        assertDeleteCustody: jest.fn(),
+        assertDeleteInTx: jest.fn(),
+      };
+      const fenced = await buildServiceWithFence(fence);
+      selectResults.push([makeServer({ status: 'STOPPED' })], []);
+      updateResults.push([makeServer({ status: 'STARTING' })], [makeServer({ status: 'STOPPED' })]);
+
+      await expect(fenced.startServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+      });
+      expect(docker.startContainer).not.toHaveBeenCalled();
+      expect(updatedValues.map((value) => value.status)).toEqual(['STARTING', 'STOPPED']);
+    });
+
+    it('runs the prestart verifier and final recheck for an enrolled start before Docker', async () => {
+      const proof = { id: 'proof-1', serverId: 'server-1' };
+      const prestart = {
+        prepareStart: jest.fn().mockResolvedValue({
+          kind: 'verified-start',
+          proof,
+        }),
+        preflightStart: jest.fn(),
+        finalRecheck: jest.fn(async () => {
+          calls.push('prestart:final');
+          return undefined;
+        }),
+        assertCreateStartAllowed: jest.fn(),
+      };
+      const fence = {
+        assertStartCustody: jest
+          .fn()
+          .mockResolvedValue({ kind: 'enrolled', state: 'active', hold: false, record: {} }),
+        assertStartInTx: jest.fn().mockResolvedValue(undefined),
+        revalidateCustody: jest.fn().mockResolvedValue({ kind: 'enrolled' }),
+        assertDeleteCustody: jest.fn(),
+        assertDeleteInTx: jest.fn(),
+      };
+      const fenced = await buildServiceWithFence(fence, prestart);
+      selectResults.push([makeServer({ status: 'STOPPED' })], []);
+      updateResults.push([makeServer({ status: 'STARTING' })], [makeServer({ status: 'RUNNING' })]);
+
+      const result = await fenced.startServer('server-1', adminPrincipal);
+
+      expect(result.status).toBe('RUNNING');
+      expect(prestart.prepareStart).toHaveBeenCalledWith({
+        serverId: 'server-1',
+        containerId: 'container-1',
+        custody: expect.objectContaining({ kind: 'enrolled' }),
+      });
+      expect(fence.assertStartInTx).toHaveBeenCalledWith(
+        expect.anything(),
+        'server-1',
+        expect.objectContaining({ kind: 'enrolled' }),
+        { kind: 'verified-start', proof },
+      );
+      expect(prestart.finalRecheck).toHaveBeenCalledWith(
+        expect.objectContaining({
+          serverId: 'server-1',
+          containerId: 'container-1',
+          proof,
+          actorId: 'authenticated-owner',
+          actorRole: 'ADMIN',
+          expectedStatus: 'STARTING',
+        }),
+      );
+      expect(calls.indexOf('prestart:final')).toBeLessThan(calls.indexOf('startContainer'));
+      expect(calls.indexOf('prestart:final')).toBeGreaterThanOrEqual(0);
+      expect(docker.startContainer).toHaveBeenCalledWith('container-1');
+    });
+
+    it('refuses an enrolled start when the prestart verifier refuses, leaving STOPPED', async () => {
+      const refusal = new ConflictException({
+        error: 'ExtensionQuarantined',
+        message: 'Extension target is quarantined',
+        reason: 'DIGEST_MISMATCH',
+      });
+      const prestart = {
+        prepareStart: jest.fn().mockRejectedValue(refusal),
+        preflightStart: jest.fn(),
+        finalRecheck: jest.fn(),
+        assertCreateStartAllowed: jest.fn(),
+      };
+      const fence = {
+        assertStartCustody: jest
+          .fn()
+          .mockResolvedValue({ kind: 'enrolled', state: 'active', hold: false, record: {} }),
+        assertStartInTx: jest.fn(),
+        revalidateCustody: jest.fn(),
+        assertDeleteCustody: jest.fn(),
+        assertDeleteInTx: jest.fn(),
+      };
+      const fenced = await buildServiceWithFence(fence, prestart);
+      selectResults.push([makeServer({ status: 'STOPPED' })]);
+
+      await expect(fenced.startServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({
+          error: 'ExtensionQuarantined',
+          reason: 'DIGEST_MISMATCH',
+        }),
+      });
+      expect(docker.startContainer).not.toHaveBeenCalled();
+      expect(updatedValues).toEqual([]);
+      expect(fence.assertStartInTx).not.toHaveBeenCalled();
+    });
+
+    it('settles STOPPED when the final prestart recheck fails after STARTING', async () => {
+      const proof = { id: 'proof-1', serverId: 'server-1' };
+      const prestart = {
+        prepareStart: jest.fn().mockResolvedValue({ kind: 'verified-start', proof }),
+        preflightStart: jest.fn(),
+        finalRecheck: jest.fn().mockRejectedValue(
+          new ConflictException({
+            error: 'ExtensionQuarantined',
+            message: 'Extension target is quarantined',
+            reason: 'CUSTODY_MISMATCH',
+          }),
+        ),
+        assertCreateStartAllowed: jest.fn(),
+      };
+      const fence = {
+        assertStartCustody: jest
+          .fn()
+          .mockResolvedValue({ kind: 'enrolled', state: 'active', hold: false, record: {} }),
+        assertStartInTx: jest.fn().mockResolvedValue(undefined),
+        revalidateCustody: jest.fn().mockResolvedValue({ kind: 'enrolled' }),
+        assertDeleteCustody: jest.fn(),
+        assertDeleteInTx: jest.fn(),
+      };
+      const fenced = await buildServiceWithFence(fence, prestart);
+      selectResults.push([makeServer({ status: 'STOPPED' })], []);
+      updateResults.push([makeServer({ status: 'STARTING' })], [makeServer({ status: 'STOPPED' })]);
+
+      await expect(fenced.startServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({
+          error: 'ExtensionQuarantined',
+          reason: 'CUSTODY_MISMATCH',
+        }),
+      });
+      expect(docker.startContainer).not.toHaveBeenCalled();
+      expect(updatedValues.map((value) => value.status)).toEqual(['STARTING', 'STOPPED']);
+    });
   });
 
   describe('stopServer', () => {
@@ -1078,6 +1329,195 @@ describe('ServersService', () => {
 
       await expect(service.restartServer('server-1', adminPrincipal)).rejects.toBe(error);
 
+      expect(successfulUpdatedValues.map((value) => value.status)).toEqual([
+        'STOPPING',
+        'STARTING',
+        'STOPPED',
+      ]);
+    });
+
+    it('refuses an enrolled target before stopping the running container', async () => {
+      const fence = {
+        assertStartCustody: jest.fn().mockResolvedValue({ kind: 'enrolled' }),
+        assertStartInTx: jest
+          .fn()
+          .mockRejectedValue(new ServiceUnavailableException({ error: 'ExtensionUnavailable' })),
+        revalidateCustody: jest.fn(),
+        assertDeleteCustody: jest.fn(),
+        assertDeleteInTx: jest.fn(),
+      };
+      const fenced = await buildServiceWithFence(fence);
+      selectResults.push([makeServer({ status: 'RUNNING' })]);
+
+      await expect(fenced.restartServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 503,
+        response: expect.objectContaining({ error: 'ExtensionUnavailable' }),
+      });
+      expect(docker.stopContainer).not.toHaveBeenCalled();
+      expect(docker.startContainer).not.toHaveBeenCalled();
+      expect(updatedValues).toEqual([]);
+    });
+
+    it('runs the restart preflight before stop and the stopped-tree scan after stop', async () => {
+      const preflight = { id: 'pre-1', serverId: 'server-1' };
+      const proof = { id: 'proof-1', serverId: 'server-1' };
+      const prestart = {
+        prepareStart: jest.fn(async () => {
+          calls.push('prestart:prepare');
+          return { kind: 'verified-start', proof };
+        }),
+        preflightStart: jest.fn(async () => {
+          calls.push('prestart:preflight');
+          return { kind: 'restart-preflight', preflight };
+        }),
+        finalRecheck: jest.fn(async () => {
+          calls.push('prestart:final');
+          return undefined;
+        }),
+        assertCreateStartAllowed: jest.fn(),
+      };
+      const fence = {
+        assertStartCustody: jest
+          .fn()
+          .mockResolvedValue({ kind: 'enrolled', state: 'active', hold: false, record: {} }),
+        assertStartInTx: jest.fn().mockResolvedValue(undefined),
+        assertRestartPreflightInTx: jest.fn().mockResolvedValue(undefined),
+        revalidateCustody: jest.fn().mockResolvedValue({ kind: 'enrolled' }),
+        assertDeleteCustody: jest.fn(),
+        assertDeleteInTx: jest.fn(),
+      };
+      const fenced = await buildServiceWithFence(fence, prestart);
+      selectResults.push([makeServer({ status: 'RUNNING' })], []);
+      updateResults.push(
+        [makeServer({ status: 'STOPPING' })],
+        [makeServer({ status: 'STARTING' })],
+        [makeServer({ status: 'RUNNING' })],
+      );
+
+      const result = await fenced.restartServer('server-1', adminPrincipal);
+
+      expect(result.status).toBe('RUNNING');
+      expect(fence.assertRestartPreflightInTx).toHaveBeenCalledWith(
+        expect.anything(),
+        'server-1',
+        expect.objectContaining({ kind: 'enrolled' }),
+        { kind: 'restart-preflight', preflight },
+      );
+      expect(fence.assertStartInTx).toHaveBeenCalledWith(
+        expect.anything(),
+        'server-1',
+        expect.objectContaining({ kind: 'enrolled' }),
+        { kind: 'verified-start', proof },
+      );
+      expect(calls.indexOf('prestart:preflight')).toBeLessThan(calls.indexOf('stopContainer'));
+      expect(calls.indexOf('prestart:prepare')).toBeGreaterThan(calls.indexOf('stopContainer'));
+      expect(calls.indexOf('prestart:final')).toBeLessThan(calls.indexOf('startContainer'));
+    });
+
+    it('refuses an enrolled restart before stopping when the preflight refuses', async () => {
+      const prestart = {
+        prepareStart: jest.fn(),
+        preflightStart: jest.fn().mockRejectedValue(
+          new ConflictException({
+            error: 'ExtensionQuarantined',
+            message: 'Extension target is quarantined',
+            reason: 'APPROVAL_REQUIRED',
+          }),
+        ),
+        finalRecheck: jest.fn(),
+        assertCreateStartAllowed: jest.fn(),
+      };
+      const fence = {
+        assertStartCustody: jest
+          .fn()
+          .mockResolvedValue({ kind: 'enrolled', state: 'active', hold: false, record: {} }),
+        assertStartInTx: jest.fn(),
+        assertRestartPreflightInTx: jest.fn(),
+        revalidateCustody: jest.fn(),
+        assertDeleteCustody: jest.fn(),
+        assertDeleteInTx: jest.fn(),
+      };
+      const fenced = await buildServiceWithFence(fence, prestart);
+      selectResults.push([makeServer({ status: 'RUNNING' })]);
+
+      await expect(fenced.restartServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({
+          error: 'ExtensionQuarantined',
+          reason: 'APPROVAL_REQUIRED',
+        }),
+      });
+      expect(docker.stopContainer).not.toHaveBeenCalled();
+      expect(docker.startContainer).not.toHaveBeenCalled();
+      expect(updatedValues).toEqual([]);
+    });
+
+    it('settles STOPPED when the post-stop scan refuses without starting Docker', async () => {
+      const prestart = {
+        prepareStart: jest.fn().mockRejectedValue(
+          new ConflictException({
+            error: 'ExtensionQuarantined',
+            message: 'Extension target is quarantined',
+            reason: 'DIGEST_MISMATCH',
+          }),
+        ),
+        preflightStart: jest.fn().mockResolvedValue({
+          kind: 'restart-preflight',
+          preflight: { id: 'pre-1', serverId: 'server-1' },
+        }),
+        finalRecheck: jest.fn(),
+        assertCreateStartAllowed: jest.fn(),
+      };
+      const fence = {
+        assertStartCustody: jest
+          .fn()
+          .mockResolvedValue({ kind: 'enrolled', state: 'active', hold: false, record: {} }),
+        assertStartInTx: jest.fn(),
+        assertRestartPreflightInTx: jest.fn().mockResolvedValue(undefined),
+        revalidateCustody: jest.fn(),
+        assertDeleteCustody: jest.fn(),
+        assertDeleteInTx: jest.fn(),
+      };
+      const fenced = await buildServiceWithFence(fence, prestart);
+      selectResults.push([makeServer({ status: 'RUNNING' })]);
+      updateResults.push([makeServer({ status: 'STOPPING' })], [makeServer({ status: 'STOPPED' })]);
+
+      await expect(fenced.restartServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({
+          error: 'ExtensionQuarantined',
+          reason: 'DIGEST_MISMATCH',
+        }),
+      });
+      expect(docker.stopContainer).toHaveBeenCalledTimes(1);
+      expect(docker.startContainer).not.toHaveBeenCalled();
+      expect(successfulUpdatedValues.map((value) => value.status)).toEqual(['STOPPING', 'STOPPED']);
+    });
+
+    it('does not start the container when custody changes after the stop', async () => {
+      const fence = {
+        assertStartCustody: jest.fn().mockResolvedValue({ kind: 'unenrolled' }),
+        assertStartInTx: jest.fn().mockResolvedValue(undefined),
+        revalidateCustody: jest
+          .fn()
+          .mockRejectedValue(new ConflictException({ error: 'ExtensionQuarantined' })),
+        assertDeleteCustody: jest.fn(),
+        assertDeleteInTx: jest.fn(),
+      };
+      const fenced = await buildServiceWithFence(fence);
+      selectResults.push([makeServer({ status: 'RUNNING' })], []);
+      updateResults.push(
+        [makeServer({ status: 'STOPPING' })],
+        [makeServer({ status: 'STARTING' })],
+        [makeServer({ status: 'STOPPED' })],
+      );
+
+      await expect(fenced.restartServer('server-1', adminPrincipal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+      });
+      expect(docker.stopContainer).toHaveBeenCalledTimes(1);
+      expect(docker.startContainer).not.toHaveBeenCalled();
       expect(successfulUpdatedValues.map((value) => value.status)).toEqual([
         'STOPPING',
         'STARTING',

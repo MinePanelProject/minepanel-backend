@@ -617,3 +617,35 @@ export class ExtensionsControlStore {
     return { kind: 'record', record };
   }
 }
+
+/**
+ * Retirement evidence embedded in a `server.extension.resolve` audit row
+ * (`kind: 'retire'`). Shared by the delete fence and the operator tombstone
+ * command so both compare the same tombstone-bound identity fields.
+ */
+export interface ExtensionRetireEvidence {
+  readonly serverId: string;
+  readonly installationId: string;
+  readonly enrollmentId: string;
+  readonly bindingGeneration: string;
+  readonly containerId: string;
+  readonly profile: ExtensionProfileProvider;
+}
+
+export const parseExtensionRetireEvidence = (raw: unknown): ExtensionRetireEvidence | null => {
+  if (!isRecord(raw)) return null;
+  const { serverId, installationId, enrollmentId, bindingGeneration, containerId, profile } = raw;
+  if (!isCanonicalExtensionUuid(serverId) || !isCanonicalExtensionUuid(enrollmentId)) return null;
+  if (!isBoundedString(installationId)) return null;
+  if (!isStringMatching(bindingGeneration, BINDING_GENERATION_PATTERN)) return null;
+  if (!isStringMatching(containerId, CONTAINER_ID)) return null;
+  if (profile !== 'paper' && profile !== 'fabric') return null;
+  return Object.freeze({
+    serverId,
+    installationId,
+    enrollmentId,
+    bindingGeneration,
+    containerId,
+    profile,
+  });
+};

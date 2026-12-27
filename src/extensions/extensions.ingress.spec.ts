@@ -28,6 +28,9 @@ const buildApp = (enabled: boolean, writesEnabled = false) => {
   app.post('/api/servers/:id/extensions', (_req, res) => {
     res.status(200).json({ posted: true });
   });
+  app.post('/api/servers/:id/extensions/operations', (req, res) => {
+    res.status(202).json({ posted: true, body: req.body });
+  });
   return { app, downstream };
 };
 
@@ -178,6 +181,133 @@ describe('extensions pre-parser ingress', () => {
       .set('Access-Control-Request-Headers', 'Content-Type, If-Match, Idempotency-Key');
     expect(postPreflight.status).toBe(204);
     expect(postPreflight.headers['access-control-allow-methods']).toBe('GET, POST');
+  });
+
+  it('gates the operations collection POST path on the write flag and strict framing', async () => {
+    const collection = `/api/servers/${SERVER_ID}/extensions/operations`;
+    const off = buildApp(true, false);
+    expectBodyless404(
+      await request(off.app)
+        .post(collection)
+        .set('Content-Type', 'application/json')
+        .set('Idempotency-Key', OPERATION_ID)
+        .set('If-Match', `"${'a'.repeat(64)}"`)
+        .send({ action: 'enable', packageId: OPERATION_ID, confirm: true }),
+    );
+    expect(off.downstream).toEqual([]);
+    expectBodyless404(await request(off.app).get(collection));
+    expectBodyless404(
+      await request(off.app)
+        .options(collection)
+        .set('Origin', ORIGIN)
+        .set('Access-Control-Request-Method', 'POST'),
+    );
+
+    const on = buildApp(true, true);
+    const body = { action: 'enable', packageId: OPERATION_ID, confirm: true };
+    const ok = await request(on.app)
+      .post(collection)
+      .set('Content-Type', 'application/json')
+      .set('Idempotency-Key', OPERATION_ID)
+      .set('If-Match', `"${'a'.repeat(64)}"`)
+      .send(body);
+    expect(ok.status).toBe(202);
+    expect(ok.body).toEqual({ posted: true, body });
+    expect(on.downstream).toEqual([collection]);
+    const preflight = await request(on.app)
+      .options(collection)
+      .set('Origin', ORIGIN)
+      .set('Access-Control-Request-Method', 'POST')
+      .set('Access-Control-Request-Headers', 'Content-Type, If-Match, Idempotency-Key');
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers['access-control-allow-methods']).toBe('GET, POST');
+    expectBodyless404(await request(on.app).get(collection));
+    expectBodyless404(await request(on.app).post(`${collection}/${OPERATION_ID}`).send(body));
+
+    const rejects = buildApp(true, true);
+    expect(
+      (
+        await request(rejects.app)
+          .post(`${collection}?x=1`)
+          .set('Content-Type', 'application/json')
+          .send(JSON.stringify(body))
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await request(rejects.app)
+          .post(collection)
+          .set('Content-Encoding', 'gzip')
+          .set('Content-Type', 'application/json')
+          .send(JSON.stringify(body))
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await request(rejects.app)
+          .post(collection)
+          .set('Content-Type', 'text/plain')
+          .send(JSON.stringify(body))
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await request(rejects.app)
+          .post(collection)
+          .set('Content-Type', 'application/json')
+          .set('Origin', 'https://evil.example')
+          .send(JSON.stringify(body))
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await request(rejects.app)
+          .post(collection)
+          .set('Content-Type', 'application/json')
+          .send('{"action":"enable","action":"disable"}')
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await request(rejects.app)
+          .post(collection)
+          .set('Content-Type', 'application/json')
+          .send(JSON.stringify({ padding: 'x'.repeat(2200) }))
+      ).status,
+    ).toBe(400);
+    const duplicateRaw = await new Promise<http.Server>((resolve) => {
+      const listener = rejects.app.listen(0, '127.0.0.1', () => resolve(listener));
+    });
+    try {
+      const address = duplicateRaw.address();
+      if (address === null || typeof address === 'string') throw new Error('no port');
+      const status = await new Promise<number>((resolve, reject) => {
+        const payload = Buffer.from(JSON.stringify(body));
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: address.port,
+            path: collection,
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Content-Length': payload.length,
+              'Idempotency-Key': [OPERATION_ID, OPERATION_ID],
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on('error', reject);
+        req.end(payload);
+      });
+      expect(status).toBe(400);
+    } finally {
+      await new Promise<void>((resolve) => duplicateRaw.close(() => resolve()));
+    }
+    expect(rejects.downstream).toEqual([]);
   });
 
   it('bypasses shared CORS only for the protected subtree', () => {

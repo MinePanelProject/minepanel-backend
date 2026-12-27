@@ -1,9 +1,11 @@
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -453,6 +455,399 @@ fn verify_pair_files(
     }
 }
 
+/// Policy identifier bound into the Item 14 pair verification request/receipt.
+pub const VERIFY_POLICY: &str = "extensions-d8-verify-v1";
+pub const PAIR_DIR_DEFAULT: &str = "/pair";
+pub const DEFAULT_VERIFY_DEADLINE_SECONDS: u64 = 120;
+pub const MAX_VERIFY_DEADLINE_SECONDS: u64 = 300;
+
+/// Typed refusal for the bounded pair-dirfd entry point. No paths, bytes or
+/// digests ever leave this module; rejected reasons are bounded fixed codes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairVerifyRefusal {
+    InvalidRequest,
+    PairUnavailable,
+    PairUnsafe,
+    PairMissing,
+    PairChanged,
+    Rejected(String),
+    Io(String),
+    Timeout,
+}
+
+impl PairVerifyRefusal {
+    pub fn code(&self) -> String {
+        let fixed = match self {
+            Self::InvalidRequest => "INVALID_REQUEST",
+            Self::PairUnavailable => "PAIR_UNAVAILABLE",
+            Self::PairUnsafe => "PAIR_UNSAFE",
+            Self::PairMissing => "PAIR_MISSING",
+            Self::PairChanged => "PAIR_CHANGED",
+            Self::Timeout => "VERIFY_TIMEOUT",
+            Self::Rejected(reason) => {
+                return if is_refusal_code(reason) {
+                    reason.clone()
+                } else {
+                    "PAIR_REJECTED".to_string()
+                }
+            }
+            Self::Io(reason) => {
+                return if is_refusal_code(reason) {
+                    reason.clone()
+                } else {
+                    "PAIR_IO".to_string()
+                }
+            }
+        };
+        fixed.to_string()
+    }
+}
+
+fn is_refusal_code(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_REASON_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairVerifyRequest {
+    pub policy: String,
+    pub server_id: String,
+    pub backup_id: String,
+    pub enrollment_id: String,
+    pub operation_id: String,
+    pub evidence: TrustedArtifactEvidence,
+    pub pair_dir: PathBuf,
+    pub deadline_seconds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairVerifyOutcome {
+    pub archive_bytes: u64,
+    pub source_bytes: u64,
+    pub largest_file_bytes: u64,
+    pub entries: u64,
+    pub archive_device: String,
+    pub archive_inode: String,
+    pub manifest_device: String,
+    pub manifest_inode: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirFingerprint {
+    device: u64,
+    inode: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+fn dir_fingerprint(dir: &File) -> Result<DirFingerprint, PairVerifyRefusal> {
+    let metadata = dir
+        .metadata()
+        .map_err(|_| PairVerifyRefusal::PairUnavailable)?;
+    Ok(DirFingerprint {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        mtime: metadata.mtime(),
+        mtime_nsec: metadata.mtime_nsec(),
+        ctime: metadata.ctime(),
+        ctime_nsec: metadata.ctime_nsec(),
+    })
+}
+
+fn parse_env_u64(name: &str, value: &str, min: u64, max: u64) -> Result<u64, String> {
+    if value.is_empty()
+        || value.starts_with('0')
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(format!("{name} is invalid"));
+    }
+    let parsed = value
+        .parse::<u64>()
+        .map_err(|_| format!("{name} is invalid"))?;
+    if parsed < min || parsed > max {
+        return Err(format!("{name} is invalid"));
+    }
+    Ok(parsed)
+}
+
+/// Strict env parser for the one-shot `verify-pair` helper mode. It reads only
+/// the trusted `server_backups` row evidence plus validated canonical ids, the
+/// read-only pair directory path and a bounded deadline. No Store, Roots,
+/// lock or game-data input is accepted.
+pub fn parse_pair_verify_request(
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<PairVerifyRequest, String> {
+    let policy = env("FS_VERIFY_POLICY").unwrap_or_default();
+    if policy != VERIFY_POLICY {
+        return Err("FS_VERIFY_POLICY is invalid".to_string());
+    }
+    let server_id = env("FS_VERIFY_SERVER_ID").unwrap_or_default();
+    if !is_canonical_uuid_v4(&server_id) {
+        return Err("FS_VERIFY_SERVER_ID is invalid".to_string());
+    }
+    let backup_id = env("FS_VERIFY_BACKUP_ID").unwrap_or_default();
+    if !is_canonical_uuid_v4(&backup_id) || backup_id == server_id {
+        return Err("FS_VERIFY_BACKUP_ID is invalid".to_string());
+    }
+    let enrollment_id = env("FS_VERIFY_ENROLLMENT_ID").unwrap_or_default();
+    if !is_canonical_uuid_v4(&enrollment_id) {
+        return Err("FS_VERIFY_ENROLLMENT_ID is invalid".to_string());
+    }
+    let operation_id = env("FS_VERIFY_OPERATION_ID").unwrap_or_default();
+    if !is_canonical_uuid_v4(&operation_id) {
+        return Err("FS_VERIFY_OPERATION_ID is invalid".to_string());
+    }
+    let minecraft_version = env("FS_VERIFY_MINECRAFT_VERSION").unwrap_or_default();
+    if !is_valid_minecraft_version(&minecraft_version) {
+        return Err("FS_VERIFY_MINECRAFT_VERSION is invalid".to_string());
+    }
+    let archive_bytes = parse_env_u64(
+        "FS_VERIFY_ARCHIVE_BYTES",
+        &env("FS_VERIFY_ARCHIVE_BYTES").unwrap_or_default(),
+        1,
+        HARD_ARCHIVE_BYTES,
+    )?;
+    let source_bytes = parse_env_u64(
+        "FS_VERIFY_SOURCE_BYTES",
+        &env("FS_VERIFY_SOURCE_BYTES").unwrap_or_default(),
+        1,
+        HARD_SOURCE_BYTES,
+    )?;
+    let largest_file_bytes = parse_env_u64(
+        "FS_VERIFY_LARGEST_FILE_BYTES",
+        &env("FS_VERIFY_LARGEST_FILE_BYTES").unwrap_or_default(),
+        1,
+        HARD_FILE_BYTES,
+    )?;
+    let entries = parse_env_u64(
+        "FS_VERIFY_ENTRIES",
+        &env("FS_VERIFY_ENTRIES").unwrap_or_default(),
+        1,
+        HARD_ENTRIES,
+    )?;
+    let archive_sha256 = env("FS_VERIFY_ARCHIVE_SHA256").unwrap_or_default();
+    if !is_sha256(&archive_sha256) {
+        return Err("FS_VERIFY_ARCHIVE_SHA256 is invalid".to_string());
+    }
+    let manifest_sha256 = env("FS_VERIFY_MANIFEST_SHA256").unwrap_or_default();
+    if !is_sha256(&manifest_sha256) {
+        return Err("FS_VERIFY_MANIFEST_SHA256 is invalid".to_string());
+    }
+    let pair_dir = env("FS_VERIFY_PAIR_DIR").unwrap_or_else(|| PAIR_DIR_DEFAULT.to_string());
+    if pair_dir.is_empty()
+        || !pair_dir.starts_with('/')
+        || pair_dir == "/"
+        || pair_dir.ends_with('/')
+        || pair_dir.split('/').any(|part| part == "." || part == "..")
+    {
+        return Err("FS_VERIFY_PAIR_DIR is invalid".to_string());
+    }
+    let deadline_seconds = match env("FS_VERIFY_DEADLINE_SECONDS") {
+        None => DEFAULT_VERIFY_DEADLINE_SECONDS,
+        Some(raw) => parse_env_u64(
+            "FS_VERIFY_DEADLINE_SECONDS",
+            &raw,
+            1,
+            MAX_VERIFY_DEADLINE_SECONDS,
+        )?,
+    };
+    Ok(PairVerifyRequest {
+        policy,
+        server_id: server_id.clone(),
+        backup_id: backup_id.clone(),
+        enrollment_id,
+        operation_id,
+        evidence: TrustedArtifactEvidence {
+            server_id,
+            backup_id,
+            minecraft_version,
+            archive_bytes,
+            source_bytes,
+            largest_file_bytes,
+            entries,
+            archive_sha256,
+            manifest_sha256,
+        },
+        pair_dir: PathBuf::from(pair_dir),
+        deadline_seconds,
+    })
+}
+
+fn pin_pair_entries(
+    pair_dir: BorrowedFd<'_>,
+) -> Result<(FileFingerprint, FileFingerprint), PairVerifyRefusal> {
+    let archive_path =
+        RelativePath::parse(ARCHIVE_NAME).map_err(|_| PairVerifyRefusal::PairUnsafe)?;
+    let manifest_path =
+        RelativePath::parse(MANIFEST_NAME).map_err(|_| PairVerifyRefusal::PairUnsafe)?;
+    let archive = open_beneath(
+        pair_dir,
+        &archive_path,
+        libc::O_RDONLY | libc::O_NOFOLLOW,
+        0,
+    )
+    .map_err(map_pin_open_error)?;
+    let manifest = open_beneath(
+        pair_dir,
+        &manifest_path,
+        libc::O_RDONLY | libc::O_NOFOLLOW,
+        0,
+    )
+    .map_err(map_pin_open_error)?;
+    let archive_file = File::from(archive);
+    let manifest_file = File::from(manifest);
+    let archive_fp = fingerprint(&archive_file).map_err(|_| PairVerifyRefusal::PairUnavailable)?;
+    let manifest_fp =
+        fingerprint(&manifest_file).map_err(|_| PairVerifyRefusal::PairUnavailable)?;
+    Ok((archive_fp, manifest_fp))
+}
+
+fn map_pin_open_error(error: PathError) -> PairVerifyRefusal {
+    match error {
+        PathError::Unsupported => PairVerifyRefusal::PairUnsafe,
+        PathError::Io(io::ErrorKind::NotFound) => PairVerifyRefusal::PairMissing,
+        _ => PairVerifyRefusal::PairUnavailable,
+    }
+}
+
+fn open_pair_dir(path: &std::path::Path) -> Result<File, PairVerifyRefusal> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            PairVerifyRefusal::PairMissing
+        } else {
+            PairVerifyRefusal::PairUnavailable
+        }
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(PairVerifyRefusal::PairUnsafe);
+    }
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| PairVerifyRefusal::PairUnavailable)
+}
+
+/// Bounded read-only pair entry point used by the one-shot `verify-pair`
+/// helper mode. Reuses `verify_pair_dirfd` checks against the exact pair
+/// directory, pins the directory and both files before and after hashing to
+/// refuse churn, enforces a hard deadline and never opens the D-8 store,
+/// shared helper flock, marker recovery, game-data mounts or download cache.
+pub fn run_pair_verify(
+    request: &PairVerifyRequest,
+) -> Result<PairVerifyOutcome, PairVerifyRefusal> {
+    if request.policy != VERIFY_POLICY
+        || request.deadline_seconds == 0
+        || request.deadline_seconds > MAX_VERIFY_DEADLINE_SECONDS
+    {
+        return Err(PairVerifyRefusal::InvalidRequest);
+    }
+    if !is_canonical_uuid_v4(&request.server_id)
+        || !is_canonical_uuid_v4(&request.backup_id)
+        || !is_canonical_uuid_v4(&request.enrollment_id)
+        || !is_canonical_uuid_v4(&request.operation_id)
+    {
+        return Err(PairVerifyRefusal::InvalidRequest);
+    }
+    if !is_valid_minecraft_version(&request.evidence.minecraft_version) {
+        return Err(PairVerifyRefusal::Rejected(
+            "EVIDENCE_MINECRAFT_VERSION".to_string(),
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(request.deadline_seconds);
+    let dir = open_pair_dir(&request.pair_dir)?;
+    let dir_before = dir_fingerprint(&dir)?;
+    let (archive_before, manifest_before) = pin_pair_entries(dir.as_fd())?;
+    if Instant::now() > deadline {
+        return Err(PairVerifyRefusal::Timeout);
+    }
+    let verification = verify_pair_dirfd(
+        dir.as_fd(),
+        &request.server_id,
+        &request.backup_id,
+        &request.evidence,
+    );
+    if Instant::now() > deadline {
+        return Err(PairVerifyRefusal::Timeout);
+    }
+    let dir_after = dir_fingerprint(&dir)?;
+    let (archive_after, manifest_after) = pin_pair_entries(dir.as_fd())?;
+    if dir_before != dir_after
+        || archive_before != archive_after
+        || manifest_before != manifest_after
+    {
+        return Err(PairVerifyRefusal::PairChanged);
+    }
+    match verification.outcome {
+        ArtifactOutcome::Verified => {
+            let Some(proof) = verification.proof else {
+                return Err(PairVerifyRefusal::Rejected("PAIR_REJECTED".to_string()));
+            };
+            if proof.archive_fingerprint != archive_after
+                || proof.manifest_fingerprint != manifest_after
+            {
+                return Err(PairVerifyRefusal::PairChanged);
+            }
+            if proof.archive_bytes != request.evidence.archive_bytes {
+                return Err(PairVerifyRefusal::Rejected("ARCHIVE_SIZE".to_string()));
+            }
+            Ok(PairVerifyOutcome {
+                archive_bytes: proof.archive_bytes,
+                source_bytes: proof.source_bytes,
+                largest_file_bytes: proof.largest_file_bytes,
+                entries: proof.entries,
+                archive_device: archive_after.device.to_string(),
+                archive_inode: archive_after.inode.to_string(),
+                manifest_device: manifest_after.device.to_string(),
+                manifest_inode: manifest_after.inode.to_string(),
+            })
+        }
+        ArtifactOutcome::Missing => Err(PairVerifyRefusal::PairMissing),
+        ArtifactOutcome::Mismatch(reason) => Err(PairVerifyRefusal::Rejected(reason)),
+        ArtifactOutcome::Io(reason) => Err(PairVerifyRefusal::Io(reason)),
+        ArtifactOutcome::Quarantined(_) => {
+            Err(PairVerifyRefusal::Rejected("PAIR_QUARANTINED".to_string()))
+        }
+    }
+}
+
+/// Typed bounded receipt (one JSON line, no paths and no digests).
+pub fn pair_verify_receipt_ok_json(
+    request: &PairVerifyRequest,
+    outcome: &PairVerifyOutcome,
+) -> Result<String, String> {
+    serde_json::to_string(&serde_json::json!({
+        "version": 1,
+        "status": "OK",
+        "policy": request.policy,
+        "serverId": request.server_id,
+        "backupId": request.backup_id,
+        "enrollmentId": request.enrollment_id,
+        "operationId": request.operation_id,
+        "archiveBytes": outcome.archive_bytes,
+        "sourceBytes": outcome.source_bytes,
+        "largestFileBytes": outcome.largest_file_bytes,
+        "entries": outcome.entries,
+        "archiveDevice": outcome.archive_device,
+        "archiveInode": outcome.archive_inode,
+        "manifestDevice": outcome.manifest_device,
+        "manifestInode": outcome.manifest_inode,
+    }))
+    .map_err(|_| "pair verify receipt serialization failed".to_string())
+}
+
+pub fn pair_verify_refusal_json(refusal: &PairVerifyRefusal) -> String {
+    format!(
+        "{{\"version\":1,\"status\":\"REFUSED\",\"reason\":\"{}\"}}",
+        refusal.code()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,5 +1110,135 @@ mod tests {
             &wrong,
         );
         assert!(matches!(rejected.outcome, ArtifactOutcome::Mismatch(_)));
+    }
+
+    fn bounded_request(fixture: &Fixture, manifest: &ManifestV1) -> PairVerifyRequest {
+        PairVerifyRequest {
+            policy: VERIFY_POLICY.to_string(),
+            server_id: fixture.server_id.clone(),
+            backup_id: fixture.backup_id.clone(),
+            enrollment_id: "44444444-4444-4444-8444-444444444444".to_string(),
+            operation_id: "55555555-5555-4555-8555-555555555555".to_string(),
+            evidence: evidence_for(manifest),
+            pair_dir: fixture
+                .roots
+                .backup_root_path
+                .join("v1")
+                .join(&fixture.server_id)
+                .join(&fixture.backup_id),
+            deadline_seconds: 30,
+        }
+    }
+
+    #[test]
+    fn bounded_pair_dirfd_verifies_and_refuses_invalid_evidence_without_paths() {
+        let fixture = Fixture::new();
+        let archive = b"compressed-bytes";
+        let manifest = manifest_for(&fixture, archive);
+        fixture.write_pair(&manifest, archive);
+        let request = bounded_request(&fixture, &manifest);
+        let outcome = run_pair_verify(&request).expect("bounded verify");
+        assert_eq!(outcome.archive_bytes, archive.len() as u64);
+        assert!(outcome
+            .archive_inode
+            .bytes()
+            .all(|byte| byte.is_ascii_digit()));
+        let receipt =
+            pair_verify_receipt_ok_json(&request, &outcome).expect("receipt serialization");
+        let receipt_json: serde_json::Value = serde_json::from_str(&receipt).expect("json");
+        assert_eq!(receipt_json["status"], "OK");
+        assert_eq!(receipt_json["operationId"], request.operation_id);
+        assert_eq!(receipt_json["enrollmentId"], request.enrollment_id);
+        let rendered = request.pair_dir.display().to_string();
+        assert!(!receipt.contains(&rendered));
+        assert!(!receipt.contains("archive.tar.gz"));
+        assert!(!receipt.contains(&request.evidence.archive_sha256));
+
+        let mut wrong = bounded_request(&fixture, &manifest);
+        wrong.evidence.server_id = "99999999-9999-4999-8999-999999999999".to_string();
+        assert!(matches!(
+            run_pair_verify(&wrong),
+            Err(PairVerifyRefusal::Rejected(_))
+        ));
+
+        let missing_dir = bounded_request(&fixture, &manifest);
+        let mut missing_dir = missing_dir;
+        missing_dir.pair_dir = fixture.root.join("absent-pair");
+        assert_eq!(
+            run_pair_verify(&missing_dir),
+            Err(PairVerifyRefusal::PairMissing)
+        );
+        let refusal = pair_verify_refusal_json(&PairVerifyRefusal::PairMissing);
+        assert_eq!(
+            refusal,
+            "{\"version\":1,\"status\":\"REFUSED\",\"reason\":\"PAIR_MISSING\"}"
+        );
+
+        fs::write(
+            request.pair_dir.join(MANIFEST_NAME),
+            vec![b'{'; (MANIFEST_MAX_BYTES + 1) as usize],
+        )
+        .expect("oversize manifest");
+        assert!(matches!(
+            run_pair_verify(&request),
+            Err(PairVerifyRefusal::Rejected(reason)) if reason == "MANIFEST_OVERSIZE"
+        ));
+    }
+
+    #[test]
+    fn bounded_pair_dirfd_refuses_churn_and_timeout() {
+        let fixture = Fixture::new();
+        let archive = b"compressed-bytes";
+        let manifest = manifest_for(&fixture, archive);
+        fixture.write_pair(&manifest, archive);
+        let request = bounded_request(&fixture, &manifest);
+
+        set_test_hash_pause(60);
+        let pair_dir = request.pair_dir.clone();
+        let archived = archive.to_vec();
+        let swapper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let temp = pair_dir.join("archive.tar.gz.tmp");
+            let _ = fs::write(&temp, &archived[..3]);
+            let _ = fs::rename(&temp, pair_dir.join(ARCHIVE_NAME));
+        });
+        let churned = run_pair_verify(&request);
+        swapper.join().expect("swapper");
+        set_test_hash_pause(0);
+        assert!(
+            matches!(
+                churned,
+                Err(PairVerifyRefusal::PairChanged) | Err(PairVerifyRefusal::Io(_))
+            ),
+            "unexpected churn outcome: {churned:?}"
+        );
+
+        let fixture2 = Fixture::new();
+        let manifest2 = manifest_for(&fixture2, archive);
+        fixture2.write_pair(&manifest2, archive);
+        let mut slow = bounded_request(&fixture2, &manifest2);
+        slow.deadline_seconds = 1;
+        set_test_hash_pause(1_200);
+        let timed = run_pair_verify(&slow);
+        set_test_hash_pause(0);
+        assert_eq!(timed, Err(PairVerifyRefusal::Timeout));
+    }
+
+    #[test]
+    fn bounded_pair_dirfd_works_while_d8_store_lock_is_held() {
+        use crate::store::Store;
+        let fixture = Fixture::new();
+        let archive = b"compressed-bytes";
+        let manifest = manifest_for(&fixture, archive);
+        fixture.write_pair(&manifest, archive);
+        let request = bounded_request(&fixture, &manifest);
+        let store = Store::open(fixture.roots.clone(), 100_000_000, 0).expect("store open");
+        assert_eq!(
+            Store::open(fixture.roots.clone(), 100_000_000, 0).err(),
+            Some(crate::store::StoreError::NotReady)
+        );
+        let outcome = run_pair_verify(&request).expect("verify while lock held");
+        assert_eq!(outcome.archive_bytes, archive.len() as u64);
+        drop(store);
     }
 }

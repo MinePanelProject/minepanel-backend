@@ -1,0 +1,2 @@
+ALTER TABLE "server_extension_operations" ADD COLUMN "refresh_row_id" text;--> statement-breakpoint
+ALTER TABLE "server_extension_operations" ADD CONSTRAINT "server_extension_operations_refresh_row_check" CHECK ("server_extension_operations"."refresh_row_id" IS NULL OR "server_extension_operations"."refresh_row_id" ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$');

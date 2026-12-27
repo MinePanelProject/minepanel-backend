@@ -305,7 +305,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(38);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(42);
     await expect(serversTableExists(databaseUrl)).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'audit_log')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'server_backups')).resolves.toBe(true);
@@ -352,6 +352,75 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     ).resolves.toBe(true);
     await expect(
       hasIndex(databaseUrl, 'server_extension_operations_worker_slot_unique'),
+    ).resolves.toBe(true);
+    await expect(
+      hasIndex(databaseUrl, 'server_extension_operations_active_actor_unique'),
+    ).resolves.toBe(true);
+    await expect(
+      hasIndex(databaseUrl, 'server_extension_operations_terminal_finished_idx'),
+    ).resolves.toBe(true);
+    await expect(
+      columnExists(databaseUrl, 'server_extension_operations', 'intent_hash'),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'server_extension_operations',
+        'server_extension_operations_intent_hash_check',
+      ),
+    ).resolves.toBe(true);
+    await expect(
+      columnExists(databaseUrl, 'server_extension_operations', 'attempts'),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'server_extension_operations',
+        'server_extension_operations_attempts_check',
+      ),
+    ).resolves.toBe(true);
+    await expect(hasIndex(databaseUrl, 'server_extension_operations_watchdog_idx')).resolves.toBe(
+      true,
+    );
+    await expect(
+      columnExists(databaseUrl, 'server_extension_operations', 'd8_receipt'),
+    ).resolves.toBe(true);
+    await expect(
+      columnExists(databaseUrl, 'server_extension_operations', 'd8_receipt_sha256'),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'server_extension_operations',
+        'server_extension_operations_d8_receipt_pair_check',
+      ),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'server_extension_operations',
+        'server_extension_operations_d8_receipt_size_check',
+      ),
+    ).resolves.toBe(true);
+    await expect(
+      columnExists(databaseUrl, 'server_extension_operations', 'refresh_row_id'),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'server_extension_operations',
+        'server_extension_operations_refresh_row_check',
+      ),
+    ).resolves.toBe(true);
+    await expect(
+      columnExists(databaseUrl, 'server_extensions', 'predecessor_receipt'),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'server_extensions',
+        'server_extensions_predecessor_receipt_object_check',
+      ),
     ).resolves.toBe(true);
     await expect(
       columnExists(databaseUrl, 'offline_player_links', 'ascii_fold_name'),
@@ -469,6 +538,82 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       true,
     );
     await expect(hasModPermissionEnumValue(databaseUrl, 'SERVER_CONSOLE_READ')).resolves.toBe(true);
+  });
+
+  it('enforces the extension operation attempts bound with a check constraint', async () => {
+    const databaseUrl = await createBlankDatabase('extension_attempts');
+
+    await runProductionMigrations(databaseUrl, realMigrationsFolder);
+
+    await withDatabaseConnection(databaseUrl, async (sql) => {
+      const insert = (attempts: number) => sql`
+        INSERT INTO server_extension_operations (
+          id, server_id, enrollment_id, actor_id, idempotency_key, action,
+          package_id, release_id, state, reason, intent_hash, attempts
+        ) VALUES (
+          ${crypto.randomUUID()}, ${crypto.randomUUID()},
+          ${crypto.randomUUID()}, ${crypto.randomUUID()}, ${crypto.randomUUID()},
+          'install', ${crypto.randomUUID()}, ${crypto.randomUUID()}, 'ADMITTED',
+          NULL, ${'a'.repeat(64)}, ${attempts}
+        )
+      `;
+      await expect(insert(9)).rejects.toMatchObject({ code: '23514' });
+      await expect(insert(-1)).rejects.toMatchObject({ code: '23514' });
+      await insert(0);
+      await insert(8);
+      await sql`DELETE FROM server_extension_operations`;
+    });
+  });
+
+  it('enforces the extension D-8 receipt shape and pairing check constraints', async () => {
+    const databaseUrl = await createBlankDatabase('extension_d8_receipt');
+
+    await runProductionMigrations(databaseUrl, realMigrationsFolder);
+
+    await withDatabaseConnection(databaseUrl, async (sql) => {
+      const insert = (receipt: string | null, sha: string | null) => sql`
+        INSERT INTO server_extension_operations (
+          id, server_id, enrollment_id, actor_id, idempotency_key, action,
+          package_id, release_id, state, intent_hash, d8_receipt, d8_receipt_sha256
+        ) VALUES (
+          ${crypto.randomUUID()}, ${crypto.randomUUID()},
+          ${crypto.randomUUID()}, ${crypto.randomUUID()}, ${crypto.randomUUID()},
+          'update', ${crypto.randomUUID()}, ${crypto.randomUUID()}, 'ADMITTED',
+          ${'a'.repeat(64)}, ${receipt}::text::jsonb, ${sha}
+        )
+      `;
+      await expect(insert(null, 'b'.repeat(64))).rejects.toMatchObject({ code: '23514' });
+      await expect(insert('{}', null)).rejects.toMatchObject({ code: '23514' });
+      await expect(insert('[]', 'b'.repeat(64))).rejects.toMatchObject({ code: '23514' });
+      await expect(insert('{}', 'not-a-sha')).rejects.toMatchObject({ code: '23514' });
+      const oversized = JSON.stringify({ pad: 'x'.repeat(2048) });
+      await expect(insert(oversized, 'b'.repeat(64))).rejects.toMatchObject({ code: '23514' });
+      await insert('{"version":1}', 'b'.repeat(64));
+      await sql`DELETE FROM server_extension_operations`;
+
+      // The live refresh-row binding accepts a canonical UUID and refuses
+      // anything else (the same row shape the effect recheck reads back).
+      const insertRefresh = (value: string | null) => sql`
+        INSERT INTO server_extension_operations (
+          id, server_id, enrollment_id, actor_id, idempotency_key, action,
+          package_id, release_id, state, intent_hash, refresh_row_id
+        ) VALUES (
+          ${crypto.randomUUID()}, ${crypto.randomUUID()},
+          ${crypto.randomUUID()}, ${crypto.randomUUID()}, ${crypto.randomUUID()},
+          'install', ${crypto.randomUUID()}, ${crypto.randomUUID()}, 'ADMITTED',
+          ${'a'.repeat(64)}, ${value}
+        )
+      `;
+      await expect(insertRefresh('not-a-uuid')).rejects.toMatchObject({ code: '23514' });
+      await expect(insertRefresh('A'.repeat(36))).rejects.toMatchObject({ code: '23514' });
+      await insertRefresh(crypto.randomUUID());
+      await sql`DELETE FROM server_extension_operations`;
+      await expect(sql`
+        UPDATE server_extension_sets
+        SET revision = ${'c'.repeat(64)}
+        WHERE false
+      `).resolves.toBeDefined();
+    });
   });
 
   it('enforces append-only audit_log and system_events at the database', async () => {
@@ -653,7 +798,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(38);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(42);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -665,7 +810,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       runProductionMigrations(databaseUrl, realMigrationsFolder),
     ]);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(38);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(42);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -695,7 +840,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(countRefreshTokens(databaseUrl)).resolves.toBe(1);
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(38);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(42);
     await expect(readServerAccessType(databaseUrl, serverId)).resolves.toBe('OPEN');
     await expect(hasAccessTypeEnum(databaseUrl)).resolves.toBe(true);
     await expect(hasServerAccessCheck(databaseUrl)).resolves.toBe(true);
@@ -717,7 +862,11 @@ describe('Database migrations (PostgreSQL e2e)', () => {
         !entry.tag.startsWith('0034_') &&
         !entry.tag.startsWith('0035_') &&
         !entry.tag.startsWith('0036_') &&
-        !entry.tag.startsWith('0037_'),
+        !entry.tag.startsWith('0037_') &&
+        !entry.tag.startsWith('0038_') &&
+        !entry.tag.startsWith('0039_') &&
+        !entry.tag.startsWith('0040_') &&
+        !entry.tag.startsWith('0041_'),
     );
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-smtp-'));
     tempFolders.push(folder);
@@ -832,7 +981,11 @@ describe('Database migrations (PostgreSQL e2e)', () => {
         !entry.tag.startsWith('0034_') &&
         !entry.tag.startsWith('0035_') &&
         !entry.tag.startsWith('0036_') &&
-        !entry.tag.startsWith('0037_'),
+        !entry.tag.startsWith('0037_') &&
+        !entry.tag.startsWith('0038_') &&
+        !entry.tag.startsWith('0039_') &&
+        !entry.tag.startsWith('0040_') &&
+        !entry.tag.startsWith('0041_'),
     );
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-webhook-'));
     tempFolders.push(folder);

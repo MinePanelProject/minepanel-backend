@@ -21,9 +21,13 @@ import {
   ExtensionDomainError,
   extensionForbidden,
   extensionNotFound,
+  extensionProfileUnsupported,
+  extensionQuarantined,
   extensionRevisionStale,
+  extensionTargetChanged,
   extensionUnavailable,
   extensionValidation,
+  insufficientResources,
 } from './extensions.errors';
 import {
   isSupportedExtensionProfile,
@@ -36,10 +40,12 @@ import {
   EXTENSIONS_ITEM_PROJECTION_MAX_BYTES,
   type ExtensionCatalogRelease,
   type ExtensionHostRecord,
+  type ExtensionProfilePin,
   type ExtensionProfileProvider,
   ExtensionsControlStore,
   isCanonicalExtensionUuid,
 } from './extensions-control';
+import { type ExtensionSlotSnapshot } from './extensions-transitions';
 
 export const EXTENSION_ACTIVE_STATES = [
   'ADMITTED',
@@ -123,6 +129,28 @@ export interface ExtensionsReadResult {
   readonly headers: Readonly<Record<string, string>>;
 }
 
+export interface ExtensionAuthorizedCaller {
+  readonly provider: string;
+  readonly version: string;
+  readonly status: string;
+  readonly containerId: string | null;
+}
+
+export interface ExtensionMutationContext {
+  readonly provider: ExtensionProfileProvider;
+  readonly profile: ExtensionProfilePin;
+  readonly enrollmentId: string;
+  readonly bindingGeneration: string;
+  readonly setRevision: string;
+  readonly inventoryRevision: string;
+  readonly catalogSha256: string;
+  readonly catalogReleases: readonly ExtensionCatalogRelease[];
+  readonly items: readonly ExtensionSlotSnapshot[];
+  readonly hostRecord: ExtensionHostRecord;
+  readonly targetContainerId: string;
+  readonly installationId: string;
+}
+
 const NO_STORE_HEADERS = Object.freeze({
   'Cache-Control': 'no-store, private',
   'X-Content-Type-Options': 'nosniff',
@@ -187,13 +215,7 @@ export class ExtensionsService implements OnModuleInit {
     }
   }
 
-  private async requireAdminCaller(
-    serverId: string,
-    userId: string,
-  ): Promise<{
-    readonly provider: string;
-    readonly version: string;
-  }> {
+  async authorizeAdminCaller(serverId: string, userId: string): Promise<ExtensionAuthorizedCaller> {
     if (!isCanonicalExtensionUuid(serverId) || userId.length === 0) {
       throw extensionValidation();
     }
@@ -211,7 +233,12 @@ export class ExtensionsService implements OnModuleInit {
     if (snapshot.kind === 'forbidden') throw extensionForbidden();
     if (snapshot.role !== 'ADMIN') throw extensionForbidden();
     const [server] = await this.db
-      .select({ provider: servers.provider, version: servers.version })
+      .select({
+        provider: servers.provider,
+        version: servers.version,
+        status: servers.status,
+        containerId: servers.containerId,
+      })
       .from(servers)
       .where(eq(servers.id, serverId))
       .limit(1)
@@ -219,7 +246,12 @@ export class ExtensionsService implements OnModuleInit {
         throw extensionUnavailable();
       });
     if (server === undefined) throw extensionNotFound();
-    return { provider: server.provider, version: server.version };
+    return {
+      provider: server.provider,
+      version: server.version,
+      status: server.status,
+      containerId: server.containerId,
+    };
   }
 
   private async assertCatalogFresh(): Promise<void> {
@@ -319,7 +351,7 @@ export class ExtensionsService implements OnModuleInit {
   }
 
   async getInventory(userId: string, serverId: string): Promise<ExtensionsReadResult> {
-    const target = await this.requireAdminCaller(serverId, userId);
+    const target = await this.authorizeAdminCaller(serverId, userId);
     if (!this.boot.enabled) throw extensionUnavailable();
 
     const provider = profileProviderForServerProvider(target.provider);
@@ -454,6 +486,118 @@ export class ExtensionsService implements OnModuleInit {
     });
   }
 
+  private async loadSlotSnapshots(serverId: string): Promise<ExtensionSlotSnapshot[]> {
+    const rows = await this.db
+      .select()
+      .from(serverExtensions)
+      .where(eq(serverExtensions.serverId, serverId))
+      .orderBy(asc(serverExtensions.packageId))
+      .limit(25)
+      .catch(() => {
+        throw extensionUnavailable();
+      });
+    if (rows.length > 24) throw insufficientResources();
+    return rows.map((row) => {
+      // SAFETY: server_extensions.state CHECK constrains the column to enabled|disabled|removed.
+      const state = row.state as ExtensionSlotSnapshot['state'];
+      return {
+        packageId: row.packageId,
+        releaseId: row.releaseId,
+        state,
+        predecessorReleaseId: row.predecessorReleaseId,
+        predecessorEnabled: row.predecessorEnabled,
+        predecessorBackupId: row.predecessorBackupId,
+        predecessorReceiptSha256: row.predecessorReceiptSha256,
+        protectedUntilBoot: row.protectedUntilBoot,
+      };
+    });
+  }
+
+  /**
+   * Resolves the mutable admission context after authorization and replay
+   * checks. Rejects unsupported profiles, unavailable/quarantined/unenrolled
+   * custody, catalog drift, target container mismatch and missing baseline.
+   */
+  async resolveMutationContext(
+    serverId: string,
+    caller: ExtensionAuthorizedCaller,
+  ): Promise<ExtensionMutationContext> {
+    const provider = profileProviderForServerProvider(caller.provider);
+    if (provider === null) throw extensionProfileUnsupported();
+    const expectedProfile = SUPPORTED_EXTENSION_PROFILES[provider];
+    if (
+      !isSupportedExtensionProfile(expectedProfile) ||
+      caller.version !== expectedProfile.minecraftVersion
+    ) {
+      throw extensionProfileUnsupported();
+    }
+    if (!this.control.configured) throw extensionUnavailable();
+    await this.assertCatalogFresh();
+    if (this.catalog === null) throw extensionUnavailable();
+
+    const dbEnrollment = await this.loadEnrollmentRow(serverId).catch(() => {
+      throw extensionUnavailable();
+    });
+    const dbSet =
+      dbEnrollment === undefined
+        ? undefined
+        : await this.loadSetRow(serverId).catch(() => {
+            throw extensionUnavailable();
+          });
+    let custody: Awaited<ReturnType<ExtensionsControlStore['loadEnrollment']>>;
+    try {
+      custody = await this.control.loadEnrollment(serverId);
+    } catch (error) {
+      if (error instanceof ExtensionDomainError && error.code === 'ExtensionQuarantined') {
+        throw extensionQuarantined();
+      }
+      throw extensionUnavailable();
+    }
+    if (custody.kind === 'unconfigured' || custody.kind === 'unavailable') {
+      throw extensionUnavailable();
+    }
+    if (custody.kind === 'unenrolled') {
+      if (dbEnrollment !== undefined) throw extensionQuarantined();
+      throw extensionTargetChanged();
+    }
+    const record = custody.record;
+    if (
+      dbEnrollment === undefined ||
+      this.recordMismatch(record, dbEnrollment, provider) ||
+      record.state !== 'active' ||
+      record.recoveryHold ||
+      dbEnrollment.recoveryHold
+    ) {
+      throw extensionQuarantined();
+    }
+    if (!isSupportedExtensionProfile(record.profile)) throw extensionProfileUnsupported();
+    if (record.containerId !== caller.containerId) throw extensionTargetChanged();
+    if (dbSet === undefined) throw extensionTargetChanged();
+    const items = await this.loadSlotSnapshots(serverId);
+    const revision = this.inventoryRevision(
+      record.enrollmentId,
+      record.bindingGeneration,
+      dbSet.revision,
+      this.catalog.sha256,
+    );
+    return {
+      provider,
+      profile: record.profile,
+      enrollmentId: dbEnrollment.enrollmentId,
+      bindingGeneration: record.bindingGeneration,
+      setRevision: dbSet.revision,
+      inventoryRevision: revision,
+      catalogSha256: this.catalog.sha256,
+      catalogReleases: this.catalog.catalog.releases.filter((release) =>
+        release.serverIds.includes(serverId),
+      ),
+      items,
+      hostRecord: record,
+      targetContainerId: record.containerId,
+      installationId: record.installationId,
+    };
+  }
+
   private recordMismatch(
     record: ExtensionHostRecord,
     dbEnrollment: typeof serverExtensionEnrollments.$inferSelect | undefined,
@@ -516,7 +660,7 @@ export class ExtensionsService implements OnModuleInit {
     operationId: string,
   ): Promise<ExtensionsReadResult> {
     if (!isCanonicalExtensionUuid(operationId)) throw extensionValidation();
-    await this.requireAdminCaller(serverId, userId);
+    await this.authorizeAdminCaller(serverId, userId);
     const [row] = await this.db
       .select()
       .from(serverExtensionOperations)

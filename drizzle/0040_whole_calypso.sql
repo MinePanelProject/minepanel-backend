@@ -1,0 +1,9 @@
+ALTER TABLE "server_extension_operations" ADD COLUMN "d8_receipt" jsonb;--> statement-breakpoint
+ALTER TABLE "server_extension_operations" ADD COLUMN "d8_receipt_sha256" text;--> statement-breakpoint
+ALTER TABLE "server_extensions" ADD COLUMN "predecessor_receipt" jsonb;--> statement-breakpoint
+ALTER TABLE "server_extension_operations" ADD CONSTRAINT "server_extension_operations_d8_receipt_object_check" CHECK ("server_extension_operations"."d8_receipt" IS NULL OR jsonb_typeof("server_extension_operations"."d8_receipt") = 'object');--> statement-breakpoint
+ALTER TABLE "server_extension_operations" ADD CONSTRAINT "server_extension_operations_d8_receipt_size_check" CHECK ("server_extension_operations"."d8_receipt" IS NULL OR octet_length("server_extension_operations"."d8_receipt"::text) <= 2048);--> statement-breakpoint
+ALTER TABLE "server_extension_operations" ADD CONSTRAINT "server_extension_operations_d8_receipt_pair_check" CHECK (("server_extension_operations"."d8_receipt" IS NULL) = ("server_extension_operations"."d8_receipt_sha256" IS NULL));--> statement-breakpoint
+ALTER TABLE "server_extension_operations" ADD CONSTRAINT "server_extension_operations_d8_receipt_sha_check" CHECK ("server_extension_operations"."d8_receipt_sha256" IS NULL OR "server_extension_operations"."d8_receipt_sha256" ~ '^[0-9a-f]{64}$');--> statement-breakpoint
+ALTER TABLE "server_extensions" ADD CONSTRAINT "server_extensions_predecessor_receipt_object_check" CHECK ("server_extensions"."predecessor_receipt" IS NULL OR jsonb_typeof("server_extensions"."predecessor_receipt") = 'object');--> statement-breakpoint
+ALTER TABLE "server_extensions" ADD CONSTRAINT "server_extensions_predecessor_receipt_size_check" CHECK ("server_extensions"."predecessor_receipt" IS NULL OR octet_length("server_extensions"."predecessor_receipt"::text) <= 2048);

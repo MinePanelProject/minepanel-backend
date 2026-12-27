@@ -33,7 +33,12 @@ import {
   users,
 } from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
-import { ExtensionsFenceService } from 'src/extensions/extensions-fence.service';
+import {
+  type ExtensionCustodyView,
+  ExtensionsFenceService,
+} from 'src/extensions/extensions-fence.service';
+import type { ExtensionPrestartAdmission } from 'src/extensions/extensions-prestart';
+import { ExtensionsPrestartService } from 'src/extensions/extensions-prestart.service';
 import { readFilesystemConfig } from 'src/filesystem/filesystem-config';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { CreateServerDto } from './dto/create-server.dto';
@@ -97,7 +102,60 @@ export class ServersService implements OnModuleInit {
     private readonly systemEvents: SystemEventsService,
     private readonly admission: RconAdmissionService,
     @Optional() private readonly extensionsFence?: ExtensionsFenceService,
+    @Optional() private readonly extensionsPrestart?: ExtensionsPrestartService,
   ) {}
+
+  /**
+   * Outside-lock prestart admission for enrolled targets (Gate B increment 6).
+   * Positively unenrolled targets return undefined and keep the ordinary
+   * lifecycle path byte-for-byte; when the verifier service is absent an
+   * enrolled target stays fail-closed in `assertStartInTx`.
+   */
+  private async preparePrestartAdmission(
+    serverId: string,
+    containerId: string,
+    custody: ExtensionCustodyView | undefined,
+  ): Promise<ExtensionPrestartAdmission | undefined> {
+    if (custody === undefined || custody.kind !== 'enrolled') return undefined;
+    if (this.extensionsPrestart === undefined) return undefined;
+    return this.extensionsPrestart.prepareStart({ serverId, containerId, custody });
+  }
+
+  private async preflightPrestartAdmission(
+    serverId: string,
+    containerId: string,
+    custody: ExtensionCustodyView | undefined,
+  ): Promise<ExtensionPrestartAdmission | undefined> {
+    if (custody === undefined || custody.kind !== 'enrolled') return undefined;
+    if (this.extensionsPrestart === undefined) return undefined;
+    return this.extensionsPrestart.preflightStart({ serverId, containerId, custody });
+  }
+
+  private async finalizePrestart(
+    serverId: string,
+    containerId: string,
+    expectedStatus: string,
+    admission: ExtensionPrestartAdmission | undefined,
+    actorId: string,
+    actorRole: string,
+    allowRestoreId?: string,
+  ): Promise<void> {
+    if (admission === undefined || admission.kind !== 'verified-start') return;
+    if (this.extensionsPrestart === undefined) return;
+    const input = {
+      serverId,
+      containerId,
+      proof: admission.proof,
+      actorId,
+      actorRole,
+      expectedStatus,
+    };
+    if (allowRestoreId === undefined) {
+      await this.extensionsPrestart.finalRecheck(input);
+      return;
+    }
+    await this.extensionsPrestart.finalRecheck({ ...input, allowRestoreId });
+  }
 
   async onModuleInit(): Promise<void> {
     const rows = await this.db.select().from(servers).where(ne(servers.status, 'STOPPED'));
@@ -311,13 +369,23 @@ export class ServersService implements OnModuleInit {
       'Insufficient disk space to start restore',
     );
     const extensionCustody = await this.extensionsFence?.assertStartCustody(serverId);
+    const extensionAdmission = await this.preparePrestartAdmission(
+      serverId,
+      extensionCustody?.kind === 'enrolled' ? extensionCustody.record.containerId : '',
+      extensionCustody,
+    );
     const prepared = await this.db.transaction(async (tx) => {
       await setClaimLockBudget(tx);
       await lockLifecycle(tx);
       await lockServerRowForUpdate(tx, serverId);
       this.assertTargetIdle(tx, serverId);
       if (extensionCustody !== undefined) {
-        await this.extensionsFence?.assertStartInTx(tx, serverId, extensionCustody);
+        await this.extensionsFence?.assertStartInTx(
+          tx,
+          serverId,
+          extensionCustody,
+          extensionAdmission,
+        );
       }
       const [restore] = await tx
         .select()
@@ -399,6 +467,30 @@ export class ServersService implements OnModuleInit {
     });
     const containerId = prepared.row.containerId;
     if (containerId === null) throw new InternalServerErrorException('Restore container missing');
+    if (extensionCustody !== undefined) {
+      try {
+        await this.extensionsFence?.revalidateCustody(serverId, extensionCustody);
+        await this.finalizePrestart(
+          serverId,
+          containerId,
+          'STARTING',
+          extensionAdmission,
+          prepared.actorId,
+          'ADMIN',
+          restoreId,
+        );
+      } catch (error) {
+        await this.transition(
+          serverId,
+          'STARTING',
+          'STOPPED',
+          containerId,
+          undefined,
+          prepared.actorId,
+        );
+        throw error;
+      }
+    }
     try {
       await this.dockerService.startContainer(containerId);
     } catch (error) {
@@ -570,6 +662,20 @@ export class ServersService implements OnModuleInit {
       throw new InternalServerErrorException('Failed to persist container id');
     }
 
+    if (this.extensionsFence !== undefined) {
+      if (this.extensionsPrestart !== undefined) {
+        await this.extensionsPrestart.assertCreateStartAllowed(created.id);
+      } else {
+        const custody = await this.extensionsFence.assertStartCustody(created.id);
+        if (custody.kind === 'enrolled') {
+          throw new ConflictException({
+            error: 'ExtensionQuarantined',
+            message: 'Extension target is quarantined',
+          });
+        }
+      }
+    }
+
     try {
       await this.dockerService.startContainer(containerId);
     } catch (error) {
@@ -698,6 +804,11 @@ export class ServersService implements OnModuleInit {
     }
 
     const extensionCustody = await this.extensionsFence?.assertStartCustody(id);
+    const extensionAdmission = await this.preparePrestartAdmission(
+      id,
+      containerId,
+      extensionCustody,
+    );
 
     const config = this.parseResourceConfig();
     const [hostInfo, diskInfo] = await Promise.all([
@@ -713,7 +824,7 @@ export class ServersService implements OnModuleInit {
       this.assertTargetIdle(tx, id);
       await assertNoActiveLifecycle(tx, id);
       if (extensionCustody !== undefined) {
-        await this.extensionsFence?.assertStartInTx(tx, id, extensionCustody);
+        await this.extensionsFence?.assertStartInTx(tx, id, extensionCustody, extensionAdmission);
       }
 
       const currentAllocationMb = await this.getCurrentAllocationMb(tx, {
@@ -741,6 +852,23 @@ export class ServersService implements OnModuleInit {
 
     if (!started) {
       throw new ConflictException('Server is not in STOPPED state');
+    }
+
+    if (extensionCustody !== undefined) {
+      try {
+        await this.extensionsFence?.revalidateCustody(id, extensionCustody);
+        await this.finalizePrestart(
+          id,
+          containerId,
+          'STARTING',
+          extensionAdmission,
+          principal.id,
+          principal.role,
+        );
+      } catch (error) {
+        await this.transition(id, 'STARTING', 'STOPPED', containerId, undefined, principal.id);
+        throw error;
+      }
     }
 
     try {
@@ -870,6 +998,11 @@ export class ServersService implements OnModuleInit {
     }
 
     const extensionCustody = await this.extensionsFence?.assertStartCustody(id);
+    const preflightAdmission = await this.preflightPrestartAdmission(
+      id,
+      containerId,
+      extensionCustody,
+    );
 
     const warnSeconds = this.parseStopWarnSeconds();
 
@@ -879,6 +1012,18 @@ export class ServersService implements OnModuleInit {
       await lockServerRowForUpdate(tx, id);
       this.assertTargetIdle(tx, id);
       await assertNoActiveLifecycle(tx, id);
+      if (extensionCustody !== undefined) {
+        if (preflightAdmission !== undefined) {
+          await this.extensionsFence?.assertRestartPreflightInTx(
+            tx,
+            id,
+            extensionCustody,
+            preflightAdmission,
+          );
+        } else {
+          await this.extensionsFence?.assertStartInTx(tx, id, extensionCustody);
+        }
+      }
       return this.transitionInTx(
         tx,
         id,
@@ -910,6 +1055,9 @@ export class ServersService implements OnModuleInit {
     }
 
     try {
+      // The stopped-tree scan runs only after the container stopped; every
+      // precondition that can refuse before the stop was checked above.
+      const startAdmission = await this.preparePrestartAdmission(id, containerId, extensionCustody);
       const config = this.parseResourceConfig();
       const [hostInfo, diskInfo] = await Promise.all([
         this.dockerService.getHostInfo(),
@@ -923,7 +1071,7 @@ export class ServersService implements OnModuleInit {
         await lockServerRowForUpdate(tx, id);
         this.assertTargetIdle(tx, id);
         if (extensionCustody !== undefined) {
-          await this.extensionsFence?.assertStartInTx(tx, id, extensionCustody);
+          await this.extensionsFence?.assertStartInTx(tx, id, extensionCustody, startAdmission);
         }
 
         const currentAllocationMb = await this.getCurrentAllocationMb(tx, {
@@ -951,6 +1099,23 @@ export class ServersService implements OnModuleInit {
 
       if (!starting) {
         throw new ConflictException('Server is not in STOPPED state');
+      }
+
+      if (extensionCustody !== undefined) {
+        try {
+          await this.extensionsFence?.revalidateCustody(id, extensionCustody);
+          await this.finalizePrestart(
+            id,
+            containerId,
+            'STARTING',
+            startAdmission,
+            principal.id,
+            principal.role,
+          );
+        } catch (error) {
+          await this.transition(id, 'STARTING', 'STOPPED', containerId, undefined, principal.id);
+          throw error;
+        }
       }
 
       try {
@@ -1034,6 +1199,14 @@ export class ServersService implements OnModuleInit {
     }
 
     let removedByResolution = false;
+    if (extensionCustody !== undefined) {
+      try {
+        await this.extensionsFence?.revalidateCustody(id, extensionCustody);
+      } catch (error) {
+        await this.transition(id, 'STOPPING', 'STOPPED', row.containerId, undefined, principal.id);
+        throw error;
+      }
+    }
     if (deleting.containerId) {
       try {
         await this.dockerService.removeContainer(deleting.containerId);

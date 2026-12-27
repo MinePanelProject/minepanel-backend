@@ -460,13 +460,156 @@ approval; keep all notification flags false.
 | Variable | Default | Values | Notes |
 |---|---|---|---|
 | `SERVER_EXTENSIONS_ENABLED` | `false` | exact `true`/`false` | Boot-only. Invalid disables and logs a static warning. Installs the exact-subtree `/api/servers/:id/extensions` pre-parser ingress, the ADMIN-only read routes, Swagger paths and `/api/info` `capabilities.servers.extensions` (`version: 1, manage: true, writes: boolean`). While off, every method/alias/encoding/preflight/HEAD under that subtree is a uniform bodyless `Cache-Control: no-store` 404 before body parsing/auth/throttle/DB/Docker/network. |
-| `SERVER_EXTENSIONS_WRITES_ENABLED` | `false` | exact `true`/`false` | Boot-only; requires the master flag. Gate A installs no write path: `true` only logs a static warning and the effective `writes` flag stays `false` (all mutation shapes remain a bodyless 404). |
+| `SERVER_EXTENSIONS_WRITES_ENABLED` | `false` | exact `true`/`false` | Boot-only; requires the master flag. `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`, so effective writes stay `false` even when requested (static warning; every mutation shape including `POST /operations` remains a bodyless 404). Gate B increment 2 ships the flag-gated admission implementation in code only; keep both flags off. |
 | `SERVER_EXTENSIONS_CONTROL_DIR` | empty | canonical absolute path | Host custody mount (design `/run/minepanel/extensions-v1` from `/var/lib/minepanel/extensions-v1/control`), read-only for the backend. Empty leaves custody unconfigured (`not_enrolled`/`unavailable`); relative, `.`/`..` or trailing-slash values warn and disable custody. The base `docker-compose.yml` passes the variable through but must not mount the custody tree until Gates B–D pass (`check-deployment-contract.mjs` currently forbids `extensions-v1` there). |
+| `SERVER_EXTENSIONS_STATE_DIR` | empty | canonical absolute path | Host root of the private off-tree extension store (`<root>/<serverId>/packages/<packageId>/<sha256>.jar` and `<root>/<serverId>/ops/<opId>/journal.json`, design §2.1). The networkless inspector binds only the exact sealed slot read-only; the custody helper uses it as `/state:rw`; empty refuses inspection (`INSPECTOR_UNAVAILABLE`/`INVALID_REQUEST`) and intake (`CUSTODY_DIRS_UNAVAILABLE`). Base compose passes it through only; no mount is added while the flags stay off. |
+| `SERVER_EXTENSIONS_INBOX_DIR` | empty | canonical absolute path | Host root of the operator-curated read-only inbox (`<root>/<releaseId>.jar`, design `/var/lib/minepanel/extensions-v1/inbox`, root:minepanel-ext-ro `0440`). The custody helper binds only the exact approved leaf read-only during intake; empty refuses intake (`CUSTODY_DIRS_UNAVAILABLE`). Base compose passes it through only; no mount is added while the flags stay off. |
+| `EXTENSIONS_INSPECTOR_IMAGE` | empty | `<repo>@sha256:<64 hex>` | Digest-pinned helper image used for the one-shot networkless inspector container (`inspect` mode of the fs-helper binary). Tags, missing digests or whitespace are refused. Empty leaves the inspector unavailable; nothing runs while the flags are off. |
 
 Gate A ships migration `0037_extensions_gate_a.sql` (four tables: enrollments, sets, extensions,
-operations with least-privilege runtime grants) and reciprocal fences blocking lifecycle,
-backup, restore, file and RCON work on active extension operations, plus restore/file/delete
-refusal on enrolled targets. No default enrollment, no write path, no worker, no host maintenance
-command and no enablement: keep both flags `false` and leave `SERVER_EXTENSIONS_CONTROL_DIR`
-empty until Gate B–D evidence and explicit owner approval. Full Gate A contract, custody layout,
-pinned Paper/Fabric readiness proof and remaining gates: [docs/extensions.md](./extensions.md).
+operations with least-privilege runtime grants); Gate B increment 2 ships forward-only
+`0038_extensions_gate_b_operations.sql` (operations `intent_hash` NOT NULL + 64-hex CHECK,
+active-actor unique and terminal `(finished_at,id)` retention indexes; runtime grants unchanged)
+and the flag-gated `POST /api/servers/:id/extensions/operations` admission implementation behind
+the still-false boot snapshot. Admission enforces ADMIN + live refresh visibility ordering,
+canonical UUID `Idempotency-Key`/strong `If-Match`, exact body shape, replay/conflict, stale
+revision, fences/budgets and persists `ADMITTED` with audit/event in one transaction. Gate B
+increment 3 adds `0039_even_speedball.sql` (operations `attempts` integer default 0 with `0..8`
+CHECK and the partial `(deadline_at,id)` watchdog index; runtime grants unchanged) plus the
+service-level worker state machine (`claim`/`advance`/`failPreEffect` strict CAS under the `7332`
+lifecycle fence with audit/event per transition), the dispatch-time pre-effect recheck and
+committed `FAILED` refusal recording, the host drain flag (`503` on new admission, `HOST_DRAIN`
+for new claims, existing work settles), the bounded watchdog (`FAILED LEASE_EXPIRED` before
+publish intent, `AMBIGUOUS LEASE_EXPIRED` after) and worker-lane/quarantine enforcement. Gate B
+increment 4 adds the bounded artifact-inspection approval cross-check and the networkless
+inspector execution path: `ExtensionsInspectorService` rehashes the sealed slot, starts one
+digest-pinned networkless one-shot helper container (`inspect` mode, `:ro` slot bind only,
+`1000:1000`, caps dropped, no-new-privileges, read-only rootfs, 16 MiB /tmp, 128 MiB / 0.5 vCPU /
+32 PIDs, 25 s hard deadline), proves image/labels/mounts and binds the bounded receipt to
+server/op/slot/digest/policy. With the flags off it returns `WRITES_DISABLED` before any
+filesystem, Docker or database work. Gate B increment 5 adds the host custody layout and the
+networkless helper `custody <intake|verify|journal>` mode (anchored dirfds under
+BENEATH/NO_SYMLINKS/NO_MAGICLINKS/NO_XDEV, exclusive `0600` staging, sealed `0400` off-tree
+store copy, strict bounded v1 journal with the backend seal) plus the flag-off
+`ExtensionsCustodyService` boundary, which derives the trusted request from committed DB state
+(operation row, host custody record, boot catalog approval, configured roots), invokes one
+networkless one-shot helper container and writes one coarse audit row (no digests/paths/bytes),
+holding no SQL lock across the helper call. It is not wired to any worker/effect path; no
+real worker process, D-8 receipt, inventory
+projection or maintenance command exists yet. Gate B increment 6 wires the real prestart
+verifier into enrolled start/restart/restore-owned start (helper `prestart` stopped-tree scan
+plus final host/catalog/Docker/lease/authority recheck before Docker start, typed refusal
+reasons, create-path gate; works with both flags off; unenrolled lifecycle unchanged). Gate B
+increment 7 adds the narrow D-8 pair verification (`fs-helper` `verify-pair` mode /
+`verify_pair_dirfd`, exact pair directory `:ro`, no `Store::open` or shared helper flock) and
+the flag-off `ExtensionsD8Service` gating for update/remove/rollback: predecessor/checkpoint
+proof, reverified sealed checkpoint bytes, verified historical-receipt rollback, predecessor
+protection inheritance, dispatch-time verified receipt persistence with the 250 ms freshness
+boundary, and migration `0040_whole_calypso.sql` (`d8_receipt`/`d8_receipt_sha256` and
+`server_extensions.predecessor_receipt` columns with object/size/pair/64-hex CHECKs; journal
+row 41, runtime grants unchanged). Admission honours drain, the
+worker lane ceiling and quarantine. Gate B increment 8 delivers the real (DI-level) effect
+dispatch with helper custody publish/rollback, post-effect live-tree verification, terminal
+inventory projection and quotas (migration `0041_sticky_toxin.sql`, journal row 42). Gate B
+increment 9 adds the host-only operator command `extensions-maintenance` (enroll, rebaseline,
+retire, tombstone, drain) with its durable out-of-process drain; durability uses the existing
+four relations (no new migration) and the command's own gate refuses `WRITES_DISABLED` while
+the effective write path is not installed. Gate B increment 10 adds the gated host-only
+long-lived `extensions-worker` process (bounded durable-drain loop with interval/jitter, PG
+session advisory-lock single instance, SIGTERM/SIGINT after the in-flight pass settles,
+single-JSON-line output) plus the flag-off error/timeout/leak sentinel tests; it refuses
+`WRITES_DISABLED` while the write path is uninstalled. Reciprocal fences still block
+lifecycle/backup, restore, file and RCON work on active extension operations, plus
+restore/file/delete refusal on enrolled targets. No default enrollment, no effective write
+path (admission code stays flag-off) and no enablement: keep both flags `false` and leave
+`SERVER_EXTENSIONS_CONTROL_DIR` empty until Gate B–D evidence and explicit owner approval.
+
+#### Extensions operator maintenance and worker (proposed, flag-off)
+
+A version-matched, host-only command for design §2.1/§5/§6 (no HTTP route, no daemon, not in
+the runtime image — run from the repository checkout at the database migration version):
+
+```
+EXTENSIONS_MAINTENANCE_DATABASE_URL=postgresql://<owner-role>:<password>@host:5432/<db> \
+FS_DEPLOYMENT_ID=<installation-id> \
+SERVER_EXTENSIONS_CONTROL_DIR=/var/lib/minepanel/extensions-v1/control \
+SERVER_EXTENSIONS_STATE_DIR=/var/lib/minepanel/extensions-v1/state \
+MC_DATA_BIND_SOURCE=/srv/mc-data \
+bun run extensions:maintenance enroll|rebaseline|retire|tombstone --server <uuid> --ticket <id>
+bun run extensions:maintenance retire ... --backup-id <uuid> --custody-dir <dir>
+bun run extensions:maintenance drain [--limit <1..16>]
+```
+
+Use root for custody and the owner/break-glass database URL, never the runtime role. Fence
+ingress, supervised/direct starts and stale workers first, verify the exact stopped binding and
+files, preserve evidence; the command fsyncs host changes. `enroll` and `rebaseline` write a
+host hold first, then the DB enrollment/baseline `server_extension_sets` revision and
+`server.extension.resolve` audit rows, clear the DB hold and release the host hold.
+`retire` (de-enrollment for deletion only) requires a final same-server `SUCCEEDED` backup for
+the bound container, no active/unresolved operation, an empty loader directory and a private
+custody directory; it writes the `retiring` hold, moves the retained state tree to
+`<custody-dir>/<serverId>/<retireId>/state` with `evidence.json`, then deletes the extension
+projection/set/enrollment rows and audits the retirement in one owner transaction under the
+`7332` fence (operation history/audit stay). `tombstone` publishes the `retired` host record
+only after committed readback matches the retirement audit; the tombstone blocks start, restore,
+re-enrollment and recreation for that ID and outlives server deletion. `drain` is a bounded
+one-shot pass: it claims pending `ADMITTED` operations through the existing worker/effect path,
+then runs the bounded watchdog; it refuses `WRITES_DISABLED` while the write path is
+uninstalled, never re-executes `PUBLISH_INTENT`/`RUNNING`, never overwrites terminal rows and
+writes no SQL of its own. Exit codes: `0` ok, `2` usage, `3` policy/precondition refusal,
+`4` flag/write-path gate, `5` environment/database/custody unavailable; output is one JSON line
+with bounded codes only (no paths, digests, bytes or credentials). Disagreement, interruption
+or a refused preflight stays fenced; no silent repair. The offline rollback tree is preserved
+evidence, not an automatic restore; to roll back the code, close write intake, drain/seal with
+this command, restart with writes off (or both flags off) and keep the fences/schema/recovery
+tools until safe disposition. Both flags stay `false`, `EXTENSIONS_WRITE_PATH_INSTALLED` stays
+`false` and the custody mount stays unprovisioned in this file and `.env.example`. Full verb,
+precondition, refusal and rollback runbook: [docs/extensions.md](./extensions.md) ("Operator
+maintenance"). Full Gate A contract, custody layout, pinned Paper/Fabric readiness proof and
+remaining gates: [docs/extensions.md](./extensions.md).
+
+**`extensions-worker` (long-lived worker process, proposed and gated).** The same
+version-matched, host-only checkout also exposes `bun run extensions:worker`: a bounded loop
+over the same durable drain + watchdog pass as `drain` (`--interval-ms <100..3600000>`,
+`--jitter-ms <0..600000>` at most the interval, `--limit <1..16>`, optional
+`--passes <0..9999>` with `0` = until signal). A dedicated PostgreSQL session advisory lock
+(key `7333`) enforces a single instance: a second worker exits
+`{"ok":false,"verb":"worker","refusal":"WORKER_ALREADY_RUNNING"}` with code `3`. `SIGTERM`
+and `SIGINT` stop the loop between passes so the in-flight pass settles its operation; one
+JSON line with bounded counters is printed on exit, never a path, digest, byte count, URL or
+credential. Exit codes match `extensions-maintenance` (`0`/`2`/`3`/`4`/`5`); it refuses
+`WRITES_DISABLED` (exit `4`) while `EXTENSIONS_WRITE_PATH_INSTALLED=false`, so the unit stays
+inert until enablement. Example unit for a future enablement (keep disabled and both
+extension flags `false` now):
+
+```ini
+[Unit]
+Description=MinePanel extensions worker (Item 14, flag-off)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/minepanel-backend
+EnvironmentFile=/etc/minepanel/extensions-worker.env
+ExecStart=/usr/local/bin/bun run extensions:worker --interval-ms 5000 --jitter-ms 1000 --limit 4
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=120
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The environment file uses the same operator variables as the maintenance command
+(`EXTENSIONS_MAINTENANCE_DATABASE_URL` owner/break-glass URL, `FS_DEPLOYMENT_ID`,
+`SERVER_EXTENSIONS_CONTROL_DIR`, `SERVER_EXTENSIONS_STATE_DIR`,
+`MC_DATA_BIND_SOURCE`/`MC_DATA_PATH`) plus `SERVER_EXTENSIONS_ENABLED=false` and
+`SERVER_EXTENSIONS_WRITES_ENABLED=false` until Gates B–D and explicit owner approval exist.
+Full runbook and sentinel coverage: [docs/extensions.md](./extensions.md) ("Extensions
+worker").
