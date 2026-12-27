@@ -323,6 +323,19 @@ const envFields = {
     })
     .default('false')
     .catch('false'),
+  SERVER_EXTENSIONS_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'SERVER_EXTENSIONS_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
+  SERVER_EXTENSIONS_WRITES_ENABLED: z
+    .enum(['true', 'false'], {
+      message: 'SERVER_EXTENSIONS_WRITES_ENABLED must be exactly "true" or "false"',
+    })
+    .default('false')
+    .catch('false'),
+  SERVER_EXTENSIONS_CONTROL_DIR: z.string().optional(),
   SERVER_FILE_MANAGER_ENABLED: z
     .enum(['true', 'false'], {
       message: 'SERVER_FILE_MANAGER_ENABLED must be exactly "true" or "false"',
@@ -413,6 +426,9 @@ export const CONSUMED_ENV_KEYS = [
   'SERVER_FILE_MANAGER_ENABLED',
   'SERVER_PLAYER_MANAGEMENT_ENABLED',
   'SERVER_PLAYER_MANAGEMENT_WRITES_ENABLED',
+  'SERVER_EXTENSIONS_ENABLED',
+  'SERVER_EXTENSIONS_WRITES_ENABLED',
+  'SERVER_EXTENSIONS_CONTROL_DIR',
   'SERVER_NOTIFICATIONS_ENABLED',
   'SERVER_NOTIFICATIONS_SMTP_ENABLED',
   'SERVER_NOTIFICATIONS_WEBHOOK_ENABLED',

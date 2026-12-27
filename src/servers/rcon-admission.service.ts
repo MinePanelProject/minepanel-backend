@@ -26,6 +26,7 @@ import {
 import {
   type FenceTx,
   hasActiveBackup,
+  hasActiveExtensionOperation,
   hasActiveFileOperation,
   hasActiveRestore,
   lockLifecycle,
@@ -585,7 +586,8 @@ export class RconAdmissionService implements OnModuleDestroy {
       const fenced =
         (await hasActiveBackup(tx, record.serverId)) ||
         (await hasActiveRestore(tx, record.serverId)) ||
-        (await hasActiveFileOperation(tx, record.serverId));
+        (await hasActiveFileOperation(tx, record.serverId)) ||
+        (await hasActiveExtensionOperation(tx, record.serverId));
       if (fenced) throw new RconTargetBusyError();
       const observedAt = this.monotonicNow();
       try {
@@ -915,7 +917,8 @@ export class RconAdmissionService implements OnModuleDestroy {
         const fenced =
           (await hasActiveBackup(tx, request.serverId)) ||
           (await hasActiveRestore(tx, request.serverId)) ||
-          (await hasActiveFileOperation(tx, request.serverId));
+          (await hasActiveFileOperation(tx, request.serverId)) ||
+          (await hasActiveExtensionOperation(tx, request.serverId));
         if (checkPolicyInTx !== undefined) {
           if (locked === undefined) throw new ReservationDenial('target_unavailable');
           try {

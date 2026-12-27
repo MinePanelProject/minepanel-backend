@@ -11,6 +11,11 @@ import { resolvePanelVersion } from './common/panel-version';
 import { parseConsoleFlag } from './console/console-config';
 import { DockerService } from './docker/docker.service';
 import {
+  EXTENSIONS_BOOT_SNAPSHOT,
+  type ExtensionsBootSnapshot,
+  resolveExtensionsBootSnapshot,
+} from './extensions/extensions.config';
+import {
   MINECRAFT_ACCOUNT_LINKING_BOOT_SNAPSHOT,
   type MinecraftAccountLinkingBootSnapshot,
   resolveMinecraftAccountLinkingBootSnapshot,
@@ -56,6 +61,7 @@ export interface PanelCapabilities {
     fileManager: boolean;
     schedulerBackup: boolean;
     notifications: { inApp: boolean; email: boolean; webhook: boolean };
+    extensions?: { version: 1; manage: boolean; writes: boolean };
   };
   identity?: {
     minecraftAccountLinking?: {
@@ -84,6 +90,7 @@ export class AppController {
   private readonly playerManagementEnabled: boolean;
   private readonly minecraftAccountLinking: MinecraftAccountLinkingBootSnapshot;
   private readonly offlinePlayerLinking: OfflinePlayerLinkingBootSnapshot;
+  private readonly extensions: ExtensionsBootSnapshot;
 
   constructor(
     private configService: ConfigService,
@@ -98,6 +105,9 @@ export class AppController {
     @Optional()
     @Inject(OFFLINE_PLAYER_LINKING_BOOT_SNAPSHOT)
     offlinePlayerLinkingBoot?: OfflinePlayerLinkingBootSnapshot,
+    @Optional()
+    @Inject(EXTENSIONS_BOOT_SNAPSHOT)
+    extensionsBoot?: ExtensionsBootSnapshot,
   ) {
     this.playerManagementEnabled = (
       playerManagementBoot ?? resolvePlayerManagementBootSnapshot(configService)
@@ -106,6 +116,7 @@ export class AppController {
       minecraftAccountLinkingBoot ?? resolveMinecraftAccountLinkingBootSnapshot(configService);
     this.offlinePlayerLinking =
       offlinePlayerLinkingBoot ?? resolveOfflinePlayerLinkingBootSnapshot(configService);
+    this.extensions = extensionsBoot ?? resolveExtensionsBootSnapshot(configService);
   }
 
   @Public()
@@ -159,6 +170,13 @@ export class AppController {
         },
       },
     };
+    if (this.extensions.enabled) {
+      capabilities.servers.extensions = {
+        version: 1,
+        manage: true,
+        writes: this.extensions.writesEnabled,
+      };
+    }
     if (this.minecraftAccountLinking.enabled || this.offlinePlayerLinking.enabled) {
       capabilities.identity = {};
       if (this.minecraftAccountLinking.enabled) {

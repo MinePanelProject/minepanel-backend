@@ -3,6 +3,8 @@ import { sql } from 'drizzle-orm';
 import type { DrizzleDB } from 'src/db/db.module';
 import {
   serverBackups,
+  serverExtensionEnrollments,
+  serverExtensionOperations,
   serverFileEnrollment,
   serverFileOperations,
   serverRestores,
@@ -11,6 +13,14 @@ import {
 export const LIFECYCLE_LOCK_KEY = 7332;
 
 export const ACTIVE_FILE_OPERATION_STATES = [
+  'ADMITTED',
+  'STAGED',
+  'PUBLISH_INTENT',
+  'RUNNING',
+  'AMBIGUOUS',
+] as const;
+
+export const ACTIVE_EXTENSION_OPERATION_STATES = [
   'ADMITTED',
   'STAGED',
   'PUBLISH_INTENT',
@@ -119,10 +129,48 @@ export const hasAnyActiveFileOperation = async (tx: FenceTx): Promise<boolean> =
 export const hasActiveFileLease = async (tx: FenceTx, serverId: string): Promise<boolean> =>
   hasActiveFileOperation(tx, serverId);
 
+export const hasActiveExtensionOperation = async (
+  tx: FenceTx,
+  serverId: string,
+): Promise<boolean> => {
+  const rows = await tx.execute<{ present: number }>(sql`
+    SELECT 1 AS present FROM ${serverExtensionOperations}
+    WHERE ${serverExtensionOperations.serverId} = ${serverId}
+      AND ${serverExtensionOperations.state} IN (${sql.join(
+        ACTIVE_EXTENSION_OPERATION_STATES.map((state) => sql`${state}`),
+        sql`, `,
+      )})
+    LIMIT 1
+  `);
+  return (rows?.length ?? 0) > 0;
+};
+
+export const hasAnyActiveExtensionOperation = async (tx: FenceTx): Promise<boolean> => {
+  const rows = await tx.execute<{ present: number }>(sql`
+    SELECT 1 AS present FROM ${serverExtensionOperations}
+    WHERE ${serverExtensionOperations.state} IN (${sql.join(
+      ACTIVE_EXTENSION_OPERATION_STATES.map((state) => sql`${state}`),
+      sql`, `,
+    )})
+    LIMIT 1
+  `);
+  return (rows?.length ?? 0) > 0;
+};
+
+export const hasExtensionEnrollment = async (tx: FenceTx, serverId: string): Promise<boolean> => {
+  const rows = await tx.execute<{ present: number }>(sql`
+    SELECT 1 AS present FROM ${serverExtensionEnrollments}
+    WHERE ${serverExtensionEnrollments.serverId} = ${serverId}
+    LIMIT 1
+  `);
+  return (rows?.length ?? 0) > 0;
+};
+
 export const hasActiveLifecycle = async (tx: FenceTx, serverId: string): Promise<boolean> =>
   (await hasActiveBackup(tx, serverId)) ||
   (await hasActiveRestore(tx, serverId)) ||
-  (await hasActiveFileOperation(tx, serverId));
+  (await hasActiveFileOperation(tx, serverId)) ||
+  (await hasActiveExtensionOperation(tx, serverId));
 
 export const hasAnyActiveBackup = async (tx: FenceTx): Promise<boolean> => {
   const rows = await tx.execute<{ present: number }>(sql`
@@ -169,6 +217,28 @@ export const assertNoActiveFileOperation = async (tx: FenceTx, serverId: string)
       message: 'A file operation is active for this server',
     });
   }
+  await assertNoActiveExtensionOperation(tx, serverId);
+};
+
+export const assertNoActiveExtensionOperation = async (
+  tx: FenceTx,
+  serverId: string,
+): Promise<void> => {
+  if (await hasActiveExtensionOperation(tx, serverId)) {
+    throw new ConflictException({
+      error: 'ExtensionBusy',
+      message: 'An extension operation is active for this server',
+    });
+  }
+};
+
+export const assertNoExtensionEnrollment = async (tx: FenceTx, serverId: string): Promise<void> => {
+  if (await hasExtensionEnrollment(tx, serverId)) {
+    throw new ConflictException({
+      error: 'ExtensionQuarantined',
+      message: 'The server is enrolled for extensions',
+    });
+  }
 };
 
 export const assertNoFileEnrollment = async (tx: FenceTx, serverId: string): Promise<void> => {
@@ -194,4 +264,5 @@ export const assertNoActiveLifecycle = async (tx: FenceTx, serverId: string): Pr
     });
   }
   await assertNoActiveFileOperation(tx, serverId);
+  await assertNoActiveExtensionOperation(tx, serverId);
 };

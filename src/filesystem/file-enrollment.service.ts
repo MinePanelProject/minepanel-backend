@@ -4,6 +4,7 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { and, eq, inArray } from 'drizzle-orm';
@@ -16,8 +17,11 @@ import {
 } from 'src/audit/audit-actions';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { serverFileEnrollment, serverFileOperations, servers, users } from 'src/db/schema';
+import { ExtensionsFenceService } from 'src/extensions/extensions-fence.service';
 import {
   ACTIVE_FILE_OPERATION_STATES,
+  assertNoActiveExtensionOperation,
+  assertNoExtensionEnrollment,
   hasActiveBackup,
   hasActiveRestore,
   lockLifecycle,
@@ -52,6 +56,7 @@ export class FileEnrollmentService {
     private readonly audit: AuditService,
     private readonly events: SystemEventsService,
     private readonly admission: RconAdmissionService,
+    @Optional() private readonly extensionsFence?: ExtensionsFenceService,
   ) {}
 
   async enroll(
@@ -66,11 +71,14 @@ export class FileEnrollmentService {
     if (!isValidEnrollmentProof(proof)) {
       throw new ConflictException({ error: 'FileEnrollmentProofInvalid' });
     }
+    await this.extensionsFence?.assertFileCustody(serverId);
     return this.db.transaction(async (tx) => {
       await setClaimLockBudget(tx);
       await lockLifecycle(tx);
       await this.requireOperator(tx, operatorId);
       await lockServerRowForUpdate(tx, serverId);
+      await assertNoExtensionEnrollment(tx, serverId);
+      await assertNoActiveExtensionOperation(tx, serverId);
       try {
         this.admission.assertTargetIdleInTx(tx, serverId);
       } catch (error) {

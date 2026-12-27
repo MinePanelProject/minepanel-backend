@@ -82,6 +82,9 @@ export const AUDIT_ACTIONS = {
   schedulerRunFinish: 'scheduler.run.finish',
   schedulerRunReconcile: 'scheduler.run.reconcile',
   schedulerRetentionExpired: 'scheduler.retention.expired',
+  serverExtensionIntent: 'server.extension.intent',
+  serverExtensionResult: 'server.extension.result',
+  serverExtensionResolve: 'server.extension.resolve',
 } as const;
 
 export const AUDIT_TARGET_TYPES = {
@@ -95,6 +98,8 @@ export const AUDIT_TARGET_TYPES = {
   schedulerRun: 'scheduler_run',
   serverFileEnrollment: 'server_file_enrollment',
   serverFileOperation: 'server_file_operation',
+  serverExtensionEnrollment: 'server_extension_enrollment',
+  serverExtensionOperation: 'server_extension_operation',
 } as const;
 
 export const SYSTEM_EVENT_TYPES = {
@@ -125,6 +130,7 @@ export const SYSTEM_EVENT_TYPES = {
   userOfflinePlayerLinkChanged: 'user.offline_player_link.changed',
   serverBackupStatusChanged: 'server.backup.status.changed',
   serverBackupRestoreStatusChanged: 'server.backup.restore.status.changed',
+  serverExtensionOperationChanged: 'server.extension.operation.changed',
 } as const;
 
 export const userActor = (userId: string): EventActor => ({ type: 'USER', id: userId });

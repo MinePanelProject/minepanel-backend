@@ -3,6 +3,10 @@ import type { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { resolvePanelVersion } from './common/panel-version';
+import {
+  type ExtensionsBootSnapshot,
+  resolveExtensionsBootSnapshot,
+} from './extensions/extensions.config';
 import { readFilesystemConfig } from './filesystem/filesystem-config';
 import {
   type MinecraftAccountLinkingConfig,
@@ -116,12 +120,36 @@ export const filterDocumentForOfflinePlayerLinking = (
   }
 };
 
+export const filterDocumentForExtensions = (
+  document: { paths: Record<string, object | undefined> },
+  config: Pick<ExtensionsBootSnapshot, 'enabled'>,
+): void => {
+  for (const filePath of Object.keys(document.paths)) {
+    const lower = filePath.toLowerCase();
+    if (!/\/extensions(?:\/|$)/u.test(lower)) continue;
+    if (!config.enabled) {
+      delete document.paths[filePath];
+      continue;
+    }
+    const pathItem = document.paths[filePath];
+    if (pathItem === undefined || pathItem === null || Array.isArray(pathItem)) {
+      delete document.paths[filePath];
+      continue;
+    }
+    for (const method of Object.keys(pathItem)) {
+      if (method !== 'get') Reflect.deleteProperty(pathItem, method);
+    }
+    if (Object.keys(pathItem).length === 0) delete document.paths[filePath];
+  }
+};
+
 export const setupSwagger = (
   app: INestApplication,
   configService: ConfigService,
   playerManagementEnabled?: boolean,
   minecraftAccountLinking?: Pick<MinecraftAccountLinkingConfig, 'enabled' | 'providerEnabled'>,
   offlinePlayerLinking?: Pick<OfflinePlayerLinkingBootSnapshot, 'enabled'>,
+  extensions?: Pick<ExtensionsBootSnapshot, 'enabled'>,
 ): void => {
   const enabled = resolveSwaggerEnabled(
     configService.get<string>('SWAGGER_ENABLED'),
@@ -134,6 +162,7 @@ export const setupSwagger = (
     minecraftAccountLinking ?? readMinecraftAccountLinkingConfig(configService);
   const offlineLinking =
     offlinePlayerLinking ?? resolveOfflinePlayerLinkingBootSnapshot(configService);
+  const extensionsConfig = extensions ?? resolveExtensionsBootSnapshot(configService);
 
   const builder = new DocumentBuilder()
     .setTitle(`${configService.get<string>('PANEL_NAME', 'MinePanel')} API`)
@@ -142,7 +171,12 @@ export const setupSwagger = (
     )
     .setVersion(resolvePanelVersion(configService.get<string>('PANEL_VERSION')))
     .addBearerAuth();
-  if (playerManagement || minecraftLinking.enabled || offlineLinking.enabled) {
+  if (
+    playerManagement ||
+    minecraftLinking.enabled ||
+    offlineLinking.enabled ||
+    extensionsConfig.enabled
+  ) {
     builder.addCookieAuth('access_token');
   }
   const config = builder.build();
@@ -153,5 +187,6 @@ export const setupSwagger = (
   filterDocumentForNotifications(document, readNotificationsConfig(configService));
   filterDocumentForMinecraftAccountLinking(document, minecraftLinking);
   filterDocumentForOfflinePlayerLinking(document, offlineLinking);
+  filterDocumentForExtensions(document, extensionsConfig);
   SwaggerModule.setup('docs', app, document);
 };

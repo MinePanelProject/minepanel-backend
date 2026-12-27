@@ -8,6 +8,7 @@ import {
   Logger,
   NotFoundException,
   OnModuleInit,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -32,15 +33,18 @@ import {
   users,
 } from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
+import { ExtensionsFenceService } from 'src/extensions/extensions-fence.service';
 import { readFilesystemConfig } from 'src/filesystem/filesystem-config';
 import { SystemEventsService } from 'src/system-events/system-events.service';
 import { CreateServerDto } from './dto/create-server.dto';
 import { ListServersQueryDto } from './dto/list-servers-query.dto';
 import {
+  assertNoActiveExtensionOperation,
   assertNoActiveLifecycle,
   assertNoActiveRestore,
   assertNoFileEnrollment,
   hasActiveLifecycle,
+  hasExtensionEnrollment,
   lockLifecycle,
   lockServerRowForUpdate,
   setClaimLockBudget,
@@ -92,6 +96,7 @@ export class ServersService implements OnModuleInit {
     private readonly audit: AuditService,
     private readonly systemEvents: SystemEventsService,
     private readonly admission: RconAdmissionService,
+    @Optional() private readonly extensionsFence?: ExtensionsFenceService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -131,6 +136,7 @@ export class ServersService implements OnModuleInit {
             return;
           }
           if (await hasActiveLifecycle(tx, row.id)) return;
+          if (await hasExtensionEnrollment(tx, row.id)) return;
           const [updated] = await tx
             .update(servers)
             .set(set)
@@ -259,6 +265,7 @@ export class ServersService implements OnModuleInit {
       await lockLifecycle(tx);
       await lockServerRowForUpdate(tx, serverId);
       this.assertTargetIdle(tx, serverId);
+      await assertNoActiveExtensionOperation(tx, serverId);
       const [row] = await tx
         .select({
           serverId: serverRestores.serverId,
@@ -303,11 +310,15 @@ export class ServersService implements OnModuleInit {
       resourceConfig.minFreeDiskMb,
       'Insufficient disk space to start restore',
     );
+    const extensionCustody = await this.extensionsFence?.assertStartCustody(serverId);
     const prepared = await this.db.transaction(async (tx) => {
       await setClaimLockBudget(tx);
       await lockLifecycle(tx);
       await lockServerRowForUpdate(tx, serverId);
       this.assertTargetIdle(tx, serverId);
+      if (extensionCustody !== undefined) {
+        await this.extensionsFence?.assertStartInTx(tx, serverId, extensionCustody);
+      }
       const [restore] = await tx
         .select()
         .from(serverRestores)
@@ -432,6 +443,7 @@ export class ServersService implements OnModuleInit {
       await lockLifecycle(tx);
       await lockServerRowForUpdate(tx, serverId);
       this.assertTargetIdle(tx, serverId);
+      await assertNoActiveExtensionOperation(tx, serverId);
       const [restore] = await tx
         .select()
         .from(serverRestores)
@@ -685,6 +697,8 @@ export class ServersService implements OnModuleInit {
       throw new ConflictException('Server container is not provisioned');
     }
 
+    const extensionCustody = await this.extensionsFence?.assertStartCustody(id);
+
     const config = this.parseResourceConfig();
     const [hostInfo, diskInfo] = await Promise.all([
       this.dockerService.getHostInfo(),
@@ -698,6 +712,9 @@ export class ServersService implements OnModuleInit {
       await lockServerRowForUpdate(tx, id);
       this.assertTargetIdle(tx, id);
       await assertNoActiveLifecycle(tx, id);
+      if (extensionCustody !== undefined) {
+        await this.extensionsFence?.assertStartInTx(tx, id, extensionCustody);
+      }
 
       const currentAllocationMb = await this.getCurrentAllocationMb(tx, {
         excludeServerId: id,
@@ -852,6 +869,8 @@ export class ServersService implements OnModuleInit {
       throw new InternalServerErrorException('Running server has no container id');
     }
 
+    const extensionCustody = await this.extensionsFence?.assertStartCustody(id);
+
     const warnSeconds = this.parseStopWarnSeconds();
 
     const stopping = await this.db.transaction(async (tx) => {
@@ -903,6 +922,9 @@ export class ServersService implements OnModuleInit {
         await lockLifecycle(tx);
         await lockServerRowForUpdate(tx, id);
         this.assertTargetIdle(tx, id);
+        if (extensionCustody !== undefined) {
+          await this.extensionsFence?.assertStartInTx(tx, id, extensionCustody);
+        }
 
         const currentAllocationMb = await this.getCurrentAllocationMb(tx, {
           excludeServerId: id,
@@ -984,6 +1006,8 @@ export class ServersService implements OnModuleInit {
       throw new ConflictException('Server is not in STOPPED state');
     }
 
+    const extensionCustody = await this.extensionsFence?.assertDeleteCustody(id);
+
     const deleting = await this.db.transaction(async (tx) => {
       await setClaimLockBudget(tx);
       await lockLifecycle(tx);
@@ -991,6 +1015,9 @@ export class ServersService implements OnModuleInit {
       this.assertTargetIdle(tx, id);
       await assertNoActiveLifecycle(tx, id);
       await assertNoFileEnrollment(tx, id);
+      if (extensionCustody !== undefined) {
+        await this.extensionsFence?.assertDeleteInTx(tx, id, extensionCustody);
+      }
       return this.transitionInTx(
         tx,
         id,
@@ -1028,6 +1055,9 @@ export class ServersService implements OnModuleInit {
       this.assertTargetIdle(tx, id);
       await assertNoActiveLifecycle(tx, id);
       await assertNoFileEnrollment(tx, id);
+      if (extensionCustody !== undefined) {
+        await this.extensionsFence?.assertDeleteInTx(tx, id, extensionCustody);
+      }
       const [deleted] = await tx
         .delete(servers)
         .where(and(eq(servers.id, id), eq(servers.status, 'STOPPING')))

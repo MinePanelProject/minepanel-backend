@@ -1,0 +1,317 @@
+# Extensions (plugin/mod management, Item 14) — Gate A flag-off contract
+
+Status: **Gate A implementation in progress, flag-off, not merged, not VERIFIED**. Design rev 2
+adopted 2026-12-26
+(`plans/minepanel-phase3-item14-plugin-mod-management-design-20261226.md`; Argus re-review ADOPT
+0 P0/0 P1/5 P2). `SPEC.md` remains the contract authority; this document describes the Gate A
+seam only (proof seams, schema/grants, policy, ingress/status and reciprocal fences). No write
+path, operation admission, artifact intake, worker or deployment exists yet: Gates B–D are
+remaining. All flags default `false`; nothing is enabled, deployed or exposed.
+
+## What Gate A installs and what it does not
+
+Installed and covered by tests (flag-off contract):
+
+- Boot-only flags `SERVER_EXTENSIONS_ENABLED=false` and
+  `SERVER_EXTENSIONS_WRITES_ENABLED=false` with exact boolean parsing, immutable boot snapshot
+  and static warnings; invalid values disable the feature.
+- Pre-parser Express ingress for the exact subtree `/api/servers/:id/extensions`, installed in
+  `main.ts` before Nest body parsers, guards, throttles or listen.
+- Read-only routes `GET /api/servers/:id/extensions` and
+  `GET /api/servers/:id/extensions/operations/:operationId`, registered only from the boot
+  snapshot; bodyless `no-store` 404 for everything else while enabled, and a uniform bodyless
+  `no-store` 404 for the whole subtree while master is off/invalid.
+- `/api/info` capability `capabilities.servers.extensions: {version: 1, manage: true, writes: boolean}`
+  only when master is on; Swagger filtering from the same immutable snapshot.
+- Forward-only migration `0037_extensions_gate_a.sql` with four tables, least-privilege runtime
+  grants and the append-only audit/event vocabulary additions.
+- Host custody control-store reader (`deployment.json`, `catalog.json`,
+  `enrollments/<serverId>.json`), strict JSON and strict catalog/host-record parsers, bounded
+  catalog drift detection.
+- Reciprocal fences for Item 14 active operations and enrollment across lifecycle, manual and
+  scheduled backup, restore, RCON admission/reserve, file enrollment/writes, reconciliation and
+  delete.
+- Gate A seam modules for the Paper/Fabric pinned profile readiness proof, D-8 `verify_pair`
+  parent-dirfd verification entry point, resource/quota ceilings and read rate budgets.
+
+Not installed in Gate A (Gates B–D):
+
+- No `POST /api/servers/:id/extensions/operations` route or write controller, no operation
+  admission/claim, no artifact intake/inspector, no worker, no store/journal projections, no
+  D-8 backup receipt persistence, no quota enforcement, no host maintenance command, no runtime
+  prestart verifier, no store/worker mutations. `SERVER_EXTENSIONS_WRITES_ENABLED=true` is parsed
+  and warned about, but the effective `writes` flag stays `false` and all mutation shapes remain
+  a bodyless 404.
+- No default enrollment, no auto-import/adoption of existing JARs and no behavior change for
+  positively unenrolled targets beyond bounded enrollment lookups.
+
+## Flags and boot snapshot
+
+| Variable | Default | Notes |
+|---|---|---|
+| `SERVER_EXTENSIONS_ENABLED` | `false` | Exact `true`/`false` master flag for the subtree, controller, Swagger, capability and custody checks. Any other value disables the feature and logs a static warning. |
+| `SERVER_EXTENSIONS_WRITES_ENABLED` | `false` | Exact `true`/`false` write request. Requires the master flag; in Gate A it is parsed and warns that no write path is installed, and effective `writesEnabled` remains `false`. Any invalid value disables writes with a static warning. |
+| `SERVER_EXTENSIONS_CONTROL_DIR` | empty | Canonical absolute host path mounted read-only for custody (design: `/run/minepanel/extensions-v1`, host source `/var/lib/minepanel/extensions-v1/control`). Relative, non-canonical (`.`, `..`, trailing slash, surrounding whitespace) values warn and leave custody `unavailable` (`503 ExtensionUnavailable`). |
+
+`resolveExtensionsBootSnapshot` freezes `enabled`, `writesRequested`, effective `writesEnabled`,
+`controlDir` and static warnings once at boot and is shared by `main.ts`, `AppModule`,
+`AppController`, Swagger, the controller registration and `ExtensionsService`/
+`ExtensionsFenceService`. Invalid values never rewrite `process.env`. All three variables are
+passed to `nestjs` in `docker-compose.yml` with off/empty defaults, declared in `.env.example`
+and in the env schema (`CONSUMED_ENV_KEYS`). `check-deployment-contract.mjs` requires the
+flag-off Compose defaults and forbids the `extensions-v1` custody mount in the base compose file.
+
+## Pinned profiles and readiness proof seam
+
+Gate A qualifies two profiles, one tuple each, on the digest-pinned itzg image:
+
+| Profile | Provider | MC | Loader | JVM | Image | Platform |
+|---|---|---|---|---|---|---|
+| `paper` | `PAPER` | `1.21.1` | Paper build `133` | `jdk-25.0.4+7` | `itzg/minecraft-server:2026.8.2@sha256:efa878ddb49cf5251b2e5f2ad71b08fd2f7236c1f7907433f6697258b31d2ce4` | `linux/arm64` |
+| `fabric` | `FABRIC` | `1.21.1` | Fabric loader `0.20.1` | `jdk-25.0.4+7` | same pinned digest | `linux/arm64` |
+
+`SUPPORTED_EXTENSION_PROFILES` holds only proved tuples; `isSupportedExtensionProfile` compares
+all fields so an unproved profile (e.g. different loader build) never retires a checkpoint or is
+treated as supported.
+
+The readiness contract (`src/extensions/extensions.readiness.ts`,
+`evaluateExtensionReadiness`) mirrors design §3:
+
+- Accept `healthy` only with a fresh exit-0 `mc-health` probe from the **same** container ID,
+  image, exact `State.StartedAt` and PID, run after that container started and no older than
+  30 s at evaluation time.
+- Require the image healthcheck command to be exactly `["CMD-SHELL", "mc-health"]` (the actual
+  digest-pinned producer), a running non-restarting non-paused container, and a matching
+  reinspect after the probe.
+- Retire a protected predecessor checkpoint only with an exact prestart/current set-revision CAS.
+- Failed startup, stale healthy, replacement container, stopped/restarting run, wrong command,
+  unproved profile or revision change never retire (`probe_failed`, `stale_probe`, `replacement`,
+  `not_running`, `restarting`, `wrong_command`, `unproved_profile`, `revision_changed`).
+
+Evidence for both profiles was produced on the Pi with disposable containers by
+`scripts/extensions-gate-a-readiness-proof.mjs --profile <paper|fabric> --out <file>` and kept at:
+
+- `workspaces/hephaestus/item14-readiness-paper.json`
+- `workspaces/hephaestus/item14-readiness-fabric.json`
+
+Each JSON records the real image healthcheck, startup/scan/remap output (Paper remap ~99 s and
+`Done`; Fabric first launch and `Done`), healthy probe `mc-health` stdout, stale and replacement
+decisions, a failed-startup case (`EULA=FALSE` exits 1 and never retires) and container/data-dir
+cleanup. The Pi Docker lifecycle cgroup limitation (`memory`/`pids` limits discarded) is a known
+Pi-only constraint; it does not weaken the readiness decision.
+
+## HTTP surface (Gate A)
+
+Base path `P = /api/servers/:id/extensions`. Canonical lowercase UUID v4 IDs only; exact JSON
+only; no query, HEAD, redirect or raw binary. Routes require cookie `JwtAuthGuard` and
+DB-current ACTIVE authority without forced recovery, with the shared visibility ordering
+(`queryCallerPolicySnapshot` with no MOD permission). ADMIN only, even for reads: hidden/absent/
+`CREATING` targets return the same `404`, a visible non-ADMIN returns `403`, missing/expired auth
+returns `401`. `PLUGIN_MANAGEMENT`, ownership, roles and file-manager grants confer nothing.
+
+| Method | Contract |
+|---|---|
+| `GET P` | `200 {version:1,profile,availability,inventoryRevision,items,approvedReleases}`. `profile` is `paper\|fabric\|null`; `availability` is `ready\|not_enrolled\|unsupported\|busy\|quarantined\|unavailable`. `items` `{packageId,releaseId,state,rollback}` (≤24, sorted by `packageId`), rollback null or `{releaseId,enabled,backupId}` only with checkpoint evidence; `approvedReleases` `{packageId,releaseId,version,bytes,requires,conflicts}` (≤24, sorted by IDs, base pins omitted). `inventoryRevision` is 64 lowercase hex bound to enrollment, binding generation, set revision and catalog SHA-256, or `null` without a reconciled baseline. |
+| `GET P/operations/:operationId` | `200 {operationId,action,state,reason,createdAt,finishedAt}` looked up by the same server **and** the original actor; foreign, different-server, expired (terminal older than 7 days) or missing IDs are indistinguishable `404`. Unresolved operations are never aged out. No admin browse/recovery API. |
+
+Response bounds: compact JSON ≤18,688 bytes total (`EXTENSIONS_GET_BUDGET_BYTES`), ≤256 bytes
+per item, ≤512 bytes per release, 32 KiB hard cap; over-budget projections fail closed `503`.
+Every response sets `Cache-Control: no-store, private`, `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer`; `ETag`/`Last-Modified` are removed. No digest, path, container ID,
+provenance, source metadata or raw JAR field is ever returned.
+
+`GET P` availability order: unsupported provider or mismatched MC version → `unsupported`; no
+usable control custody → `unavailable`; catalog drift → `412 ExtensionRevisionStale`, missing
+catalog/marker → `503 ExtensionUnavailable`; host record with no DB enrollment, DB enrollment
+with no matching host record, mismatched enrollment/profile/generation/hold, `retiring`/`retired`
+or any recovery hold → `quarantined`; valid record with no set row → `ready` with
+`inventoryRevision: null`; active operation row → `busy`. Positively absent leaf under a valid
+control root with no DB row → `not_enrolled` (normal, no hold).
+
+Errors use the SPEC §12 envelope `{statusCode,error,message,details,requestId}` with fixed
+messages: `400 ValidationError` (bad path/query/body framing), `401 UNAUTHORIZED`,
+`403 FORBIDDEN`, `404 NOT_FOUND`, `412 ExtensionRevisionStale`, `409 ExtensionBusy` /
+`ExtensionProfileUnsupported` / `ExtensionQuarantined`, `422 ExtensionArtifactRejected` /
+`InsufficientResources` (Gate B dispatch), `429 RATE_LIMITED` with real `Retry-After`,
+`503 ExtensionUnavailable`, `504 ExtensionTimeout` (Gate B dispatch). Extension error codes are
+registered in `ExtensionErrorCode` and `ExtensionsHttpFilter`.
+
+### Ingress, CORS, CSRF and budgets
+
+`extensionsIngress` runs before Nest body parsers, app init and listen, and handles the exact
+subtree `/api/servers/<uuid>/extensions` (and `/operations/<uuid>`) plus every alias that resolves
+into it (case, backslash, dot segments, percent-encoded separators, double slashes, trailing
+slash, query string):
+
+- Master off/invalid: `404` with empty body and `Cache-Control: no-store, private` over every
+  method (GET/POST/DELETE/HEAD/OPTIONS/…) and malformed JSON, before parser/auth/throttle/DB/
+  Docker/helper/egress/network. Zero route-attributable work.
+- Master on: only exact canonical `GET`/`OPTIONS` paths proceed; unknown shapes, HEAD and
+  non-GET methods return the same bodyless 404. `GET` with a query string, non-zero body framing
+  (`Content-Length` ≠ 0, `Transfer-Encoding`), non-`identity` `Content-Encoding`, method-override
+  headers or duplicate single-value sensitive headers (`Content-Length`, `Transfer-Encoding`,
+  `Content-Encoding`, `Origin`, `Host`, override headers) is rejected `400 ValidationError`
+  without reaching the handler.
+- CORS for the subtree is owned by the ingress (global CORS delegate returns `origin: false`
+  for the subtree). Exact configured `CORS_ORIGIN` only, with credentials and exposed
+  `Retry-After, X-Request-Id`; `GET` from the canonical origin gets the headers. A missing
+  `Origin` is allowed for CLI reads; a foreign or `null` `Origin` on a browser-marked GET returns
+  `403`. Preflight is `204` only for canonical origin + allowed method/headers (`GET`; POST-only
+  when a write path exists, which it does not in Gate A) + no body framing + no duplicate
+  sensitive headers; anything else is the bodyless 404. Existing `CsrfOriginGuard` still applies
+  to mutating methods on any future write route.
+- Bounded read budget (`ExtensionsReadBudget`, in-process, 1,024 buckets, no active eviction,
+  IPv6 `/64` source keys): 6 reads/min per authenticated user, 12/min per host key and 12/min per
+  source IP, monotone 60 s windows; exhausted returns `429 RATE_LIMITED` with `Retry-After` and
+  no service lookup. The existing global Nest IP throttle (10/min/IP/handler) is unchanged.
+  Limits are not throughput guarantees.
+
+`/api/info` advertises `capabilities.servers.extensions: {version: 1, manage: true, writes}` only
+when master is on; `writes` is the effective snapshot flag (`false` in Gate A). Swagger includes
+only effective extension paths (`GET` read routes when master is on, none when off) with cookie
+security.
+
+## Host custody and control store (Gate A reader)
+
+Fixed layout (design §2.1), root/operator owned, mounted read-only at
+`SERVER_EXTENSIONS_CONTROL_DIR`:
+
+```
+control/
+  deployment.json          {version:1, installationId}
+  catalog.json             {version:1, releases:[...]}       (≤128 KiB, ≤128 releases, ≤24/server)
+  enrollments/<serverId>.json  host record (≤4 KiB)
+```
+
+`ExtensionsControlStore` checks the root directory mode `0750` and expected UID (`root`), each
+canonical intermediate directory mode `0750` with matching UID/GID, opens leaves with
+`O_NOFOLLOW`, requires regular one-link files mode `0440`, stable before/after `stat`
+(device/inode/size/mtime/ctime) and ≤ max size, and rejects invalid UTF-8. `deployment.json`
+must match the trusted installation ID (`FS_DEPLOYMENT_ID`). Missing/invalid marker, wrong mode,
+hardlink, symlink, unreadable root or malformed JSON is `503 ExtensionUnavailable`; a malformed or
+mismatched enrollment record is `409 ExtensionQuarantined`. A missing leaf is `unenrolled` only
+when the `enrollments/` directory itself is present and valid; a missing directory, mount or
+marker is `unavailable`.
+
+Catalog snapshot is loaded once per process at boot; `verifyCatalogDrift` re-opens, re-hashes and
+compares file identity before target reads, returning `stable`, `drifted` (`412`) or `unavailable`
+(`503`). No live adoption of new approvals.
+
+Strict parsers reject unknown/missing fields, duplicate keys, control characters, trailing
+content, over-limit catalogs/arrays, duplicate release IDs, duplicate case-folded loader IDs
+within a package, duplicate dependency pins, self-reference, `requires`/`conflicts` overlap,
+canonical UUID v4 shape, bounded version (`[A-Za-z0-9._+-]{1,64}`), bytes `1..32 MiB`, 64-hex
+SHA-256, bounded provenance/license text and the 512-byte release projection budget. The catalog
+binds release UUIDs to explicit server UUIDs; loader IDs are unique per provider/package.
+
+## Persistence and grants
+
+Migration `drizzle/0037_extensions_gate_a.sql` (journal row 38 after `0036_cuddly_red_shift`),
+forward-only, no legacy backfill, no backup schema change:
+
+| Table | Keys / constraints | Runtime role grants |
+|---|---|---|
+| `server_extension_enrollments` | `server_id` PK/FK → `servers.id` ON DELETE RESTRICT; unique `enrollment_id`, canonical UUID/profile/generation CHECKs, `recovery_hold` | `SELECT` only |
+| `server_extension_sets` | `server_id` PK/FK → enrollments ON DELETE RESTRICT; 64-hex `revision`, optional `verified_boot_generation`, `last_finalized_at` | `SELECT, INSERT, UPDATE` |
+| `server_extensions` | `(server_id, package_id)` PK, FK → sets ON DELETE RESTRICT; `release_id`, `digest`, `size_bytes` ≤32 MiB, `state IN (enabled,disabled,removed)`, unique `(server_id, live_leaf)` with `live_leaf = 'mp-'||package_id||'.jar'`, predecessor triple/checkpoint CHECKs, `protected_until_boot`, `last_operation_id` | `SELECT, INSERT, UPDATE` (no DELETE) |
+| `server_extension_operations` | `id` UUID PK, no FKs to servers/enrollments/actors/backups (historical, survives deletes); unique `(actor_id, server_id, idempotency_key)`, partial unique active target per server, partial unique `worker_slot_key`, actor/created/state indexes, action/state/reason/UUID/hex/timestamp CHECKs | `SELECT, INSERT, UPDATE, DELETE` (DELETE only for indexed terminal cleanup) |
+
+`applyRuntimeGrants` re-applies the least-privilege grants **after** the blanket table/default
+sweeps and verifies them with `has_table_privilege` checks that raise if the runtime role retains
+forbidden privileges (idempotent across fresh/upgrade/re-grant). No runtime DDL/TRUNCATE/
+REFERENCES/TRIGGER. De-enrollment/tombstone maintenance is an operator action in Gate B; Gate A
+only enforces RESTRICT on server delete while enrolled and blocks delete unless a `retired`
+host tombstone plus `server.extension.resolve` (`kind: 'retire'`) audit exists.
+
+Audit/event vocabulary added (append-only): `server.extension.intent`,
+`server.extension.result`, `server.extension.resolve` audit actions, target types
+`server_extension_enrollment`/`server_extension_operation`, and system event
+`server.extension.operation.changed`. No evidence rows are emitted by Gate A read routes.
+
+## Reciprocal fences and unenrolled behavior
+
+`src/servers/lifecycle-fence.ts` adds `ACTIVE_EXTENSION_OPERATION_STATES`,
+`hasActiveExtensionOperation`, `hasAnyActiveExtensionOperation`, `hasExtensionEnrollment`,
+`assertNoActiveExtensionOperation` (`409 ExtensionBusy`) and `assertNoExtensionEnrollment`
+(`409 ExtensionQuarantined`). `hasActiveLifecycle`/`assertNoActiveLifecycle` and
+`assertNoActiveFileOperation` now include active extension operations.
+
+`ExtensionsFenceService` (optional injection, no-op when the module is absent; bounded custody
+lookup otherwise) enforces:
+
+- Start/restart/restore-owned start (`servers.service.startServer`, `restartServer`,
+  `startRestoreOwned`): custody checked outside the transaction and rechecked in-tx. Hold or
+  non-active record → `409 ExtensionQuarantined`; host/DB disagreement → `409`; enrolled+active in
+  Gate A fails closed `503 ExtensionUnavailable` because no prestart verifier exists yet (Gate B
+  installs it). Positively unenrolled targets keep existing behavior.
+- Restore admission (`restores.service`): enrolled/quarantined/unavailable refuses with
+  `409 ExtensionQuarantined`/`503` even with flags off, before extraction/exchange/replay.
+- Backup (`backups.service` manual; `scheduler-backup.service` admission and final permit):
+  active extension operation blocks (`ExtensionBusy`); ordinary stopped backups of active
+  enrolled targets remain allowed, but hold/non-active custody refuses.
+- Stop is never blocked by extension custody (break-glass stop). Delete requires a retired host
+  tombstone and matching retirement audit, else `409 ExtensionQuarantined`.
+- Reconciliation on boot skips transitions for enrolled targets.
+- File enrollment/create/delete (`file-enrollment.service`, `file-create.service`) refuse
+  enrolled targets and active extension operations (`ExtensionQuarantined`/`ExtensionBusy`).
+- RCON reservation/start (`rcon-admission.service`) treats an active extension operation as
+  fenced (`RconTargetBusyError`).
+
+Target-changing configuration/replacement endpoints do not exist in this backend revision; the
+fences are placed on every existing lifecycle/backup/restore/file/RCON path that can conflict.
+
+## D-8 verify seam, clock/order assumptions and resource ceilings
+
+`fs-helper/src/verify.rs` adds `verify_pair_dirfd(pair_dir, server_id, backup_id, evidence)`, a
+narrow entry point that runs the existing `verify_pair` checks (nlink, fingerprints, manifest,
+archive hash, before/after stability) against only the opened pair directory, with no
+`Store::open`, game-data mount, shared flock or marker recovery. `verify_pair` shares
+`verify_pair_files`; existing callers and D-8 format/schema are unchanged.
+
+`src/extensions/extensions.d8.ts` (`evaluateD8BackupEvidence`) is the Gate A seam for the
+update/remove backup evidence rule: exact container ID/binding/labels, `exited` with PID 0,
+no pause/restart/dead, `RestartPolicy=no`, real `StartedAt < FinishedAt`, known clock continuity,
+same-server `SUCCEEDED` backup with `containerIdAtClaim` match, `started_at` more than 5 s after
+both binding attestation and run `FinishedAt`, `started_at ≤ finished_at ≤ dbNow`, and
+`started_at` within 24 h of dispatch. It refuses with `ExtensionBackupRequired` (or
+`CLOCK_UNTRUSTED`/`NOT_STOPPED`/`TARGET_MISMATCH`/`RUN_INVALID`) and never falls back to a
+STOPPED row or manifest timestamp. Assumption (pilot): Docker, backend and PostgreSQL share the
+host realtime clock; clock/boot continuity is qualified by the operator, not by a new clock
+service.
+
+`src/extensions/extensions.resources.ts` (`evaluateExtensionResourceBudget`) encodes the design
+§4 pilot ceilings as a pure seam: ≤4 enrolled, ≤24 slots, ≤16 active JARs, ≤256 loader entries,
+≤32 MiB/JAR, ≤256 MiB expanded, ≤64 MiB single entry, ≤8,192 ZIP entries, ≤64 KiB descriptor,
+≤512 MiB/4,096 inodes per server with ≥16 MiB/64 inode reserve, ≥1 GiB/1,024 inode host floor,
+one host-global worker lane and 24 admitted operations/day. Nothing enforces these yet; Gate B
+wires them into admission/worker checks.
+
+## Verification
+
+Gate A acceptance evidence is recorded in
+`workspaces/hephaestus/minepanel-item14-extensions-a-GateA-20261227.md` (base/HEAD, commands,
+results, residual risks). Unit suites under `src/extensions/` cover flags/control-dir parsing,
+strict JSON/catalog/host-record parsing, anchored custody (mode/hardlink/symlink/mismatch),
+ingress off/on behavior, Swagger/capability gating, readiness/D-8/resource/read-budget seams.
+`test/extensions-gate-a.e2e-spec.ts` runs against disposable PostgreSQL 16 through the real
+bootstrap/runtime roles covering: disabled uniform 404 with zero DB/Docker/network work, enabled
+bounded read surface (24 slots/24 releases/≤18,688 bytes), capability/Swagger gating, auth/
+visibility/role/query/HEAD/preflight/origin behavior, catalog drift 412 and missing 503,
+same-server/same-actor operation visibility with 7-day terminal retention, reciprocal fences, and
+fresh/upgrade/double-regrant migration/privilege assertions. Migration/roles/account-linking
+suites are updated for journal row 38.
+
+## Remaining gates (not started here)
+
+- **Gate B:** flag-off write path — ZIP/descriptor parser and inspector caps, artifact intake and
+  store/journal, operation admission/idempotency/If-Match/state machine, dependency resolution
+  and reverse-dependency checks, prestart verifier, dispatch-time catalog/approval recheck and
+  revocation fixtures, D-8 receipt persistence/rollback, custody quarantine/delete/tombstone
+  operator flow, worker lane/quota enforcement, full error/timeouts/leak sentinels, PG17/real
+  helper-lock coexistence, independent Argus review.
+- **Gate C:** controlled integration on disposable real Docker with exact digests, Caddy/TLS,
+  backup/restore refusal and quarantined recovery drills, EDQUOT/same-FS probes, crash/restart
+  behavior.
+- **Gate D:** operational/activation gates, host routing and isolation proof, load/soak
+  measurements and explicit owner approval. Keep both flags `false` and the custody mount
+  absent until then.

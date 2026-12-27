@@ -4,7 +4,13 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
-import { Inject, Injectable, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
+import {
+  Inject,
+  Injectable,
+  OnModuleInit,
+  Optional,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, sql as drizzleSql, eq, gte, inArray, ne } from 'drizzle-orm';
 import type { Request } from 'express';
@@ -25,6 +31,7 @@ import {
   users,
 } from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
+import { ExtensionsFenceService } from 'src/extensions/extensions-fence.service';
 import {
   ConsoleSessionInvalidError,
   ConsoleStreamStateUnavailableError,
@@ -33,6 +40,7 @@ import {
   ACTIVE_FILE_OPERATION_STATES,
   type FenceTx,
   hasActiveBackup,
+  hasActiveExtensionOperation,
   hasActiveFileLease,
   hasActiveFileOperation,
   hasActiveLifecycle,
@@ -40,6 +48,7 @@ import {
   hasAnyActiveBackup,
   hasAnyActiveFileOperation,
   hasAnyActiveRestore,
+  hasExtensionEnrollment,
   lockLifecycle,
   lockServerRowForUpdate,
   setClaimLockBudget,
@@ -185,6 +194,7 @@ export class FileCreateService implements OnModuleInit {
     if (!principal) throw new FileNotFoundError();
     const visible = await this.serverVisible(principal, serverId);
     if (!visible) throw new FileNotFoundError();
+    await this.extensionsFence?.assertFileCustody(serverId);
     const [pilot] = await this.db
       .select()
       .from(serverFileEnrollment)
@@ -264,7 +274,9 @@ export class FileCreateService implements OnModuleInit {
         (await hasAnyActiveRestore(tx)) ||
         (await hasAnyActiveFileOperation(tx)) ||
         (await hasActiveFileLease(tx, serverId)) ||
-        (await hasActiveLifecycle(tx, serverId))
+        (await hasActiveLifecycle(tx, serverId)) ||
+        (await hasExtensionEnrollment(tx, serverId)) ||
+        (await hasActiveExtensionOperation(tx, serverId))
       );
     });
     if (busy) throw new FileBusyError();
@@ -381,6 +393,7 @@ export class FileCreateService implements OnModuleInit {
     private readonly refreshVerifier: RefreshSessionVerifier,
     private readonly docker: DockerService,
     private readonly admission: RconAdmissionService,
+    @Optional() private readonly extensionsFence?: ExtensionsFenceService,
   ) {}
 
   private assertTargetIdle(tx: FenceTx, serverId: string): void {
@@ -687,6 +700,8 @@ export class FileCreateService implements OnModuleInit {
       if (await hasActiveBackup(tx, serverId)) throw new FileBusyError();
       if (await hasActiveRestore(tx, serverId)) throw new FileBusyError();
       if (await hasActiveFileOperation(tx, serverId)) throw new FileBusyError();
+      if (await hasExtensionEnrollment(tx, serverId)) throw new FileBusyError();
+      if (await hasActiveExtensionOperation(tx, serverId)) throw new FileBusyError();
       if (
         (await hasAnyActiveBackup(tx)) ||
         (await hasAnyActiveRestore(tx)) ||
@@ -1043,6 +1058,8 @@ export class FileCreateService implements OnModuleInit {
         (await hasActiveBackup(tx, serverId)) ||
         (await hasActiveRestore(tx, serverId)) ||
         (await hasActiveFileOperation(tx, serverId)) ||
+        (await hasExtensionEnrollment(tx, serverId)) ||
+        (await hasActiveExtensionOperation(tx, serverId)) ||
         (await hasAnyActiveBackup(tx)) ||
         (await hasAnyActiveRestore(tx)) ||
         (await hasAnyActiveFileOperation(tx))
