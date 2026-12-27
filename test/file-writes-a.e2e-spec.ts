@@ -19,6 +19,7 @@ import type { ServerPrincipal } from '../src/servers/server-access';
 import type { ServersService } from '../src/servers/servers.service';
 import { SystemEventsService } from '../src/system-events/system-events.service';
 import { openTestAdmission } from './fixtures/admission';
+import { deleteFixtureRows } from './support/fixture-cleanup';
 
 const proof = { helperEpoch: 'epoch-1', workspaceDevice: '1', workspaceInode: '2' };
 
@@ -65,13 +66,15 @@ describe('Filesystem writes increment A (PostgreSQL e2e)', () => {
   }, 60_000);
 
   afterAll(async () => {
-    if (db !== undefined) {
-      await db.execute(drizzleSql`DELETE FROM server_file_enrollment`);
-      await db.execute(drizzleSql`DELETE FROM server_file_operations`);
-      await db.delete(schema.servers).where(eq(schema.servers.id, serverId));
-      await db.delete(schema.users).where(eq(schema.users.id, adminId));
+    try {
+      if (db !== undefined) {
+        await db.execute(drizzleSql`DELETE FROM server_file_enrollment`);
+        await db.execute(drizzleSql`DELETE FROM server_file_operations`);
+        await deleteFixtureRows(db, { serverIds: [serverId], userIds: [adminId] });
+      }
+    } finally {
+      await sql.end({ timeout: 5 });
     }
-    await sql.end({ timeout: 5 });
   });
 
   const fence = async (): Promise<{

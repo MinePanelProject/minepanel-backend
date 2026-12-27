@@ -5,6 +5,7 @@ import postgres from 'postgres';
 import * as schema from '../src/db/schema';
 import { PlayerCollectorLeaseService } from '../src/player-telemetry/player-collector-lease.service';
 import { PlayerTelemetryWriter } from '../src/player-telemetry/player-telemetry-writer';
+import { deleteFixtureRows } from './support/fixture-cleanup';
 
 describe('Player session projection (PostgreSQL e2e)', () => {
   let sql: postgres.Sql;
@@ -42,12 +43,14 @@ describe('Player session projection (PostgreSQL e2e)', () => {
   }, 60_000);
 
   afterAll(async () => {
-    if (db !== undefined) {
-      await db.delete(schema.servers).where(eq(schema.servers.id, serverId));
-      await db.delete(schema.users).where(eq(schema.users.id, ownerId));
-      await db.execute(drizzleSql`DELETE FROM player_collector_lease WHERE id = 'singleton'`);
+    try {
+      if (db !== undefined) {
+        await deleteFixtureRows(db, { serverIds: [serverId], userIds: [ownerId] });
+        await db.execute(drizzleSql`DELETE FROM player_collector_lease WHERE id = 'singleton'`);
+      }
+    } finally {
+      await sql.end({ timeout: 5 });
     }
-    await sql.end({ timeout: 5 });
   });
 
   it('projects join/leave, unmatched leave, rejoin and segment close without inventing durations', async () => {

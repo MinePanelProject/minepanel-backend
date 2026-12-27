@@ -42,6 +42,13 @@ const LATE_WINDOW_MS = 5 * 60_000;
 const RETRY_DELAYS = [15_000, 60_000] as const;
 export const LEASE_RENEWAL_MS = 10_000;
 
+export interface SchedulerPlannerOptions {
+  // Production default is true. Tests booting the planner can disable the background
+  // auto-tick loop and drive SchedulerPlannerService.tick() themselves.
+  readonly autoStart?: boolean;
+}
+export const SCHEDULER_PLANNER_OPTIONS = Symbol('SCHEDULER_PLANNER_OPTIONS');
+
 const dbNow = async (tx: Tx): Promise<Date> => {
   const rows = await tx.execute(sql`SELECT clock_timestamp() AS "now"`);
   const value = rows[0]?.now;
@@ -64,6 +71,7 @@ export class SchedulerPlannerService
   private stopping = false;
   private tickPromise: Promise<void> | null = null;
   private lastRenewAt = 0;
+  private readonly autoStart: boolean;
 
   constructor(
     @Inject(DRIZZLE) private readonly db: DrizzleDB,
@@ -71,9 +79,13 @@ export class SchedulerPlannerService
     private readonly audit: AuditService,
     private readonly events: SystemEventsService,
     @Optional() private readonly backup?: SchedulerBackupService,
-  ) {}
+    @Optional() @Inject(SCHEDULER_PLANNER_OPTIONS) options?: SchedulerPlannerOptions,
+  ) {
+    this.autoStart = options?.autoStart !== false;
+  }
 
   async onApplicationBootstrap(): Promise<void> {
+    if (!this.autoStart) return;
     this.timer = setInterval(() => {
       if (Date.now() >= this.nextTickAt - 250) void this.tick();
     }, 2_000);

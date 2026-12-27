@@ -10,7 +10,6 @@ import { JwtService } from '@nestjs/jwt';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import cookieParser from 'cookie-parser';
-import { eq } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import request from 'supertest';
@@ -40,6 +39,7 @@ import {
   WEBHOOK_TIMESTAMP_HEADER,
 } from '../src/notifications/webhook-message';
 import { SystemEventsService } from '../src/system-events/system-events.service';
+import { deleteFixtureRows } from './support/fixture-cleanup';
 import {
   type HttpsFixture,
   type HttpsFixtureMode,
@@ -378,30 +378,32 @@ describe('Notifications increment C HTTPS webhook (PostgreSQL e2e, fake peer)', 
   }, 90_000);
 
   afterAll(async () => {
-    await app?.close();
-    if (fixture !== null) {
-      await fixture.close();
-      fixture = null;
-    }
-    if (db !== undefined) {
-      await sql`DELETE FROM notification_rate_buckets`;
-      await sql`DELETE FROM notification_deliveries`;
-      await sql`DELETE FROM notification_email_challenges`;
-      await sql`DELETE FROM notification_email_contacts`;
-      await sql`DELETE FROM notification_inbox WHERE user_id IN (${userId}, ${otherId})`;
-      await sql`DELETE FROM notification_rules WHERE user_id IN (${userId}, ${otherId})`;
-      await sql`DELETE FROM notification_preferences WHERE user_id IN (${userId}, ${otherId})`;
-      for (const id of serverIds) {
-        await db.delete(schema.servers).where(eq(schema.servers.id, id));
+    try {
+      if (db !== undefined) {
+        await sql`DELETE FROM notification_rate_buckets`;
+        await sql`DELETE FROM notification_deliveries`;
+        await sql`DELETE FROM notification_email_challenges`;
+        await sql`DELETE FROM notification_email_contacts`;
+        await sql`DELETE FROM notification_inbox WHERE user_id IN (${userId}, ${otherId})`;
+        await sql`DELETE FROM notification_rules WHERE user_id IN (${userId}, ${otherId})`;
+        await sql`DELETE FROM notification_preferences WHERE user_id IN (${userId}, ${otherId})`;
+        await deleteFixtureRows(db, { serverIds, userIds: [userId, otherId] });
       }
-      await db.delete(schema.users).where(eq(schema.users.id, userId));
-      await db.delete(schema.users).where(eq(schema.users.id, otherId));
-    }
-    await sql.end({ timeout: 5 });
-    fs.rmSync(tempDir, { recursive: true, force: true });
-    for (const [key, value] of Object.entries(originalEnv)) {
-      if (value === '') delete process.env[key];
-      else process.env[key] = value;
+    } finally {
+      try {
+        await app?.close();
+        if (fixture !== null) {
+          await fixture.close();
+          fixture = null;
+        }
+        fs.rmSync(tempDir, { recursive: true, force: true });
+        for (const [key, value] of Object.entries(originalEnv)) {
+          if (value === '') delete process.env[key];
+          else process.env[key] = value;
+        }
+      } finally {
+        await sql.end({ timeout: 5 });
+      }
     }
   });
 

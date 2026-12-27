@@ -15,6 +15,7 @@ import type {
   PlayerTelemetrySource,
 } from '../src/player-telemetry/player-telemetry-source';
 import { PlayerTelemetryWriter } from '../src/player-telemetry/player-telemetry-writer';
+import { deleteFixtureRows } from './support/fixture-cleanup';
 
 class FakeSource implements PlayerTelemetrySource {
   listResults: PlayerTelemetryListResult[] = [];
@@ -155,14 +156,17 @@ describe('Player telemetry collector (PostgreSQL e2e, fake source)', () => {
   }, 60_000);
 
   afterAll(async () => {
-    if (db !== undefined) {
-      await db
-        .delete(schema.servers)
-        .where(inArray(schema.servers.id, [serverId, secondServerId, ...extraServerIds]));
-      await db.delete(schema.users).where(eq(schema.users.id, ownerId));
-      await db.execute(drizzleSql`DELETE FROM player_collector_lease WHERE id = 'singleton'`);
+    try {
+      if (db !== undefined) {
+        await deleteFixtureRows(db, {
+          serverIds: [serverId, secondServerId, ...extraServerIds],
+          userIds: [ownerId],
+        });
+        await db.execute(drizzleSql`DELETE FROM player_collector_lease WHERE id = 'singleton'`);
+      }
+    } finally {
+      await sql.end({ timeout: 5 });
     }
-    await sql.end({ timeout: 5 });
   });
 
   beforeEach(async () => {

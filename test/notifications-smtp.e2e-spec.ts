@@ -32,6 +32,7 @@ import { notificationsIngress } from '../src/notifications/notifications.ingress
 import { NotificationsModule } from '../src/notifications/notifications.module';
 import { type SmtpSendRequest, sendSmtp } from '../src/notifications/smtp-transport';
 import { SystemEventsService } from '../src/system-events/system-events.service';
+import { deleteFixtureRows } from './support/fixture-cleanup';
 import { type SmtpFixture, startSmtpFixture } from './support/smtp-fixture';
 
 const LOOPBACK = [{ address: '127.0.0.1', prefix: 32, family: 4 as const }];
@@ -302,31 +303,35 @@ describe('Notifications increment B SMTP (PostgreSQL e2e, fake peer)', () => {
   }, 60_000);
 
   afterAll(async () => {
-    await mainApp?.close();
-    await offEmailApp?.close();
-    if (fixture !== null) {
-      await fixture.close();
-      setFixture(null);
-    }
-    if (db !== undefined) {
-      await sql`DELETE FROM notification_rate_buckets`;
-      await sql`DELETE FROM notification_deliveries`;
-      await sql`DELETE FROM notification_email_challenges`;
-      await sql`DELETE FROM notification_email_contacts`;
-      await sql`DELETE FROM notification_inbox WHERE user_id IN (${userId}, ${otherId})`;
-      await db.delete(schema.servers).where(eq(schema.servers.id, serverId));
-      for (const id of serverIds) {
-        await db.delete(schema.servers).where(eq(schema.servers.id, id));
+    try {
+      if (db !== undefined) {
+        await sql`DELETE FROM notification_rate_buckets`;
+        await sql`DELETE FROM notification_deliveries`;
+        await sql`DELETE FROM notification_email_challenges`;
+        await sql`DELETE FROM notification_email_contacts`;
+        await sql`DELETE FROM notification_inbox WHERE user_id IN (${userId}, ${otherId})`;
+        await deleteFixtureRows(db, {
+          serverIds: [serverId, ...serverIds],
+          userIds: [userId, otherId],
+        });
       }
-      await db.delete(schema.users).where(eq(schema.users.id, userId));
-      await db.delete(schema.users).where(eq(schema.users.id, otherId));
-    }
-    await sql.end({ timeout: 5 });
-    await adminSql.end({ timeout: 5 });
-    fs.rmSync(tempDir, { recursive: true, force: true });
-    for (const [key, value] of Object.entries(originalEnv)) {
-      if (value === '') delete process.env[key];
-      else process.env[key] = value;
+    } finally {
+      try {
+        await mainApp?.close();
+        await offEmailApp?.close();
+        if (fixture !== null) {
+          await fixture.close();
+          setFixture(null);
+        }
+        fs.rmSync(tempDir, { recursive: true, force: true });
+        for (const [key, value] of Object.entries(originalEnv)) {
+          if (value === '') delete process.env[key];
+          else process.env[key] = value;
+        }
+      } finally {
+        await sql.end({ timeout: 5 });
+        await adminSql.end({ timeout: 5 });
+      }
     }
   });
 

@@ -25,6 +25,7 @@ import { PlayerTelemetryService } from '../src/player-telemetry/player-telemetry
 import { playerTelemetryIngress } from '../src/player-telemetry/player-telemetry-ingress';
 import { ServersModule } from '../src/servers/servers.module';
 import { TestOwnershipModule } from './fixtures/process-ownership';
+import { deleteFixtureRows } from './support/fixture-cleanup';
 
 const buildApp = async (enabled: boolean): Promise<INestApplication> => {
   const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -180,27 +181,22 @@ describe('Player telemetry Slice 1 increment A (PostgreSQL e2e)', () => {
   }, 60_000);
 
   afterAll(async () => {
-    if (db !== undefined) {
-      await db
-        .delete(schema.servers)
-        .where(inArray(schema.servers.id, [openServerId, privateServerId]));
-      await db
-        .delete(schema.users)
-        .where(
-          inArray(schema.users.id, [
-            adminId,
-            modId,
-            userId,
-            cursorAdminId,
-            eventsAdminId,
-            statsAdminId,
-          ]),
-        );
+    try {
+      if (db !== undefined) {
+        await deleteFixtureRows(db, {
+          serverIds: [openServerId, privateServerId],
+          userIds: [adminId, modId, userId, cursorAdminId, eventsAdminId, statsAdminId],
+        });
+      }
+    } finally {
+      try {
+        if (app !== undefined) await app.close();
+        if (offApp !== undefined) await offApp.close();
+        if (throttleApp !== undefined) await throttleApp.close();
+      } finally {
+        if (sql !== undefined) await sql.end({ timeout: 5 });
+      }
     }
-    if (app !== undefined) await app.close();
-    if (offApp !== undefined) await offApp.close();
-    if (throttleApp !== undefined) await throttleApp.close();
-    if (sql !== undefined) await sql.end({ timeout: 5 });
   });
 
   it('returns explicit starting/no-collector state and no invented counts', async () => {
