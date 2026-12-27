@@ -583,6 +583,17 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     return rows[0]?.revision ?? '';
   };
 
+  // An unresolved AMBIGUOUS operation intentionally occupies the actor/lane
+  // slot; later cases in this shared-server fixture settle it as RESOLVED so
+  // admission is not blocked by the previous fence.
+  const resolveOperation = async (operationId: string): Promise<void> => {
+    await ownerSql`
+      UPDATE server_extension_operations
+      SET state = 'RESOLVED', finished_at = now(), updated_at = now()
+      WHERE id = ${operationId} AND state = 'AMBIGUOUS'
+    `;
+  };
+
   const auditTransitions = (operationId: string) =>
     ownerSql<
       {
@@ -594,7 +605,19 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     >`
       SELECT outcome, metadata->>'from' AS from_state, metadata->>'to' AS to_state,
              metadata->>'reason' AS reason
-      FROM audit_log WHERE target_id = ${operationId} ORDER BY seq
+      FROM audit_log
+      WHERE target_id = ${operationId}
+        AND metadata ? 'from'
+        AND metadata ? 'to'
+      ORDER BY seq
+    `;
+
+  const auditStageRows = (operationId: string) =>
+    ownerSql<{ stage: string | null; verb: string | null; outcome: string }[]>`
+      SELECT metadata->>'stage' AS stage, metadata->>'verb' AS verb, outcome
+      FROM audit_log
+      WHERE target_id = ${operationId} AND metadata ? 'stage'
+      ORDER BY seq
     `;
 
   const eventTransitions = (operationId: string) =>
@@ -827,14 +850,23 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     expect(await setRevision()).not.toBe(beforeRevision);
 
     const audit = await auditTransitions(operationId);
-    expect(audit.map((entry) => `${entry.from_state ?? 'NONE'}->${entry.to_state}`)).toEqual([
-      'NONE->ADMITTED',
+    expect(audit.map((entry) => `${entry.from_state}->${entry.to_state}`)).toEqual([
       'ADMITTED->STAGED',
       'STAGED->PUBLISH_INTENT',
       'PUBLISH_INTENT->RUNNING',
       'RUNNING->SUCCEEDED',
     ]);
     expect(audit.at(-1)).toMatchObject({ outcome: 'SUCCESS' });
+    expect(await auditStageRows(operationId)).toEqual([
+      { stage: 'custody', verb: 'intake', outcome: 'SUCCESS' },
+      { stage: 'custody', verb: 'journal', outcome: 'SUCCESS' },
+      { stage: 'custody', verb: 'publish', outcome: 'SUCCESS' },
+    ]);
+    const intentAudits = await ownerSql<{ action: string; state: string | null }[]>`
+      SELECT action, metadata->>'state' AS state FROM audit_log
+      WHERE target_id = ${operationId} AND action = 'server.extension.intent'
+    `;
+    expect(intentAudits).toEqual([{ action: 'server.extension.intent', state: 'ADMITTED' }]);
     const events = await eventTransitions(operationId);
     expect(events.map((entry) => `${entry.from_state ?? 'NONE'}->${entry.to_state}`)).toEqual([
       'NONE->ADMITTED',
@@ -958,21 +990,29 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       confirm: true,
     });
     const [row] = await operationRow(operationId);
+    const refreshRowId = row?.refresh_row_id ?? '';
     await ownerSql`
       UPDATE refresh_tokens SET expires_at = now() - interval '1 minute'
-      WHERE id = ${row?.refresh_row_id ?? ''}
+      WHERE id = ${refreshRowId}
     `;
-    const result = await writesOnApp.effect.executeOperation(operationId);
-    expect(result).toMatchObject({
-      ok: false,
-      stage: 'recheck',
-      refusal: 'AUTHORITY_LOST',
-      state: 'FAILED',
-    });
-    expect(writesOnApp.dockerState.helperSpecs).toHaveLength(0);
-    const [settled] = await operationRow(operationId);
-    expect(settled).toMatchObject({ state: 'FAILED', reason: 'AUTHORITY_LOST' });
-    expect(await slotRow(fixture.p2.packageId)).toHaveLength(0);
+    try {
+      const result = await writesOnApp.effect.executeOperation(operationId);
+      expect(result).toMatchObject({
+        ok: false,
+        stage: 'recheck',
+        refusal: 'AUTHORITY_LOST',
+        state: 'FAILED',
+      });
+      expect(writesOnApp.dockerState.helperSpecs).toHaveLength(0);
+      const [settled] = await operationRow(operationId);
+      expect(settled).toMatchObject({ state: 'FAILED', reason: 'AUTHORITY_LOST' });
+      expect(await slotRow(fixture.p2.packageId)).toHaveLength(0);
+    } finally {
+      await ownerSql`
+        UPDATE refresh_tokens SET expires_at = now() + interval '7 days'
+        WHERE id = ${refreshRowId}
+      `;
+    }
   });
 
   it('fences AMBIGUOUS when the publish helper times out (no projection, no replay)', async () => {
@@ -1003,6 +1043,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     const replay = await writesOnApp.effect.executeOperation(operationId);
     expect(replay).toMatchObject({ ok: false, stage: 'claim', refusal: 'OPERATION_STALE' });
     expect(writesOnApp.dockerState.helperSpecs).toHaveLength(helperBefore);
+    await resolveOperation(operationId);
   });
 
   it('fences AMBIGUOUS when post-effect live verification fails', async () => {
@@ -1023,6 +1064,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     const [row] = await operationRow(operationId);
     expect(row).toMatchObject({ state: 'AMBIGUOUS', reason: 'EFFECT_UNCERTAIN' });
     expect(await slotRow(fixture.p4.packageId)).toHaveLength(0);
+    await resolveOperation(operationId);
   });
 
   it('refuses a quota closure between admission and effect pre-effect with zero helper calls', async () => {

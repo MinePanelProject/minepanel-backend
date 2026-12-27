@@ -656,27 +656,54 @@ bounded seams delivered so far:
   the effect dispatch itself (stage/publish/install) and its `RUNNING` effect-start 250 ms
   check, live refresh-row recheck inside the effect.
 
-Not installed yet in Gate B (remaining blockers): wiring the custody intake/store/journal
-runner into the worker/effect dispatch (real worker process), the real-Docker/Pi inspector and
-custody container fixtures plus a real-Docker prestart scan fixture,
-terminal `PUBLISH_INTENT → SUCCEEDED` inventory projection, live refresh-row recheck and 250 ms
-freshness enforcement at the real effect start (increment 7 enforces the window at the
-dispatch-time recheck only, since no effect runs yet); durable operator drain and the operator
-`extensions-maintenance` command/de-enrollment/tombstone production flow; full artifact/host
-quota enforcement; real helper-lock/PG17/Docker fixtures and independent Argus review.
+- **Real worker effect dispatch, projection, effect-start freshness and quotas (increment 8,
+  flag-off):** `fs-helper` extends the `custody` mode with one bounded `publish` verb driven
+  only by the typed trusted-request payload (server/enrollment/op/package/release, expected
+  digest+size, previous digest+size, action): it places verified bytes into the enrolled
+  loader layout under fixed `mp-<packageId>.jar` names with root-managed ancestors and
+  `0400`/`0600` leaf modes, atomically (`renameat2` exchange/no-replace, fsync of files and
+  parents), writes the op journal phase in the same sequence, reverifies the retained store
+  bytes before use (no inbox/archive/other-release fallback) and refuses traversal/symlink/
+  magiclink/XDEV, unexpected entries, scratch, size/entry ceilings, byte mismatch/churn or a
+  non-stopped target. Rollback restores the verified off-tree checkpoint. Typed receipts only
+  (no paths/bytes). `ExtensionsEffectService` (`extensions-effect.service.ts`, registered in
+  `ExtensionsModule`) runs the admitted operation through the real effect: claim → dispatch
+  recheck → effect-time quota budget → `STAGED` + custody intake/journal → `PUBLISH_INTENT` +
+  journal → live refresh-row recheck and 250 ms freshness at the `RUNNING` boundary → custody
+  publish/rollback → post-effect prestart live-tree scan → terminal `SUCCEEDED` with the
+  inventory projection (`server_extensions` release/digest/size/state/live leaf/predecessor
+  binding, set revision bump) and coarse audit `server.extension.result` +
+  `server.extension.operation.changed` event in the same transaction. Custody writes one
+  `stage: 'custody'` audit row per verb; no digest, path or byte count enters audit/events.
+  Proved no-change refusals settle `FAILED` with a typed reason; helper timeouts and
+  post-verify failures fence `AMBIGUOUS EFFECT_UNCERTAIN`; terminal operations refuse replay.
+  Migration `0041_sticky_toxin.sql` adds `refresh_row_id` (journal row 42). Admission and
+  effect time both enforce the `extensions.resources.ts` ceilings (4 enrolled / 24 slots /
+  16 active JARs / 32 MiB JAR / 256 loader entries / host free+reserve); refusals are
+  pre-effect with zero helper calls. With the flags off the effect path performs zero
+  DB/control/Docker/helper work. Tests: Rust `custody_publish_fixture.rs` (9 cases),
+  `extensions-effect.spec.ts`, PG16 `extensions-gate-b-effect.e2e-spec.ts` (real
+  bootstrap/runtime roles; only the Docker daemon/helper container boundary is mocked).
+
+Not installed yet in Gate B (remaining blockers): a real worker process running the effect
+outside DI, the real-Docker/Pi helper container fixtures (custody publish, inspector, real
+prestart scan and D-8 verify-pair), durable operator drain and the operator
+`extensions-maintenance` command/de-enrollment/tombstone production flow, the full
+error/timeout/leak sentinels, real helper-lock/PG17 coexistence and independent Argus review.
 
 ## Remaining gates (not started here)
 
-- **Gate B:** flag-off write path — remaining work: wiring the custody intake/store/journal mode
-  and inspector into a real worker/effect dispatch, terminal inventory projection, live
-  refresh/250 ms freshness enforcement at the effect start, durable operator drain and the
-  operator `extensions-maintenance` command/de-enrollment/tombstone flow, full artifact/host
-  quota enforcement, full error/timeout/leak sentinels, PG17/real helper-lock coexistence,
-  real-Docker helper fixtures (inspector, custody, prestart scan and D-8 verify-pair),
-  independent Argus review. Operations admission (increment 2), the service-level
-  worker/dispatch/drain/watchdog enforcement (increment 3), the prestart verifier wiring
-  (increment 6) and the D-8 pair receipt + verification/checkpoint/rollback transitions
-  (increment 7) are implemented behind the flag-off boot snapshot and do not complete Gate B.
+- **Gate B:** flag-off write path — remaining work: a real worker process for the effect
+  dispatch (currently service-level through DI), durable operator drain and the operator
+  `extensions-maintenance` command/de-enrollment/tombstone flow, full error/timeout/leak
+  sentinels, PG17/real helper-lock coexistence, real-Docker helper fixtures (inspector,
+  custody publish, prestart scan and D-8 verify-pair), independent Argus review. Operations
+  admission (increment 2), the service-level worker/dispatch/drain/watchdog enforcement
+  (increment 3), the prestart verifier wiring (increment 6), the D-8 pair receipt +
+  verification/checkpoint/rollback transitions (increment 7) and the real worker effect
+  dispatch with inventory projection, effect-start freshness and quota ceilings
+  (increment 8) are implemented behind the flag-off boot snapshot and do not complete
+  Gate B.
 - **Gate C:** controlled integration on disposable real Docker with exact digests, Caddy/TLS,
   backup/restore refusal and quarantined recovery drills, EDQUOT/same-FS probes, crash/restart
   behavior.

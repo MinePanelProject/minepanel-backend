@@ -1029,13 +1029,15 @@ describe('Item 14 Gate A extensions (PostgreSQL 16 e2e)', () => {
           !entry.tag.startsWith('0037_') &&
           !entry.tag.startsWith('0038_') &&
           !entry.tag.startsWith('0039_') &&
-          !entry.tag.startsWith('0040_'),
+          !entry.tag.startsWith('0040_') &&
+          !entry.tag.startsWith('0041_'),
       );
       await fsp.writeFile(journalPath, JSON.stringify(journal), 'utf8');
       await fsp.rm(path.join(tempMigrations, '0037_extensions_gate_a.sql'));
       await fsp.rm(path.join(tempMigrations, '0038_extensions_gate_b_operations.sql'));
       await fsp.rm(path.join(tempMigrations, '0039_even_speedball.sql'));
       await fsp.rm(path.join(tempMigrations, '0040_whole_calypso.sql'));
+      await fsp.rm(path.join(tempMigrations, '0041_sticky_toxin.sql'));
 
       const fresh = await createDb('fresh');
       const ownerUrl = makeUrl(ownerRole, `owner_${suffix}`, fresh.name);
