@@ -305,7 +305,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(37);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(38);
     await expect(serversTableExists(databaseUrl)).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'audit_log')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'server_backups')).resolves.toBe(true);
@@ -333,6 +333,26 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(tableExists(databaseUrl, 'minecraft_link_stepups')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'offline_player_links')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'offline_player_link_intents')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'server_extension_enrollments')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'server_extension_sets')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'server_extensions')).resolves.toBe(true);
+    await expect(tableExists(databaseUrl, 'server_extension_operations')).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(databaseUrl, 'server_extensions', 'server_extensions_live_leaf_check'),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'server_extension_operations',
+        'server_extension_operations_state_check',
+      ),
+    ).resolves.toBe(true);
+    await expect(
+      hasIndex(databaseUrl, 'server_extension_operations_active_target_unique'),
+    ).resolves.toBe(true);
+    await expect(
+      hasIndex(databaseUrl, 'server_extension_operations_worker_slot_unique'),
+    ).resolves.toBe(true);
     await expect(
       columnExists(databaseUrl, 'offline_player_links', 'ascii_fold_name'),
     ).resolves.toBe(true);
@@ -633,7 +653,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(37);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(38);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -645,7 +665,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       runProductionMigrations(databaseUrl, realMigrationsFolder),
     ]);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(37);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(38);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -675,7 +695,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(countRefreshTokens(databaseUrl)).resolves.toBe(1);
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(37);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(38);
     await expect(readServerAccessType(databaseUrl, serverId)).resolves.toBe('OPEN');
     await expect(hasAccessTypeEnum(databaseUrl)).resolves.toBe(true);
     await expect(hasServerAccessCheck(databaseUrl)).resolves.toBe(true);
@@ -696,7 +716,8 @@ describe('Database migrations (PostgreSQL e2e)', () => {
         !entry.tag.startsWith('0033_') &&
         !entry.tag.startsWith('0034_') &&
         !entry.tag.startsWith('0035_') &&
-        !entry.tag.startsWith('0036_'),
+        !entry.tag.startsWith('0036_') &&
+        !entry.tag.startsWith('0037_'),
     );
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-smtp-'));
     tempFolders.push(folder);
@@ -810,7 +831,8 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       (entry) =>
         !entry.tag.startsWith('0034_') &&
         !entry.tag.startsWith('0035_') &&
-        !entry.tag.startsWith('0036_'),
+        !entry.tag.startsWith('0036_') &&
+        !entry.tag.startsWith('0037_'),
     );
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-webhook-'));
     tempFolders.push(folder);

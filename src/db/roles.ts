@@ -558,6 +558,31 @@ export async function applyRuntimeGrants(
       );
       await sql.unsafe(`GRANT SELECT, INSERT, DELETE ON public.${table} TO ${appIdent}`);
     }
+    // Item 14 extension Gate A least-privilege table grants, re-applied after
+    // the blanket ALL TABLES and default-privilege sweeps. Enrollments are
+    // operator-owned (runtime SELECT only); sets/extensions have no runtime
+    // DELETE; operations keep DELETE only for indexed terminal cleanup.
+    for (const table of [
+      'server_extension_enrollments',
+      'server_extension_sets',
+      'server_extensions',
+      'server_extension_operations',
+    ]) {
+      const rows = await sql<
+        { relation: string | null }[]
+      >`SELECT to_regclass(${`public.${table}`})::text AS relation`;
+      if (rows[0]?.relation === null || rows[0]?.relation === undefined) continue;
+      await sql.unsafe(
+        `REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON public.${table} FROM ${appIdent}`,
+      );
+      if (table === 'server_extension_enrollments') {
+        await sql.unsafe(`GRANT SELECT ON public.${table} TO ${appIdent}`);
+      } else if (table === 'server_extension_operations') {
+        await sql.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON public.${table} TO ${appIdent}`);
+      } else {
+        await sql.unsafe(`GRANT SELECT, INSERT, UPDATE ON public.${table} TO ${appIdent}`);
+      }
+    }
     await sql.unsafe(
       `ALTER DEFAULT PRIVILEGES FOR ROLE ${ownerIdent} IN SCHEMA public ` +
         `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${appIdent}`,
@@ -654,6 +679,35 @@ export async function applyRuntimeGrants(
         `OR has_table_privilege(${appLiteral}, 'public.system_events', 'TRUNCATE') ` +
         `THEN RAISE EXCEPTION 'runtime role retains write privileges on append-only tables'; ` +
         `END IF; END $do$;`,
+    );
+    await sql.unsafe(
+      `DO $do$ BEGIN ` +
+        `IF to_regclass('public.server_extension_enrollments') IS NOT NULL AND (` +
+        `has_table_privilege(${appLiteral}, 'public.server_extension_enrollments', 'INSERT') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.server_extension_enrollments', 'UPDATE') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.server_extension_enrollments', 'DELETE') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.server_extension_enrollments', 'TRUNCATE') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.server_extension_enrollments', 'REFERENCES') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.server_extension_enrollments', 'TRIGGER')) ` +
+        `THEN RAISE EXCEPTION 'runtime role retains forbidden privileges on server_extension_enrollments'; END IF; ` +
+        `IF to_regclass('public.server_extension_sets') IS NOT NULL AND (` +
+        `has_table_privilege(${appLiteral}, 'public.server_extension_sets', 'DELETE') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.server_extension_sets', 'TRUNCATE') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.server_extension_sets', 'REFERENCES') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.server_extension_sets', 'TRIGGER')) ` +
+        `THEN RAISE EXCEPTION 'runtime role retains forbidden privileges on server_extension_sets'; END IF; ` +
+        `IF to_regclass('public.server_extensions') IS NOT NULL AND (` +
+        `has_table_privilege(${appLiteral}, 'public.server_extensions', 'DELETE') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.server_extensions', 'TRUNCATE') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.server_extensions', 'REFERENCES') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.server_extensions', 'TRIGGER')) ` +
+        `THEN RAISE EXCEPTION 'runtime role retains forbidden privileges on server_extensions'; END IF; ` +
+        `IF to_regclass('public.server_extension_operations') IS NOT NULL AND (` +
+        `has_table_privilege(${appLiteral}, 'public.server_extension_operations', 'TRUNCATE') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.server_extension_operations', 'REFERENCES') ` +
+        `OR has_table_privilege(${appLiteral}, 'public.server_extension_operations', 'TRIGGER')) ` +
+        `THEN RAISE EXCEPTION 'runtime role retains forbidden privileges on server_extension_operations'; END IF; ` +
+        `END $do$;`,
     );
   } finally {
     await sql.end({ timeout: 5 });

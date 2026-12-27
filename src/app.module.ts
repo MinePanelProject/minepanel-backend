@@ -14,6 +14,12 @@ import { CsrfOriginGuard } from './common/guards/csrf-origin.guard';
 import { ConsoleModule } from './console/console.module';
 import { DbModule } from './db/db.module';
 import { DockerModule } from './docker/docker.module';
+import {
+  EXTENSIONS_BOOT_SNAPSHOT,
+  type ExtensionsBootSnapshot,
+  resolveExtensionsBootSnapshot,
+} from './extensions/extensions.config';
+import { ExtensionsModule } from './extensions/extensions.module';
 import { FilesystemModule } from './filesystem/filesystem.module';
 import { GatewayModule } from './gateway/gateway.module';
 import {
@@ -110,6 +116,7 @@ export class AppModule {
     playerManagementBoot?: PlayerManagementBootSnapshot,
     minecraftAccountLinkingBoot?: MinecraftAccountLinkingBootSnapshot,
     offlinePlayerLinkingBoot?: OfflinePlayerLinkingBootSnapshot,
+    extensionsBoot?: ExtensionsBootSnapshot,
   ): DynamicModule {
     const playerManagement =
       playerManagementBoot ??
@@ -126,6 +133,11 @@ export class AppModule {
       resolveOfflinePlayerLinkingBootSnapshot({
         get: (key) => process.env[key],
       });
+    const extensions =
+      extensionsBoot ??
+      resolveExtensionsBootSnapshot({
+        get: (key) => process.env[key],
+      });
     return {
       module: AppModule,
       global: true,
@@ -133,6 +145,7 @@ export class AppModule {
         PlayerManagementModule.register(playerManagement.enabled),
         MinecraftAccountLinkingModule.register(minecraftAccountLinking),
         OfflinePlayerLinkingModule.register(offlinePlayerLinking),
+        ExtensionsModule.register(extensions),
       ],
       providers: [
         { provide: PROCESS_OWNERSHIP, useValue: processOwnership },
@@ -152,6 +165,10 @@ export class AppModule {
           provide: OFFLINE_PLAYER_LINKING_BOOT_SNAPSHOT,
           useValue: offlinePlayerLinking,
         },
+        {
+          provide: EXTENSIONS_BOOT_SNAPSHOT,
+          useValue: extensions,
+        },
       ],
       exports: [
         PROCESS_OWNERSHIP,
@@ -159,6 +176,7 @@ export class AppModule {
         PLAYER_MANAGEMENT_BOOT_SNAPSHOT,
         MINECRAFT_ACCOUNT_LINKING_BOOT_SNAPSHOT,
         OFFLINE_PLAYER_LINKING_BOOT_SNAPSHOT,
+        EXTENSIONS_BOOT_SNAPSHOT,
       ],
     };
   }

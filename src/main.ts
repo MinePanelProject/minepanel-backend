@@ -15,6 +15,11 @@ import { validateProductionEnv } from './config/env-schema';
 import { parseConsoleFlag } from './console/console-config';
 import { runProductionMigrations } from './db/migrate';
 import { applyRuntimeGrants, parseRoleFromUrl } from './db/roles';
+import {
+  resolveExtensionsBootSnapshot,
+  warnOnInvalidExtensionsFlags,
+} from './extensions/extensions.config';
+import { extensionsCorsDelegate, extensionsIngress } from './extensions/extensions.ingress';
 import { fileWritesIngress } from './filesystem/file-writes.ingress';
 import { readFilesystemConfig } from './filesystem/filesystem-config';
 import { SocketIoAdapter } from './gateway/socket-io.adapter';
@@ -92,6 +97,7 @@ async function bootstrap() {
   const playerManagementBoot = resolvePlayerManagementBootSnapshot(configService);
   const minecraftAccountLinkingBoot = resolveMinecraftAccountLinkingBootSnapshot(configService);
   const offlinePlayerLinkingBoot = resolveOfflinePlayerLinkingBootSnapshot(configService);
+  const extensionsBoot = resolveExtensionsBootSnapshot(configService);
 
   const consoleFlag = parseConsoleFlag(configService.get<string>('SERVER_CONSOLE_ENABLED'));
   if (consoleFlag.invalid) {
@@ -188,6 +194,7 @@ async function bootstrap() {
       playerManagementBoot,
       minecraftAccountLinkingBoot,
       offlinePlayerLinkingBoot,
+      extensionsBoot,
     ),
     {
       logger,
@@ -206,6 +213,16 @@ async function bootstrap() {
   // Installed before Nest initializes its body parser; feature-off ingress must
   // not parse bodies, authenticate, or touch telemetry storage.
   app.use(playerTelemetryIngress());
+  // Dedicated Extensions subtree: off is a uniform bodyless no-store 404
+  // before body parsing/auth/DB/helper/egress; on handles exact GET/OPTIONS
+  // precedence and route-scoped CORS before dispatching to the narrow module.
+  app.use(
+    extensionsIngress({
+      enabled: extensionsBoot.enabled,
+      writesEnabled: extensionsBoot.writesEnabled,
+      canonicalOrigin,
+    }),
+  );
   // Dedicated Player Management subtree: off is a uniform bodyless no-store
   // 404 before body parsing/auth/DB/Docker; on handles exact GET/OPTIONS
   // precedence and route-scoped CORS before dispatching to the narrow module.
@@ -285,12 +302,15 @@ async function bootstrap() {
   warnOnUnsupportedPlayerManagementWrites(playerManagementBoot);
   warnOnInvalidMinecraftAccountLinkingFlags(configService);
   warnOnInvalidOfflinePlayerLinkingFlags(configService);
+  warnOnInvalidExtensionsFlags(configService, Logger);
 
   app.enableCors(
-    minecraftAccountLinkingCorsDelegate(
-      offlinePlayerLinkingCorsDelegate(
-        playerManagementCorsDelegate(
-          buildCorsOptions(canonicalOrigin, filesystemConfig.fileManagerEnabled),
+    extensionsCorsDelegate(
+      minecraftAccountLinkingCorsDelegate(
+        offlinePlayerLinkingCorsDelegate(
+          playerManagementCorsDelegate(
+            buildCorsOptions(canonicalOrigin, filesystemConfig.fileManagerEnabled),
+          ),
         ),
       ),
     ),
@@ -310,6 +330,7 @@ async function bootstrap() {
     playerManagementBoot.enabled,
     minecraftAccountLinkingBoot,
     offlinePlayerLinkingBoot,
+    extensionsBoot,
   );
 
   await app.listen(port);

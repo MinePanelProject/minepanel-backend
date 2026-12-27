@@ -93,6 +93,7 @@ describe('envSchema', () => {
       MINECRAFT_OFFLINE_PLAYER_LINKING_ENABLED: 'false',
       MINECRAFT_OFFLINE_PLAYER_LINKING_CLAIMS_ENABLED: 'false',
       MINECRAFT_OFFLINE_PLAYER_LINKING_SERVER_IDS: '',
+      SERVER_EXTENSIONS_CONTROL_DIR: '',
     };
     expect(Object.keys(parseEnv(allProvided)).sort()).toEqual([...CONSUMED_ENV_KEYS].sort());
   });

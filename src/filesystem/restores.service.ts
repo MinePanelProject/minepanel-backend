@@ -1,4 +1,4 @@
-import { ConflictException, Inject, Injectable, Logger } from '@nestjs/common';
+import { ConflictException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, eq } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
@@ -11,6 +11,7 @@ import {
 import { currentRequestId } from 'src/common/request-context';
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { serverBackups, serverRestores, servers, users } from 'src/db/schema';
+import { ExtensionsFenceService } from 'src/extensions/extensions-fence.service';
 import {
   assertNoActiveFileOperation,
   type FenceTx,
@@ -86,6 +87,7 @@ export class RestoresService {
     private readonly systemEvents: SystemEventsService,
     private readonly execution: RestoreExecutionService,
     private readonly admission: RconAdmissionService,
+    @Optional() private readonly extensionsFence?: ExtensionsFenceService,
   ) {}
 
   private assertTargetIdle(tx: FenceTx, serverId: string): void {
@@ -138,6 +140,7 @@ export class RestoresService {
         message: 'The server is enrolled for filesystem writes',
       });
     }
+    const extensionCustody = await this.extensionsFence?.assertRestoreCustody(serverId);
     const server = await this.loadServer(serverId);
     // Idempotent replay must not depend on a fresh host proof or a still-eligible
     // target: once a key was admitted, the same actor/server/backup/key returns
@@ -157,6 +160,9 @@ export class RestoresService {
       await lockServerRowForUpdate(tx, serverId);
       this.assertTargetIdle(tx, serverId);
       await assertNoActiveFileOperation(tx, serverId);
+      if (extensionCustody !== undefined) {
+        await this.extensionsFence?.assertRestoreInTx(tx, serverId, extensionCustody);
+      }
       if (await hasFileEnrollment(tx, serverId)) {
         await this.audit.record(
           {

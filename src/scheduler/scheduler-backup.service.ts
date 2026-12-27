@@ -28,6 +28,7 @@ import { readFilesystemConfig } from 'src/filesystem/filesystem-config';
 import { HelperClient } from 'src/filesystem/helper-client';
 import {
   hasActiveBackup,
+  hasActiveExtensionOperation,
   hasActiveFileOperation,
   hasActiveRestore,
   hasAnyActiveBackup,
@@ -290,6 +291,7 @@ export class SchedulerBackupService {
       if (
         (await hasFileEnrollment(tx, run.serverId)) ||
         (await hasActiveFileOperation(tx, run.serverId)) ||
+        (await hasActiveExtensionOperation(tx, run.serverId)) ||
         (await hasActiveBackup(tx, run.serverId)) ||
         (await hasActiveRestore(tx, run.serverId)) ||
         (await hasAnyActiveBackup(tx)) ||
@@ -467,6 +469,7 @@ export class SchedulerBackupService {
         creator.mustChangePassword ||
         (await hasFileEnrollment(tx, run.serverId)) ||
         (await hasActiveFileOperation(tx, run.serverId)) ||
+        (await hasActiveExtensionOperation(tx, run.serverId)) ||
         (await hasActiveRestore(tx, run.serverId))
       ) {
         this.logger.warn(`scheduler.backup.permit_refused run=${runId} code=FRESH_CHECK`);

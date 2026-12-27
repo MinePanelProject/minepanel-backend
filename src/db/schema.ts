@@ -10,6 +10,7 @@ import {
   jsonb,
   pgEnum,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   unique,
@@ -1485,6 +1486,229 @@ export const offlinePlayerLinkIntents = pgTable(
       sql`(${table.stepUpKind} = 'google') = (${table.nonceDigest} IS NOT NULL)`,
     ),
     check('offline_player_link_intents_expiry_check', sql`${table.expiresAt} > ${table.createdAt}`),
+  ],
+);
+
+// Phase 3 item 14 Gate A: extension custody, enrollment, inventory and
+// bounded operation history. Gate A installs schema, least-privilege grants
+// and read/status seams only; no write path or default enrollment exists.
+export const serverExtensionEnrollments = pgTable(
+  'server_extension_enrollments',
+  {
+    serverId: text('server_id')
+      .primaryKey()
+      .references(() => servers.id, { onDelete: 'restrict' }),
+    enrollmentId: uuid('enrollment_id').notNull(),
+    profile: text('profile').notNull(),
+    bindingGeneration: text('binding_generation').notNull(),
+    recoveryHold: boolean('recovery_hold').default(false).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    unique('server_extension_enrollments_enrollment_id_unique').on(table.enrollmentId),
+    check(
+      'server_extension_enrollments_server_id_check',
+      sql`${table.serverId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`,
+    ),
+    check(
+      'server_extension_enrollments_enrollment_id_check',
+      sql`${table.enrollmentId}::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`,
+    ),
+    check(
+      'server_extension_enrollments_profile_check',
+      sql`${table.profile} IN ('paper','fabric')`,
+    ),
+    check(
+      'server_extension_enrollments_binding_generation_check',
+      sql`${table.bindingGeneration} ~ '^[A-Za-z0-9._:-]{1,64}$'`,
+    ),
+  ],
+);
+
+export const serverExtensionSets = pgTable(
+  'server_extension_sets',
+  {
+    serverId: text('server_id')
+      .primaryKey()
+      .references(() => serverExtensionEnrollments.serverId, { onDelete: 'restrict' }),
+    revision: text('revision').notNull(),
+    lastFinalizedAt: timestamp('last_finalized_at', { withTimezone: true }),
+    verifiedBootGeneration: text('verified_boot_generation'),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    check('server_extension_sets_revision_check', sql`${table.revision} ~ '^[0-9a-f]{64}$'`),
+    check(
+      'server_extension_sets_verified_boot_generation_check',
+      sql`${table.verifiedBootGeneration} IS NULL OR ${table.verifiedBootGeneration} ~ '^[0-9a-f]{64}$'`,
+    ),
+  ],
+);
+
+export const serverExtensions = pgTable(
+  'server_extensions',
+  {
+    serverId: text('server_id')
+      .notNull()
+      .references(() => serverExtensionSets.serverId, { onDelete: 'restrict' }),
+    packageId: uuid('package_id').notNull(),
+    releaseId: uuid('release_id').notNull(),
+    digest: text('digest').notNull(),
+    sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
+    state: text('state').notNull(),
+    liveLeaf: varchar('live_leaf', { length: 64 }).notNull(),
+    predecessorReleaseId: uuid('predecessor_release_id'),
+    predecessorEnabled: boolean('predecessor_enabled'),
+    predecessorBackupId: uuid('predecessor_backup_id'),
+    predecessorReceiptSha256: text('predecessor_receipt_sha256'),
+    protectedUntilBoot: boolean('protected_until_boot').default(false).notNull(),
+    lastOperationId: uuid('last_operation_id'),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    primaryKey({ columns: [table.serverId, table.packageId] }),
+    unique('server_extensions_live_leaf_unique').on(table.serverId, table.liveLeaf),
+    check(
+      'server_extensions_package_id_check',
+      sql`${table.packageId}::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`,
+    ),
+    check(
+      'server_extensions_release_id_check',
+      sql`${table.releaseId}::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`,
+    ),
+    check('server_extensions_digest_check', sql`${table.digest} ~ '^[0-9a-f]{64}$'`),
+    check(
+      'server_extensions_size_check',
+      sql`${table.sizeBytes} >= 0 AND ${table.sizeBytes} <= 33554432`,
+    ),
+    check('server_extensions_state_check', sql`${table.state} IN ('enabled','disabled','removed')`),
+    check(
+      'server_extensions_live_leaf_check',
+      sql`${table.liveLeaf} = 'mp-' || ${table.packageId}::text || '.jar'`,
+    ),
+    check(
+      'server_extensions_predecessor_check',
+      sql`(${table.predecessorReleaseId} IS NULL AND ${table.predecessorEnabled} IS NULL AND ${table.predecessorBackupId} IS NULL AND ${table.predecessorReceiptSha256} IS NULL)
+        OR (${table.predecessorReleaseId} IS NOT NULL AND ${table.predecessorEnabled} IS NOT NULL AND (${table.predecessorBackupId} IS NULL) = (${table.predecessorReceiptSha256} IS NULL))`,
+    ),
+    check(
+      'server_extensions_predecessor_receipt_check',
+      sql`${table.predecessorReceiptSha256} IS NULL OR ${table.predecessorReceiptSha256} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'server_extensions_removed_checkpoint_check',
+      sql`${table.state} <> 'removed' OR ${table.predecessorReleaseId} IS NOT NULL`,
+    ),
+  ],
+);
+
+export const serverExtensionOperations = pgTable(
+  'server_extension_operations',
+  {
+    id: uuid('id').primaryKey(),
+    serverId: text('server_id').notNull(),
+    enrollmentId: uuid('enrollment_id').notNull(),
+    actorId: text('actor_id').notNull(),
+    idempotencyKey: uuid('idempotency_key').notNull(),
+    action: text('action').notNull(),
+    packageId: uuid('package_id'),
+    releaseId: uuid('release_id'),
+    backupId: uuid('backup_id'),
+    state: text('state').notNull(),
+    reason: text('reason'),
+    requestId: text('request_id'),
+    catalogRevision: text('catalog_revision'),
+    targetContainerId: text('target_container_id'),
+    workerSlotKey: text('worker_slot_key'),
+    incarnation: text('incarnation'),
+    deadlineAt: timestamp('deadline_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdateFn(() => new Date()),
+  },
+  (table) => [
+    unique('server_extension_operations_idempotency_unique').on(
+      table.actorId,
+      table.serverId,
+      table.idempotencyKey,
+    ),
+    uniqueIndex('server_extension_operations_active_target_unique')
+      .on(table.serverId)
+      .where(sql`${table.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')`),
+    uniqueIndex('server_extension_operations_worker_slot_unique')
+      .on(table.workerSlotKey)
+      .where(
+        sql`${table.workerSlotKey} IS NOT NULL AND ${table.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')`,
+      ),
+    index('server_extension_operations_server_actor_created_idx').on(
+      table.serverId,
+      table.actorId,
+      table.createdAt,
+      table.id,
+    ),
+    index('server_extension_operations_created_idx').on(table.createdAt, table.id),
+    index('server_extension_operations_state_idx').on(table.state),
+    check(
+      'server_extension_operations_server_id_check',
+      sql`${table.serverId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`,
+    ),
+    check(
+      'server_extension_operations_enrollment_id_check',
+      sql`${table.enrollmentId}::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`,
+    ),
+    check(
+      'server_extension_operations_action_check',
+      sql`${table.action} IN ('install','update','enable','disable','remove','rollback')`,
+    ),
+    check(
+      'server_extension_operations_state_check',
+      sql`${table.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','SUCCEEDED','FAILED','AMBIGUOUS','RESOLVED')`,
+    ),
+    check(
+      'server_extension_operations_package_id_check',
+      sql`${table.packageId} IS NULL OR ${table.packageId}::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`,
+    ),
+    check(
+      'server_extension_operations_release_id_check',
+      sql`${table.releaseId} IS NULL OR ${table.releaseId}::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`,
+    ),
+    check(
+      'server_extension_operations_backup_id_check',
+      sql`${table.backupId} IS NULL OR ${table.backupId}::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`,
+    ),
+    check(
+      'server_extension_operations_reason_check',
+      sql`${table.reason} IS NULL OR ${table.reason} ~ '^[A-Z][A-Z0-9_]{0,63}$'`,
+    ),
+    check(
+      'server_extension_operations_catalog_revision_check',
+      sql`${table.catalogRevision} IS NULL OR ${table.catalogRevision} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'server_extension_operations_target_container_check',
+      sql`${table.targetContainerId} IS NULL OR ${table.targetContainerId} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'server_extension_operations_incarnation_check',
+      sql`${table.incarnation} IS NULL OR ${table.incarnation} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'server_extension_operations_finished_check',
+      sql`${table.finishedAt} IS NULL OR ${table.finishedAt} >= ${table.createdAt}`,
+    ),
   ],
 );
 

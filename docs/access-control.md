@@ -220,6 +220,37 @@ feature job; `/api/info` exposes `capabilities.identity.offlinePlayerUuidLinking
 to Item 12 and Swagger lists the routes only with the master flag on. Full contract, errors,
 persistence, evidence, budgets and runbooks: [docs/offline-player-uuid-linking.md](./offline-player-uuid-linking.md).
 
+## Extensions (Item 14, Gate A flag-off)
+
+Item 14 plugin/mod management is behind boot-only `SERVER_EXTENSIONS_ENABLED=false` and
+`SERVER_EXTENSIONS_WRITES_ENABLED=false` (exact `true`/`false`; invalid disables with a static
+warning). Gate A installs the flag-off contract only: schema/grants, host custody reader,
+pre-parser ingress, ADMIN-only read routes and reciprocal fences. No write path, intake, worker or
+enrollment exists yet; effective writes stay disabled and every mutation shape is a bodyless
+`no-store` 404, even if the writes flag is requested.
+
+Authorization is **ADMIN only**, even for reads, with the existing DB-current ACTIVE/non-recovery
+authority and shared visibility ordering (`queryCallerPolicySnapshot`, no MOD permission):
+hidden/absent/`CREATING` targets share `404`, visible non-ADMIN is `403`, missing auth `401`.
+`PLUGIN_MANAGEMENT` (existing MOD permission) is inert for these routes, as are ownership, roles,
+server access rows, native privileges, lifecycle, RCON and file-manager grants; no later
+delegation is implied. `GET /api/servers/:id/extensions` returns only the bounded committed
+inventory and approved release projections (no digest/path/source), and
+`GET /api/servers/:id/extensions/operations/:operationId` is same-server and same-actor only
+(no admin browse/recovery). The `/api/servers/:id/extensions` subtree is intercepted before body
+parsers/auth/throttle/DB/Docker; while master is off it is a uniform bodyless `no-store` `404`
+with zero route-attributable work, and `/api/info` omits `capabilities.servers.extensions`
+(advertised only when master is on; `writes` is the effective flag, `false` in Gate A).
+
+Reciprocal fences block conflicting work on an active extension operation (lifecycle start/
+restart, restore-owned start, manual/scheduled backup, restore, file enrollment/create/delete,
+RCON reserve/start, reconciliation, delete) and restore/file/delete refuse any enrolled target or
+host/DB mismatch; a `retired` host tombstone plus `server.extension.resolve` (`kind: 'retire'`)
+audit is required for server delete. Enrolled+active targets fail closed `503` until Gate B adds
+the prestart verifier. Positively unenrolled targets keep their existing behavior apart from
+bounded enrollment lookups. Full Gate A contract, flags, custody layout, ingress/limits, proof
+seams and remaining Gates B–D: [docs/extensions.md](./extensions.md).
+
 ---
 
 ## Key IDs

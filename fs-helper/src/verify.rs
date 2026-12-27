@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -356,6 +356,54 @@ pub fn verify_pair(
             Ok(fd) => File::from(fd),
             Err(error) => return path_failure(error),
         };
+    verify_pair_files(archive, manifest_file, evidence)
+}
+
+/// Narrow pair-dirfd entry point for the Item 14 networkless verification
+/// reader: only the exact pair directory is opened by the caller, no
+/// `Store::open`, game-data mount, shared flock or marker recovery. Performs
+/// the same read-only verify_pair checks (nlink, fingerprints, manifest,
+/// archive hash, before/after stability) without a full `Roots` wrapper.
+pub fn verify_pair_dirfd(
+    pair_dir: BorrowedFd<'_>,
+    server_id: &str,
+    backup_id: &str,
+    evidence: &TrustedArtifactEvidence,
+) -> ArtifactVerification {
+    if !is_canonical_uuid_v4(server_id) || !is_canonical_uuid_v4(backup_id) {
+        return mismatch("IDS_INVALID");
+    }
+    if evidence.server_id != server_id || evidence.backup_id != backup_id {
+        return mismatch("EVIDENCE_IDS");
+    }
+    if !is_sha256(&evidence.archive_sha256) || !is_sha256(&evidence.manifest_sha256) {
+        return mismatch("EVIDENCE_DIGEST");
+    }
+    let archive_path = match RelativePath::parse(ARCHIVE_NAME) {
+        Ok(path) => path,
+        Err(error) => return path_failure(error),
+    };
+    let manifest_path = match RelativePath::parse(MANIFEST_NAME) {
+        Ok(path) => path,
+        Err(error) => return path_failure(error),
+    };
+    let archive = match open_beneath(pair_dir, &archive_path, libc::O_RDONLY, 0) {
+        Ok(fd) => File::from(fd),
+        Err(error) => return path_failure(error),
+    };
+    let manifest_file = match open_beneath(pair_dir, &manifest_path, libc::O_RDONLY, 0) {
+        Ok(fd) => File::from(fd),
+        Err(error) => return path_failure(error),
+    };
+    verify_pair_files(archive, manifest_file, evidence)
+}
+
+#[allow(clippy::result_large_err)]
+fn verify_pair_files(
+    archive: File,
+    manifest_file: File,
+    evidence: &TrustedArtifactEvidence,
+) -> ArtifactVerification {
     if archive.metadata().map(|m| m.nlink()).unwrap_or(0) != 1
         || manifest_file.metadata().map(|m| m.nlink()).unwrap_or(0) != 1
     {
@@ -636,5 +684,36 @@ mod tests {
             &evidence_for(&manifest),
         );
         assert!(!hardlink.is_verified());
+    }
+
+    #[test]
+    fn narrow_pair_dirfd_verifies_exact_pair_without_roots() {
+        let fixture = Fixture::new();
+        let archive = b"compressed-bytes";
+        let manifest = manifest_for(&fixture, archive);
+        fixture.write_pair(&manifest, archive);
+        let dir = fixture
+            .roots
+            .backup_root_path
+            .join("v1")
+            .join(&fixture.server_id)
+            .join(&fixture.backup_id);
+        let pair_dir = File::open(&dir).expect("pair dir fd");
+        let verified = verify_pair_dirfd(
+            pair_dir.as_fd(),
+            &fixture.server_id,
+            &fixture.backup_id,
+            &evidence_for(&manifest),
+        );
+        assert!(verified.is_verified());
+        let mut wrong = evidence_for(&manifest);
+        wrong.archive_sha256 = "0".repeat(64);
+        let rejected = verify_pair_dirfd(
+            pair_dir.as_fd(),
+            &fixture.server_id,
+            &fixture.backup_id,
+            &wrong,
+        );
+        assert!(matches!(rejected.outcome, ArtifactOutcome::Mismatch(_)));
     }
 }

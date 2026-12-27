@@ -34,6 +34,10 @@ required(compose, 'image: ${MINEPANEL_IMAGE:-ghcr.io/minepanelproject/minepanel-
 required(compose, 'pull_policy: missing', 'compose pull policy');
 required(compose, 'MINECRAFT_IMAGE:?Set MINECRAFT_IMAGE', 'minecraft image override');
 required(compose, 'SERVER_PLAYER_TELEMETRY_ENABLED: ${SERVER_PLAYER_TELEMETRY_ENABLED:-false}', 'player telemetry flag passthrough');
+required(compose, 'SERVER_EXTENSIONS_ENABLED: ${SERVER_EXTENSIONS_ENABLED:-false}', 'extensions master flag-off default');
+required(compose, 'SERVER_EXTENSIONS_WRITES_ENABLED: ${SERVER_EXTENSIONS_WRITES_ENABLED:-false}', 'extensions writes flag-off default');
+required(compose, 'SERVER_EXTENSIONS_CONTROL_DIR: ${SERVER_EXTENSIONS_CONTROL_DIR:-}', 'extensions control dir passthrough');
+forbidden(compose, 'extensions-v1', 'base compose extension custody mount');
 required(compose, 'SERVER_NOTIFICATIONS_ENABLED: ${SERVER_NOTIFICATIONS_ENABLED:-false}', 'notifications flag passthrough');
 required(compose, 'SERVER_NOTIFICATIONS_SMTP_ENABLED: ${SERVER_NOTIFICATIONS_SMTP_ENABLED:-false}', 'notifications SMTP flag passthrough');
 required(compose, 'SERVER_NOTIFICATIONS_WEBHOOK_ENABLED: ${SERVER_NOTIFICATIONS_WEBHOOK_ENABLED:-false}', 'notifications webhook flag passthrough');

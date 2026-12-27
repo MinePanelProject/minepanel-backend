@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import { ConflictException, Inject, Injectable, Logger, type OnModuleInit } from '@nestjs/common';
+import {
+  ConflictException,
+  Inject,
+  Injectable,
+  Logger,
+  type OnModuleInit,
+  Optional,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, count, desc, eq, inArray, sql } from 'drizzle-orm';
 import { AuditService } from 'src/audit/audit.service';
@@ -13,6 +20,7 @@ import {
 import { DRIZZLE, type DrizzleDB } from 'src/db/db.module';
 import { serverBackups, servers, users } from 'src/db/schema';
 import { DockerService } from 'src/docker/docker.service';
+import { ExtensionsFenceService } from 'src/extensions/extensions-fence.service';
 import {
   assertNoActiveFileOperation,
   type FenceTx,
@@ -111,6 +119,7 @@ export class BackupsService implements OnModuleInit {
     private readonly audit: AuditService,
     private readonly systemEvents: SystemEventsService,
     private readonly admission: RconAdmissionService,
+    @Optional() private readonly extensionsFence?: ExtensionsFenceService,
   ) {}
 
   private assertTargetIdle(tx: FenceTx, serverId: string): void {
@@ -304,6 +313,8 @@ export class BackupsService implements OnModuleInit {
     });
     if (replayed !== undefined) return toSummary(replayed);
 
+    const extensionCustody = await this.extensionsFence?.assertBackupCustody(serverId);
+
     if (server.status !== 'STOPPED') throw new BackupNotStoppedError();
 
     const quiescence = await this.dockerService.checkBackupQuiescence(serverId, server.containerId);
@@ -328,6 +339,9 @@ export class BackupsService implements OnModuleInit {
       await lockServerRowForUpdate(tx, serverId);
       this.assertTargetIdle(tx, serverId);
       await assertNoActiveFileOperation(tx, serverId);
+      if (extensionCustody !== undefined) {
+        await this.extensionsFence?.assertBackupInTx(tx, serverId, extensionCustody);
+      }
       if (await hasFileEnrollment(tx, serverId)) {
         await this.audit.record(
           {
