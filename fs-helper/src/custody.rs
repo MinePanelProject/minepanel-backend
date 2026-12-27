@@ -308,6 +308,10 @@ fn identity_of(fd: BorrowedFd<'_>) -> Result<FileIdentity, CustodyRefusal> {
     if result != 0 {
         return Err(CustodyRefusal::StageWrite);
     }
+    // nlink_t differs by architecture (u64 on x86_64, u32 on aarch64): the
+    // widening cast is required on aarch64 and redundant on x86_64.
+    #[allow(clippy::unnecessary_cast)]
+    let nlink: u64 = stat.st_nlink as u64;
     Ok(FileIdentity {
         dev: stat.st_dev,
         ino: stat.st_ino,
@@ -317,7 +321,7 @@ fn identity_of(fd: BorrowedFd<'_>) -> Result<FileIdentity, CustodyRefusal> {
         ctime: stat.st_ctime,
         ctime_nsec: stat.st_ctime_nsec,
         mode: stat.st_mode,
-        nlink: stat.st_nlink as u64,
+        nlink,
         uid: stat.st_uid,
     })
 }
