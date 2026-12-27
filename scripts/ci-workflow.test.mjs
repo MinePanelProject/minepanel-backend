@@ -120,6 +120,114 @@ test('PR image smokes stay on bridge without a Docker socket; publish keeps host
   assert.match(publishSteps, /--network host/u);
 });
 
+test('release publish splits trusted smoke, native per-platform digest builds and manifest merge', () => {
+  assert.deepEqual(workflow.jobs.publish.needs, [
+    'changes',
+    'test',
+    'rust',
+    'migration',
+    'e2e',
+    'image',
+    'dockerfile-build',
+    'trusted-lifecycle',
+  ]);
+  assert.deepEqual(workflow.jobs.publish.permissions, { contents: 'read' });
+  assert.deepEqual(workflow.jobs['publish-images'].needs, ['changes', 'publish']);
+  assert.deepEqual(workflow.jobs['publish-manifest'].needs, ['changes', 'publish-images']);
+  for (const jobName of ['publish-images', 'publish-manifest']) {
+    const condition = workflow.jobs[jobName].if;
+    assert.match(condition, /github\.event_name == 'push'/u);
+    assert.match(condition, /github\.ref == 'refs\/heads\/master' \|\| startsWith\(github\.ref, 'refs\/tags\/v'\)/u);
+    assert.deepEqual(workflow.jobs[jobName].permissions, { contents: 'read', packages: 'write' });
+  }
+
+  const build = workflow.jobs['publish-images'];
+  assert.equal(build['runs-on'], '${{ matrix.runner }}');
+  assert.deepEqual(build.strategy.matrix.include, [
+    { platform: 'amd64', runner: 'ubuntu-latest' },
+    { platform: 'arm64', runner: 'ubuntu-24.04-arm' },
+  ]);
+  const imageBuilds = build.steps.filter(
+    (step) => step.uses === 'docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a',
+  );
+  assert.equal(imageBuilds.length, 2, 'backend and fs-helper digest builds');
+  for (const step of imageBuilds) {
+    assert.equal(step.with.platforms, 'linux/${{ matrix.platform }}');
+    assert.match(
+      step.with.outputs,
+      /^type=image,name=\$\{\{ steps\.repo\.outputs\.(?:helper_)?image \}\},push-by-digest=true,name-canonical=true,push=true$/u,
+    );
+    assert.equal(step.with.provenance, 'mode=max');
+    assert.equal(step.with.sbom, true);
+    assert.match(step.with['cache-from'], /^type=gha,scope=(?:backend|fs-helper)-\$\{\{ matrix\.platform \}\}$/u);
+    assert.match(step.with['cache-to'], /^type=gha,scope=(?:backend|fs-helper)-\$\{\{ matrix\.platform \}\},mode=max$/u);
+    assert.equal(step.with.tags, undefined, 'tags are applied by the manifest merge only');
+    assert.equal(step.with.push, undefined);
+  }
+  const upload = build.steps.find((step) => step.uses?.startsWith('actions/upload-artifact@'));
+  assert.equal(upload.with.name, 'digests-${{ matrix.platform }}');
+  assert.equal(upload.with['if-no-files-found'], 'error');
+  assert.equal(upload.with['retention-days'], 1);
+
+  const manifest = workflow.jobs['publish-manifest'];
+  const download = manifest.steps.find((step) => step.uses?.startsWith('actions/download-artifact@'));
+  assert.equal(download.with.pattern, 'digests-*');
+  assert.equal(download.with['merge-multiple'], true);
+  const manifestRun = manifest.steps.map((step) => step.run ?? '').join('\n');
+  assert.equal(manifestRun.match(/docker buildx imagetools create/gu)?.length, 1, 'single merge helper');
+  assert.match(manifestRun, /create_manifest "\$BACKEND_IMAGE"/u);
+  assert.match(manifestRun, /create_manifest "\$HELPER_IMAGE"/u);
+  assert.match(manifestRun, /for platform in linux\/amd64 linux\/arm64/u);
+  assert.match(manifestRun, /attestation-manifest/u);
+  assert.match(manifestRun, /filesystem helper digest:/u);
+  assert.match(manifestRun, /imagetools inspect --raw/u, 'source digest attestation check');
+
+  const publishRun = workflow.jobs.publish.steps.map((step) => step.run ?? '').join('\n');
+  assert.match(publishRun, /--network host/u);
+  assert.doesNotMatch(publishRun, /imagetools create/u);
+  assert.doesNotMatch(workflowText, /setup-qemu-action/u, 'no emulated release build');
+  assert.doesNotMatch(workflowText, /platforms: linux\/amd64,linux\/arm64/u, 'no single-run multi-arch build');
+});
+
+test('image cache scopes are per platform and each has a single writer', () => {
+  const writers = [];
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    for (const step of job.steps ?? []) {
+      const cacheTo = step.with?.['cache-to'];
+      if (!cacheTo) continue;
+      const scope = /^type=gha,scope=([^,]+),mode=max$/u.exec(cacheTo)?.[1];
+      assert.ok(scope, `${name}: malformed cache-to ${cacheTo}`);
+      writers.push({ job: name, scope });
+    }
+  }
+  const scopes = writers.map((entry) => entry.scope);
+  assert.equal(new Set(scopes).size, scopes.length, `duplicate cache writer scope: ${scopes.join(', ')}`);
+  assert.deepEqual(
+    writers.filter((entry) => entry.job === 'image').map((entry) => entry.scope).sort(),
+    ['backend-amd64', 'fs-helper-amd64'],
+  );
+  assert.deepEqual(
+    writers.filter((entry) => entry.job === 'publish-images').map((entry) => entry.scope).sort(),
+    ['backend-${{ matrix.platform }}', 'fs-helper-${{ matrix.platform }}'],
+  );
+  for (const jobName of ['dockerfile-build', 'publish']) {
+    const steps = workflow.jobs[jobName].steps ?? [];
+    assert.deepEqual(
+      steps.map((step) => step.with?.['cache-to']).filter(Boolean),
+      [],
+      `${jobName} must not write cache`,
+    );
+    assert.deepEqual(
+      steps.map((step) => step.with?.['cache-from']).filter(Boolean),
+      ['type=gha,scope=backend-amd64'],
+      `${jobName} reads the amd64 backend scope`,
+    );
+  }
+  for (const jobName of ['image', 'dockerfile-build', 'publish', 'docs-contract']) {
+    assert.equal(workflow.jobs[jobName].permissions?.['packages'], undefined, `${jobName} registry write`);
+  }
+});
+
 test('classifier emits docs and code classes for PR and push diffs', () => {
   const repo = createRepo();
   try {
