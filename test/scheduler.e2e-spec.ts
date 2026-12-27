@@ -36,6 +36,7 @@ import { ServersModule } from '../src/servers/servers.module';
 import { ServersService } from '../src/servers/servers.service';
 import { SystemEventsService } from '../src/system-events/system-events.service';
 import { TestOwnershipModule } from './fixtures/process-ownership';
+import { deleteFixtureRows } from './support/fixture-cleanup';
 
 const buildApp = async (enabled: boolean): Promise<INestApplication> => {
   const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -46,7 +47,9 @@ const buildApp = async (enabled: boolean): Promise<INestApplication> => {
       DockerModule,
       AuthModule,
       ServersModule,
-      SchedulerModule.register(enabled),
+      // the suite drives SchedulerPlannerService.tick() itself; the background 2s auto-tick
+      // loop would race those manual ticks and is disabled for this app
+      SchedulerModule.register(enabled, { autoStart: false }),
       TestOwnershipModule,
     ],
     providers: [
@@ -160,21 +163,20 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
   }, 60_000);
 
   afterAll(async () => {
-    if (app !== undefined) await app.close();
-    if (offApp !== undefined) await offApp.close();
-    if (db !== undefined) {
-      await db.delete(schema.servers).where(eq(schema.servers.id, serverId));
-      await db.delete(schema.servers).where(eq(schema.servers.id, privateServerId));
-      await db
-        .delete(schema.users)
-        .where(inArray(schema.users.id, [adminId, forcedAdminId, userId]));
-      await db.delete(schema.schedulerRuns).where(eq(schema.schedulerRuns.serverId, serverId));
-      await db
-        .delete(schema.schedulerDefinitions)
-        .where(eq(schema.schedulerDefinitions.serverId, serverId));
-      await db.execute(drizzleSql`DELETE FROM scheduler_control WHERE id = 'singleton'`);
+    try {
+      if (app !== undefined) await app.close();
+      if (offApp !== undefined) await offApp.close();
+      if (db !== undefined) {
+        // dependency order: scheduler_runs -> scheduler_definitions -> servers -> users
+        await deleteFixtureRows(db, {
+          serverIds: [serverId, privateServerId].filter((value) => value !== undefined),
+          userIds: [adminId, forcedAdminId, userId].filter((value) => value !== undefined),
+        });
+        await db.execute(drizzleSql`DELETE FROM scheduler_control WHERE id = 'singleton'`);
+      }
+    } finally {
+      await sql.end({ timeout: 5 });
     }
-    await sql.end({ timeout: 5 });
   });
 
   it('creates, replays idempotently, lists and details', async () => {
@@ -305,7 +307,28 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       .from(schema.schedulerRuns)
       .where(eq(schema.schedulerRuns.scheduleId, scheduleId));
     expect(runs.some((run) => run.origin === 'SCHEDULED' || run.origin === 'MANUAL')).toBe(true);
-    await planner.tick();
+    // The planner claims one run per tick and a SCHEDULED occurrence carries a deterministic
+    // sub-10s readiness jitter: a single extra tick could leave that occurrence QUEUED, where a
+    // later test's tick would claim it instead of its own run. Drain the whole queue, waiting for
+    // each readyAt, so this test owns every run it created.
+    const drainDeadline = Date.now() + 20_000;
+    for (;;) {
+      const pending = await db
+        .select({ readyAt: schema.schedulerRuns.readyAt })
+        .from(schema.schedulerRuns)
+        .where(
+          and(
+            eq(schema.schedulerRuns.scheduleId, scheduleId),
+            inArray(schema.schedulerRuns.state, ['QUEUED', 'RETRY_WAIT', 'RUNNING']),
+          ),
+        );
+      if (pending.length === 0) break;
+      const readyAt = Math.max(...pending.map((run) => run.readyAt?.getTime() ?? 0));
+      const waitMs = readyAt - Date.now();
+      await new Promise((resolve) => setTimeout(resolve, waitMs > 0 ? waitMs + 50 : 100));
+      await planner.tick();
+      if (Date.now() > drainDeadline) throw new Error('scheduler queue did not drain');
+    }
     const finished = await db
       .select()
       .from(schema.schedulerRuns)
@@ -313,6 +336,9 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
     expect(
       finished.some((run) => run.resultCode === 'SERVER_ELIGIBLE' && run.state === 'SUCCEEDED'),
     ).toBe(true);
+    expect(finished.some((run) => run.origin === 'SCHEDULED' && run.state === 'SUCCEEDED')).toBe(
+      true,
+    );
   }, 30_000);
 
   it('records claim and completion audit/events for the planned run', async () => {
@@ -1009,6 +1035,10 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
   });
 
   it('bounds control-row lock contention and proceeds after release', async () => {
+    // one timestamp for both columns: a separate Date.now() per column can straddle a millisecond
+    // and make nextNominalAt 1ms later than the anchor-derived nominal, so the planner would not
+    // materialize the due occurrence
+    const dueAt = new Date(Date.now() - 60_000);
     const [definition] = await db
       .insert(schema.schedulerDefinitions)
       .values({
@@ -1023,8 +1053,8 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
         cadenceKind: 'INTERVAL',
         intervalMinutes: 60,
         timeZone: 'UTC',
-        anchorAt: new Date(Date.now() - 60_000),
-        nextNominalAt: new Date(Date.now() - 60_000),
+        anchorAt: dueAt,
+        nextNominalAt: dueAt,
       })
       .returning();
     if (definition === undefined) throw new Error('definition missing');
@@ -2022,7 +2052,7 @@ describe('Scheduler Slice 1 (PostgreSQL e2e)', () => {
       imports: [
         ConfigModule.forRoot({ isGlobal: true }),
         DbModule,
-        SchedulerModule.register(true),
+        SchedulerModule.register(true, { autoStart: false }),
         SchedulerBackupModule.register(),
         TestOwnershipModule,
       ],

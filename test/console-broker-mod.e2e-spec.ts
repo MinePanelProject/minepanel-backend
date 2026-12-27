@@ -42,6 +42,7 @@ import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
 import { UsersModule } from '../src/users/users.module';
 import { TestOwnershipModule } from './fixtures/process-ownership';
+import { deleteFixtureRows } from './support/fixture-cleanup';
 import { trustedExecutionReceipt } from './support/trusted-receipt-factory';
 import { assertSafeTestDatabase } from './test-database';
 
@@ -387,28 +388,36 @@ describe('Console broker MOD authorization (PostgreSQL e2e, mocked Docker transp
   });
 
   afterAll(async () => {
-    if (trackedServerIds.size > 0) {
-      await db
-        .delete(schema.serverAccess)
-        .where(inArray(schema.serverAccess.serverId, [...trackedServerIds]));
-      await db.delete(schema.servers).where(inArray(schema.servers.id, [...trackedServerIds]));
+    try {
+      if (trackedServerIds.size > 0) {
+        await db
+          .delete(schema.serverAccess)
+          .where(inArray(schema.serverAccess.serverId, [...trackedServerIds]));
+      }
+      if (trackedUserIds.size > 0) {
+        await db
+          .delete(schema.refreshTokens)
+          .where(inArray(schema.refreshTokens.userId, [...trackedUserIds]));
+        await db
+          .delete(schema.modPermissions)
+          .where(inArray(schema.modPermissions.userId, [...trackedUserIds]));
+        await db
+          .delete(schema.serverAccess)
+          .where(inArray(schema.serverAccess.userId, [...trackedUserIds]));
+      }
+      await deleteFixtureRows(db, {
+        serverIds: [...trackedServerIds],
+        userIds: [...trackedUserIds],
+      });
+      await db.delete(schema.setupState).where(eq(schema.setupState.id, 'singleton'));
+    } finally {
+      try {
+        if (app) await app.close();
+      } finally {
+        if (sql) await sql.end();
+        process.env.SERVER_CONSOLE_ENABLED = 'true';
+      }
     }
-    if (trackedUserIds.size > 0) {
-      await db
-        .delete(schema.refreshTokens)
-        .where(inArray(schema.refreshTokens.userId, [...trackedUserIds]));
-      await db
-        .delete(schema.modPermissions)
-        .where(inArray(schema.modPermissions.userId, [...trackedUserIds]));
-      await db
-        .delete(schema.serverAccess)
-        .where(inArray(schema.serverAccess.userId, [...trackedUserIds]));
-      await db.delete(schema.users).where(inArray(schema.users.id, [...trackedUserIds]));
-    }
-    await db.delete(schema.setupState).where(eq(schema.setupState.id, 'singleton'));
-    if (app) await app.close();
-    if (sql) await sql.end();
-    process.env.SERVER_CONSOLE_ENABLED = 'true';
   });
 
   afterEach(() => {

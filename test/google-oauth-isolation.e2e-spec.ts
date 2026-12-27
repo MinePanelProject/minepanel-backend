@@ -59,6 +59,7 @@ describe('Google OAuth cross-backend isolation (PostgreSQL e2e)', () => {
   let dbB: PostgresJsDatabase<typeof schema>;
   let appA: INestApplication;
   let appB: INestApplication;
+  let isolationDatabaseName: string | undefined;
   const clientId = 'shared-e2e.apps.googleusercontent.com';
 
   const createApp = async (
@@ -111,11 +112,15 @@ describe('Google OAuth cross-backend isolation (PostgreSQL e2e)', () => {
 
   beforeAll(async () => {
     process.env.GOOGLE_CLIENT_ID = clientId;
-    adminSql = postgres(assertSafeTestDatabase(), { max: 1 });
+    const suiteDatabaseUrl = assertSafeTestDatabase();
+    adminSql = postgres(suiteDatabaseUrl, { max: 1 });
 
-    await adminSql.unsafe('CREATE DATABASE "minepanel_isolation_b"');
-    const databaseBUrl = new URL(assertSafeTestDatabase());
-    databaseBUrl.pathname = '/minepanel_isolation_b';
+    // sibling database derived from this suite's isolated database (<= 63 bytes)
+    const suiteDatabase = decodeURIComponent(new URL(suiteDatabaseUrl).pathname.replace(/^\//, ''));
+    isolationDatabaseName = `${suiteDatabase.slice(0, 57)}_iso_b`;
+    await adminSql.unsafe(`CREATE DATABASE "${isolationDatabaseName}"`);
+    const databaseBUrl = new URL(suiteDatabaseUrl);
+    databaseBUrl.pathname = `/${isolationDatabaseName}`;
 
     // SAFETY: the isolation instance is a real second database; running the
     // production chain against it mirrors how each self-hosted backend migrates.
@@ -139,7 +144,9 @@ describe('Google OAuth cross-backend isolation (PostgreSQL e2e)', () => {
     if (sqlA) await sqlA.end();
     if (sqlB) await sqlB.end();
     try {
-      await adminSql.unsafe('DROP DATABASE IF EXISTS "minepanel_isolation_b" WITH (FORCE)');
+      if (isolationDatabaseName !== undefined) {
+        await adminSql.unsafe(`DROP DATABASE IF EXISTS "${isolationDatabaseName}" WITH (FORCE)`);
+      }
     } catch {
       // best-effort cleanup
     }

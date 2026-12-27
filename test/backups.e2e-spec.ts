@@ -42,6 +42,7 @@ import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
 import { UsersModule } from '../src/users/users.module';
 import { TestOwnershipModule } from './fixtures/process-ownership';
+import { deleteFixtureRows } from './support/fixture-cleanup';
 import { assertSafeTestDatabase } from './test-database';
 
 const E2E_SETUP_TOKEN = 'e2e-setup-token-8b45d0a1c9e34217';
@@ -614,15 +615,16 @@ describe('Server backups (PostgreSQL e2e, fake helper, mocked Docker)', () => {
   }, 60_000);
 
   afterAll(async () => {
-    await app.close();
-    if (helperServer) await new Promise<void>((resolve) => helperServer.close(() => resolve()));
-    if (trackedServerIds.size > 0) {
-      await db.delete(schema.servers).where(inArray(schema.servers.id, [...trackedServerIds]));
+    try {
+      await app.close();
+      if (helperServer) await new Promise<void>((resolve) => helperServer.close(() => resolve()));
+      await deleteFixtureRows(db, {
+        serverIds: [...trackedServerIds],
+        userIds: [...trackedUserIds],
+      });
+    } finally {
+      await sql.end({ timeout: 5 });
     }
-    if (trackedUserIds.size > 0) {
-      await db.delete(schema.users).where(inArray(schema.users.id, [...trackedUserIds]));
-    }
-    await sql.end({ timeout: 5 });
   });
 
   const setRestoreFlag = (enabled: boolean): void => {

@@ -145,9 +145,39 @@ Docker boundary. It is guarded by `test/test-database.ts`:
   same target as `DATABASE_URL`.
 * `NODE_ENV=production` refuses to run them at all.
 
-Suites create and drop databases on that server, so point `TEST_DATABASE_URL` at a throwaway
-instance. Apply migrations to it first (`DATABASE_URL=$TEST_DATABASE_URL bun run db:migrate`).
-`test/database-roles.e2e-spec.ts` additionally creates/drops cluster-global roles and blank databases, so the `TEST_DATABASE_URL` user must be a superuser on that throwaway server; it provisions roles, runs migrations and applies grants itself, and cleans roles/databases in `afterAll`. `src/db/roles.spec.ts` is a unit suite (no DB) for URL parsing and validation.
+Every suite runs against its **own database**, so suites cannot observe each other's rows or
+environment mutations:
+
+* `test/global-setup.cjs` sweeps leftovers from crashed runs, then creates and migrates one template
+  database (`<base>__template`, full `drizzle/` chain through the production migrator) once per run.
+* `test/environments/suite-db-environment.cjs` (Jest `testEnvironment`) clones the template per suite
+  with `CREATE DATABASE <base>__suite_<hash> TEMPLATE <base>__template`, rewrites
+  `TEST_DATABASE_URL` to that database and restores `DATABASE_URL` to its launch value. Teardown
+  asserts the suite database exists, drops it `WITH (FORCE)` and asserts it is gone.
+* `test/global-teardown.cjs` fails the run if any per-suite database survived, then drops the
+  template database.
+* Set `E2E_DB_ISOLATION_LOG=<path>` to append JSON lines for template/suite create and drop.
+* `test/support/db-isolation.cjs` mirrors the `test-database.ts` contract (loopback only, never the
+  `DATABASE_URL` target, never production) with the same error messages.
+
+Suites still create/drop databases on that server, so point `TEST_DATABASE_URL` at a throwaway
+instance; the user must be able to `CREATE DATABASE`. `test/database-roles.e2e-spec.ts` additionally
+creates/drops cluster-global roles and blank databases, so the `TEST_DATABASE_URL` user must be a
+superuser on that throwaway server; it provisions roles, runs migrations and applies grants itself,
+and cleans roles/databases in `afterAll`. `src/db/roles.spec.ts` is a unit suite (no DB) for URL
+parsing and validation.
+
+Suite cleanup (`afterAll`) runs inside `try/finally` so `sql.end()` always runs, and removes fixture
+rows in dependency order — `scheduler_runs` -> `scheduler_definitions` -> `servers` -> `users`
+through `test/support/fixture-cleanup.ts#deleteFixtureRows` — which also deletes servers still owned
+by the removed users (`servers.owner_id -> users.id` has no `ON DELETE cascade`), so a failed test
+cannot turn cleanup into a foreign-key error, an open pool and a hung Jest run.
+
+Suites that boot `SchedulerModule` for deterministic planner tests pass
+`SchedulerModule.register(enabled, { autoStart: false })`; the planner's 2s background auto-tick
+loop (production default `true`) would otherwise race the suite's manual
+`SchedulerPlannerService.tick()` calls. `src/scheduler/scheduler-planner.bootstrap.spec.ts` covers
+the seam, and the e2e suites still exercise `tick()` explicitly.
 
 No e2e suite creates a real Minecraft container. Real Docker coverage lives in
 `scripts/docker-lifecycle-smoke.mjs`, exercised by the release-gated `trusted-lifecycle` CI job.

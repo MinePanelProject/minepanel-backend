@@ -22,6 +22,7 @@ import { NotificationIntakeService } from '../src/notifications/notification-int
 import { notificationsIngress } from '../src/notifications/notifications.ingress';
 import { NotificationsModule } from '../src/notifications/notifications.module';
 import { SystemEventsService } from '../src/system-events/system-events.service';
+import { deleteFixtureRows } from './support/fixture-cleanup';
 
 const buildApp = async (enabled: boolean): Promise<INestApplication> => {
   const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -174,17 +175,21 @@ describe('Notifications increment A (PostgreSQL e2e)', () => {
   }, 60_000);
 
   afterAll(async () => {
-    await app?.close();
-    await offApp?.close();
-    if (db !== undefined) {
-      await db.delete(schema.servers).where(eq(schema.servers.id, serverId));
-      await db.delete(schema.servers).where(eq(schema.servers.id, privateId));
-      await db.delete(schema.servers).where(eq(schema.servers.id, requestId));
-      await db.delete(schema.users).where(eq(schema.users.id, userId));
-      await db.delete(schema.users).where(eq(schema.users.id, otherId));
-      await db.delete(schema.users).where(eq(schema.users.id, raceId));
+    try {
+      if (db !== undefined) {
+        await deleteFixtureRows(db, {
+          serverIds: [serverId, privateId, requestId],
+          userIds: [userId, otherId, raceId],
+        });
+      }
+    } finally {
+      try {
+        await app?.close();
+        await offApp?.close();
+      } finally {
+        await sql.end({ timeout: 5 });
+      }
     }
-    await sql.end({ timeout: 5 });
   });
 
   it('is a uniform no-store 404 for the whole subtree while disabled', async () => {

@@ -1,7 +1,9 @@
 {
   "moduleFileExtensions": ["js", "json", "ts"],
   "rootDir": ".",
-  "testEnvironment": "node",
+  "testEnvironment": "<rootDir>/environments/suite-db-environment.cjs",
+  "globalSetup": "<rootDir>/global-setup.cjs",
+  "globalTeardown": "<rootDir>/global-teardown.cjs",
   "testRegex": ".e2e-spec.ts$",
   "maxWorkers": 1,
   "transform": {

@@ -45,6 +45,7 @@ import { FileWritesEnabledGuard } from '../src/filesystem/file-writes-enabled.gu
 import { FilesController } from '../src/filesystem/files.controller';
 import { SystemEventsService } from '../src/system-events/system-events.service';
 import { openTestAdmission } from './fixtures/admission';
+import { deleteFixtureRows } from './support/fixture-cleanup';
 
 const TOKEN = 'manager-helper-token';
 const proof = { helperEpoch: 'epoch-1', workspaceDevice: '1', workspaceInode: '2' };
@@ -435,17 +436,22 @@ describe('File manager API (PostgreSQL e2e)', () => {
   }, 60_000);
 
   afterAll(async () => {
-    await db.execute(drizzleSql`DELETE FROM server_file_enrollment`);
-    await db.execute(drizzleSql`DELETE FROM server_file_operations`);
-    await db.delete(schema.servers).where(eq(schema.servers.id, serverId));
-    await db.delete(schema.servers).where(eq(schema.servers.id, secondServerId));
-    await db.delete(schema.users).where(eq(schema.users.id, adminId));
-    await db.delete(schema.users).where(eq(schema.users.id, modId));
-    await db.delete(schema.users).where(eq(schema.users.id, userId));
-    await httpApp.close();
-    await new Promise<void>((resolve) => helperServer.close(() => resolve()));
-    await fs.rm(tokenDir, { recursive: true, force: true });
-    await sql.end({ timeout: 5 });
+    try {
+      await db.execute(drizzleSql`DELETE FROM server_file_enrollment`);
+      await db.execute(drizzleSql`DELETE FROM server_file_operations`);
+      await deleteFixtureRows(db, {
+        serverIds: [serverId, secondServerId],
+        userIds: [adminId, modId, userId],
+      });
+    } finally {
+      try {
+        await httpApp.close();
+        await new Promise<void>((resolve) => helperServer.close(() => resolve()));
+        await fs.rm(tokenDir, { recursive: true, force: true });
+      } finally {
+        await sql.end({ timeout: 5 });
+      }
+    }
   });
 
   beforeEach(async () => {

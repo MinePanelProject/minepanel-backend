@@ -12,7 +12,7 @@ import { Test, type TestingModule } from '@nestjs/testing';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import * as bcrypt from 'bcrypt';
 import cookieParser from 'cookie-parser';
-import { eq, inArray } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import { io, type Socket } from 'socket.io-client';
@@ -45,6 +45,7 @@ import { ConsoleStreamTicketService } from '../src/realtime/stream-ticket.servic
 import { SetupModule } from '../src/setup/setup.module';
 import { UsersModule } from '../src/users/users.module';
 import { TestOwnershipModule } from './fixtures/process-ownership';
+import { deleteFixtureRows } from './support/fixture-cleanup';
 import { assertSafeTestDatabase } from './test-database';
 
 const E2E_SETUP_TOKEN = 'e2e-stream-setup-token-9f27c4d1a6b34802';
@@ -598,12 +599,16 @@ describe('Console log streaming Slice 1 (PostgreSQL e2e, mocked Docker log seam)
   });
 
   afterAll(async () => {
-    for (const client of clients.splice(0)) client.close();
-    await app.close();
-    if (serverIds.length > 0)
-      await db.delete(schema.servers).where(inArray(schema.servers.id, serverIds));
-    if (userIds.length > 0) await db.delete(schema.users).where(inArray(schema.users.id, userIds));
-    await sql.end();
+    try {
+      for (const client of clients.splice(0)) client.close();
+      await deleteFixtureRows(db, { serverIds, userIds });
+    } finally {
+      try {
+        await app.close();
+      } finally {
+        await sql.end();
+      }
+    }
   });
 
   it('publishes consoleStream capability only when the flag is exact true and flag off returns 404', async () => {

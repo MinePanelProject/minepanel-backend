@@ -15,6 +15,7 @@ import { detectAuthorityLoss } from '../src/scheduler/scheduler-authority';
 import { SchedulerBackupService } from '../src/scheduler/scheduler-backup.service';
 import { SystemEventsService } from '../src/system-events/system-events.service';
 import { openTestAdmission } from './fixtures/admission';
+import { deleteFixtureRows } from './support/fixture-cleanup';
 
 describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
   let sql: postgres.Sql;
@@ -112,13 +113,12 @@ describe('Scheduled backup safety core (PostgreSQL e2e)', () => {
   });
 
   afterAll(async () => {
-    await sql`DELETE FROM scheduler_runs`;
-    await sql`DELETE FROM scheduler_definitions`;
-    await sql`DELETE FROM server_backups`;
-    await db.delete(schema.servers).where(eq(schema.servers.id, serverId));
-    await db.delete(schema.servers).where(eq(schema.servers.name, 'sched-fail'));
-    await db.delete(schema.users).where(eq(schema.users.id, adminId));
-    await sql.end({ timeout: 5 });
+    try {
+      await sql`DELETE FROM server_backups`;
+      await deleteFixtureRows(db, { serverIds: [serverId], userIds: [adminId] });
+    } finally {
+      await sql.end({ timeout: 5 });
+    }
   });
 
   const runRow = async (overrides: Partial<typeof schema.schedulerRuns.$inferInsert> = {}) => {

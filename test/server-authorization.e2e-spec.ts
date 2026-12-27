@@ -27,6 +27,7 @@ import { ServersModule } from '../src/servers/servers.module';
 import { SetupModule } from '../src/setup/setup.module';
 import { UsersModule } from '../src/users/users.module';
 import { TestOwnershipModule } from './fixtures/process-ownership';
+import { deleteFixtureRows } from './support/fixture-cleanup';
 import { assertSafeTestDatabase } from './test-database';
 
 const E2E_SETUP_TOKEN = 'e2e-setup-token-9f27c4d1a6b34802';
@@ -336,21 +337,22 @@ describe('Server authorization (PostgreSQL e2e)', () => {
           .delete(schema.modPermissions)
           .where(inArray(schema.modPermissions.id, [...trackedPermissionIds]));
       }
-      if (trackedServerIds.size > 0) {
-        await db.delete(schema.servers).where(inArray(schema.servers.id, [...trackedServerIds]));
-      }
+      await deleteFixtureRows(db, {
+        serverIds: [...trackedServerIds],
+        userIds: [...trackedUserIds],
+      });
       // remove the setup singleton this suite's setup/init created
       await db.delete(schema.setupState).where(eq(schema.setupState.id, 'singleton'));
-      if (trackedUserIds.size > 0) {
-        await db.delete(schema.users).where(inArray(schema.users.id, [...trackedUserIds]));
-      }
-      await app?.close();
-      await sql?.end();
     } finally {
-      if (originalDatabaseUrl === undefined) {
-        delete process.env.DATABASE_URL;
-      } else {
-        process.env.DATABASE_URL = originalDatabaseUrl;
+      try {
+        await app?.close();
+      } finally {
+        await sql?.end();
+        if (originalDatabaseUrl === undefined) {
+          delete process.env.DATABASE_URL;
+        } else {
+          process.env.DATABASE_URL = originalDatabaseUrl;
+        }
       }
     }
   });
