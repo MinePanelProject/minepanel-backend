@@ -7,8 +7,8 @@ adopted 2026-12-26
 seam plus the Gate B flag-off increments delivered so far. Gate B is **not complete**: the
 Operations write path admission (`POST P/operations`, replay/conflict, persistence, audit/event,
 budgets and retention cleanup) is implemented behind the flag-off boot snapshot, while
-dispatch/worker/publication/rollback, D-8 receipt wiring, prestart verifier wiring, inspector
-container, worker lane and the operator maintenance command remain. All flags default `false`;
+dispatch/worker/publication/rollback, D-8 receipt wiring, prestart verifier wiring, the operator
+maintenance command and the real-Docker inspector fixture remain. All flags default `false`;
 `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`; nothing is enabled, deployed or exposed.
 
 ## What Gate A installs and what it does not
@@ -55,6 +55,8 @@ Not installed in Gate A (Gates B–D):
 | `SERVER_EXTENSIONS_ENABLED` | `false` | Exact `true`/`false` master flag for the subtree, controller, Swagger, capability and custody checks. Any other value disables the feature and logs a static warning. |
 | `SERVER_EXTENSIONS_WRITES_ENABLED` | `false` | Exact `true`/`false` write request. Requires the master flag; `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`, so effective `writesEnabled` stays `false` even when requested (static warning; all mutation shapes remain a bodyless 404). Any invalid value disables writes with a static warning. |
 | `SERVER_EXTENSIONS_CONTROL_DIR` | empty | Canonical absolute host path mounted read-only for custody (design: `/run/minepanel/extensions-v1`, host source `/var/lib/minepanel/extensions-v1/control`). Relative, non-canonical (`.`, `..`, trailing slash, surrounding whitespace) values warn and leave custody `unavailable` (`503 ExtensionUnavailable`). |
+| `SERVER_EXTENSIONS_STATE_DIR` | empty | Canonical absolute host root of the private off-tree store (`<root>/<serverId>/packages/<packageId>/<sha256>.jar`). Used only to derive the exact sealed slot path the inspector runner mounts read-only; passthrough only in Compose, no mount while the flags stay off. |
+| `EXTENSIONS_INSPECTOR_IMAGE` | empty | Digest-pinned helper image `<repo>@sha256:<64 hex>` for the one-shot networkless inspector container (`inspect` mode). Tags/uppercase digests/whitespace are refused; empty leaves the runner `INSPECTOR_UNAVAILABLE`. |
 
 `resolveExtensionsBootSnapshot` freezes `enabled`, `writesRequested`, effective `writesEnabled`,
 `controlDir` and static warnings once at boot and is shared by `main.ts`, `AppModule`,
@@ -450,7 +452,25 @@ settled pre-effect; quarantine admission refusal with no operation row; and drai
 admission with zero admission SQL while the existing operation settles to `FAILED HOST_DRAIN`.
 Unit `extensions-worker.spec.ts` covers the pure state machine, lease/CAS ownership, terminal
 immutability, dispatch refusal matrix, Gate A ceiling seam, drain state and service fail-closed
-paths. Migration/roles/account-linking suites are updated for journal row 40, the `attempts`
+paths. Increment 4 adds `extensions-inspector.spec.ts` (digest-pinned image/state-root/slot-path
+parsing, container bind/labels/env, image/label/single-readonly-mount/stopped proof, bounded
+receipt parsing and binding, flag-off `WRITES_DISABLED` with zero Docker calls, invalid
+request/missing image/missing Docker refusals without side effects, slot rehash refusal before
+any container start, networkless one-shot spec assertions — `cmd: ['inspect']`, only
+`<slot>:/inspect/artifact.jar:ro`, 128 MiB / 0.5 vCPU / 32 PIDs, 25 s wait — and helper refusal
+receipt, timeout and extra-mount identity mismatch mapped to refusals with container removal),
+new artifact approval/ASCII-name/path-conflict/duplicate-JSON-key cases in
+`extensions-artifact.spec.ts`, and a flag-off `ExtensionsInspectorService.inspectSealedSlot`
+assertion in
+`test/extensions-gate-b-worker.e2e-spec.ts` proving `WRITES_DISABLED` with zero DB/Docker/network
+work. Rust `fs-helper/tests/inspect_fixture.rs` (7 tests) builds hostile archives in-test
+(traversal, absolute, backslash, NUL, non-ASCII, symlink, executable mode, duplicate, case-fold,
+nested archive, file/dir conflict, encrypted, unsupported method, bad CRC, truncated EOCD,
+over-cap entry/descriptor, wrong size, custom YAML tags/anchors/aliases, duplicate YAML/JSON
+keys, tab, `libraries`, wrong api-version, client-only Fabric, nested `jars`, approval
+profile/ID/version/dependency/conflict mismatches, slot hash/size/unavailable) and covers
+`cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test`.
+Migration/roles/account-linking suites are updated for journal row 40, the `attempts`
 column/CHECK/index and rejection of out-of-range attempts.
 
 ## Gate B progress (flag-off, incomplete)
@@ -465,7 +485,33 @@ bounded seams delivered so far:
   entry/expanded/descriptor budgets, no extraction) plus strict Paper `plugin.yml` YAML subset
   parser (no tags/anchors/aliases/duplicate keys/flow maps/block scalars) and Fabric
   `fabric.mod.json` validation (loader IDs, requires/conflicts, server environment, entrypoint
-  class, rejects nested-JAR `jars` and client-only mods).
+  class, rejects nested-JAR `jars` and client-only mods). Entry names are ASCII-only in both
+  the panel library and the helper inspector so no Unicode normalization/case-fold ambiguity
+  can hide a duplicate. `verifyExtensionArtifactApproval` cross-checks the descriptor against
+  the supplied approval metadata (profile tuple, loader-native IDs, version, required loader
+  IDs supplied by the exact pins, declared conflicts); any mismatch is a refusal
+  (`ARTIFACT_PROFILE_MISMATCH`, `ARTIFACT_ID_MISMATCH`, `ARTIFACT_VERSION_MISMATCH`,
+  `ARTIFACT_DEPENDENCY_MISMATCH`, `ARTIFACT_CONFLICT_MISMATCH`). All inspection limits live in
+  `EXTENSIONS_ARTIFACT_LIMITS` (no spread magic numbers).
+- **Networkless inspector execution path (increment 4):** `fs-helper` gains an `inspect`
+  one-shot mode (`fs-helper/src/inspect.rs`) that requires uid:gid `1000:1000`, opens the single
+  sealed slot with `O_NOFOLLOW`, rehashes it against the approved digest with before/after
+  `fstat`, runs the bounded ZIP/descriptor/approval validation (ASCII-only names, CRC/size/
+  inflate budgets, encrypted/ZIP64/multidisk/method refusal, strict YAML subset or strict JSON
+  with duplicate-key rejection) and prints one bounded JSON receipt line (`OK` or `REFUSED`
+  with a fixed code). `ExtensionsInspectorService` (`extensions-inspector.ts` policy +
+  `extensions-inspector.service.ts`, no DB, no route, no fallback) returns `WRITES_DISABLED`
+  before any filesystem/Docker work while the flags are off; otherwise it validates the
+  request, requires a digest-pinned `EXTENSIONS_INSPECTOR_IMAGE`, rehashes the sealed slot
+  (`verifySealedExtensionArtifact`), starts one networkless one-shot container through the
+  existing restore-ephemeral `DockerService.createRestoreContainer` pattern (slot bind
+  `<slot>:/inspect/artifact.jar:ro` only, `NetworkMode: none`, `CapDrop: ALL`,
+  `no-new-privileges`, read-only rootfs, 16 MiB `/tmp` ≤ 32 MiB design bound, 128 MiB memory,
+  0.5 vCPU, 32 PIDs, 25 s hard deadline), proves image/labels/single read-only mount/stopped
+  state, reads the bounded receipt line and binds it to server/op/slot/digest/policy plus the
+  approval cross-check. Worker failure, timeout, identity mismatch and receipt tampering are
+  refusals; the container is always removed. New env vars: `EXTENSIONS_INSPECTOR_IMAGE`,
+  `SERVER_EXTENSIONS_STATE_DIR` (off/empty defaults in Compose and `.env.example`).
 - `src/extensions/extensions-transitions.ts`: pure dependency/transition validator enforcing one
   release per package, one owner per loader-native ID (case-fold), exact release pins, full
   proposed-enabled-set validation, reverse dependency/conflict/cycle checks, action field and
@@ -500,10 +546,16 @@ bounded seams delivered so far:
   the bounded watchdog pass, the host drain flag and worker lane accounting. Admission now honours
   drain (`503`), the worker lane ceiling (same `409 ExtensionBusy`) and stamps `deadline_at`;
   migration `0039` adds `attempts` + the watchdog index. No real worker process, filesystem
-  intake/store/journal, inspector or Docker/helper/D-8 effect is invoked.
+  intake/store/journal or Docker/helper/D-8 effect is invoked.
+- **Inspector container (increment 4, flag-off):** the helper `inspect` mode, the
+  `ExtensionsInspectorService` runner and the artifact approval cross-check described above.
+  Real Docker invocation of the inspector image (built helper image + Pi container run) is NOT
+  yet exercised: the runner is unit-tested with the Docker seam mocked, and the helper
+  inspection mode is covered by Rust offline fixtures (`fs-helper/tests/inspect_fixture.rs`).
 
 Not installed yet in Gate B (remaining blockers): real worker/effect dispatch that invokes the
-intake/store/journal/inspector with host dirfds/openat2 and a networkless pinned container,
+intake/store/journal with host dirfds/openat2, the runner from the worker effect path and a real
+Docker/Pi inspector container fixture,
 terminal `PUBLISH_INTENT → SUCCEEDED` inventory projection and durable receipt/checkpoint
 evidence, live refresh-row recheck and 250 ms freshness enforcement at the real effect start;
 real prestart verifier wiring into `assertStartInTx`/lifecycle (enrolled targets stay fail-closed

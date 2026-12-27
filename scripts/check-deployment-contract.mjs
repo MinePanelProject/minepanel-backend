@@ -166,6 +166,8 @@ required(compose, 'SERVER_PLAYER_TELEMETRY_ENABLED: ${SERVER_PLAYER_TELEMETRY_EN
 required(compose, 'SERVER_EXTENSIONS_ENABLED: ${SERVER_EXTENSIONS_ENABLED:-false}', 'extensions master flag-off default');
 required(compose, 'SERVER_EXTENSIONS_WRITES_ENABLED: ${SERVER_EXTENSIONS_WRITES_ENABLED:-false}', 'extensions writes flag-off default');
 required(compose, 'SERVER_EXTENSIONS_CONTROL_DIR: ${SERVER_EXTENSIONS_CONTROL_DIR:-}', 'extensions control dir passthrough');
+required(compose, 'SERVER_EXTENSIONS_STATE_DIR: ${SERVER_EXTENSIONS_STATE_DIR:-}', 'extensions state dir passthrough');
+required(compose, 'EXTENSIONS_INSPECTOR_IMAGE: ${EXTENSIONS_INSPECTOR_IMAGE:-}', 'extensions inspector image passthrough');
 forbidden(compose, 'extensions-v1', 'base compose extension custody mount');
 required(compose, 'SERVER_NOTIFICATIONS_ENABLED: ${SERVER_NOTIFICATIONS_ENABLED:-false}', 'notifications flag passthrough');
 required(compose, 'SERVER_NOTIFICATIONS_SMTP_ENABLED: ${SERVER_NOTIFICATIONS_SMTP_ENABLED:-false}', 'notifications SMTP flag passthrough');

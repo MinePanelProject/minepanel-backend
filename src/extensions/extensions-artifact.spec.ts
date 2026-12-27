@@ -1,7 +1,7 @@
 /* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type */
 import { deflateRawSync } from 'node:zlib';
 import { SUPPORTED_EXTENSION_PROFILES } from './extensions.profiles';
-import { inspectExtensionArtifact } from './extensions-artifact';
+import { inspectExtensionArtifact, verifyExtensionArtifactApproval } from './extensions-artifact';
 
 const PAPER = SUPPORTED_EXTENSION_PROFILES.paper;
 const FABRIC = SUPPORTED_EXTENSION_PROFILES.fabric;
@@ -321,5 +321,92 @@ describe('extensions artifact inspection', () => {
         FABRIC,
       ),
     ).toEqual({ ok: false, reason: 'DESCRIPTOR_UNSUPPORTED' });
+  });
+
+  it('refuses non-ASCII names, file/directory conflicts and duplicate JSON keys', () => {
+    const utf8Name = makeZip([
+      { name: Buffer.from('caf\u00e9.txt', 'utf8'), data: 'x' },
+      { name: 'plugin.yml', data: PLUGIN_YML },
+    ]);
+    expect(inspectExtensionArtifact(utf8Name, PAPER)).toEqual({
+      ok: false,
+      reason: 'ZIP_NAME_INVALID',
+    });
+    expect(
+      inspectExtensionArtifact(
+        makeZip([
+          { name: 'plugin.yml', data: PLUGIN_YML },
+          { name: 'plugin.yml/inner', data: 'x' },
+        ]),
+        PAPER,
+      ),
+    ).toEqual({ ok: false, reason: 'ZIP_PATH_CONFLICT' });
+    const duplicateKeys =
+      '{"schemaVersion":1,"id":"examplemod","id":"other","version":"1.0.0","entrypoints":{"main":["a.B"]}}';
+    expect(inspectExtensionArtifact(fabricZip(duplicateKeys), FABRIC)).toEqual({
+      ok: false,
+      reason: 'DESCRIPTOR_INVALID',
+    });
+  });
+
+  it('validates descriptors against approval/catalog metadata', () => {
+    const paper = inspectExtensionArtifact(paperZip(), PAPER);
+    const fabric = inspectExtensionArtifact(fabricZip(), FABRIC);
+    if (!paper.ok || !fabric.ok) throw new Error('fixture inspection failed');
+    const paperApproval = {
+      profile: PAPER,
+      version: '1.0.0',
+      loaderIds: ['ExamplePlugin'],
+      requires: ['BasePlugin'],
+      conflicts: [],
+    };
+    expect(verifyExtensionArtifactApproval(paper.descriptor, paperApproval)).toEqual({ ok: true });
+    expect(
+      verifyExtensionArtifactApproval(paper.descriptor, { ...paperApproval, profile: FABRIC }),
+    ).toEqual({ ok: false, reason: 'ARTIFACT_PROFILE_MISMATCH' });
+    expect(
+      verifyExtensionArtifactApproval(paper.descriptor, { ...paperApproval, version: '1.0.1' }),
+    ).toEqual({ ok: false, reason: 'ARTIFACT_VERSION_MISMATCH' });
+    expect(
+      verifyExtensionArtifactApproval(paper.descriptor, {
+        ...paperApproval,
+        loaderIds: ['OtherPlugin'],
+      }),
+    ).toEqual({ ok: false, reason: 'ARTIFACT_ID_MISMATCH' });
+    expect(
+      verifyExtensionArtifactApproval(paper.descriptor, { ...paperApproval, requires: [] }),
+    ).toEqual({ ok: false, reason: 'ARTIFACT_DEPENDENCY_MISMATCH' });
+    expect(
+      verifyExtensionArtifactApproval(paper.descriptor, {
+        ...paperApproval,
+        conflicts: ['ExamplePlugin'],
+      }),
+    ).toEqual({ ok: false, reason: 'ARTIFACT_CONFLICT_MISMATCH' });
+    expect(
+      verifyExtensionArtifactApproval(paper.descriptor, {
+        ...paperApproval,
+        requires: ['BasePlugin'],
+        conflicts: ['BasePlugin'],
+      }),
+    ).toEqual({ ok: false, reason: 'ARTIFACT_CONFLICT_MISMATCH' });
+    const fabricApproval = {
+      profile: FABRIC,
+      version: '1.1.0',
+      loaderIds: ['examplemod'],
+      requires: ['basemod'],
+      conflicts: ['badmod'],
+    };
+    expect(verifyExtensionArtifactApproval(fabric.descriptor, fabricApproval)).toEqual({
+      ok: true,
+    });
+    expect(
+      verifyExtensionArtifactApproval(fabric.descriptor, { ...fabricApproval, conflicts: [] }),
+    ).toEqual({ ok: false, reason: 'ARTIFACT_CONFLICT_MISMATCH' });
+    expect(
+      verifyExtensionArtifactApproval(fabric.descriptor, {
+        ...fabricApproval,
+        loaderIds: ['examplemod', 'ExampleMod'],
+      }),
+    ).toEqual({ ok: false, reason: 'ARTIFACT_ID_MISMATCH' });
   });
 });

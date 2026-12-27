@@ -30,7 +30,9 @@ import {
   resolveExtensionsBootSnapshot,
 } from '../src/extensions/extensions.config';
 import { extensionsCorsDelegate, extensionsIngress } from '../src/extensions/extensions.ingress';
+import { SUPPORTED_EXTENSION_PROFILES } from '../src/extensions/extensions.profiles';
 import { ExtensionsDrainState } from '../src/extensions/extensions-drain';
+import { ExtensionsInspectorService } from '../src/extensions/extensions-inspector.service';
 import {
   EXTENSIONS_MAX_OPERATION_ATTEMPTS,
   extensionWorkerSlotKey,
@@ -728,6 +730,32 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       }),
     ).toEqual({ ok: false, refusal: 'WRITES_DISABLED' });
     expect(await fallingBack.runWatchdog()).toEqual({ examined: 0, failed: 0, ambiguous: 0 });
+    writesOffApp.expectDbAndDockerSilent();
+    writesOffApp.expectNoNetwork();
+
+    const inspector = writesOffApp.app.get(ExtensionsInspectorService);
+    const inspectorOperationId = uuid();
+    const inspectorPackageId = uuid();
+    const inspectorSha = 'c'.repeat(64);
+    expect(
+      await inspector.inspectSealedSlot({
+        target: {
+          serverId: fixture.serverId,
+          operationId: inspectorOperationId,
+          packageId: inspectorPackageId,
+          profile: SUPPORTED_EXTENSION_PROFILES.paper,
+          slotPath: `/var/lib/minepanel/extensions-v1/state/${fixture.serverId}/packages/${inspectorPackageId}/${inspectorSha}.jar`,
+          slotBytes: 1024,
+          slotSha256: inspectorSha,
+        },
+        expectation: {
+          version: '1.0.0',
+          loaderIds: ['ExamplePlugin'],
+          requires: [],
+          conflicts: [],
+        },
+      }),
+    ).toEqual({ ok: false, refusal: 'WRITES_DISABLED' });
     writesOffApp.expectDbAndDockerSilent();
     writesOffApp.expectNoNetwork();
 

@@ -1,5 +1,6 @@
 /* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof */
 import { inflateRawSync } from 'node:zlib';
+import { isSupportedExtensionProfile } from './extensions.profiles';
 import {
   EXTENSIONS_MAX_DESCRIPTOR_BYTES,
   EXTENSIONS_MAX_ENTRY_BYTES,
@@ -7,7 +8,7 @@ import {
   EXTENSIONS_MAX_JAR_BYTES,
   EXTENSIONS_MAX_ZIP_ENTRIES,
 } from './extensions.resources';
-import type { ExtensionProfilePin } from './extensions-control';
+import type { ExtensionProfilePin, ExtensionProfileProvider } from './extensions-control';
 import { parseExtensionStrictJson } from './extensions-strict-json';
 
 const VERSION_PATTERN = /^[A-Za-z0-9._+-]{1,64}$/u;
@@ -15,6 +16,32 @@ const LOADER_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/u;
 const FABRIC_ID_PATTERN = /^[a-z][a-z0-9_.-]{0,63}$/u;
 const JAVA_CLASS_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)*$/u;
 const API_VERSION_PATTERN = /^\d+\.\d+(?:\.\d+)?$/u;
+
+/** Inspection limits shared with the networkless helper inspector (design §2/§4). */
+export const EXTENSIONS_ARTIFACT_LIMITS = Object.freeze({
+  maxJarBytes: EXTENSIONS_MAX_JAR_BYTES,
+  maxExpandedBytes: EXTENSIONS_MAX_EXPANDED_BYTES,
+  maxEntryBytes: EXTENSIONS_MAX_ENTRY_BYTES,
+  maxZipEntries: EXTENSIONS_MAX_ZIP_ENTRIES,
+  maxDescriptorBytes: EXTENSIONS_MAX_DESCRIPTOR_BYTES,
+  maxNameBytes: 255,
+  maxYamlKeyLength: 64,
+  eocdMinBytes: 22,
+  eocdCommentMaxBytes: 0xffff,
+  centralHeaderBytes: 46,
+  localHeaderBytes: 30,
+});
+
+/** Entry names are ASCII-only in both the panel library and the helper inspector. */
+const MAX_ENTRY_NAME_BYTES = EXTENSIONS_ARTIFACT_LIMITS.maxNameBytes;
+const MAX_YAML_KEY_LENGTH = EXTENSIONS_ARTIFACT_LIMITS.maxYamlKeyLength;
+const EOCD_MIN_BYTES = EXTENSIONS_ARTIFACT_LIMITS.eocdMinBytes;
+const EOCD_COMMENT_MAX_BYTES = EXTENSIONS_ARTIFACT_LIMITS.eocdCommentMaxBytes;
+const CENTRAL_HEADER_BYTES = EXTENSIONS_ARTIFACT_LIMITS.centralHeaderBytes;
+const LOCAL_HEADER_BYTES = EXTENSIONS_ARTIFACT_LIMITS.localHeaderBytes;
+const DESCRIPTOR_ENTRY_NAMES: ReadonlySet<string> = new Set(['plugin.yml', 'fabric.mod.json']);
+const MANIFEST_ENTRY_NAME = 'META-INF/MANIFEST.MF';
+const NESTED_ARCHIVE_SUFFIXES = ['.jar', '.zip'] as const;
 const hasControlCharacter = (text: string): boolean => {
   for (const character of text) {
     const code = character.codePointAt(0) ?? 0;
@@ -38,7 +65,10 @@ const ZIP64_END_OF_CENTRAL_DIRECTORY = 0x06064b50;
 const FLAG_ENCRYPTED = 0x0001;
 const FLAG_DATA_DESCRIPTOR = 0x0008;
 const FLAG_STRONG_ENCRYPTION = 0x0040;
+const FLAG_DEFLATE_OPTION = 0x0002;
+const FLAG_DEFLATE_OPTION_MAX = 0x0004;
 const FLAG_UTF8 = 0x0800;
+const LOCAL_ALLOWED_FLAGS = FLAG_DEFLATE_OPTION | FLAG_DEFLATE_OPTION_MAX | FLAG_UTF8;
 const MAX_UINT16 = 0xffff;
 const MAX_UINT32 = 0xffffffff;
 const UNIX_SYMLINK_MODE = 0o120000;
@@ -74,16 +104,40 @@ export type ExtensionArtifactRejection =
   | 'DESCRIPTOR_INVALID_UTF8'
   | 'DESCRIPTOR_INVALID'
   | 'DESCRIPTOR_UNSUPPORTED'
-  | 'DESCRIPTOR_MISMATCH';
+  | 'DESCRIPTOR_MISMATCH'
+  | 'ARTIFACT_PROFILE_MISMATCH'
+  | 'ARTIFACT_ID_MISMATCH'
+  | 'ARTIFACT_VERSION_MISMATCH'
+  | 'ARTIFACT_DEPENDENCY_MISMATCH'
+  | 'ARTIFACT_CONFLICT_MISMATCH';
 
 export interface ExtensionArtifactDescriptor {
   readonly kind: 'paper_plugin_yml' | 'fabric_mod_json';
+  readonly profile: ExtensionProfileProvider;
   readonly loaderIds: readonly string[];
   readonly version: string;
   readonly requires: readonly string[];
   readonly conflicts: readonly string[];
   readonly entryClass: string;
 }
+
+/**
+ * Approval/catalog metadata the inspected descriptor must agree with (design
+ * §2: "Check descriptor kind/IDs, required and incompatible dependencies
+ * against the approval"). `requires`/`conflicts` carry the loader-native IDs
+ * provided/conflicted by the approved release pins.
+ */
+export interface ExtensionArtifactApproval {
+  readonly profile: ExtensionProfilePin;
+  readonly version: string;
+  readonly loaderIds: readonly string[];
+  readonly requires: readonly string[];
+  readonly conflicts: readonly string[];
+}
+
+export type ExtensionArtifactApprovalResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: ExtensionArtifactRejection };
 
 export type ExtensionArtifactInspection =
   | {
@@ -137,19 +191,18 @@ interface CentralEntry {
   readonly localHeaderOffset: number;
 }
 
-const decodeEntryName = (nameBytes: Buffer, flags: number): string => {
-  const hasControl = nameBytes.some((byte) => byte === 0 || byte < 0x20 || byte === 0x7f);
-  if (hasControl) fail('ZIP_NAME_INVALID');
-  if ((flags & FLAG_UTF8) === 0 && nameBytes.some((byte) => byte >= 0x80)) {
+/**
+ * Entry names are ASCII-only (0x20..0x7e): NUL, control, DEL and non-ASCII
+ * bytes are refused so no Unicode normalization/case-fold ambiguity can hide a
+ * duplicate or a path separator lookalike. Matches the helper inspector.
+ */
+const decodeEntryName = (nameBytes: Buffer): string => {
+  if (nameBytes.length === 0 || nameBytes.length > MAX_ENTRY_NAME_BYTES) {
     fail('ZIP_NAME_INVALID');
   }
-  let name: string;
-  try {
-    name = new TextDecoder('utf-8', { fatal: true }).decode(nameBytes);
-  } catch {
-    return fail('ZIP_NAME_INVALID');
-  }
-  if (name.length === 0 || name.startsWith('/') || name.includes('\\') || name.includes('\0')) {
+  if (nameBytes.some((byte) => byte < 0x20 || byte > 0x7e)) fail('ZIP_NAME_INVALID');
+  const name = nameBytes.toString('latin1');
+  if (name.startsWith('/') || name.includes('\\') || name.includes('\0')) {
     fail('ZIP_NAME_INVALID');
   }
   if (/^[A-Za-z]:/u.test(name)) fail('ZIP_NAME_INVALID');
@@ -184,10 +237,10 @@ const validateEntryModes = (entry: CentralEntry): 'file' | 'directory' => {
 };
 
 const parseCentralDirectory = (buffer: Buffer): readonly CentralEntry[] => {
-  if (buffer.length < 22) return fail('ZIP_EOCD_INVALID');
-  const minimumEocdOffset = Math.max(0, buffer.length - 22 - MAX_UINT16);
+  if (buffer.length < EOCD_MIN_BYTES) return fail('ZIP_EOCD_INVALID');
+  const minimumEocdOffset = Math.max(0, buffer.length - EOCD_MIN_BYTES - EOCD_COMMENT_MAX_BYTES);
   let eocdOffset = -1;
-  for (let offset = buffer.length - 22; offset >= minimumEocdOffset; offset -= 1) {
+  for (let offset = buffer.length - EOCD_MIN_BYTES; offset >= minimumEocdOffset; offset -= 1) {
     if (buffer.readUInt32LE(offset) === END_OF_CENTRAL_DIRECTORY) {
       eocdOffset = offset;
       break;
@@ -210,14 +263,12 @@ const parseCentralDirectory = (buffer: Buffer): readonly CentralEntry[] => {
   if (centralOffset + centralSize > eocdOffset || centralOffset + centralSize > buffer.length) {
     fail('ZIP_TRUNCATED');
   }
-  if (eocdOffset > 22 && buffer.length > 22) {
-    const commentLength = buffer.readUInt16LE(eocdOffset + 20);
-    if (eocdOffset + 22 + commentLength !== buffer.length) fail('ZIP_EOCD_INVALID');
-  }
+  const commentLength = buffer.readUInt16LE(eocdOffset + 20);
+  if (eocdOffset + EOCD_MIN_BYTES + commentLength !== buffer.length) fail('ZIP_EOCD_INVALID');
   const entries: CentralEntry[] = [];
   let cursor = centralOffset;
   for (let index = 0; index < totalEntries; index += 1) {
-    if (cursor + 46 > buffer.length || cursor >= centralOffset + centralSize) {
+    if (cursor + CENTRAL_HEADER_BYTES > buffer.length || cursor >= centralOffset + centralSize) {
       fail('ZIP_TRUNCATED');
     }
     if (buffer.readUInt32LE(cursor) === ZIP64_END_OF_CENTRAL_DIRECTORY) fail('ZIP64_UNSUPPORTED');
@@ -232,7 +283,7 @@ const parseCentralDirectory = (buffer: Buffer): readonly CentralEntry[] => {
     const commentLength = buffer.readUInt16LE(cursor + 32);
     const externalAttributes = buffer.readUInt32LE(cursor + 38);
     const localHeaderOffset = buffer.readUInt32LE(cursor + 42);
-    const nameStart = cursor + 46;
+    const nameStart = cursor + CENTRAL_HEADER_BYTES;
     const entryEnd = nameStart + nameLength + extraLength + commentLength;
     if (entryEnd > buffer.length || entryEnd > centralOffset + centralSize) {
       fail('ZIP_TRUNCATED');
@@ -246,9 +297,9 @@ const parseCentralDirectory = (buffer: Buffer): readonly CentralEntry[] => {
     ) {
       fail('ZIP64_UNSUPPORTED');
     }
-    if (localHeaderOffset + 30 > buffer.length) fail('ZIP_TRUNCATED');
+    if (localHeaderOffset + LOCAL_HEADER_BYTES > buffer.length) fail('ZIP_TRUNCATED');
     const nameBytes = buffer.subarray(nameStart, nameStart + nameLength);
-    const name = decodeEntryName(nameBytes, flags);
+    const name = decodeEntryName(nameBytes);
     entries.push({
       name,
       nameBytes,
@@ -277,7 +328,8 @@ const validateNameSet = (entries: readonly CentralEntry[]): void => {
     const key = entry.name.normalize('NFKC').toLowerCase();
     if (folded.has(key)) fail('ZIP_CASE_COLLISION');
     folded.add(key);
-    if (entry.name.toLowerCase().endsWith('.jar') || entry.name.toLowerCase().endsWith('.zip')) {
+    const lowered = entry.name.toLowerCase();
+    if (NESTED_ARCHIVE_SUFFIXES.some((suffix) => lowered.endsWith(suffix))) {
       fail('ZIP_NESTED_ARCHIVE');
     }
     if (isDirectoryName(entry.name)) directories.add(entry.name);
@@ -329,10 +381,10 @@ const extractValidateEntries = (
     const localExtraLength = buffer.readUInt16LE(local + 28);
     if (localMethod !== entry.method) fail('ZIP_SIGNATURE_INVALID');
     if ((localFlags & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTION)) !== 0) fail('ZIP_ENCRYPTED');
-    if (localFlags !== (localFlags & (entry.flags | 0x0002 | 0x0004 | 0x0800))) {
+    if (localFlags !== (localFlags & (entry.flags | LOCAL_ALLOWED_FLAGS))) {
       fail('ZIP_SIGNATURE_INVALID');
     }
-    const localNameStart = local + 30;
+    const localNameStart = local + LOCAL_HEADER_BYTES;
     const dataStart = localNameStart + localNameLength + localExtraLength;
     if (dataStart > buffer.length) fail('ZIP_TRUNCATED');
     const localName = buffer.subarray(localNameStart, localNameStart + localNameLength);
@@ -372,12 +424,9 @@ const extractValidateEntries = (
     if (content.length !== entry.uncompressedSize) fail('ZIP_SIZE_MISMATCH');
     if (crc32(content) !== entry.crc) fail('ZIP_CRC_MISMATCH');
     expandedBytes += content.length;
-    if (
-      entry.name === 'plugin.yml' ||
-      entry.name === 'fabric.mod.json' ||
-      entry.name === 'META-INF/MANIFEST.MF'
-    ) {
-      if (entry.name !== 'META-INF/MANIFEST.MF') descriptorPresence += 1;
+    const isDescriptorEntry = DESCRIPTOR_ENTRY_NAMES.has(entry.name);
+    if (isDescriptorEntry || entry.name === MANIFEST_ENTRY_NAME) {
+      if (isDescriptorEntry) descriptorPresence += 1;
       if (descriptors.has(entry.name)) fail('DESCRIPTOR_DUPLICATE');
       if (content.length > EXTENSIONS_MAX_DESCRIPTOR_BYTES) fail('DESCRIPTOR_TOO_LARGE');
       descriptors.set(entry.name, content);
@@ -467,7 +516,7 @@ class StrictYamlParser {
       const separator = this.findMappingSeparator(line.text);
       if (separator < 0) fail('DESCRIPTOR_INVALID');
       const key = line.text.slice(0, separator).trim();
-      if (key.length === 0 || key.length > 64) fail('DESCRIPTOR_INVALID');
+      if (key.length === 0 || key.length > MAX_YAML_KEY_LENGTH) fail('DESCRIPTOR_INVALID');
       if (!/^[A-Za-z0-9_.-]+$/u.test(key)) fail('DESCRIPTOR_INVALID');
       if (key.startsWith('&') || key.startsWith('*') || key.startsWith('!')) {
         fail('DESCRIPTOR_UNSUPPORTED');
@@ -632,6 +681,7 @@ const parsePaperPluginYml = (
   const requires = depends.filter((id) => id.toLowerCase() !== name.toLowerCase());
   return {
     kind: 'paper_plugin_yml',
+    profile: 'paper',
     loaderIds,
     version,
     requires,
@@ -777,12 +827,74 @@ const parseFabricModJson = (
   void minecraft;
   return {
     kind: 'fabric_mod_json',
+    profile: 'fabric',
     loaderIds,
     version: modVersion,
     requires: depends,
     conflicts: breaks,
     entryClass,
   };
+};
+
+const foldedIdSet = (ids: readonly string[]): Set<string> =>
+  new Set(ids.map((id) => id.toLowerCase()));
+
+const isFoldedIdList = (ids: readonly string[], pattern: RegExp): boolean =>
+  ids.every((id) => pattern.test(id)) && foldedIdSet(ids).size === ids.length;
+
+const namedProfileMatches = (
+  profile: ExtensionProfilePin,
+  provider: ExtensionProfileProvider,
+): boolean => profile.provider === provider && isSupportedExtensionProfile(profile);
+
+/**
+ * Descriptor/approval cross-check (design §2 dependency policy). The approval
+ * carries the loader-native IDs it provides, the loader-native IDs supplied by
+ * its exact pinned dependencies (`requires`) and the IDs its explicit
+ * conflicts name (`conflicts`). Every mismatch is a refusal; nothing falls
+ * back to another profile, package or version.
+ */
+export const verifyExtensionArtifactApproval = (
+  descriptor: ExtensionArtifactDescriptor,
+  approval: ExtensionArtifactApproval,
+): ExtensionArtifactApprovalResult => {
+  if (!namedProfileMatches(approval.profile, descriptor.profile)) {
+    return { ok: false, reason: 'ARTIFACT_PROFILE_MISMATCH' };
+  }
+  if (
+    !VERSION_PATTERN.test(approval.version) ||
+    !isFoldedIdList(approval.loaderIds, LOADER_ID_PATTERN) ||
+    !isFoldedIdList(approval.requires, LOADER_ID_PATTERN) ||
+    !isFoldedIdList(approval.conflicts, LOADER_ID_PATTERN)
+  ) {
+    return { ok: false, reason: 'ARTIFACT_ID_MISMATCH' };
+  }
+  if (descriptor.version !== approval.version) {
+    return { ok: false, reason: 'ARTIFACT_VERSION_MISMATCH' };
+  }
+  const descriptorIds = foldedIdSet(descriptor.loaderIds);
+  const approvalIds = foldedIdSet(approval.loaderIds);
+  if (
+    descriptorIds.size !== approvalIds.size ||
+    [...descriptorIds].some((id) => !approvalIds.has(id))
+  ) {
+    return { ok: false, reason: 'ARTIFACT_ID_MISMATCH' };
+  }
+  const approvalRequires = foldedIdSet(approval.requires);
+  const approvalConflicts = foldedIdSet(approval.conflicts);
+  const descriptorRequires = foldedIdSet(descriptor.requires);
+  const descriptorConflicts = foldedIdSet(descriptor.conflicts);
+  for (const id of descriptorRequires) {
+    if (!approvalRequires.has(id)) return { ok: false, reason: 'ARTIFACT_DEPENDENCY_MISMATCH' };
+    if (approvalConflicts.has(id)) return { ok: false, reason: 'ARTIFACT_CONFLICT_MISMATCH' };
+  }
+  for (const id of descriptorConflicts) {
+    if (!approvalConflicts.has(id)) return { ok: false, reason: 'ARTIFACT_CONFLICT_MISMATCH' };
+  }
+  for (const id of approvalConflicts) {
+    if (approvalIds.has(id)) return { ok: false, reason: 'ARTIFACT_CONFLICT_MISMATCH' };
+  }
+  return { ok: true };
 };
 
 export const inspectExtensionArtifact = (

@@ -7,6 +7,7 @@ pub mod download;
 pub mod extract;
 pub mod files;
 pub mod hostverify;
+pub mod inspect;
 pub mod manifest;
 pub mod paths;
 pub mod probe;
