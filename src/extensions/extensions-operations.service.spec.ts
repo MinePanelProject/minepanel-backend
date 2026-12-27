@@ -72,7 +72,11 @@ interface ServiceDoubles {
   readonly eventEmit: jest.Mock;
 }
 
-const buildService = (writesEnabled: boolean, replayRows: unknown[] = []): ServiceDoubles => {
+const buildService = (
+  writesEnabled: boolean,
+  replayRows: unknown[] = [],
+  d8Double?: { verifyTransitionBackup: jest.Mock },
+): ServiceDoubles => {
   const authorize = jest.fn();
   const resolveContext = jest.fn();
   const execute = jest.fn().mockResolvedValue(replayRows);
@@ -111,6 +115,8 @@ const buildService = (writesEnabled: boolean, replayRows: unknown[] = []): Servi
     refresh,
     admission,
     boot(writesEnabled),
+    undefined,
+    d8Double as never,
   );
   return {
     service,
@@ -438,5 +444,201 @@ describe('Gate B operation admission ordering', () => {
     expect(extensionWorkerSlotKey('install-1')).toMatch(/^[0-9a-f]{64}$/u);
     expect(extensionWorkerSlotKey('install-1')).toBe(extensionWorkerSlotKey('install-1'));
     expect(extensionWorkerSlotKey('install-1')).not.toBe(extensionWorkerSlotKey('install-2'));
+  });
+
+  it('gates update/remove/rollback admission on the verified backup receipt and fails closed', async () => {
+    const serverId = uuid();
+    const enrollmentId = uuid();
+    const packageId = uuid();
+    const previousReleaseId = uuid();
+    const nextReleaseId = uuid();
+    const backupId = uuid();
+    const containerId = 'a'.repeat(64);
+    const inventoryRevision = sha(uuid());
+    const catalogSha = sha(uuid());
+    const setRevision = sha(uuid());
+    const profile = {
+      provider: 'paper' as const,
+      minecraftVersion: '1.21.1',
+      loaderVersion: 'paper-133',
+      jvmVersion: 'jdk-25.0.4+7',
+      image:
+        'itzg/minecraft-server:2026.8.2@sha256:efa878ddb49cf5251b2e5f2ad71b08fd2f7236c1f7907433f6697258b31d2ce4',
+      platform: 'linux/arm64',
+    };
+    const context = {
+      provider: 'paper' as const,
+      profile,
+      enrollmentId,
+      bindingGeneration: 'gen-1',
+      setRevision,
+      inventoryRevision,
+      catalogSha256: catalogSha,
+      catalogReleases: [
+        {
+          releaseId: nextReleaseId,
+          packageId,
+          serverIds: [serverId],
+          loaderIds: ['fixture-plugin'],
+          profile,
+          version: '1.1.0',
+          bytes: 1024,
+          sha256: sha('next'),
+          requires: [],
+          conflicts: [],
+          provenance: 'operator-vetted',
+          license: 'MIT',
+        },
+      ],
+      items: [
+        {
+          packageId,
+          releaseId: previousReleaseId,
+          state: 'disabled' as const,
+          predecessorReleaseId: null,
+          predecessorEnabled: null,
+          predecessorBackupId: null,
+          predecessorReceiptSha256: null,
+          protectedUntilBoot: false,
+        },
+      ],
+      hostRecord: {
+        version: 1 as const,
+        installationId: 'install-1',
+        serverId,
+        enrollmentId,
+        state: 'active' as const,
+        recoveryHold: false,
+        bindingGeneration: 'gen-1',
+        attestedAt: '2026-12-27T12:00:00.000Z',
+        profile,
+        containerId,
+        dataBind: { device: '1', inode: '2' },
+        loaderBind: { device: '1', inode: '3' },
+      },
+      targetContainerId: containerId,
+      installationId: 'install-1',
+    };
+
+    for (const refusal of ['BACKUP_REQUIRED', 'CHECKPOINT_REQUIRED', 'PREDECESSOR_PROTECTED']) {
+      const doubles = buildService(true, [], {
+        verifyTransitionBackup: jest.fn().mockResolvedValue({ ok: false, refusal }),
+      });
+      doubles.authorize.mockResolvedValue({
+        provider: 'PAPER',
+        version: '1.21.1',
+        status: 'STOPPED',
+        containerId,
+      });
+      doubles.resolveContext.mockResolvedValue(context);
+      await expect(
+        doubles.service.admit({
+          serverId,
+          userId: uuid(),
+          request: {
+            idempotencyKey: uuid(),
+            inventoryRevision,
+            action: 'update',
+            packageId,
+            releaseId: nextReleaseId,
+            backupId,
+            confirm: true,
+          },
+          refreshToken: 'refresh',
+          requestId: 'unit-request-id',
+        }),
+      ).rejects.toMatchObject({ statusCode: 409, code: 'ExtensionBackupRequired' });
+      expect(doubles.transaction).not.toHaveBeenCalled();
+    }
+
+    // A verified receipt lets the update admission proceed through the tx.
+    const receiptSha = sha('d8-receipt');
+    const verify = jest.fn().mockResolvedValue({
+      ok: true,
+      receipt: { version: 1, operationId: 'seeded-by-service' },
+      receiptSha256: receiptSha,
+      binding: {
+        operationId: uuid(),
+        backupId,
+        packageId,
+        slotReleaseId: previousReleaseId,
+        checkpointReleaseId: previousReleaseId,
+        checkpointDigest: sha('prev'),
+        checkpointBytes: 1024,
+        protectedUntilBoot: false,
+        predecessorReceiptSha256: null,
+        setRevision,
+      },
+      checkedAtMs: Date.now(),
+    });
+    const doubles = buildService(true, [], { verifyTransitionBackup: verify });
+    doubles.authorize.mockResolvedValue({
+      provider: 'PAPER',
+      version: '1.21.1',
+      status: 'STOPPED',
+      containerId,
+    });
+    doubles.resolveContext.mockResolvedValue(context);
+    const txResults: unknown[] = [
+      [], // SET LOCAL lock_timeout
+      [], // SET LOCAL statement_timeout
+      [], // pg_advisory_xact_lock
+      [], // server row lock
+      [], // raced idempotency check
+      [{ status: 'STOPPED', containerId }], // server row
+      [{ enrollmentId, recoveryHold: false }], // enrollment
+      [{ revision: setRevision, verifiedBootGeneration: null }], // set row
+      [
+        {
+          releaseId: previousReleaseId,
+          protectedUntilBoot: false,
+          predecessorReleaseId: null,
+          predecessorBackupId: null,
+          predecessorReceiptSha256: null,
+        },
+      ], // slot row binding recheck
+      [], // hasActiveBackup
+      [], // hasActiveRestore
+      [], // hasActiveFileOperation
+      [], // hasActiveExtensionOperation
+      [], // active actor
+      [{ count: 0 }], // active lane
+      [{ count: 0, retryAfter: 86400 }], // daily cap
+      [{ count: 1 }], // enrolled count
+      [], // insert
+    ];
+    const txExecute = jest.fn(async () => (txResults.length > 0 ? txResults.shift() : []));
+    doubles.transaction.mockImplementation(
+      async (callback: (tx: { execute: jest.Mock }) => Promise<object>) =>
+        callback({ execute: txExecute }),
+    );
+    const result = await doubles.service.admit({
+      serverId,
+      userId: uuid(),
+      request: {
+        idempotencyKey: uuid(),
+        inventoryRevision,
+        action: 'update',
+        packageId,
+        releaseId: nextReleaseId,
+        backupId,
+        confirm: true,
+      },
+      refreshToken: 'refresh',
+      requestId: 'unit-request-id',
+    });
+    expect(result.statusCode).toBe(202);
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledWith(
+      expect.objectContaining({
+        serverId,
+        enrollmentId,
+        packageId,
+        backupId,
+        action: 'update',
+        releaseId: nextReleaseId,
+      }),
+    );
+    expect(doubles.transaction).toHaveBeenCalledTimes(1);
   });
 });

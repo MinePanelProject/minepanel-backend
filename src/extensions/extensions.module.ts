@@ -10,6 +10,7 @@ import { EXTENSIONS_BOOT_SNAPSHOT, type ExtensionsBootSnapshot } from './extensi
 import { ExtensionsController } from './extensions.controller';
 import { ExtensionsService } from './extensions.service';
 import { ExtensionsCustodyService } from './extensions-custody.service';
+import { ExtensionsD8Service } from './extensions-d8.service';
 import { ExtensionsDrainState } from './extensions-drain';
 import { ExtensionsFenceService } from './extensions-fence.service';
 import { ExtensionsInspectorService } from './extensions-inspector.service';
@@ -43,6 +44,7 @@ export class ExtensionsModule {
         ExtensionsWorkerService,
         ExtensionsInspectorService,
         ExtensionsCustodyService,
+        ExtensionsD8Service,
         ExtensionsPrestartService,
         RefreshSessionVerifier,
       ],
@@ -54,6 +56,7 @@ export class ExtensionsModule {
         ExtensionsWorkerService,
         ExtensionsInspectorService,
         ExtensionsCustodyService,
+        ExtensionsD8Service,
         ExtensionsPrestartService,
       ],
     };

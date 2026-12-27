@@ -633,4 +633,50 @@ describe('Gate B drain and worker service refusals (unit)', () => {
     expect(extensionWorkerSlotKey('install-1')).toBe(extensionWorkerSlotKey('install-1'));
     expect(extensionWorkerSlotKey('install-1')).not.toBe(extensionWorkerSlotKey('install-2'));
   });
+
+  it('refuses the effect-capable RUNNING transition without fresh dispatch authorization', async () => {
+    const baseLease = lease({ state: 'PUBLISH_INTENT' });
+    const worker = buildWorker({ writesEnabled: true });
+    expect(await worker.service.advance(baseLease, 'RUNNING')).toEqual({
+      ok: false,
+      refusal: 'OPERATION_STALE',
+    });
+    expect(worker.transaction).not.toHaveBeenCalled();
+
+    const evidence = {
+      operationId: baseLease.operationId,
+      serverId: baseLease.serverId,
+      state: baseLease.state,
+      catalogSha256: 'c'.repeat(64),
+      inventoryRevision: 'd'.repeat(64),
+      checkedAtMs: Date.now(),
+      attempts: baseLease.attempts,
+      incarnation: baseLease.incarnation,
+      receiptSha256: null,
+    };
+    // Stale evidence (older than the 250 ms window) refuses at the boundary.
+    expect(
+      await worker.service.advance(baseLease, 'RUNNING', {
+        ...evidence,
+        checkedAtMs: Date.now() - 251,
+      }),
+    ).toEqual({ ok: false, refusal: 'CATALOG_STALE' });
+    // Evidence for another attempt/incarnation/operation is stale ownership.
+    expect(
+      await worker.service.advance(baseLease, 'RUNNING', { ...evidence, attempts: 2 }),
+    ).toEqual({ ok: false, refusal: 'OPERATION_STALE' });
+    expect(
+      await worker.service.advance(baseLease, 'RUNNING', {
+        ...evidence,
+        incarnation: 'b'.repeat(64),
+      }),
+    ).toEqual({ ok: false, refusal: 'OPERATION_STALE' });
+    expect(await worker.service.advance(baseLease, 'RUNNING', evidence)).toEqual({
+      ok: false,
+      refusal: 'OPERATION_STALE',
+    });
+    expect(worker.transaction).toHaveBeenCalledTimes(1);
+    expect(worker.auditRecord).not.toHaveBeenCalled();
+    expect(worker.eventEmit).not.toHaveBeenCalled();
+  });
 });

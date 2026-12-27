@@ -1,6 +1,6 @@
 /* eslint-disable anti-slop/no-chained-type-assertions, anti-slop/no-known-value-widening, anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, anti-slop/require-safety-comment-for-type-assertion */
 import 'reflect-metadata';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import dns from 'node:dns';
 import fsp from 'node:fs/promises';
@@ -24,11 +24,21 @@ import { DRIZZLE, type DrizzleDB } from '../src/db/db.module';
 import { runProductionMigrations } from '../src/db/migrate';
 import { applyRuntimeGrants, provisionDatabaseRoles } from '../src/db/roles';
 import { DOCKERODE } from '../src/docker/docker.constants';
+import type {
+  ContainerRunEvidence,
+  RestoreContainerInspect,
+  RestoreContainerSpec,
+} from '../src/docker/docker.service';
 import { DockerService } from '../src/docker/docker.service';
 import {
   type ExtensionsBootSnapshot,
   resolveExtensionsBootSnapshot,
 } from '../src/extensions/extensions.config';
+import {
+  buildExtensionD8Receipt,
+  extensionD8ReceiptSha256,
+  parseExtensionD8Receipt,
+} from '../src/extensions/extensions.d8';
 import { extensionsCorsDelegate, extensionsIngress } from '../src/extensions/extensions.ingress';
 import { SUPPORTED_EXTENSION_PROFILES } from '../src/extensions/extensions.profiles';
 import {
@@ -107,6 +117,7 @@ interface FixtureCatalog {
   readonly p1ReleaseId: string;
   readonly p2PackageId: string;
   readonly p2ReleaseId: string;
+  readonly p2bReleaseId: string;
   readonly controlRoot: string;
   readonly controlRoot2: string;
   readonly fixtureParent: string;
@@ -141,7 +152,20 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
   let ipCounter = 0;
   let custodyStateRoot = '/srv/minepanel/extensions-v1/state';
   let custodyInboxRoot = '/srv/minepanel/extensions-v1/inbox';
+  let backupPathHost = '/srv/minepanel/backups';
   const CUSTODY_HELPER_IMAGE = `ghcr.io/minepanelproject/minepanel-fs-helper@sha256:${'c'.repeat(64)}`;
+  const DEFAULT_CONTAINER_INSPECT = {
+    Id: CONTAINER_ID,
+    Name: '/extensions-server',
+    Config: { Image: PROFILE.image },
+    State: {
+      Status: 'running',
+      Running: true,
+      StartedAt: '2026-01-01T00:00:00.000000000Z',
+    },
+    RestartCount: 0,
+  };
+  let containerInspectValue: unknown = DEFAULT_CONTAINER_INSPECT;
 
   const nextIp = (): string => {
     ipCounter += 1;
@@ -156,6 +180,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       SERVER_EXTENSIONS_CONTROL_DIR: snapshot.controlDir ?? '',
       SERVER_EXTENSIONS_STATE_DIR: custodyStateRoot,
       SERVER_EXTENSIONS_INBOX_DIR: custodyInboxRoot,
+      FS_BACKUP_PATH_HOST: backupPathHost,
       EXTENSIONS_INSPECTOR_IMAGE: CUSTODY_HELPER_IMAGE,
       FS_DEPLOYMENT_ID: INSTALLATION_ID,
       SWAGGER_ENABLED: 'true',
@@ -173,17 +198,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
     });
     const ownership = { canAdmit: () => true, ownerEpoch: 1 };
     const containerDouble = {
-      inspect: jest.fn().mockResolvedValue({
-        Id: CONTAINER_ID,
-        Name: '/extensions-server',
-        Config: { Image: PROFILE.image },
-        State: {
-          Status: 'running',
-          Running: true,
-          StartedAt: '2026-01-01T00:00:00.000000000Z',
-        },
-        RestartCount: 0,
-      }),
+      inspect: jest.fn().mockImplementation(async () => containerInspectValue),
       start: jest.fn().mockResolvedValue(undefined),
       remove: jest.fn().mockResolvedValue(undefined),
     };
@@ -311,7 +326,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
     state: 'active',
     recoveryHold: false,
     bindingGeneration: 'gen-1',
-    attestedAt: '2026-12-27T12:00:00.000Z',
+    attestedAt: new Date(Date.now() - 3_600_000).toISOString(),
     profile: PROFILE,
     containerId,
     dataBind: { device: '1', inode: '2' },
@@ -396,6 +411,16 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
     return String(response.body.inventoryRevision);
   };
 
+  // Revision served by one specific app instance (per-root catalog fixtures).
+  const revisionFor = async (instance: BuiltApp): Promise<string> => {
+    const response = await request(instance.app.getHttpServer())
+      .get(basePath())
+      .set('Cookie', fixture.adminCookie)
+      .set('X-Forwarded-For', nextIp());
+    expect(response.status).toBe(200);
+    return String(response.body.inventoryRevision);
+  };
+
   const worker = (): ExtensionsWorkerService => writesOnApp.app.get(ExtensionsWorkerService);
   const catalogWorker = (): ExtensionsWorkerService => catalogApp.app.get(ExtensionsWorkerService);
   const drainState = (): ExtensionsDrainState => writesOnApp.app.get(ExtensionsDrainState);
@@ -409,6 +434,9 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       ifMatch: `"${revision}"`,
       ...options,
     });
+    if (response.status !== 202) {
+      throw new Error(`admit failed: ${response.status} ${JSON.stringify(response.body)}`);
+    }
     expect(response.status).toBe(202);
     return String(response.body.operationId);
   };
@@ -503,7 +531,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
     const journal = await ownerSql<{ count: number }[]>`
       SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations
     `;
-    expect(journal[0]?.count).toBe(40);
+    expect(journal[0]?.count).toBe(41);
     await expect(
       appSql`TRUNCATE server_extension_operations`.then(
         () => false,
@@ -522,6 +550,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
     const p1ReleaseId = uuid();
     const p2PackageId = uuid();
     const p2ReleaseId = uuid();
+    const p2bReleaseId = uuid();
     const basePort = 32000 + Math.floor(Math.random() * 500);
     await ownerSql`
       INSERT INTO users (id, email, username, password_hash, role, status, must_change_password)
@@ -550,7 +579,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       INSERT INTO server_extensions (
         server_id, package_id, release_id, digest, size_bytes, state, live_leaf
       ) VALUES (
-        ${serverId}, ${p2PackageId}, ${p2ReleaseId}, ${sha('p2-bytes')}, 1024, 'disabled',
+        ${serverId}, ${p2PackageId}, ${p2ReleaseId}, ${sha(`${p2ReleaseId}-bytes`)}, 1024, 'disabled',
         ${`mp-${p2PackageId}.jar`}
       )
     `;
@@ -559,16 +588,20 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       releases: [
         releaseFor(p1PackageId, p1ReleaseId, [serverId, secondServerId], 'plugin-p1', '1.0.0'),
         releaseFor(p2PackageId, p2ReleaseId, [serverId], 'plugin-p2', '1.0.0'),
+        releaseFor(p2PackageId, p2bReleaseId, [serverId], 'plugin-p2b', '1.1.0'),
       ],
     };
     const catalogJson = JSON.stringify(catalog);
     const fixtureParent = await fsp.mkdtemp(path.join(os.tmpdir(), 'extensions-gate-bw-'));
     custodyStateRoot = path.join(fixtureParent, 'state');
     custodyInboxRoot = path.join(fixtureParent, 'inbox');
+    backupPathHost = path.join(fixtureParent, 'backups');
     await fsp.mkdir(custodyStateRoot, { mode: 0o700 });
     await fsp.chmod(custodyStateRoot, 0o700);
     await fsp.mkdir(custodyInboxRoot, { mode: 0o711 });
     await fsp.chmod(custodyInboxRoot, 0o711);
+    await fsp.mkdir(backupPathHost, { mode: 0o755 });
+    await fsp.chmod(backupPathHost, 0o755);
     const rootFor = async (name: string): Promise<string> => {
       const root = path.join(fixtureParent, name);
       await fsp.mkdir(root, { mode: 0o750 });
@@ -647,6 +680,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       p1ReleaseId,
       p2PackageId,
       p2ReleaseId,
+      p2bReleaseId,
       controlRoot,
       controlRoot2,
       fixtureParent,
@@ -661,6 +695,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
 
   beforeEach(async () => {
     if (ownerSql !== undefined) await ownerSql`DELETE FROM server_extension_operations`;
+    containerInspectValue = DEFAULT_CONTAINER_INSPECT;
     for (const built of [writesOnApp, writesOffApp, catalogApp]) {
       if (built === undefined) continue;
       built.app.get(ExtensionsReadBudget).reset();
@@ -715,6 +750,194 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       await fsp.rm(fixture.fixtureParent, { recursive: true, force: true }).catch(() => undefined);
     }
   });
+
+  interface D8VerifyOptions {
+    readonly runEvidence?: ContainerRunEvidence;
+    readonly pairRefusal?: string;
+    readonly custodyRefusal?: string;
+  }
+
+  interface D8VerifySpies {
+    readonly createRestoreContainer: jest.SpyInstance;
+    readonly inspectContainerRunEvidence: jest.SpyInstance;
+    readonly removeContainer: jest.SpyInstance;
+    readonly specs: RestoreContainerSpec[];
+    readonly setOptions: (options: D8VerifyOptions) => void;
+    readonly restore: () => void;
+  }
+
+  const stoppedRunEvidence = (
+    serverId: string,
+    containerId: string,
+    offsets: { readonly startedMs?: number; readonly finishedMs?: number } = {},
+  ): ContainerRunEvidence => ({
+    id: containerId,
+    managedLabel: 'true',
+    serverIdLabel: serverId,
+    status: 'exited',
+    running: false,
+    paused: false,
+    restarting: false,
+    dead: false,
+    pid: 0,
+    restartPolicyName: 'no',
+    startedAt: new Date(Date.now() - (offsets.startedMs ?? 120_000)).toISOString(),
+    finishedAt: new Date(Date.now() - (offsets.finishedMs ?? 90_000)).toISOString(),
+  });
+
+  const seedD8Backup = async (
+    serverId: string,
+    containerId: string,
+    offsets: {
+      readonly createdAtMs: number;
+      readonly startedAtMs: number;
+      readonly finishedAtMs: number;
+    },
+  ): Promise<string> => {
+    const id = uuid();
+    const createdAt = new Date(Date.now() - offsets.createdAtMs).toISOString();
+    const startedAt = new Date(Date.now() - offsets.startedAtMs).toISOString();
+    const finishedAt = new Date(Date.now() - offsets.finishedAtMs).toISOString();
+    await ownerSql`
+      INSERT INTO server_backups (
+        id, server_id, actor_id, idempotency_key, container_id_at_claim,
+        minecraft_version_at_claim, archive_budget_bytes, status, deadline_at,
+        created_at, started_at, finished_at, updated_at, archive_bytes, source_bytes,
+        largest_file_bytes, entry_count, archive_sha256, manifest_sha256
+      ) VALUES (
+        ${id}, ${serverId}, ${fixture.adminId}, ${uuid()}, ${containerId},
+        '1.21.1', 20000000000, 'SUCCEEDED', ${finishedAt},
+        ${createdAt}, ${startedAt}, ${finishedAt}, ${finishedAt}, 2048, 4096,
+        1024, 3, ${'c'.repeat(64)}, ${'d'.repeat(64)}
+      )
+    `;
+    return id;
+  };
+
+  const installD8VerifyDoubles = (
+    built: BuiltApp,
+    initial: D8VerifyOptions = {},
+  ): D8VerifySpies => {
+    let options: D8VerifyOptions = initial;
+    const docker = built.app.get(DockerService);
+    const specsById = new Map<string, RestoreContainerSpec>();
+    const specs: RestoreContainerSpec[] = [];
+    let counter = 0;
+    const createSpy = jest
+      .spyOn(docker, 'createRestoreContainer')
+      .mockImplementation(async (spec: RestoreContainerSpec) => {
+        counter += 1;
+        const id = `d8-helper-${counter}`;
+        specsById.set(id, spec);
+        specs.push(spec);
+        return id;
+      });
+    const startSpy = jest.spyOn(docker, 'startContainer').mockResolvedValue(undefined);
+    const waitSpy = jest
+      .spyOn(docker, 'waitRestoreContainer')
+      .mockImplementation(async (id: string) => {
+        const spec = specsById.get(id);
+        const refusal =
+          spec?.cmd[0] === 'verify-pair' ? options.pairRefusal : options.custodyRefusal;
+        return { exitCode: refusal !== undefined ? 1 : 0 };
+      });
+    const inspectRestoreSpy = jest
+      .spyOn(docker, 'inspectRestoreContainer')
+      .mockImplementation(async (id: string): Promise<RestoreContainerInspect> => {
+        const spec = specsById.get(id);
+        if (spec === undefined) throw new Error('unknown helper');
+        return {
+          id,
+          image: spec.image,
+          labels: { ...spec.labels },
+          mounts: spec.binds.map((bind) => {
+            const first = bind.indexOf(':');
+            const last = bind.lastIndexOf(':');
+            return {
+              source: bind.slice(0, first),
+              destination: bind.slice(first + 1, last),
+              rw: bind.slice(last + 1) === 'rw',
+            };
+          }),
+          running: false,
+          status: 'exited',
+          startedAt: '2026-01-01T00:00:00.000000000Z',
+          pid: 0,
+          exitCode: 0,
+        };
+      });
+    const logsSpy = jest
+      .spyOn(docker, 'readRestoreContainerLogs')
+      .mockImplementation(async (id: string) => {
+        const spec = specsById.get(id);
+        if (spec === undefined) throw new Error('unknown helper');
+        const env = spec.env;
+        if (spec.cmd[0] === 'verify-pair') {
+          if (options.pairRefusal !== undefined) {
+            return JSON.stringify({ version: 1, status: 'REFUSED', reason: options.pairRefusal });
+          }
+          return JSON.stringify({
+            version: 1,
+            status: 'OK',
+            policy: env.FS_VERIFY_POLICY,
+            serverId: env.FS_VERIFY_SERVER_ID,
+            backupId: env.FS_VERIFY_BACKUP_ID,
+            enrollmentId: env.FS_VERIFY_ENROLLMENT_ID,
+            operationId: env.FS_VERIFY_OPERATION_ID,
+            archiveBytes: Number(env.FS_VERIFY_ARCHIVE_BYTES),
+            sourceBytes: Number(env.FS_VERIFY_SOURCE_BYTES),
+            largestFileBytes: Number(env.FS_VERIFY_LARGEST_FILE_BYTES),
+            entries: Number(env.FS_VERIFY_ENTRIES),
+            archiveDevice: '10',
+            archiveInode: '11',
+            manifestDevice: '10',
+            manifestInode: '12',
+          });
+        }
+        if (options.custodyRefusal !== undefined) {
+          return JSON.stringify({ version: 1, status: 'REFUSED', reason: options.custodyRefusal });
+        }
+        return JSON.stringify({
+          version: 1,
+          status: 'OK',
+          verb: 'verify',
+          policy: env.FS_CUSTODY_POLICY,
+          serverId: env.FS_CUSTODY_SERVER_ID,
+          enrollmentId: env.FS_CUSTODY_ENROLLMENT_ID,
+          operationId: env.FS_CUSTODY_OPERATION_ID,
+          packageId: env.FS_CUSTODY_PACKAGE_ID,
+          sha256: env.FS_CUSTODY_SHA256,
+          bytes: Number(env.FS_CUSTODY_BYTES),
+          inode: '21',
+          device: '20',
+          store: 'verified',
+        });
+      });
+    const removeSpy = jest.spyOn(docker, 'removeContainer').mockResolvedValue(undefined);
+    const runSpy = jest
+      .spyOn(docker, 'inspectContainerRunEvidence')
+      .mockImplementation(
+        async () => options.runEvidence ?? stoppedRunEvidence(fixture.serverId, CONTAINER_ID),
+      );
+    return {
+      createRestoreContainer: createSpy,
+      inspectContainerRunEvidence: runSpy,
+      removeContainer: removeSpy,
+      specs,
+      setOptions: (next) => {
+        options = next;
+      },
+      restore: () => {
+        createSpy.mockRestore();
+        startSpy.mockRestore();
+        waitSpy.mockRestore();
+        inspectRestoreSpy.mockRestore();
+        logsSpy.mockRestore();
+        removeSpy.mockRestore();
+        runSpy.mockRestore();
+      },
+    };
+  };
 
   it('keeps flag-off uniform 404, zero worker DB work and unchanged capability/Swagger surface', async () => {
     const revision = await currentRevision();
@@ -1577,6 +1800,798 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       inspectSpy.mockRestore();
       logsSpy.mockRestore();
       removeSpy.mockRestore();
+    }
+  });
+
+  const parseStoredReceipt = (value: unknown) => {
+    const raw = typeof value === 'string' ? JSON.parse(value) : value;
+    return parseExtensionD8Receipt(raw);
+  };
+
+  const operationReceipt = async (operationId: string) => {
+    const rows = await ownerSql<
+      { receipt: unknown; sha: string | null; state: string; reason: string | null }[]
+    >`
+      SELECT d8_receipt AS receipt, d8_receipt_sha256 AS sha, state, reason
+      FROM server_extension_operations WHERE id = ${operationId}
+    `;
+    return rows[0];
+  };
+
+  it('verifies D-8 pair evidence at admission and dispatch, persists the receipt and enforces the 250 ms boundary', async () => {
+    const d8 = installD8VerifyDoubles(writesOnApp);
+    try {
+      const backupId = await seedD8Backup(fixture.serverId, CONTAINER_ID, {
+        createdAtMs: 50_000,
+        startedAtMs: 45_000,
+        finishedAtMs: 35_000,
+      });
+      d8.setOptions({
+        runEvidence: stoppedRunEvidence(fixture.serverId, CONTAINER_ID, {
+          startedMs: 120_000,
+          finishedMs: 90_000,
+        }),
+      });
+
+      // No backup row: admission refuses before any helper call, no op row.
+      {
+        const revision = await currentRevision();
+        writesOnApp.app.get(ExtensionsReadBudget).reset();
+        const missing = await postOperation(writesOnApp.app, {
+          idempotencyKey: uuid(),
+          ifMatch: `"${revision}"`,
+          body: {
+            action: 'update',
+            packageId: fixture.p2PackageId,
+            releaseId: fixture.p2bReleaseId,
+            backupId: uuid(),
+            confirm: true,
+          },
+        });
+        expect(missing.status).toBe(409);
+        expect(missing.body).toMatchObject({ statusCode: 409, error: 'ExtensionBackupRequired' });
+        expect(d8.createRestoreContainer).not.toHaveBeenCalled();
+        const count = await ownerSql<{ count: number }[]>`
+          SELECT count(*)::int AS count FROM server_extension_operations
+        `;
+        expect(count[0]?.count).toBe(0);
+      }
+
+      // Changed/missing pair: helper refusal maps to ExtensionBackupRequired.
+      d8.setOptions({
+        runEvidence: stoppedRunEvidence(fixture.serverId, CONTAINER_ID, {
+          startedMs: 120_000,
+          finishedMs: 90_000,
+        }),
+        pairRefusal: 'PAIR_CHANGED',
+      });
+      {
+        const revision = await currentRevision();
+        writesOnApp.app.get(ExtensionsReadBudget).reset();
+        const changed = await postOperation(writesOnApp.app, {
+          idempotencyKey: uuid(),
+          ifMatch: `"${revision}"`,
+          body: {
+            action: 'update',
+            packageId: fixture.p2PackageId,
+            releaseId: fixture.p2bReleaseId,
+            backupId,
+            confirm: true,
+          },
+        });
+        expect(changed.status).toBe(409);
+        expect(changed.body).toMatchObject({ statusCode: 409, error: 'ExtensionBackupRequired' });
+        expect(d8.createRestoreContainer).toHaveBeenCalledTimes(1);
+        expect(d8.removeContainer).toHaveBeenCalledTimes(1);
+      }
+
+      // Valid evidence: admission verifies pair + checkpoint and persists the
+      // bound receipt, then dispatch re-verifies and replaces it.
+      d8.setOptions({
+        runEvidence: stoppedRunEvidence(fixture.serverId, CONTAINER_ID, {
+          startedMs: 120_000,
+          finishedMs: 90_000,
+        }),
+      });
+      d8.createRestoreContainer.mockClear();
+      const specsBeforeAdmission = d8.specs.length;
+      const operationId = await admit({
+        body: {
+          action: 'update',
+          packageId: fixture.p2PackageId,
+          releaseId: fixture.p2bReleaseId,
+          backupId,
+          confirm: true,
+        },
+      });
+      expect(d8.createRestoreContainer).toHaveBeenCalledTimes(2);
+      const admissionSpecs = d8.specs.slice(specsBeforeAdmission);
+      const pairSpec = admissionSpecs[0];
+      const checkpointSpec = admissionSpecs[1];
+      expect(pairSpec?.cmd).toEqual(['verify-pair']);
+      expect(pairSpec?.binds).toEqual([
+        `${backupPathHost}/v1/${fixture.serverId}/${backupId}:/pair:ro`,
+      ]);
+      expect(pairSpec?.env.FS_VERIFY_POLICY).toBe('extensions-d8-verify-v1');
+      expect(pairSpec?.env.FS_VERIFY_SERVER_ID).toBe(fixture.serverId);
+      expect(pairSpec?.env.FS_VERIFY_BACKUP_ID).toBe(backupId);
+      expect(pairSpec?.env.FS_VERIFY_ENROLLMENT_ID).toBe(fixture.enrollmentId);
+      expect(pairSpec?.env.FS_VERIFY_OPERATION_ID).toBe(operationId);
+      expect(checkpointSpec?.cmd).toEqual(['custody', 'verify']);
+      expect(checkpointSpec?.binds).toEqual([`${custodyStateRoot}:/state:rw`]);
+      expect(checkpointSpec?.env.FS_CUSTODY_SHA256).toBe(sha(`${fixture.p2ReleaseId}-bytes`));
+
+      const admittedRow = await operationReceipt(operationId);
+      expect(admittedRow?.state).toBe('ADMITTED');
+      const admittedReceipt = parseStoredReceipt(admittedRow?.receipt);
+      expect(admittedReceipt).not.toBeNull();
+      if (admittedReceipt === null) throw new Error('admitted receipt');
+      expect(admittedReceipt).toMatchObject({
+        serverId: fixture.serverId,
+        enrollmentId: fixture.enrollmentId,
+        operationId,
+        backupId,
+        packageId: fixture.p2PackageId,
+        releaseId: fixture.p2ReleaseId,
+        jarSha256: sha(`${fixture.p2ReleaseId}-bytes`),
+        jarBytes: 1024,
+        containerId: CONTAINER_ID,
+        archiveSha256: 'c'.repeat(64),
+        manifestSha256: 'd'.repeat(64),
+        predecessorReceiptSha256: null,
+      });
+      expect(admittedRow?.sha).toBe(extensionD8ReceiptSha256(admittedReceipt));
+      expect(JSON.stringify(admittedReceipt)).not.toContain(backupPathHost);
+      expect(JSON.stringify(admittedReceipt)).not.toContain('archive.tar.gz');
+
+      const instance = worker();
+      let lease = await claim(instance, operationId);
+      lease = await advanceTo(instance, lease, ['STAGED', 'PUBLISH_INTENT']);
+      const specsBeforeRecheck = d8.specs.length;
+      const rechecked = await instance.recheckDispatch(lease);
+      expect(rechecked.ok).toBe(true);
+      if (!rechecked.ok) throw new Error(`recheck refused: ${rechecked.refusal}`);
+      expect(d8.specs.length).toBe(specsBeforeRecheck + 2);
+      expect(rechecked.evidence.state).toBe('PUBLISH_INTENT');
+      expect(rechecked.evidence.receiptSha256).toMatch(/^[0-9a-f]{64}$/u);
+
+      const dispatchedRow = await operationReceipt(operationId);
+      const dispatchedReceipt = parseStoredReceipt(dispatchedRow?.receipt);
+      expect(dispatchedReceipt).not.toBeNull();
+      if (dispatchedReceipt === null) throw new Error('dispatched receipt');
+      expect(dispatchedReceipt.operationId).toBe(operationId);
+      expect(dispatchedRow?.sha).toBe(rechecked.evidence.receiptSha256);
+      expect(dispatchedRow?.sha).toBe(extensionD8ReceiptSha256(dispatchedReceipt));
+
+      const verifyAudits = await ownerSql<{ metadata: string }[]>`
+        SELECT metadata::text AS metadata FROM audit_log
+        WHERE target_id = ${operationId} AND metadata->>'stage' = 'd8_verify'
+        ORDER BY seq
+      `;
+      expect(verifyAudits.length).toBe(1);
+      expect(verifyAudits[0]?.metadata).not.toContain(rechecked.evidence.receiptSha256 ?? '');
+      expect(verifyAudits[0]?.metadata).not.toContain(sha(`${fixture.p2ReleaseId}-bytes`));
+      expect(verifyAudits[0]?.metadata).not.toContain('c'.repeat(64));
+      expect(verifyAudits[0]?.metadata).not.toContain(backupPathHost);
+      const verifyEvents = await ownerSql<{ count: number }[]>`
+        SELECT count(*)::int AS count FROM system_events
+        WHERE target_id = ${operationId} AND payload->>'stage' = 'd8_verify'
+      `;
+      expect(verifyEvents[0]?.count).toBe(1);
+
+      // Stale evidence refuses the effect-capable boundary with no state/audit change.
+      const auditBefore = await ownerSql<{ count: number }[]>`
+        SELECT count(*)::int AS count FROM audit_log WHERE target_id = ${operationId}
+      `;
+      const stale = await instance.advance(lease, 'RUNNING', {
+        ...rechecked.evidence,
+        checkedAtMs: Date.now() - 10_000,
+      });
+      expect(stale).toEqual({ ok: false, refusal: 'CATALOG_STALE' });
+      expect((await operationReceipt(operationId))?.state).toBe('PUBLISH_INTENT');
+      const auditAfterStale = await ownerSql<{ count: number }[]>`
+        SELECT count(*)::int AS count FROM audit_log WHERE target_id = ${operationId}
+      `;
+      expect(auditAfterStale[0]?.count).toBe(auditBefore[0]?.count);
+
+      // Fresh evidence passes the same boundary.
+      const fresh = await instance.recheckDispatch(lease);
+      expect(fresh.ok).toBe(true);
+      if (!fresh.ok) throw new Error(`fresh refused: ${fresh.refusal}`);
+      const advanced = await instance.advance(lease, 'RUNNING', fresh.evidence);
+      expect(advanced.ok).toBe(true);
+      if (!advanced.ok) throw new Error(`advance refused: ${advanced.refusal}`);
+      expect(advanced.nextLease.state).toBe('RUNNING');
+      expect((await operationReceipt(operationId))?.state).toBe('RUNNING');
+
+      // Changed/missing pair at the real dispatch boundary refuses without
+      // touching the persisted receipt or audit trail.
+      const shaBeforeRefusal = (await operationReceipt(operationId))?.sha;
+      const dispatchAuditBefore = await ownerSql<{ count: number }[]>`
+        SELECT count(*)::int AS count FROM audit_log WHERE target_id = ${operationId}
+      `;
+      d8.setOptions({
+        runEvidence: stoppedRunEvidence(fixture.serverId, CONTAINER_ID, {
+          startedMs: 120_000,
+          finishedMs: 90_000,
+        }),
+        pairRefusal: 'PAIR_MISSING',
+      });
+      expect(await instance.recheckDispatch(advanced.nextLease)).toEqual({
+        ok: false,
+        refusal: 'BACKUP_REQUIRED',
+      });
+      d8.setOptions({
+        runEvidence: stoppedRunEvidence(fixture.serverId, CONTAINER_ID, {
+          startedMs: 120_000,
+          finishedMs: 90_000,
+        }),
+      });
+      expect((await operationReceipt(operationId))?.sha).toBe(shaBeforeRefusal);
+      const dispatchAuditAfter = await ownerSql<{ count: number }[]>`
+        SELECT count(*)::int AS count FROM audit_log WHERE target_id = ${operationId}
+      `;
+      expect(dispatchAuditAfter[0]?.count).toBe(dispatchAuditBefore[0]?.count);
+    } finally {
+      d8.restore();
+    }
+  });
+
+  it('rolls back only a verified historical checkpoint receipt and refuses substitution or missing bytes', async () => {
+    const d8 = installD8VerifyDoubles(writesOnApp);
+    const originalSlot = await ownerSql<
+      {
+        release_id: string;
+        state: string;
+        predecessor_release_id: string | null;
+        predecessor_enabled: boolean | null;
+        predecessor_backup_id: string | null;
+        predecessor_receipt: unknown;
+        predecessor_receipt_sha256: string | null;
+        protected_until_boot: boolean;
+      }[]
+    >`
+      SELECT release_id, state, predecessor_release_id, predecessor_enabled,
+             predecessor_backup_id, predecessor_receipt, predecessor_receipt_sha256,
+             protected_until_boot
+      FROM server_extensions
+      WHERE server_id = ${fixture.serverId} AND package_id = ${fixture.p2PackageId}
+    `;
+    try {
+      const thirtyHours = 30 * 60 * 60 * 1000;
+      const backupId = await seedD8Backup(fixture.serverId, CONTAINER_ID, {
+        createdAtMs: thirtyHours + 60_000,
+        startedAtMs: thirtyHours + 50_000,
+        finishedAtMs: thirtyHours + 40_000,
+      });
+      const historical = buildExtensionD8Receipt({
+        serverId: fixture.serverId,
+        enrollmentId: fixture.enrollmentId,
+        operationId: uuid(),
+        backupId,
+        packageId: fixture.p2PackageId,
+        releaseId: fixture.p2ReleaseId,
+        jarSha256: sha(`${fixture.p2ReleaseId}-bytes`),
+        jarBytes: 1024,
+        minecraftVersion: '1.21.1',
+        bindingGeneration: 'gen-1',
+        containerId: CONTAINER_ID,
+        startedAt: new Date(Date.now() - thirtyHours - 120_000).toISOString(),
+        finishedAt: new Date(Date.now() - thirtyHours - 80_000).toISOString(),
+        archiveSha256: 'c'.repeat(64),
+        manifestSha256: 'd'.repeat(64),
+        archiveBytes: 2048,
+        sourceBytes: 4096,
+        largestFileBytes: 1024,
+        entries: 3,
+        archiveDevice: '10',
+        archiveInode: '11',
+        manifestDevice: '10',
+        manifestInode: '12',
+        predecessorReceiptSha256: null,
+        verifiedAt: new Date(Date.now() - thirtyHours).toISOString(),
+      });
+      if (historical === null) throw new Error('historical receipt');
+      const historicalSha = extensionD8ReceiptSha256(historical);
+      await ownerSql`
+        UPDATE server_extensions
+        SET release_id = ${fixture.p2bReleaseId},
+            predecessor_release_id = ${fixture.p2ReleaseId},
+            predecessor_enabled = false,
+            predecessor_backup_id = ${backupId},
+            predecessor_receipt = ${JSON.stringify(historical)}::text::jsonb,
+            predecessor_receipt_sha256 = ${historicalSha},
+            protected_until_boot = true
+        WHERE server_id = ${fixture.serverId} AND package_id = ${fixture.p2PackageId}
+      `;
+      // Current run evidence is unrelated/invalid for a rollback: the stored
+      // historical receipt is used instead and the current-run check is skipped.
+      d8.setOptions({
+        runEvidence: stoppedRunEvidence(fixture.serverId, CONTAINER_ID, {
+          startedMs: 120_000,
+          finishedMs: 90_000,
+        }),
+      });
+      const operationId = await admit({
+        body: {
+          action: 'rollback',
+          packageId: fixture.p2PackageId,
+          releaseId: fixture.p2ReleaseId,
+          backupId,
+          confirm: true,
+        },
+      });
+      expect(d8.inspectContainerRunEvidence).not.toHaveBeenCalled();
+      expect(d8.createRestoreContainer).toHaveBeenCalledTimes(2);
+      const row = await operationReceipt(operationId);
+      const receipt = parseStoredReceipt(row?.receipt);
+      expect(receipt).not.toBeNull();
+      if (receipt === null) throw new Error('rollback receipt');
+      expect(receipt).toMatchObject({
+        operationId,
+        backupId,
+        packageId: fixture.p2PackageId,
+        releaseId: fixture.p2ReleaseId,
+        jarSha256: sha(`${fixture.p2ReleaseId}-bytes`),
+        jarBytes: 1024,
+        predecessorReceiptSha256: historicalSha,
+      });
+      expect(row?.sha).toBe(extensionD8ReceiptSha256(receipt));
+      expect(row?.sha).not.toBe(historicalSha);
+
+      const instance = worker();
+      let lease = await claim(instance, operationId);
+      lease = await advanceTo(instance, lease, ['STAGED', 'PUBLISH_INTENT']);
+      const rechecked = await instance.recheckDispatch(lease);
+      expect(rechecked.ok).toBe(true);
+      if (!rechecked.ok) throw new Error(`rollback recheck refused: ${rechecked.refusal}`);
+      expect(d8.inspectContainerRunEvidence).not.toHaveBeenCalled();
+      const dispatchedRow = await operationReceipt(operationId);
+      expect(dispatchedRow?.sha).toBe(rechecked.evidence.receiptSha256);
+
+      // Substituted/tampered stored receipt refuses CHECKPOINT_REQUIRED.
+      await ownerSql`
+        UPDATE server_extensions
+        SET predecessor_receipt_sha256 = ${'7'.repeat(64)}
+        WHERE server_id = ${fixture.serverId} AND package_id = ${fixture.p2PackageId}
+      `;
+      {
+        const revision = await currentRevision();
+        writesOnApp.app.get(ExtensionsReadBudget).reset();
+        const createsBefore = d8.createRestoreContainer.mock.calls.length;
+        const tampered = await postOperation(writesOnApp.app, {
+          idempotencyKey: uuid(),
+          ifMatch: `"${revision}"`,
+          body: {
+            action: 'rollback',
+            packageId: fixture.p2PackageId,
+            releaseId: fixture.p2ReleaseId,
+            backupId,
+            confirm: true,
+          },
+        });
+        expect(tampered.status).toBe(409);
+        expect(tampered.body).toMatchObject({ statusCode: 409, error: 'ExtensionBackupRequired' });
+        expect(d8.createRestoreContainer.mock.calls.length).toBe(createsBefore);
+      }
+      await ownerSql`
+        UPDATE server_extensions
+        SET predecessor_receipt_sha256 = ${historicalSha}
+        WHERE server_id = ${fixture.serverId} AND package_id = ${fixture.p2PackageId}
+      `;
+
+      // Missing checkpoint bytes: the custody verify helper refuses.
+      d8.setOptions({
+        runEvidence: stoppedRunEvidence(fixture.serverId, CONTAINER_ID, {
+          startedMs: 120_000,
+          finishedMs: 90_000,
+        }),
+        custodyRefusal: 'STORE_MISSING',
+      });
+      {
+        const revision = await currentRevision();
+        writesOnApp.app.get(ExtensionsReadBudget).reset();
+        const missingBytes = await postOperation(writesOnApp.app, {
+          idempotencyKey: uuid(),
+          ifMatch: `"${revision}"`,
+          body: {
+            action: 'rollback',
+            packageId: fixture.p2PackageId,
+            releaseId: fixture.p2ReleaseId,
+            backupId,
+            confirm: true,
+          },
+        });
+        expect(missingBytes.status).toBe(409);
+        expect(missingBytes.body).toMatchObject({
+          statusCode: 409,
+          error: 'ExtensionBackupRequired',
+        });
+      }
+    } finally {
+      const slot = originalSlot[0];
+      if (slot !== undefined) {
+        await ownerSql`
+          UPDATE server_extensions
+          SET release_id = ${slot.release_id},
+              state = ${slot.state},
+              predecessor_release_id = ${slot.predecessor_release_id},
+              predecessor_enabled = ${slot.predecessor_enabled},
+              predecessor_backup_id = ${slot.predecessor_backup_id},
+              predecessor_receipt = ${slot.predecessor_receipt === null ? null : JSON.stringify(slot.predecessor_receipt)}::text::jsonb,
+              predecessor_receipt_sha256 = ${slot.predecessor_receipt_sha256},
+              protected_until_boot = ${slot.protected_until_boot}
+          WHERE server_id = ${fixture.serverId} AND package_id = ${fixture.p2PackageId}
+        `;
+      }
+      d8.restore();
+    }
+  });
+
+  it('refuses rotated catalogs (atomic and in-place), old revisions after restart and revoked reductions', async () => {
+    const makeRoot = async (name: string, releases: unknown[]): Promise<string> => {
+      const root = path.join(fixture.fixtureParent, name);
+      await fsp.mkdir(root, { mode: 0o750 });
+      await fsp.chmod(root, 0o750);
+      await fsp.mkdir(path.join(root, 'enrollments'), { mode: 0o750 });
+      await fsp.chmod(path.join(root, 'enrollments'), 0o750);
+      await writeControlFile(root, 'deployment.json', {
+        version: 1,
+        installationId: INSTALLATION_ID,
+      });
+      await writeControlFile(root, 'catalog.json', { version: 1, releases });
+      await writeControlFile(
+        root,
+        `enrollments/${fixture.serverId}.json`,
+        hostRecord(fixture.serverId, fixture.enrollmentId, CONTAINER_ID),
+      );
+      await writeControlFile(
+        root,
+        `enrollments/${fixture.secondServerId}.json`,
+        hostRecord(fixture.secondServerId, fixture.secondEnrollmentId, SECOND_CONTAINER_ID),
+      );
+      chownRoot(root);
+      return root;
+    };
+    const writesSnapshotFor = (root: string): ExtensionsBootSnapshot => ({
+      enabled: true,
+      writesRequested: true,
+      writesEnabled: true,
+      controlDir: root,
+      warnings: [],
+    });
+    const releaseP1 = releaseFor(
+      fixture.p1PackageId,
+      fixture.p1ReleaseId,
+      [fixture.serverId],
+      'plugin-p1',
+      '1.0.0',
+    );
+    const releaseP2 = releaseFor(
+      fixture.p2PackageId,
+      fixture.p2ReleaseId,
+      [fixture.serverId],
+      'plugin-p2',
+      '1.0.0',
+    );
+    const releaseP2b = releaseFor(
+      fixture.p2PackageId,
+      fixture.p2bReleaseId,
+      [fixture.serverId],
+      'plugin-p2b',
+      '1.1.0',
+    );
+    const releaseP1Rotated = releaseFor(
+      fixture.p1PackageId,
+      fixture.p1ReleaseId,
+      [fixture.serverId],
+      'plugin-p1',
+      '1.0.1',
+    );
+    const backupId = await seedD8Backup(fixture.serverId, CONTAINER_ID, {
+      createdAtMs: 50_000,
+      startedAtMs: 45_000,
+      finishedAtMs: 35_000,
+    });
+
+    // Atomic rotation between admission and dispatch (disabled-only remove).
+    const rootA = await makeRoot('d8-rotate-atomic', [releaseP1, releaseP2, releaseP2b]);
+    const appA = await buildApp(writesSnapshotFor(rootA));
+    const d8A = installD8VerifyDoubles(appA);
+    try {
+      d8A.setOptions({
+        runEvidence: stoppedRunEvidence(fixture.serverId, CONTAINER_ID, {
+          startedMs: 120_000,
+          finishedMs: 90_000,
+        }),
+      });
+      appA.app.get(ExtensionsReadBudget).reset();
+      const revisionA = await revisionFor(appA);
+      const created = await postOperation(appA.app, {
+        idempotencyKey: uuid(),
+        ifMatch: `"${revisionA}"`,
+        body: { action: 'remove', packageId: fixture.p2PackageId, backupId, confirm: true },
+      });
+      expect(created.status).toBe(202);
+      const operationId = String(created.body.operationId);
+      const instanceA = appA.app.get(ExtensionsWorkerService);
+      let lease = await claim(instanceA, operationId);
+      lease = await advanceTo(instanceA, lease, ['STAGED', 'PUBLISH_INTENT']);
+      restoreOwnership(rootA);
+      const tempPath = path.join(rootA, 'catalog.next');
+      await fsp.writeFile(
+        tempPath,
+        JSON.stringify({ version: 1, releases: [releaseP1Rotated, releaseP2, releaseP2b] }),
+        { mode: 0o440 },
+      );
+      await fsp.chmod(tempPath, 0o440);
+      await fsp.rename(tempPath, path.join(rootA, 'catalog.json'));
+      chownRoot(rootA);
+      const createsBefore = d8A.createRestoreContainer.mock.calls.length;
+      expect(await instanceA.recheckDispatch(lease)).toEqual({
+        ok: false,
+        refusal: 'CATALOG_STALE',
+      });
+      expect(d8A.createRestoreContainer.mock.calls.length).toBe(createsBefore);
+      expect(await instanceA.settlePreEffectRefusal(lease)).toEqual({
+        refusal: 'CATALOG_STALE',
+        settled: true,
+        state: 'FAILED',
+        reason: 'CATALOG_STALE',
+      });
+      const failedRow = await operationReceipt(operationId);
+      expect(failedRow?.state).toBe('FAILED');
+      expect(failedRow?.reason).toBe('CATALOG_STALE');
+    } finally {
+      d8A.restore();
+      await appA.app.close().catch(() => undefined);
+    }
+
+    // In-place rewrite (same inode, new bytes) of the same disabled-only action.
+    const rootB = await makeRoot('d8-rotate-inplace', [releaseP1, releaseP2, releaseP2b]);
+    const appB = await buildApp(writesSnapshotFor(rootB));
+    const d8B = installD8VerifyDoubles(appB);
+    try {
+      d8B.setOptions({
+        runEvidence: stoppedRunEvidence(fixture.serverId, CONTAINER_ID, {
+          startedMs: 120_000,
+          finishedMs: 90_000,
+        }),
+      });
+      appB.app.get(ExtensionsReadBudget).reset();
+      const revisionB = await revisionFor(appB);
+      const created = await postOperation(appB.app, {
+        idempotencyKey: uuid(),
+        ifMatch: `"${revisionB}"`,
+        body: { action: 'remove', packageId: fixture.p2PackageId, backupId, confirm: true },
+      });
+      expect(created.status).toBe(202);
+      const operationId = String(created.body.operationId);
+      const instanceB = appB.app.get(ExtensionsWorkerService);
+      let lease = await claim(instanceB, operationId);
+      lease = await advanceTo(instanceB, lease, ['STAGED', 'PUBLISH_INTENT']);
+      restoreOwnership(rootB);
+      const catalogPath = path.join(rootB, 'catalog.json');
+      const statBefore = await fsp.stat(catalogPath);
+      await fsp.chmod(catalogPath, 0o600);
+      await fsp.writeFile(
+        catalogPath,
+        JSON.stringify({ version: 1, releases: [releaseP1Rotated, releaseP2, releaseP2b] }),
+        { mode: 0o440 },
+      );
+      await fsp.chmod(catalogPath, 0o440);
+      const statAfter = await fsp.stat(catalogPath);
+      expect(statAfter.ino).toBe(statBefore.ino);
+      chownRoot(rootB);
+      expect(await instanceB.recheckDispatch(lease)).toEqual({
+        ok: false,
+        refusal: 'CATALOG_STALE',
+      });
+      expect(await instanceB.settlePreEffectRefusal(lease)).toEqual({
+        refusal: 'CATALOG_STALE',
+        settled: true,
+        state: 'FAILED',
+        reason: 'CATALOG_STALE',
+      });
+    } finally {
+      d8B.restore();
+      await appB.app.close().catch(() => undefined);
+    }
+
+    // Old catalog revision after restart: the operation was admitted under v1,
+    // the restarted app boots with v2 and refuses the stale revision.
+    const rootC = await makeRoot('d8-old-revision', [releaseP1, releaseP2, releaseP2b]);
+    const appC1 = await buildApp(writesSnapshotFor(rootC));
+    const d8C = installD8VerifyDoubles(appC1);
+    const appC2 = await buildApp(writesSnapshotFor(rootC));
+    try {
+      d8C.setOptions({
+        runEvidence: stoppedRunEvidence(fixture.serverId, CONTAINER_ID, {
+          startedMs: 120_000,
+          finishedMs: 90_000,
+        }),
+      });
+      appC1.app.get(ExtensionsReadBudget).reset();
+      const revisionC = await revisionFor(appC1);
+      const created = await postOperation(appC1.app, {
+        idempotencyKey: uuid(),
+        ifMatch: `"${revisionC}"`,
+        body: { action: 'remove', packageId: fixture.p2PackageId, backupId, confirm: true },
+      });
+      expect(created.status).toBe(202);
+      const operationId = String(created.body.operationId);
+      restoreOwnership(rootC);
+      const tempPath = path.join(rootC, 'catalog.next');
+      await fsp.writeFile(
+        tempPath,
+        JSON.stringify({ version: 1, releases: [releaseP1Rotated, releaseP2, releaseP2b] }),
+        { mode: 0o440 },
+      );
+      await fsp.chmod(tempPath, 0o440);
+      await fsp.rename(tempPath, path.join(rootC, 'catalog.json'));
+      chownRoot(rootC);
+      const restarted = appC2.app.get(ExtensionsWorkerService);
+      let lease = await claim(restarted, operationId);
+      lease = await advanceTo(restarted, lease, ['STAGED', 'PUBLISH_INTENT']);
+      expect(await restarted.recheckDispatch(lease)).toEqual({
+        ok: false,
+        refusal: 'CATALOG_STALE',
+      });
+      expect(await restarted.settlePreEffectRefusal(lease)).toEqual({
+        refusal: 'CATALOG_STALE',
+        settled: true,
+        state: 'FAILED',
+        reason: 'CATALOG_STALE',
+      });
+    } finally {
+      d8C.restore();
+      await appC1.app.close().catch(() => undefined);
+      await appC2.app.close().catch(() => undefined);
+    }
+
+    // Revoked reduction: a catalog without the p1 approval refuses to publish
+    // while p1 stays enabled, refuses install of the revoked release, and
+    // allows removing the revoked disabled package with verified evidence.
+    const rootD = await makeRoot('d8-revoked', [releaseP2, releaseP2b]);
+    const appD = await buildApp(writesSnapshotFor(rootD));
+    const d8D = installD8VerifyDoubles(appD);
+    try {
+      d8D.setOptions({
+        runEvidence: stoppedRunEvidence(fixture.serverId, CONTAINER_ID, {
+          startedMs: 120_000,
+          finishedMs: 90_000,
+        }),
+      });
+      // Install of the revoked release is refused before any worker work; the
+      // package is absent here so the refusal is the missing approval, not a
+      // PACKAGE_EXISTS transition.
+      {
+        const revision = await revisionFor(appD);
+        appD.app.get(ExtensionsReadBudget).reset();
+        const revokedInstall = await postOperation(appD.app, {
+          idempotencyKey: uuid(),
+          ifMatch: `"${revision}"`,
+          body: {
+            action: 'install',
+            packageId: fixture.p1PackageId,
+            releaseId: fixture.p1ReleaseId,
+            confirm: true,
+          },
+        });
+        expect(revokedInstall.status).toBe(409);
+        expect(revokedInstall.body).toMatchObject({
+          statusCode: 409,
+          error: 'ExtensionApprovalRequired',
+        });
+      }
+      await ownerSql`
+        INSERT INTO server_extensions (
+          server_id, package_id, release_id, digest, size_bytes, state, live_leaf
+        ) VALUES (
+          ${fixture.serverId}, ${fixture.p1PackageId}, ${fixture.p1ReleaseId},
+          ${sha(`${fixture.p1ReleaseId}-bytes`)}, 1024, 'enabled', ${`mp-${fixture.p1PackageId}.jar`}
+        )
+      `;
+      // Cannot remove p2 while the revoked enabled p1 remains in the set.
+      {
+        const revision = await revisionFor(appD);
+        appD.app.get(ExtensionsReadBudget).reset();
+        const blocked = await postOperation(appD.app, {
+          idempotencyKey: uuid(),
+          ifMatch: `"${revision}"`,
+          body: { action: 'remove', packageId: fixture.p2PackageId, backupId, confirm: true },
+        });
+        expect(blocked.status).toBe(409);
+        expect(blocked.body).toMatchObject({ statusCode: 409, error: 'ExtensionApprovalRequired' });
+      }
+      // Removing the revoked p1 package (disabled-only outcome after removal) succeeds.
+      {
+        const revision = await revisionFor(appD);
+        appD.app.get(ExtensionsReadBudget).reset();
+        const removed = await postOperation(appD.app, {
+          idempotencyKey: uuid(),
+          ifMatch: `"${revision}"`,
+          body: { action: 'remove', packageId: fixture.p1PackageId, backupId, confirm: true },
+        });
+        expect(removed.status).toBe(202);
+      }
+    } finally {
+      await ownerSql`
+        DELETE FROM server_extensions
+        WHERE server_id = ${fixture.serverId} AND package_id = ${fixture.p1PackageId}
+      `;
+      d8D.restore();
+      await appD.app.close().catch(() => undefined);
+    }
+  });
+
+  it('verifies D-8 pairs for another target while the real helper flock is held with no extra 503', async () => {
+    const lockDir = path.join(backupPathHost, '.ops');
+    await fsp.mkdir(lockDir, { recursive: true, mode: 0o750 });
+    const lockPath = path.join(lockDir, 'helper.lock');
+    await fsp.writeFile(lockPath, '', { mode: 0o600 });
+    const holder = spawn('flock', ['-n', lockPath, 'sleep', '30'], { stdio: 'ignore' });
+    const d8 = installD8VerifyDoubles(writesOnApp);
+    try {
+      // Wait until the real flock is held.
+      let held = false;
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        if (holder.exitCode !== null) break;
+        try {
+          execFileSync('flock', ['-n', lockPath, 'true'], { stdio: 'ignore' });
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        } catch {
+          held = true;
+          break;
+        }
+      }
+      expect(held).toBe(true);
+      expect(holder.exitCode).toBeNull();
+
+      const backupId = await seedD8Backup(fixture.serverId, CONTAINER_ID, {
+        createdAtMs: 50_000,
+        startedAtMs: 45_000,
+        finishedAtMs: 35_000,
+      });
+      d8.setOptions({
+        runEvidence: stoppedRunEvidence(fixture.serverId, CONTAINER_ID, {
+          startedMs: 120_000,
+          finishedMs: 90_000,
+        }),
+      });
+      const specsBefore = d8.specs.length;
+      const created = await (async () => {
+        const revision = await currentRevision();
+        writesOnApp.app.get(ExtensionsReadBudget).reset();
+        return postOperation(writesOnApp.app, {
+          idempotencyKey: uuid(),
+          ifMatch: `"${revision}"`,
+          body: {
+            action: 'update',
+            packageId: fixture.p2PackageId,
+            releaseId: fixture.p2bReleaseId,
+            backupId,
+            confirm: true,
+          },
+        });
+      })();
+      expect(created.status).toBe(202);
+      expect(holder.exitCode).toBeNull();
+      const specs = d8.specs.slice(specsBefore);
+      expect(specs.length).toBe(2);
+      const pairSpec = specs[0];
+      expect(pairSpec?.binds).toEqual([
+        `${backupPathHost}/v1/${fixture.serverId}/${backupId}:/pair:ro`,
+      ]);
+      expect(pairSpec?.binds.join(',')).not.toContain('.ops');
+      expect(pairSpec?.cmd).toEqual(['verify-pair']);
+      expect(specs[1]?.binds.join(',')).not.toContain('.ops');
+    } finally {
+      if (holder.exitCode === null) {
+        holder.kill('SIGKILL');
+        await new Promise((resolve) => holder.once('exit', resolve));
+      }
+      d8.restore();
     }
   });
 });

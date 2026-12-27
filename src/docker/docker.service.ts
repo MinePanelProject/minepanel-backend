@@ -245,6 +245,22 @@ export type ContainerInspectState = {
   oomKilled: boolean;
 };
 
+/** Narrow run-evidence projection for Item 14 D-8 backup proof (design §3). */
+export type ContainerRunEvidence = {
+  id: string;
+  managedLabel: string | null;
+  serverIdLabel: string | null;
+  status: string;
+  running: boolean;
+  paused: boolean;
+  restarting: boolean;
+  dead: boolean;
+  pid: number;
+  restartPolicyName: string;
+  startedAt: string;
+  finishedAt: string;
+};
+
 export type RestoreContainerSpec = {
   name: string;
   image: string;
@@ -1876,6 +1892,51 @@ export class DockerService {
         finishedAt: info.State?.FinishedAt ?? '',
         exitCode: info.State?.ExitCode ?? 0,
         oomKilled: info.State?.OOMKilled ?? false,
+      };
+    } catch (error) {
+      this.handleDockerError(error, 'container');
+    }
+  }
+
+  /**
+   * Bounded run-evidence inspect for Item 14 D-8 backup proof (design §3):
+   * returns only the managed labels, run state tuple, restart policy and PID
+   * needed by `evaluateD8BackupEvidence`. No env, paths or config is read.
+   */
+  async inspectContainerRunEvidence(containerId: string): Promise<ContainerRunEvidence> {
+    try {
+      // SAFETY: Dockerode Container.inspect returns the documented Docker
+      // inspect object; only the named optional fields below are read.
+      const info = (await this.docker.getContainer(containerId).inspect()) as {
+        Id?: string;
+        Config?: { Labels?: Record<string, string> };
+        HostConfig?: { RestartPolicy?: { Name?: string } };
+        State?: {
+          Status?: string;
+          Running?: boolean;
+          Paused?: boolean;
+          Restarting?: boolean;
+          Dead?: boolean;
+          Pid?: number;
+          StartedAt?: string;
+          FinishedAt?: string;
+        };
+      };
+      const labels = info.Config?.Labels ?? {};
+      const state = info.State ?? {};
+      return {
+        id: info.Id ?? '',
+        managedLabel: labels['minepanel.managed'] ?? null,
+        serverIdLabel: labels['minepanel.server-id'] ?? null,
+        status: state.Status ?? '',
+        running: state.Running ?? false,
+        paused: state.Paused ?? false,
+        restarting: state.Restarting ?? false,
+        dead: state.Dead ?? false,
+        pid: state.Pid ?? 0,
+        restartPolicyName: info.HostConfig?.RestartPolicy?.Name ?? '',
+        startedAt: state.StartedAt ?? '',
+        finishedAt: state.FinishedAt ?? '',
       };
     } catch (error) {
       this.handleDockerError(error, 'container');

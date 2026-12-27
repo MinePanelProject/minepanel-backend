@@ -637,7 +637,10 @@ describe('Minecraft account linking Gate A (PostgreSQL 16 e2e)', () => {
         (entry) =>
           !entry.tag.startsWith('0035_') &&
           !entry.tag.startsWith('0036_') &&
-          !entry.tag.startsWith('0037_'),
+          !entry.tag.startsWith('0037_') &&
+          !entry.tag.startsWith('0038_') &&
+          !entry.tag.startsWith('0039_') &&
+          !entry.tag.startsWith('0040_'),
       );
       const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'item12-pre0035-'));
       try {

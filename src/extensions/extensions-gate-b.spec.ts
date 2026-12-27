@@ -682,3 +682,100 @@ describe('Gate B intake, journal and prestart preflight', () => {
     }
   });
 });
+
+describe('Gate B predecessor protection and checkpoint inheritance', () => {
+  it('protects predecessor checkpoints until verified boot and lets rollback consume them', () => {
+    const serverId = uuid();
+    const packageId = uuid();
+    const currentRelease = releaseFor(packageId, { serverIds: [serverId] });
+    const nextRelease = releaseFor(packageId, { serverIds: [serverId] });
+    const backupId = uuid();
+    const receipt = sha();
+    const protectedSlot = slotFor(packageId, currentRelease.releaseId, {
+      state: 'disabled',
+      predecessorReleaseId: currentRelease.releaseId,
+      predecessorEnabled: false,
+      predecessorBackupId: backupId,
+      predecessorReceiptSha256: receipt,
+      protectedUntilBoot: true,
+    });
+    for (const action of ['update', 'remove'] as const) {
+      const mutableInput = {
+        ...baseInput({
+          serverId,
+          action,
+          packageId,
+          items: [protectedSlot],
+          approvedReleases: [currentRelease, nextRelease],
+        }),
+        backupId,
+        backupReceiptSha256: sha(),
+      };
+      if (action === 'update') {
+        Object.assign(mutableInput, { releaseId: nextRelease.releaseId });
+      }
+      const input: ExtensionTransitionInput = mutableInput;
+      expect(evaluateExtensionTransition(input)).toEqual({
+        ok: false,
+        reasons: ['PREDECESSOR_PROTECTED'],
+      });
+    }
+    const updateOk = evaluateExtensionTransition({
+      ...baseInput({
+        serverId,
+        action: 'update',
+        packageId,
+        items: [slotFor(packageId, currentRelease.releaseId)],
+        approvedReleases: [currentRelease, nextRelease],
+      }),
+      releaseId: nextRelease.releaseId,
+      backupId,
+      backupReceiptSha256: receipt,
+    });
+    expect(updateOk.ok).toBe(true);
+    if (updateOk.ok) {
+      expect(updateOk.nextSlot).toMatchObject({
+        predecessorReleaseId: currentRelease.releaseId,
+        predecessorBackupId: backupId,
+        predecessorReceiptSha256: receipt,
+        protectedUntilBoot: true,
+      });
+    }
+    // Rollback is the explicit exception: it consumes the protected checkpoint.
+    const rollback = evaluateExtensionTransition({
+      ...baseInput({
+        serverId,
+        action: 'rollback',
+        packageId,
+        items: [protectedSlot],
+        approvedReleases: [currentRelease, nextRelease],
+      }),
+      releaseId: currentRelease.releaseId,
+      backupId,
+    });
+    expect(rollback.ok).toBe(true);
+    if (rollback.ok) {
+      expect(rollback.nextSlot).toMatchObject({
+        releaseId: currentRelease.releaseId,
+        predecessorReleaseId: null,
+        protectedUntilBoot: false,
+      });
+    }
+    // enable/disable inherit the protection flag unchanged.
+    const enabledSlot = slotFor(packageId, currentRelease.releaseId, {
+      state: 'enabled',
+      protectedUntilBoot: true,
+    });
+    const disable = evaluateExtensionTransition({
+      ...baseInput({
+        serverId,
+        action: 'disable',
+        packageId,
+        items: [enabledSlot],
+        approvedReleases: [currentRelease],
+      }),
+    });
+    expect(disable.ok).toBe(true);
+    if (disable.ok) expect(disable.nextSlot.protectedUntilBoot).toBe(true);
+  });
+});

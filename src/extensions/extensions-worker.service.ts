@@ -32,6 +32,7 @@ import {
   type ExtensionsBootSnapshot,
   resolveExtensionsBootSnapshot,
 } from './extensions.config';
+import type { ExtensionD8Receipt } from './extensions.d8';
 import { ExtensionDomainError } from './extensions.errors';
 import { evaluateExtensionDispatchResources } from './extensions.resources';
 import {
@@ -40,6 +41,8 @@ import {
   ExtensionsService,
 } from './extensions.service';
 import { isCanonicalExtensionUuid } from './extensions-control';
+import type { ExtensionD8VerificationRefusal } from './extensions-d8.service';
+import { ExtensionsD8Service } from './extensions-d8.service';
 import {
   canFailPreEffect,
   dispatchRefusalForCustody,
@@ -49,6 +52,7 @@ import {
   type ExtensionDispatchRefusal,
   evaluateExtensionOperationLease,
   evaluateWorkerTransition,
+  isDispatchEvidenceFresh,
 } from './extensions-dispatch';
 import { ExtensionsDrainState } from './extensions-drain';
 import { ExtensionsFenceService } from './extensions-fence.service';
@@ -77,6 +81,7 @@ interface MutableDispatchTransitionInput {
   packageId: string;
   releaseId?: string;
   backupId?: string;
+  backupReceiptSha256?: string;
   items: ExtensionTransitionInput['items'];
   approvedReleases: ExtensionTransitionInput['approvedReleases'];
 }
@@ -119,6 +124,7 @@ export type ExtensionTransitionRefusal =
   | 'HOST_CUSTODY'
   | 'TARGET_CHANGED'
   | 'TARGET_BUSY'
+  | 'CATALOG_STALE'
   | 'UNKNOWN';
 
 export type ExtensionTransitionOutcome =
@@ -133,16 +139,24 @@ export type ExtensionTransitionOutcome =
     }
   | { readonly ok: false; readonly refusal: ExtensionTransitionRefusal };
 
+export interface ExtensionDispatchEvidence {
+  readonly operationId: string;
+  readonly serverId: string;
+  readonly state: ExtensionOperationState;
+  readonly catalogSha256: string;
+  readonly inventoryRevision: string;
+  readonly checkedAtMs: number;
+  readonly attempts: number;
+  readonly incarnation: string;
+  readonly receiptSha256: string | null;
+}
+
+export type ExtensionDispatchAuthorization = ExtensionDispatchEvidence;
+
 export type ExtensionDispatchRecheck =
   | {
       readonly ok: true;
-      readonly evidence: {
-        readonly operationId: string;
-        readonly catalogSha256: string;
-        readonly inventoryRevision: string;
-        readonly checkedAtMs: number;
-        readonly attempts: number;
-      };
+      readonly evidence: ExtensionDispatchEvidence;
     }
   | { readonly ok: false; readonly refusal: ExtensionDispatchRefusal };
 
@@ -221,6 +235,8 @@ export class ExtensionsWorkerService {
     boot?: ExtensionsBootSnapshot,
     @Optional()
     private readonly admission?: RconAdmissionService,
+    @Optional()
+    private readonly d8?: ExtensionsD8Service,
   ) {
     this.boot = boot ?? resolveExtensionsBootSnapshot(configService);
   }
@@ -353,6 +369,7 @@ export class ExtensionsWorkerService {
   async advance(
     lease: ExtensionWorkerLease,
     to: ExtensionAdvanceTarget,
+    authorization?: ExtensionDispatchAuthorization,
   ): Promise<ExtensionTransitionOutcome> {
     if (!this.boot.writesEnabled) return { ok: false, refusal: 'WRITES_DISABLED' };
     if (!isCanonicalExtensionUuid(lease.operationId)) {
@@ -364,6 +381,10 @@ export class ExtensionsWorkerService {
       lease.state !== 'RUNNING'
     ) {
       return { ok: false, refusal: 'INVALID_TRANSITION' };
+    }
+    if (to === 'RUNNING') {
+      const check = this.checkDispatchAuthorization(lease, authorization, Date.now());
+      if (check !== null) return { ok: false, refusal: check };
     }
     try {
       return await this.db.transaction(async (tx) => {
@@ -378,6 +399,13 @@ export class ExtensionsWorkerService {
         if (!ownership.ok) return { ok: false as const, refusal: ownership.refusal };
         const transition = evaluateWorkerTransition(row.state, to);
         if (!transition.ok) return { ok: false as const, refusal: transition.refusal };
+        if (to === 'RUNNING') {
+          // The effect-capable boundary re-checks the dispatch evidence after
+          // the locks are held: evidence older than 250 ms refuses without any
+          // effect or state write.
+          const check = this.checkDispatchAuthorization(lease, authorization, Date.now());
+          if (check !== null) return { ok: false as const, refusal: check };
+        }
         if (to !== 'SUCCEEDED') {
           const gate = await this.assertTargetAdvanceableInTx(tx, row);
           if (gate !== null) return { ok: false as const, refusal: gate };
@@ -485,8 +513,12 @@ export class ExtensionsWorkerService {
    * release approval (via the shared resolver and transition evaluator),
    * enrollment/custody hold, target server stopped state and container
    * identity, active slot ownership and host + worker lane counters through
-   * the Gate A resource seam. Fails closed with typed refusal codes. No
-   * Docker, helper or network call happens here.
+   * the Gate A resource seam. For update/remove/rollback it also runs the
+   * dispatch-time D-8 evidence + narrow pair-dirfd verification (outside any
+   * SQL lock), persists the verified receipt bound to the operation under the
+   * same-server reservation, and re-reads the final policy/approval snapshot
+   * right before returning so the 250 ms freshness rule is enforced at this
+   * real check boundary (and again at the effect-capable `RUNNING` transition).
    */
   async recheckDispatch(lease: ExtensionWorkerLease): Promise<ExtensionDispatchRecheck> {
     if (!this.boot.writesEnabled) return { ok: false, refusal: 'WRITES_DISABLED' };
@@ -494,7 +526,6 @@ export class ExtensionsWorkerService {
       return { ok: false, refusal: 'OPERATION_STALE' };
     }
     if (this.drain.isDrained()) return { ok: false, refusal: 'HOST_DRAIN' };
-    const checkedAtMs = Date.now();
     let row: OperationRow | undefined;
     try {
       const rows = await this.db.execute<OperationRowRecord>(
@@ -630,6 +661,36 @@ export class ExtensionsWorkerService {
     };
     if (row.releaseId !== null) transitionInput.releaseId = row.releaseId;
     if (row.backupId !== null) transitionInput.backupId = row.backupId;
+
+    let verifiedReceipt: ExtensionD8Receipt | null = null;
+    let verifiedReceiptSha256: string | null = null;
+    if (action === 'update' || action === 'remove' || action === 'rollback') {
+      if (row.backupId === null || this.d8 === undefined) {
+        return { ok: false, refusal: 'BACKUP_REQUIRED' };
+      }
+      const verifyInput = {
+        operationId: row.id,
+        serverId: row.serverId,
+        enrollmentId: row.enrollmentId,
+        packageId: row.packageId,
+        backupId: row.backupId,
+        action,
+        record: context.hostRecord,
+        approvedReleases: context.catalogReleases,
+      };
+      if (row.releaseId !== null) {
+        Object.assign(verifyInput, { releaseId: row.releaseId });
+      }
+      const verified = await this.d8.verifyTransitionBackup(verifyInput);
+      if (!verified.ok) {
+        return { ok: false, refusal: this.d8Refusal(verified.refusal) };
+      }
+      verifiedReceipt = verified.receipt;
+      verifiedReceiptSha256 = verified.receiptSha256;
+      if (action !== 'rollback') {
+        transitionInput.backupReceiptSha256 = verified.receiptSha256;
+      }
+    }
     const transition = evaluateExtensionTransition(transitionInput);
     if (!transition.ok) {
       return { ok: false, refusal: dispatchRefusalForTransition(transition.reasons) };
@@ -649,16 +710,169 @@ export class ExtensionsWorkerService {
     const resourceRefusal = dispatchRefusalForResources(resources);
     if (resourceRefusal !== null) return { ok: false, refusal: resourceRefusal };
 
+    // Final policy/approval/custody read after every helper/Docker call; the
+    // 250 ms freshness window starts when this final read begins and is
+    // enforced right here and again at the effect-capable `RUNNING` transition.
+    const checkedAtMs = Date.now();
+    let finalContext: ExtensionMutationContext;
+    try {
+      finalContext = await this.extensions.resolveMutationContext(row.serverId, caller);
+    } catch (error) {
+      return { ok: false, refusal: this.contextRefusal(error) };
+    }
+    if (!isDispatchEvidenceFresh(checkedAtMs, Date.now())) {
+      return { ok: false, refusal: 'CATALOG_STALE' };
+    }
+    if (finalContext.catalogSha256 !== row.catalogRevision) {
+      return { ok: false, refusal: 'CATALOG_STALE' };
+    }
+    if (finalContext.targetContainerId !== row.targetContainerId) {
+      return { ok: false, refusal: 'TARGET_CHANGED' };
+    }
+    if (finalContext.enrollmentId !== row.enrollmentId) {
+      return { ok: false, refusal: 'HOST_CUSTODY' };
+    }
+    if (finalContext.inventoryRevision !== context.inventoryRevision) {
+      return { ok: false, refusal: 'TARGET_CHANGED' };
+    }
+
+    if (verifiedReceipt !== null && verifiedReceiptSha256 !== null) {
+      const persisted = await this.persistD8Receipt(
+        lease,
+        row,
+        verifiedReceipt,
+        verifiedReceiptSha256,
+      );
+      if (persisted !== null) return { ok: false, refusal: persisted };
+      if (!isDispatchEvidenceFresh(checkedAtMs, Date.now())) {
+        return { ok: false, refusal: 'CATALOG_STALE' };
+      }
+    }
+
     return {
       ok: true,
       evidence: {
         operationId: row.id,
-        catalogSha256: context.catalogSha256,
-        inventoryRevision: context.inventoryRevision,
+        serverId: row.serverId,
+        state: row.state,
+        catalogSha256: finalContext.catalogSha256,
+        inventoryRevision: finalContext.inventoryRevision,
         checkedAtMs,
         attempts: row.attempts,
+        incarnation: lease.incarnation,
+        receiptSha256: verifiedReceiptSha256,
       },
     };
+  }
+
+  private d8Refusal(refusal: ExtensionD8VerificationRefusal): ExtensionDispatchRefusal {
+    if (
+      refusal === 'BACKUP_REQUIRED' ||
+      refusal === 'CHECKPOINT_REQUIRED' ||
+      refusal === 'PREDECESSOR_PROTECTED'
+    ) {
+      return 'BACKUP_REQUIRED';
+    }
+    if (refusal === 'HOST_CUSTODY') return 'HOST_CUSTODY';
+    if (refusal === 'APPROVAL_REQUIRED') return 'APPROVAL_REQUIRED';
+    if (refusal === 'WRITES_DISABLED') return 'WRITES_DISABLED';
+    if (refusal === 'INVALID_REQUEST') return 'TARGET_CHANGED';
+    return 'CATALOG_UNAVAILABLE';
+  }
+
+  private checkDispatchAuthorization(
+    lease: ExtensionWorkerLease,
+    authorization: ExtensionDispatchAuthorization | undefined,
+    nowMs: number,
+  ): ExtensionTransitionRefusal | null {
+    if (authorization === undefined) return 'OPERATION_STALE';
+    if (
+      authorization.operationId !== lease.operationId ||
+      authorization.serverId !== lease.serverId ||
+      authorization.state !== lease.state ||
+      authorization.attempts !== lease.attempts ||
+      authorization.incarnation !== lease.incarnation
+    ) {
+      return 'OPERATION_STALE';
+    }
+    if (!isDispatchEvidenceFresh(authorization.checkedAtMs, nowMs)) {
+      return 'CATALOG_STALE';
+    }
+    return null;
+  }
+
+  /**
+   * Persists the verified D-8 receipt bound to the operation row in a short
+   * transaction under the same-server reservation (no helper/Docker I/O).
+   * Emits a coarse typed audit row + system event in the same transaction;
+   * no digest, path, bytes or raw evidence is written to audit/event.
+   */
+  private async persistD8Receipt(
+    lease: ExtensionWorkerLease,
+    row: OperationRow,
+    receipt: ExtensionD8Receipt,
+    receiptSha256: string,
+  ): Promise<ExtensionDispatchRefusal | null> {
+    try {
+      const refusal = await this.db.transaction(async (tx) => {
+        await setClaimLockBudget(tx);
+        await lockLifecycle(tx);
+        await lockServerRowForUpdate(tx, row.serverId);
+        const locked = await this.lockOperation(tx, row.id);
+        if (locked === undefined || locked.serverId !== lease.serverId) {
+          return 'OPERATION_STALE' as const;
+        }
+        const ownership = evaluateExtensionOperationLease(lease, locked);
+        if (!ownership.ok) return ownership.refusal;
+        const updated = await tx.execute<{ id: string }>(sql`
+          UPDATE server_extension_operations
+          SET d8_receipt = ${JSON.stringify(receipt)}::text::jsonb,
+              d8_receipt_sha256 = ${receiptSha256},
+              updated_at = clock_timestamp()
+          WHERE id = ${row.id}
+            AND state = ${lease.state}
+            AND attempts = ${lease.attempts}
+            AND incarnation = ${lease.incarnation}
+          RETURNING id::text AS id
+        `);
+        if (updated[0] === undefined) return 'OPERATION_STALE' as const;
+        await this.audit.record(
+          {
+            actor: userActor(locked.actorId),
+            action: AUDIT_ACTIONS.serverExtensionResult,
+            targetType: AUDIT_TARGET_TYPES.serverExtensionOperation,
+            targetId: locked.id,
+            outcome: 'SUCCESS',
+            requestId: locked.requestId,
+            metadata: { stage: 'd8_verify', outcome: 'SUCCESS', action: locked.action },
+          },
+          tx,
+        );
+        await this.events.emit(
+          {
+            type: SYSTEM_EVENT_TYPES.serverExtensionOperationChanged,
+            targetType: AUDIT_TARGET_TYPES.serverExtensionOperation,
+            targetId: locked.id,
+            actor: userActor(locked.actorId),
+            requestId: locked.requestId,
+            payload: {
+              stage: 'd8_verify',
+              action: locked.action,
+              from: locked.state,
+              to: locked.state,
+            },
+          },
+          tx,
+        );
+        return null;
+      });
+      if (refusal === null) return null;
+      if (refusal === 'LEASE_EXPIRED' || refusal === 'OPERATION_STALE') return refusal;
+      return 'OPERATION_STALE';
+    } catch {
+      this.logger.warn('Extension D-8 receipt persistence failed on database access');
+      return 'CATALOG_UNAVAILABLE';
+    }
   }
 
   /**

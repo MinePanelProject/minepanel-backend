@@ -83,7 +83,14 @@ export const dispatchRefusalForTransition = (
   if (reasons.includes('RELEASE_NOT_APPROVED') || reasons.includes('APPROVAL_REQUIRED')) {
     return 'APPROVAL_REQUIRED';
   }
-  if (reasons.includes('BACKUP_REQUIRED')) return 'BACKUP_REQUIRED';
+  if (
+    reasons.includes('BACKUP_REQUIRED') ||
+    reasons.includes('BACKUP_MISMATCH') ||
+    reasons.includes('CHECKPOINT_MISSING') ||
+    reasons.includes('PREDECESSOR_PROTECTED')
+  ) {
+    return 'BACKUP_REQUIRED';
+  }
   if (reasons.includes('SLOT_CAP') || reasons.includes('ACTIVE_CAP')) {
     return 'INSUFFICIENT_RESOURCES';
   }

@@ -1568,6 +1568,7 @@ export const serverExtensions = pgTable(
     predecessorEnabled: boolean('predecessor_enabled'),
     predecessorBackupId: uuid('predecessor_backup_id'),
     predecessorReceiptSha256: text('predecessor_receipt_sha256'),
+    predecessorReceipt: jsonb('predecessor_receipt'),
     protectedUntilBoot: boolean('protected_until_boot').default(false).notNull(),
     lastOperationId: uuid('last_operation_id'),
     updatedAt: timestamp('updated_at', { withTimezone: true })
@@ -1606,6 +1607,14 @@ export const serverExtensions = pgTable(
       sql`${table.predecessorReceiptSha256} IS NULL OR ${table.predecessorReceiptSha256} ~ '^[0-9a-f]{64}$'`,
     ),
     check(
+      'server_extensions_predecessor_receipt_object_check',
+      sql`${table.predecessorReceipt} IS NULL OR jsonb_typeof(${table.predecessorReceipt}) = 'object'`,
+    ),
+    check(
+      'server_extensions_predecessor_receipt_size_check',
+      sql`${table.predecessorReceipt} IS NULL OR octet_length(${table.predecessorReceipt}::text) <= 2048`,
+    ),
+    check(
       'server_extensions_removed_checkpoint_check',
       sql`${table.state} <> 'removed' OR ${table.predecessorReleaseId} IS NOT NULL`,
     ),
@@ -1629,6 +1638,8 @@ export const serverExtensionOperations = pgTable(
     requestId: text('request_id'),
     intentHash: text('intent_hash').notNull(),
     catalogRevision: text('catalog_revision'),
+    d8Receipt: jsonb('d8_receipt'),
+    d8ReceiptSha256: text('d8_receipt_sha256'),
     targetContainerId: text('target_container_id'),
     workerSlotKey: text('worker_slot_key'),
     incarnation: text('incarnation'),
@@ -1715,6 +1726,22 @@ export const serverExtensionOperations = pgTable(
     check(
       'server_extension_operations_catalog_revision_check',
       sql`${table.catalogRevision} IS NULL OR ${table.catalogRevision} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'server_extension_operations_d8_receipt_object_check',
+      sql`${table.d8Receipt} IS NULL OR jsonb_typeof(${table.d8Receipt}) = 'object'`,
+    ),
+    check(
+      'server_extension_operations_d8_receipt_size_check',
+      sql`${table.d8Receipt} IS NULL OR octet_length(${table.d8Receipt}::text) <= 2048`,
+    ),
+    check(
+      'server_extension_operations_d8_receipt_pair_check',
+      sql`(${table.d8Receipt} IS NULL) = (${table.d8ReceiptSha256} IS NULL)`,
+    ),
+    check(
+      'server_extension_operations_d8_receipt_sha_check',
+      sql`${table.d8ReceiptSha256} IS NULL OR ${table.d8ReceiptSha256} ~ '^[0-9a-f]{64}$'`,
     ),
     check(
       'server_extension_operations_target_container_check',

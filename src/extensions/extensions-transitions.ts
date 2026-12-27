@@ -27,6 +27,8 @@ export interface ExtensionSlotSnapshot {
   readonly predecessorEnabled: boolean | null;
   readonly predecessorBackupId: string | null;
   readonly predecessorReceiptSha256: string | null;
+  /** Protected predecessor checkpoint awaiting verified boot (design §3). */
+  readonly protectedUntilBoot?: boolean;
 }
 
 export interface ExtensionVerifiedBackup {
@@ -46,6 +48,7 @@ export type ExtensionTransitionRejection =
   | 'CHECKPOINT_MISSING'
   | 'BACKUP_REQUIRED'
   | 'BACKUP_MISMATCH'
+  | 'PREDECESSOR_PROTECTED'
   | 'SLOT_CAP'
   | 'ACTIVE_CAP'
   | 'DUPLICATE_PACKAGE'
@@ -149,12 +152,14 @@ const buildNextSlot = (
           releaseId,
           state: 'disabled',
           ...clearPredecessor,
+          protectedUntilBoot: false,
         },
       };
     }
     case 'update': {
       if (current === undefined) return { reasons: ['PACKAGE_MISSING'] };
       if (current.state === 'removed') return { reasons: ['ACTION_NOT_APPLICABLE'] };
+      if (current.protectedUntilBoot === true) return { reasons: ['PREDECESSOR_PROTECTED'] };
       const releaseId = input.releaseId;
       if (
         releaseId === undefined ||
@@ -179,6 +184,7 @@ const buildNextSlot = (
           predecessorEnabled: current.state === 'enabled',
           predecessorBackupId: backupFields.backupId,
           predecessorReceiptSha256: backupFields.receiptSha256,
+          protectedUntilBoot: true,
         },
       };
     }
@@ -197,6 +203,7 @@ const buildNextSlot = (
     case 'remove': {
       if (current === undefined) return { reasons: ['PACKAGE_MISSING'] };
       if (current.state === 'removed') return { reasons: ['ACTION_NOT_APPLICABLE'] };
+      if (current.protectedUntilBoot === true) return { reasons: ['PREDECESSOR_PROTECTED'] };
       if (input.releaseId !== undefined) return { reasons: ['INVALID_INPUT'] };
       if (backupFields === null) return { reasons: ['BACKUP_REQUIRED'] };
       return {
@@ -208,6 +215,7 @@ const buildNextSlot = (
           predecessorEnabled: current.state === 'enabled',
           predecessorBackupId: backupFields.backupId,
           predecessorReceiptSha256: backupFields.receiptSha256,
+          protectedUntilBoot: true,
         },
       };
     }
@@ -238,6 +246,7 @@ const buildNextSlot = (
           releaseId: current.predecessorReleaseId,
           state: current.predecessorEnabled ? 'enabled' : 'disabled',
           ...clearPredecessor,
+          protectedUntilBoot: false,
         },
       };
     }

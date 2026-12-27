@@ -56,6 +56,11 @@ import {
   evaluateExtensionWorkerSlot,
 } from './extensions.resources';
 import { ExtensionsService } from './extensions.service';
+import type {
+  ExtensionD8VerificationRefusal,
+  ExtensionD8VerificationResult,
+} from './extensions-d8.service';
+import { ExtensionsD8Service } from './extensions-d8.service';
 import { ExtensionsDrainState } from './extensions-drain';
 import {
   EXTENSIONS_WORKER_LEASE_MS,
@@ -143,7 +148,14 @@ const isPostgresUniqueViolation = (error: unknown): boolean => {
 
 const transitionError = (reasons: readonly ExtensionTransitionRejection[]) => {
   if (reasons.includes('INVALID_INPUT')) return extensionValidation();
-  if (reasons.includes('BACKUP_REQUIRED')) return extensionBackupRequired();
+  if (
+    reasons.includes('BACKUP_REQUIRED') ||
+    reasons.includes('BACKUP_MISMATCH') ||
+    reasons.includes('CHECKPOINT_MISSING') ||
+    reasons.includes('PREDECESSOR_PROTECTED')
+  ) {
+    return extensionBackupRequired();
+  }
   if (reasons.includes('RELEASE_NOT_APPROVED') || reasons.includes('APPROVAL_REQUIRED')) {
     return extensionApprovalRequired();
   }
@@ -161,6 +173,20 @@ const transitionError = (reasons: readonly ExtensionTransitionRejection[]) => {
     return insufficientResources();
   }
   return extensionTargetChanged();
+};
+
+const d8RefusalError = (refusal: ExtensionD8VerificationRefusal) => {
+  if (
+    refusal === 'BACKUP_REQUIRED' ||
+    refusal === 'CHECKPOINT_REQUIRED' ||
+    refusal === 'PREDECESSOR_PROTECTED'
+  ) {
+    return extensionBackupRequired();
+  }
+  if (refusal === 'HOST_CUSTODY') return extensionQuarantined();
+  if (refusal === 'APPROVAL_REQUIRED') return extensionApprovalRequired();
+  if (refusal === 'INVALID_REQUEST') return extensionValidation();
+  return extensionUnavailable();
 };
 
 @Injectable()
@@ -181,6 +207,8 @@ export class ExtensionsOperationsService implements OnModuleInit {
     boot?: ExtensionsBootSnapshot,
     @Optional()
     private readonly drain?: ExtensionsDrainState,
+    @Optional()
+    private readonly d8?: ExtensionsD8Service,
   ) {
     this.boot = boot ?? resolveExtensionsBootSnapshot(configService);
   }
@@ -275,6 +303,36 @@ export class ExtensionsOperationsService implements OnModuleInit {
       throw extensionRevisionStale();
     }
 
+    const operationId = crypto.randomUUID();
+    const d8Action =
+      request.action === 'update' || request.action === 'remove' || request.action === 'rollback'
+        ? request.action
+        : null;
+    let d8Verification: ExtensionD8VerificationResult | undefined;
+    let backupReceiptSha256: string | undefined;
+    if (d8Action !== null) {
+      if (request.backupId === undefined || this.d8 === undefined) {
+        throw extensionBackupRequired();
+      }
+      const verifyInput = {
+        operationId,
+        serverId,
+        enrollmentId: context.enrollmentId,
+        packageId: request.packageId,
+        backupId: request.backupId,
+        action: d8Action,
+        record: context.hostRecord,
+        approvedReleases: context.catalogReleases,
+      };
+      if (request.releaseId !== undefined) {
+        Object.assign(verifyInput, { releaseId: request.releaseId });
+      }
+      const verification = await this.d8.verifyTransitionBackup(verifyInput);
+      if (!verification.ok) throw d8RefusalError(verification.refusal);
+      d8Verification = verification;
+      backupReceiptSha256 = verification.receiptSha256;
+    }
+
     const transitionInput: MutableExtensionTransitionInput = {
       action: request.action,
       serverId,
@@ -285,6 +343,9 @@ export class ExtensionsOperationsService implements OnModuleInit {
     };
     if (request.releaseId !== undefined) transitionInput.releaseId = request.releaseId;
     if (request.backupId !== undefined) transitionInput.backupId = request.backupId;
+    if (backupReceiptSha256 !== undefined && request.action !== 'rollback') {
+      transitionInput.backupReceiptSha256 = backupReceiptSha256;
+    }
     const transition = evaluateExtensionTransition(transitionInput);
     if (!transition.ok) throw transitionError(transition.reasons);
 
@@ -347,12 +408,61 @@ export class ExtensionsOperationsService implements OnModuleInit {
         ) {
           throw extensionQuarantined();
         }
-        const setRows = await tx.execute<{ revision: string }>(sql`
-          SELECT revision FROM server_extension_sets
+        const setRows = await tx.execute<{
+          revision: string;
+          verifiedBootGeneration: string | null;
+        }>(sql`
+          SELECT revision, verified_boot_generation AS "verifiedBootGeneration"
+          FROM server_extension_sets
           WHERE server_id = ${serverId} FOR UPDATE
         `);
         if (setRows[0] === undefined) throw extensionTargetChanged();
         if (setRows[0].revision !== context.setRevision) throw extensionRevisionStale();
+
+        if (
+          d8Action !== null &&
+          d8Verification !== undefined &&
+          d8Verification.ok &&
+          request.backupId !== undefined
+        ) {
+          // Recheck the binding captured at verification under the same-server
+          // reservation; any slot/protection/receipt change refuses closed.
+          const binding = d8Verification.binding;
+          const slotRows = await tx.execute<{
+            releaseId: string;
+            protectedUntilBoot: boolean;
+            predecessorReleaseId: string | null;
+            predecessorBackupId: string | null;
+            predecessorReceiptSha256: string | null;
+          }>(sql`
+            SELECT release_id::text AS "releaseId",
+                   protected_until_boot AS "protectedUntilBoot",
+                   predecessor_release_id::text AS "predecessorReleaseId",
+                   predecessor_backup_id::text AS "predecessorBackupId",
+                   predecessor_receipt_sha256 AS "predecessorReceiptSha256"
+            FROM server_extensions
+            WHERE server_id = ${serverId} AND package_id = ${request.packageId}
+            FOR UPDATE
+          `);
+          const slot = slotRows[0];
+          if (slot === undefined || slot.releaseId !== binding.slotReleaseId) {
+            throw extensionBackupRequired();
+          }
+          if (d8Action !== 'rollback' && slot.protectedUntilBoot) {
+            if (setRows[0].verifiedBootGeneration !== setRows[0].revision) {
+              throw extensionBackupRequired();
+            }
+          }
+          if (d8Action === 'rollback') {
+            if (
+              slot.predecessorReleaseId !== binding.checkpointReleaseId ||
+              slot.predecessorBackupId !== request.backupId ||
+              slot.predecessorReceiptSha256 !== binding.predecessorReceiptSha256
+            ) {
+              throw extensionBackupRequired();
+            }
+          }
+        }
 
         try {
           this.admission.assertTargetIdleInTx(tx, serverId);
@@ -416,18 +526,19 @@ export class ExtensionsOperationsService implements OnModuleInit {
         // back an empty transaction (no audit/event is discarded).
         if (this.drain?.isDrained() === true) throw extensionUnavailable();
 
-        const operationId = crypto.randomUUID();
         await tx.execute(sql`
           INSERT INTO server_extension_operations (
             id, server_id, enrollment_id, actor_id, idempotency_key, action,
             package_id, release_id, backup_id, state, reason, request_id,
-            intent_hash, catalog_revision, target_container_id, worker_slot_key,
-            deadline_at, created_at, updated_at
+            intent_hash, catalog_revision, d8_receipt, d8_receipt_sha256,
+            target_container_id, worker_slot_key, deadline_at, created_at, updated_at
           ) VALUES (
             ${operationId}, ${serverId}, ${context.enrollmentId}, ${userId},
             ${request.idempotencyKey}, ${request.action}, ${request.packageId},
             ${request.releaseId ?? null}, ${request.backupId ?? null}, 'ADMITTED',
             NULL, ${requestId}, ${intentHash}, ${context.catalogSha256},
+            ${d8Verification?.ok ? JSON.stringify(d8Verification.receipt) : null}::text::jsonb,
+            ${d8Verification?.ok ? d8Verification.receiptSha256 : null},
             ${context.targetContainerId}, ${workerSlotKey},
             clock_timestamp() + (${EXTENSIONS_WORKER_LEASE_MS} * interval '1 millisecond'),
             clock_timestamp(), clock_timestamp()

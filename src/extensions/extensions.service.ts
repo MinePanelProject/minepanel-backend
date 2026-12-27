@@ -508,6 +508,7 @@ export class ExtensionsService implements OnModuleInit {
         predecessorEnabled: row.predecessorEnabled,
         predecessorBackupId: row.predecessorBackupId,
         predecessorReceiptSha256: row.predecessorReceiptSha256,
+        protectedUntilBoot: row.protectedUntilBoot,
       };
     });
   }
