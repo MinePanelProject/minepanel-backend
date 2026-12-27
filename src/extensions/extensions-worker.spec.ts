@@ -654,12 +654,51 @@ describe('Gate B drain and worker service refusals (unit)', () => {
     });
     expect(staged.execute).toHaveBeenCalledTimes(6);
     expect(staged.auditRecord).not.toHaveBeenCalled();
-    // A STAGED lease can still progress (advance is not a claim); the worker
-    // e2e happy path covers ADMITTED -> STAGED -> PUBLISH_INTENT end to end.
+    // A terminal lease still refuses advance; the lease that staged an
+    // operation, however, moves it forward (advance is not a claim).
     expect(await staged.service.advance(lease({ state: 'FAILED' }), 'STAGED')).toEqual({
       ok: false,
       refusal: 'INVALID_TRANSITION',
     });
+    const stagedLease = lease({ state: 'STAGED' });
+    const advancing = buildWorker({
+      writesEnabled: true,
+      results: [
+        [],
+        [],
+        [],
+        [],
+        [
+          operationRow({
+            id: operationId,
+            serverId,
+            state: 'STAGED',
+            attempts: 1,
+            incarnation: stagedLease.incarnation,
+            live: true,
+            targetContainerId: 'f'.repeat(64),
+          }),
+        ],
+        [{ status: 'STOPPED', containerId: 'f'.repeat(64) }],
+        [{ enrollmentId: '00000000-0000-4000-8000-000000000003', recoveryHold: false }],
+        [{ revision: '1' }],
+        [],
+        [],
+        [],
+        [{ state: 'PUBLISH_INTENT' }],
+      ],
+    });
+    expect(await advancing.service.advance(stagedLease, 'PUBLISH_INTENT')).toEqual({
+      ok: true,
+      operationId,
+      from: 'STAGED',
+      to: 'PUBLISH_INTENT',
+      attempts: 1,
+      nextLease: { ...stagedLease, state: 'PUBLISH_INTENT' },
+    });
+    expect(advancing.auditRecord).toHaveBeenCalledTimes(1);
+    expect(advancing.eventEmit).toHaveBeenCalledTimes(1);
+    expect(advancing.execute).toHaveBeenCalledTimes(12);
   });
 
   it('refuses the effect-capable RUNNING transition without fresh dispatch authorization', async () => {

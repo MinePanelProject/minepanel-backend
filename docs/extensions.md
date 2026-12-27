@@ -257,9 +257,11 @@ writes the `server.extension.result` audit row (`outcome FAILURE` for `FAILED`/`
 `SUCCESS` otherwise, `metadata {action, from, to, reason?}`; no paths, digests or payloads) and
 the `server.extension.operation.changed` system event in the **same** transaction. `incarnation`
 (64-hex per attempt) is the worker identity/lease token and `deadline_at` its expiry; a stale or
-expired lease cannot advance or settle, and a new attempt may resume only `ADMITTED`/`STAGED`
-(`PUBLISH_INTENT`/`RUNNING`/`AMBIGUOUS` refuse `OPERATION_STALE`, i.e. reconcile/operator
-disposition). No inventory projection or publication happens in this increment: `SUCCEEDED` only
+expired lease cannot advance or settle, and a new attempt may resume only `ADMITTED` (`STAGED`,
+`PUBLISH_INTENT`, `RUNNING` and `AMBIGUOUS` refuse `OPERATION_STALE`). A `STAGED` lease belongs to
+the attempt that staged it: it still advances within its own lease, and when it expires the
+watchdog fails it `LEASE_EXPIRED`; `PUBLISH_INTENT`/`RUNNING`/`AMBIGUOUS` are reconcile/operator
+disposition. No inventory projection or publication happens in this increment: `SUCCEEDED` only
 records the verified-terminal operation state.
 
 Pre-effect refusal after `202`: the dispatch recheck (`recheckDispatch`) re-reads DB-fresh and
@@ -742,9 +744,11 @@ bounded seams delivered so far:
     binds exactly that file read-only (design §2.1) and the leaf is therefore a mount point.
     Every `fstat` check (regular, `nlink == 1`, not group/other writable, exact length,
     before/after identity) is unchanged; symlink, hardlink, cross-mount parent and directory
-    bind still refuse (`custody_fixture.rs` re-executes the fixture in a private user+mount
-    namespace and bind-mounts the leaf; documented skip when unprivileged user namespaces are
-    unavailable, as in `files_http.rs`).
+    bind still refuse (`custody_bind_mount.rs` is a harness-less test binary that re-executes
+    itself and enters a private user+mount namespace from `main`, since `unshare(CLONE_NEWUSER)`
+    is refused on libtest's worker thread; the parent parses the child output and fails on the
+    `skip:` sentinel or a missing verified marker, so an unavailable user namespace fails the
+    run instead of passing vacuous).
   - Intake is idempotent for a **verified identical** content-addressed leaf: on
     `rename_no_replace` `AlreadyExists` the staged copy is dropped, the existing leaf is
     verified (regular, `nlink == 1`, `0400`, euid-owned, exact length + SHA-256, stable
