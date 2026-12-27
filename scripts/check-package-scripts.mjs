@@ -24,6 +24,7 @@ const requiredScripts = [
   'check:sealed-enrollment',
   'hooks:install',
   'hooks:check',
+  'extensions:maintenance',
   'db:migrate',
 ];
 

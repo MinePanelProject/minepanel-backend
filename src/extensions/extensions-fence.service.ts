@@ -23,6 +23,7 @@ import {
   type ExtensionCustodyResult,
   type ExtensionHostRecord,
   ExtensionsControlStore,
+  parseExtensionRetireEvidence,
 } from './extensions-control';
 import {
   type ExtensionInventoryRow,
@@ -452,24 +453,15 @@ export class ExtensionsFenceService {
   }
 
   private matchesRetireEvidence(raw: unknown, record: ExtensionHostRecord): boolean {
-    if (typeof raw !== 'object' || raw === null) return false;
-    // SAFETY: the audit_log metadata column is jsonb constrained by CHECK to an
-    // object; each named field is compared by identity against the tombstone.
-    const metadata = raw as {
-      readonly serverId?: unknown;
-      readonly installationId?: unknown;
-      readonly enrollmentId?: unknown;
-      readonly bindingGeneration?: unknown;
-      readonly containerId?: unknown;
-      readonly profile?: unknown;
-    };
+    const evidence = parseExtensionRetireEvidence(raw);
+    if (evidence === null) return false;
     return (
-      metadata.serverId === record.serverId &&
-      metadata.installationId === record.installationId &&
-      metadata.enrollmentId === record.enrollmentId &&
-      metadata.bindingGeneration === record.bindingGeneration &&
-      metadata.containerId === record.containerId &&
-      metadata.profile === record.profile.provider
+      evidence.serverId === record.serverId &&
+      evidence.installationId === record.installationId &&
+      evidence.enrollmentId === record.enrollmentId &&
+      evidence.bindingGeneration === record.bindingGeneration &&
+      evidence.containerId === record.containerId &&
+      evidence.profile === record.profile.provider
     );
   }
 
