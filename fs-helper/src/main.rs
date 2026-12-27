@@ -410,7 +410,7 @@ fn run_inspect(args: Vec<String>) -> i32 {
 
 fn run_custody(args: Vec<String>) -> i32 {
     if args.len() != 1 {
-        eprintln!("custody mode requires exactly one verb (intake, verify, journal)");
+        eprintln!("custody mode requires exactly one verb (intake, verify, journal, publish)");
         return 2;
     }
     if unsafe { libc::geteuid() } != 1000 || unsafe { libc::getegid() } != 1000 {

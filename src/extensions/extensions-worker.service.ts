@@ -70,9 +70,33 @@ import {
 import {
   EXTENSION_ACTIONS,
   type ExtensionAction,
+  type ExtensionSlotSnapshot,
   type ExtensionTransitionInput,
   evaluateExtensionTransition,
 } from './extensions-transitions';
+
+/** Terminal inventory projection written in the same transaction as SUCCEEDED. */
+export interface ExtensionEffectProjection {
+  readonly slot: ExtensionSlotSnapshot;
+  readonly digest: string;
+  readonly sizeBytes: number;
+  /** Canonical predecessor receipt JSON bound to a retained checkpoint. */
+  readonly predecessorReceiptJson: string | null;
+}
+
+export type ExtensionEffectCompletion =
+  | { readonly ok: true; readonly state: 'SUCCEEDED'; readonly revision: string }
+  | {
+      readonly ok: false;
+      readonly refusal:
+        | 'WRITES_DISABLED'
+        | 'OPERATION_STALE'
+        | 'LEASE_EXPIRED'
+        | 'INVALID_TRANSITION'
+        | 'TARGET_CHANGED'
+        | 'HOST_CUSTODY'
+        | 'UNKNOWN';
+    };
 
 interface MutableDispatchTransitionInput {
   action: ExtensionTransitionInput['action'];
@@ -191,6 +215,8 @@ interface OperationRow {
   readonly live: boolean;
   readonly deadlineAt: Date | string | null;
   readonly requestId: string | null;
+  readonly refreshRowId: string | null;
+  readonly d8ReceiptSha256: string | null;
   readonly catalogRevision: string | null;
   readonly targetContainerId: string | null;
   readonly workerSlotKey: string | null;
@@ -249,6 +275,8 @@ export class ExtensionsWorkerService {
              backup_id::text AS "backupId", state, attempts, incarnation,
              (deadline_at IS NOT NULL AND deadline_at > clock_timestamp()) AS "live",
              deadline_at AS "deadlineAt", request_id AS "requestId",
+             refresh_row_id AS "refreshRowId",
+             d8_receipt_sha256 AS "d8ReceiptSha256",
              catalog_revision AS "catalogRevision",
              target_container_id AS "targetContainerId",
              worker_slot_key AS "workerSlotKey"
@@ -507,6 +535,262 @@ export class ExtensionsWorkerService {
   }
 
   /**
+   * Terminal SUCCEEDED settlement with the inventory projection in ONE short
+   * transaction (design §3 commit): fence order `7332 -> server row -> set row
+   * -> operation row`, strict CAS on `RUNNING + attempts + incarnation`, then
+   * the slot projection and set revision bump, then the coarse audit row and
+   * system event. A lost lease or watchdog AMBIGUOUS therefore never gets
+   * overwritten and no partial projection is ever committed; a database error
+   * after the CAS rolls the whole settlement back.
+   */
+  async completeEffect(
+    lease: ExtensionWorkerLease,
+    projection: ExtensionEffectProjection,
+  ): Promise<ExtensionEffectCompletion> {
+    if (!this.boot.writesEnabled) return { ok: false, refusal: 'WRITES_DISABLED' };
+    if (!isCanonicalExtensionUuid(lease.operationId)) {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+    if (lease.state !== 'RUNNING') return { ok: false, refusal: 'INVALID_TRANSITION' };
+    if (
+      !isCanonicalExtensionUuid(projection.slot.packageId) ||
+      !isCanonicalExtensionUuid(projection.slot.releaseId)
+    ) {
+      return { ok: false, refusal: 'INVALID_TRANSITION' };
+    }
+    try {
+      return await this.db.transaction(async (tx) => {
+        await setClaimLockBudget(tx);
+        await lockLifecycle(tx);
+        await lockServerRowForUpdate(tx, lease.serverId);
+        const row = await this.lockOperation(tx, lease.operationId);
+        if (row === undefined || row.serverId !== lease.serverId) {
+          return { ok: false as const, refusal: 'OPERATION_STALE' as const };
+        }
+        const ownership = evaluateExtensionOperationLease(lease, row);
+        if (!ownership.ok) return { ok: false as const, refusal: ownership.refusal };
+        const transition = evaluateWorkerTransition(row.state, 'SUCCEEDED');
+        if (!transition.ok) return { ok: false as const, refusal: transition.refusal };
+        if (row.packageId === null || row.packageId !== projection.slot.packageId) {
+          return { ok: false as const, refusal: 'TARGET_CHANGED' as const };
+        }
+        const setRows = await tx.execute<{ revision: string }>(sql`
+          SELECT revision FROM server_extension_sets
+          WHERE server_id = ${row.serverId} FOR UPDATE
+        `);
+        const currentRevision = setRows[0]?.revision;
+        if (currentRevision === undefined) {
+          return { ok: false as const, refusal: 'TARGET_CHANGED' as const };
+        }
+        const nextRevision = crypto
+          .createHash('sha256')
+          .update(
+            [
+              'minepanel.extension-set.v1',
+              currentRevision,
+              projection.slot.packageId,
+              projection.slot.releaseId,
+              projection.slot.state,
+              row.id,
+              String(row.attempts),
+            ].join('\n'),
+            'utf8',
+          )
+          .digest('hex');
+        const updated = await tx.execute<{ id: string }>(sql`
+          UPDATE server_extension_operations
+          SET state = 'SUCCEEDED',
+              reason = NULL,
+              finished_at = clock_timestamp(),
+              updated_at = clock_timestamp()
+          WHERE id = ${row.id}
+            AND state = ${lease.state}
+            AND attempts = ${lease.attempts}
+            AND incarnation = ${lease.incarnation}
+          RETURNING id::text AS id
+        `);
+        if (updated[0] === undefined) {
+          return { ok: false as const, refusal: 'OPERATION_STALE' as const };
+        }
+        const liveLeaf = `mp-${projection.slot.packageId}.jar`;
+        const predecessor =
+          projection.slot.predecessorReleaseId === null
+            ? null
+            : {
+                releaseId: projection.slot.predecessorReleaseId,
+                enabled: projection.slot.predecessorEnabled,
+                backupId: projection.slot.predecessorBackupId,
+                receiptSha256: projection.slot.predecessorReceiptSha256,
+                receipt: projection.predecessorReceiptJson,
+              };
+        await tx.execute(sql`
+          INSERT INTO server_extensions (
+            server_id, package_id, release_id, digest, size_bytes, state, live_leaf,
+            predecessor_release_id, predecessor_enabled, predecessor_backup_id,
+            predecessor_receipt_sha256, predecessor_receipt, protected_until_boot,
+            last_operation_id, updated_at
+          ) VALUES (
+            ${row.serverId}, ${projection.slot.packageId}, ${projection.slot.releaseId},
+            ${projection.digest}, ${projection.sizeBytes}, ${projection.slot.state}, ${liveLeaf},
+            ${predecessor?.releaseId ?? null}, ${predecessor?.enabled ?? null},
+            ${predecessor?.backupId ?? null}, ${predecessor?.receiptSha256 ?? null},
+            ${predecessor?.receipt ?? null}::text::jsonb,
+            ${projection.slot.protectedUntilBoot === true}, ${row.id}, clock_timestamp()
+          )
+          ON CONFLICT (server_id, package_id) DO UPDATE SET
+            release_id = EXCLUDED.release_id,
+            digest = EXCLUDED.digest,
+            size_bytes = EXCLUDED.size_bytes,
+            state = EXCLUDED.state,
+            live_leaf = EXCLUDED.live_leaf,
+            predecessor_release_id = EXCLUDED.predecessor_release_id,
+            predecessor_enabled = EXCLUDED.predecessor_enabled,
+            predecessor_backup_id = EXCLUDED.predecessor_backup_id,
+            predecessor_receipt_sha256 = EXCLUDED.predecessor_receipt_sha256,
+            predecessor_receipt = EXCLUDED.predecessor_receipt,
+            protected_until_boot = EXCLUDED.protected_until_boot,
+            last_operation_id = EXCLUDED.last_operation_id,
+            updated_at = clock_timestamp()
+        `);
+        await tx.execute(sql`
+          UPDATE server_extension_sets
+          SET revision = ${nextRevision},
+              last_finalized_at = clock_timestamp(),
+              updated_at = clock_timestamp()
+          WHERE server_id = ${row.serverId}
+        `);
+        await this.recordTransition(tx, row, row.state, 'SUCCEEDED', null);
+        return { ok: true as const, state: 'SUCCEEDED' as const, revision: nextRevision };
+      });
+    } catch {
+      this.logger.warn('Extension effect completion failed on database access');
+      return { ok: false, refusal: 'UNKNOWN' };
+    }
+  }
+
+  /**
+   * Records a proved no-change effect refusal from `PUBLISH_INTENT`/`RUNNING`
+   * as terminal FAILED with the stable typed reason. Only a live lease may
+   * settle; terminal rows are never matched again.
+   */
+  async refuseEffect(
+    lease: ExtensionWorkerLease,
+    reason: ExtensionOperationReason,
+  ): Promise<ExtensionTransitionOutcome> {
+    if (!this.boot.writesEnabled) return { ok: false, refusal: 'WRITES_DISABLED' };
+    if (!isExtensionOperationReason(reason)) return { ok: false, refusal: 'INVALID_TRANSITION' };
+    if (lease.state !== 'RUNNING' && lease.state !== 'PUBLISH_INTENT') {
+      return { ok: false, refusal: 'INVALID_TRANSITION' };
+    }
+    if (!isCanonicalExtensionUuid(lease.operationId)) {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+    try {
+      return await this.db.transaction(async (tx) => {
+        await setClaimLockBudget(tx);
+        await lockLifecycle(tx);
+        await lockServerRowForUpdate(tx, lease.serverId);
+        const row = await this.lockOperation(tx, lease.operationId);
+        if (row === undefined || row.serverId !== lease.serverId) {
+          return { ok: false as const, refusal: 'OPERATION_STALE' as const };
+        }
+        const ownership = evaluateExtensionOperationLease(lease, row);
+        if (!ownership.ok) return { ok: false as const, refusal: ownership.refusal };
+        const transition = evaluateWorkerTransition(row.state, 'FAILED');
+        if (!transition.ok) return { ok: false as const, refusal: transition.refusal };
+        const updated = await tx.execute<{ state: ExtensionOperationState }>(sql`
+          UPDATE server_extension_operations
+          SET state = 'FAILED',
+              reason = ${reason},
+              finished_at = clock_timestamp(),
+              updated_at = clock_timestamp()
+          WHERE id = ${row.id}
+            AND state = ${lease.state}
+            AND attempts = ${lease.attempts}
+            AND incarnation = ${lease.incarnation}
+          RETURNING state
+        `);
+        if (updated[0] === undefined) {
+          return { ok: false as const, refusal: 'OPERATION_STALE' as const };
+        }
+        await this.recordTransition(tx, row, row.state, 'FAILED', reason);
+        return {
+          ok: true as const,
+          operationId: row.id,
+          from: row.state,
+          to: 'FAILED',
+          attempts: row.attempts,
+          nextLease: { ...lease, state: 'FAILED' },
+        };
+      });
+    } catch {
+      this.logger.warn('Extension effect refusal recording failed on database access');
+      return { ok: false, refusal: 'UNKNOWN' };
+    }
+  }
+
+  /**
+   * Fences an uncertain post-intent outcome (helper timeout, lost reply,
+   * failed post-effect verification) as `AMBIGUOUS` with a typed reason. No
+   * projection, no finished_at, no automatic compensation: only an audited
+   * operator disposition resolves it. Watchdog expiry remains the fallback.
+   */
+  async fenceAmbiguous(
+    lease: ExtensionWorkerLease,
+    reason: ExtensionOperationReason,
+  ): Promise<ExtensionTransitionOutcome> {
+    if (!this.boot.writesEnabled) return { ok: false, refusal: 'WRITES_DISABLED' };
+    if (!isExtensionOperationReason(reason)) return { ok: false, refusal: 'INVALID_TRANSITION' };
+    if (lease.state !== 'RUNNING' && lease.state !== 'PUBLISH_INTENT') {
+      return { ok: false, refusal: 'INVALID_TRANSITION' };
+    }
+    if (!isCanonicalExtensionUuid(lease.operationId)) {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+    try {
+      return await this.db.transaction(async (tx) => {
+        await setClaimLockBudget(tx);
+        await lockLifecycle(tx);
+        await lockServerRowForUpdate(tx, lease.serverId);
+        const row = await this.lockOperation(tx, lease.operationId);
+        if (row === undefined || row.serverId !== lease.serverId) {
+          return { ok: false as const, refusal: 'OPERATION_STALE' as const };
+        }
+        const ownership = evaluateExtensionOperationLease(lease, row);
+        if (!ownership.ok) return { ok: false as const, refusal: ownership.refusal };
+        const transition = evaluateWorkerTransition(row.state, 'AMBIGUOUS');
+        if (!transition.ok) return { ok: false as const, refusal: transition.refusal };
+        const updated = await tx.execute<{ state: ExtensionOperationState }>(sql`
+          UPDATE server_extension_operations
+          SET state = 'AMBIGUOUS',
+              reason = ${reason},
+              updated_at = clock_timestamp()
+          WHERE id = ${row.id}
+            AND state = ${lease.state}
+            AND attempts = ${lease.attempts}
+            AND incarnation = ${lease.incarnation}
+          RETURNING state
+        `);
+        if (updated[0] === undefined) {
+          return { ok: false as const, refusal: 'OPERATION_STALE' as const };
+        }
+        await this.recordTransition(tx, row, row.state, 'AMBIGUOUS', reason);
+        return {
+          ok: true as const,
+          operationId: row.id,
+          from: row.state,
+          to: 'AMBIGUOUS',
+          attempts: row.attempts,
+          nextLease: { ...lease, state: 'AMBIGUOUS' },
+        };
+      });
+    } catch {
+      this.logger.warn('Extension effect fence failed on database access');
+      return { ok: false, refusal: 'UNKNOWN' };
+    }
+  }
+
+  /**
    * Dispatch-time pre-effect recheck boundary (design §2.1/§3). Re-reads
    * DB-fresh plus the host custody record: boot flag snapshot, drain, live
    * lease/attempt, ADMIN/visibility authority, catalog revision and exact
@@ -567,7 +851,20 @@ export class ExtensionsWorkerService {
     let enrollmentRow: { enrollmentId: string; recoveryHold: boolean } | undefined;
     let otherActive: { present: number }[];
     let counters: { enrolledServers: number; activeWorkers: number } | undefined;
+    let refreshLive: { live: number } | undefined;
     try {
+      // Live refresh-row recheck (design §3/§5): the exact refresh session row
+      // the admission was verified against must still exist, belong to the
+      // actor and be unexpired. No raw credential is stored or read.
+      if (row.refreshRowId === null) return { ok: false, refusal: 'AUTHORITY_LOST' };
+      const refreshRows = await this.db.execute<{ live: number }>(sql`
+        SELECT 1 AS live FROM refresh_tokens
+        WHERE id = ${row.refreshRowId}
+          AND user_id = ${row.actorId}
+          AND expires_at > now()
+        LIMIT 1
+      `);
+      refreshLive = refreshRows[0];
       const serverRows = await this.db.execute<{ status: string; containerId: string | null }>(sql`
         SELECT status, container_id AS "containerId" FROM servers WHERE id = ${row.serverId}
       `);
@@ -606,6 +903,7 @@ export class ExtensionsWorkerService {
     if (serverRow === undefined || serverRow.containerId !== row.targetContainerId) {
       return { ok: false, refusal: 'TARGET_CHANGED' };
     }
+    if (refreshLive === undefined) return { ok: false, refusal: 'AUTHORITY_LOST' };
     if (serverRow.status !== 'STOPPED') return { ok: false, refusal: 'TARGET_BUSY' };
     if (
       enrollmentRow === undefined ||

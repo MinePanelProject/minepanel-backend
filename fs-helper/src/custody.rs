@@ -14,7 +14,7 @@
 //! - sealed store: `<state-root>/<serverId>/packages/<packageId>/<sha256>.jar`
 //! - journal: `<state-root>/<serverId>/ops/<opId>/journal.json`
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::paths::{open_beneath, rename_no_replace, rename_replace, PathError, RelativePath};
+use crate::paths::{
+    open_beneath, rename_exchange, rename_no_replace, rename_replace, PathError, RelativePath,
+};
 use crate::protocol::is_canonical_uuid_v4;
 
 pub const POLICY: &str = "extensions-custody-v1";
@@ -36,6 +38,10 @@ pub const DEFAULT_DEADLINE_SECONDS: u64 = 25;
 pub const MAX_DEADLINE_SECONDS: u64 = 90;
 pub const INBOX_ROOT_DEFAULT: &str = "/inbox";
 pub const STATE_ROOT_DEFAULT: &str = "/state";
+pub const LIVE_ROOT_DEFAULT: &str = "/loader";
+pub const MAX_LIVE_ENTRIES: usize = 256;
+pub const LIVE_FILE_MODE: u32 = 0o400;
+pub const SCRATCH_NAME: &str = ".minepanel-tmp";
 
 const MAX_COMPONENT_BYTES: usize = 255;
 const S_IFMT: u32 = 0o170_000;
@@ -59,6 +65,7 @@ pub enum CustodyVerb {
     Intake,
     Verify,
     Journal,
+    Publish,
 }
 
 impl CustodyVerb {
@@ -67,6 +74,7 @@ impl CustodyVerb {
             "intake" => Some(Self::Intake),
             "verify" => Some(Self::Verify),
             "journal" => Some(Self::Journal),
+            "publish" => Some(Self::Publish),
             _ => None,
         }
     }
@@ -76,6 +84,43 @@ impl CustodyVerb {
             Self::Intake => "intake",
             Self::Verify => "verify",
             Self::Journal => "journal",
+            Self::Publish => "publish",
+        }
+    }
+}
+
+/// Typed operation action for the publish entry point (design §3 table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishAction {
+    Install,
+    Update,
+    Enable,
+    Disable,
+    Remove,
+    Rollback,
+}
+
+impl PublishAction {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "install" => Some(Self::Install),
+            "update" => Some(Self::Update),
+            "enable" => Some(Self::Enable),
+            "disable" => Some(Self::Disable),
+            "remove" => Some(Self::Remove),
+            "rollback" => Some(Self::Rollback),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Update => "update",
+            Self::Enable => "enable",
+            Self::Disable => "disable",
+            Self::Remove => "remove",
+            Self::Rollback => "rollback",
         }
     }
 }
@@ -111,6 +156,17 @@ pub enum CustodyRefusal {
     JournalIdentityMismatch,
     JournalPhaseRegression,
     JournalWrite,
+    LiveRootUnavailable,
+    LiveRootUnsafe,
+    LiveRootMismatch,
+    TargetNotStopped,
+    LiveEntryCap,
+    ScratchPresent,
+    LiveLeafUnexpected,
+    LiveLeafMissing,
+    LiveLeafUnsafe,
+    LiveHashMismatch,
+    LiveChanged,
 }
 
 impl CustodyRefusal {
@@ -145,6 +201,17 @@ impl CustodyRefusal {
             Self::JournalIdentityMismatch => "JOURNAL_IDENTITY_MISMATCH",
             Self::JournalPhaseRegression => "JOURNAL_PHASE_REGRESSION",
             Self::JournalWrite => "JOURNAL_WRITE",
+            Self::LiveRootUnavailable => "LIVE_ROOT_UNAVAILABLE",
+            Self::LiveRootUnsafe => "LIVE_ROOT_UNSAFE",
+            Self::LiveRootMismatch => "LIVE_ROOT_MISMATCH",
+            Self::TargetNotStopped => "TARGET_NOT_STOPPED",
+            Self::LiveEntryCap => "LIVE_ENTRY_CAP",
+            Self::ScratchPresent => "SCRATCH_PRESENT",
+            Self::LiveLeafUnexpected => "LIVE_LEAF_UNEXPECTED",
+            Self::LiveLeafMissing => "LIVE_LEAF_MISSING",
+            Self::LiveLeafUnsafe => "LIVE_LEAF_UNSAFE",
+            Self::LiveHashMismatch => "LIVE_HASH_MISMATCH",
+            Self::LiveChanged => "LIVE_CHANGED",
         }
     }
 }
@@ -177,6 +244,13 @@ pub struct CustodyRequest {
     pub inbox_root: PathBuf,
     pub state_root: PathBuf,
     pub deadline_seconds: u64,
+    pub action: Option<PublishAction>,
+    pub target_enabled: Option<bool>,
+    pub previous: Option<CustodyFingerprint>,
+    pub live_root: PathBuf,
+    pub live_device: String,
+    pub live_inode: String,
+    pub target_state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +263,7 @@ pub struct CustodyOutcome {
     pub store: &'static str,
     pub journal: Option<&'static str>,
     pub phase: Option<String>,
+    pub entries: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -426,6 +501,48 @@ pub fn parse_request(
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0 && *value <= MAX_DEADLINE_SECONDS)
         .unwrap_or(DEFAULT_DEADLINE_SECONDS);
+    let live_root = parse_root(env("FS_CUSTODY_LIVE_ROOT"), LIVE_ROOT_DEFAULT)?;
+    let (action, target_enabled, previous, live_device, live_inode, target_state) =
+        if verb == CustodyVerb::Publish {
+            let action_raw = required_env(env, "FS_CUSTODY_ACTION")?;
+            let action = PublishAction::parse(&action_raw)
+                .ok_or_else(|| "FS_CUSTODY_ACTION is invalid".to_string())?;
+            let target_enabled = match required_env(env, "FS_CUSTODY_TARGET_ENABLED")?.as_str() {
+                "true" => true,
+                "false" => false,
+                _ => return Err("FS_CUSTODY_TARGET_ENABLED is invalid".to_string()),
+            };
+            let target_state = required_env(env, "FS_CUSTODY_TARGET_STATE")?;
+            if target_state != "stopped" {
+                return Err("FS_CUSTODY_TARGET_STATE is invalid".to_string());
+            }
+            if phase != "RUNNING" && phase != "SUCCEEDED" {
+                return Err("FS_CUSTODY_PHASE is invalid for publish".to_string());
+            }
+            let live_device = required_env(env, "FS_CUSTODY_LIVE_DEVICE")?;
+            let live_inode = required_env(env, "FS_CUSTODY_LIVE_INODE")?;
+            if !is_decimal(&live_device) || !is_decimal(&live_inode) {
+                return Err("FS_CUSTODY_LIVE_DEVICE/INODE is invalid".to_string());
+            }
+            let previous = parse_previous_fingerprint(env, &package_id)?;
+            (
+                Some(action),
+                Some(target_enabled),
+                previous,
+                live_device,
+                live_inode,
+                target_state,
+            )
+        } else {
+            (
+                None,
+                None,
+                None,
+                String::new(),
+                String::new(),
+                String::new(),
+            )
+        };
     Ok(CustodyRequest {
         verb,
         policy,
@@ -442,7 +559,73 @@ pub fn parse_request(
         inbox_root,
         state_root,
         deadline_seconds,
+        action,
+        target_enabled,
+        previous,
+        live_root,
+        live_device,
+        live_inode,
+        target_state,
     })
+}
+
+/// Parses the expected live orientation supplied by the trusted backend for
+/// `publish`: the leaf must be the fixed live name of this package; inode and
+/// device may be omitted (`0`) because the backend has no host inode evidence.
+fn parse_previous_fingerprint(
+    env: &dyn Fn(&str) -> Option<String>,
+    package_id: &str,
+) -> Result<Option<CustodyFingerprint>, String> {
+    let prefix = "FS_CUSTODY_PREVIOUS";
+    let leaf = env(&format!("{prefix}_LEAF")).unwrap_or_default();
+    let sha256 = env(&format!("{prefix}_SHA256")).unwrap_or_default();
+    let bytes_raw = env(&format!("{prefix}_BYTES")).unwrap_or_default();
+    let inode = env(&format!("{prefix}_INODE")).unwrap_or_default();
+    let device = env(&format!("{prefix}_DEVICE")).unwrap_or_default();
+    if leaf.is_empty() && sha256.is_empty() && bytes_raw.is_empty() {
+        if !inode.is_empty() || !device.is_empty() {
+            return Err(format!("{prefix} orientation is incomplete"));
+        }
+        return Ok(None);
+    }
+    if leaf != format!("mp-{package_id}.jar") {
+        return Err(format!("{prefix}_LEAF is invalid"));
+    }
+    if !is_sha256(&sha256) {
+        return Err(format!("{prefix}_SHA256 is invalid"));
+    }
+    if bytes_raw.is_empty()
+        || (bytes_raw != "0" && bytes_raw.starts_with('0'))
+        || !bytes_raw.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(format!("{prefix}_BYTES is invalid"));
+    }
+    let bytes = bytes_raw
+        .parse::<u64>()
+        .map_err(|_| format!("{prefix}_BYTES is invalid"))?;
+    if bytes == 0 || bytes > MAX_JAR_BYTES {
+        return Err(format!("{prefix}_BYTES is invalid"));
+    }
+    let inode = if inode.is_empty() {
+        "0".to_string()
+    } else {
+        inode
+    };
+    let device = if device.is_empty() {
+        "0".to_string()
+    } else {
+        device
+    };
+    if !is_decimal(&inode) || !is_decimal(&device) {
+        return Err(format!("{prefix} inode/device is invalid"));
+    }
+    Ok(Some(CustodyFingerprint {
+        leaf,
+        inode,
+        device,
+        bytes,
+        sha256,
+    }))
 }
 
 fn relative(parts: &[&str]) -> Result<RelativePath, CustodyRefusal> {
@@ -636,24 +819,30 @@ fn hash_stream(
     Ok((total, hex_encode(&hasher.finalize()[..])))
 }
 
-fn store_path(request: &CustodyRequest) -> Result<RelativePath, CustodyRefusal> {
-    relative(&[
-        &request.server_id,
-        "packages",
-        &request.package_id,
-        &format!("{}.jar", request.sha256),
-    ])
+fn store_path_for(
+    server_id: &str,
+    package_id: &str,
+    sha256: &str,
+) -> Result<RelativePath, CustodyRefusal> {
+    relative(&[server_id, "packages", package_id, &format!("{sha256}.jar")])
 }
 
-/// Verifies the sealed off-tree store leaf: regular, one link, exact `0400`
+fn store_path(request: &CustodyRequest) -> Result<RelativePath, CustodyRefusal> {
+    store_path_for(&request.server_id, &request.package_id, &request.sha256)
+}
+
+/// Verifies a sealed off-tree store leaf: regular, one link, exact `0400`
 /// owned by the helper uid, exact length and SHA-256, stable before/after
 /// identity. Never falls back to the inbox or another path.
-fn verify_store_leaf(
+fn verify_store_copy(
     state_root: &File,
-    request: &CustodyRequest,
+    server_id: &str,
+    package_id: &str,
+    sha256: &str,
+    bytes: u64,
     deadline: Instant,
 ) -> Result<(String, String), CustodyRefusal> {
-    let path = store_path(request)?;
+    let path = store_path_for(server_id, package_id, sha256)?;
     let fd = open_beneath(state_root.as_fd(), &path, libc::O_RDONLY, 0).map_err(|error| {
         map_open(
             error,
@@ -670,20 +859,20 @@ fn verify_store_leaf(
     {
         return Err(CustodyRefusal::StoreUnsafe);
     }
-    if before.len != request.bytes {
+    if before.len != bytes {
         return Err(CustodyRefusal::StoreSizeMismatch);
     }
     let (total, digest) = hash_stream(
         &mut file,
-        request.bytes,
+        bytes,
         deadline,
         CustodyRefusal::StoreSizeMismatch,
         CustodyRefusal::StoreUnavailable,
     )?;
-    if total != request.bytes {
+    if total != bytes {
         return Err(CustodyRefusal::StoreSizeMismatch);
     }
-    if digest != request.sha256 {
+    if digest != sha256 {
         return Err(CustodyRefusal::StoreHashMismatch);
     }
     let after = identity_of(file.as_fd()).map_err(|_| CustodyRefusal::StoreUnavailable)?;
@@ -691,6 +880,21 @@ fn verify_store_leaf(
         return Err(CustodyRefusal::StoreChanged);
     }
     Ok((after.ino.to_string(), after.dev.to_string()))
+}
+
+fn verify_store_leaf(
+    state_root: &File,
+    request: &CustodyRequest,
+    deadline: Instant,
+) -> Result<(String, String), CustodyRefusal> {
+    verify_store_copy(
+        state_root,
+        &request.server_id,
+        &request.package_id,
+        &request.sha256,
+        request.bytes,
+        deadline,
+    )
 }
 
 struct JournalFields {
@@ -908,6 +1112,24 @@ fn write_journal(
     request: &CustodyRequest,
     deadline: Instant,
 ) -> Result<&'static str, CustodyRefusal> {
+    write_journal_fields(
+        state_root,
+        request,
+        &request.phase,
+        &request.expected,
+        &request.actual,
+        deadline,
+    )
+}
+
+fn write_journal_fields(
+    state_root: &File,
+    request: &CustodyRequest,
+    phase: &str,
+    expected: &Option<CustodyFingerprint>,
+    actual: &Option<CustodyFingerprint>,
+    deadline: Instant,
+) -> Result<&'static str, CustodyRefusal> {
     if Instant::now() > deadline {
         return Err(CustodyRefusal::DeadlineExceeded);
     }
@@ -922,9 +1144,9 @@ fn write_journal(
         server_id: request.server_id.clone(),
         enrollment_id: request.enrollment_id.clone(),
         operation_id: request.operation_id.clone(),
-        phase: request.phase.clone(),
-        expected: request.expected.clone(),
-        actual: request.actual.clone(),
+        phase: phase.to_string(),
+        expected: expected.clone(),
+        actual: actual.clone(),
         sealed: true,
     };
     if let Some(current) = existing {
@@ -1163,6 +1385,7 @@ fn intake(request: &CustodyRequest, deadline: Instant) -> Result<CustodyOutcome,
         store: "created",
         journal: Some(journal),
         phase: Some(request.phase.clone()),
+        entries: None,
     })
 }
 
@@ -1182,6 +1405,7 @@ fn verify(request: &CustodyRequest, deadline: Instant) -> Result<CustodyOutcome,
         store: "verified",
         journal: None,
         phase: None,
+        entries: None,
     })
 }
 
@@ -1201,6 +1425,673 @@ fn journal(request: &CustodyRequest, deadline: Instant) -> Result<CustodyOutcome
         store: "unchanged",
         journal: Some(journal_state),
         phase: Some(request.phase.clone()),
+        entries: None,
+    })
+}
+
+fn live_leaf_for(package_id: &str) -> String {
+    format!("mp-{package_id}.jar")
+}
+
+fn sync_dir(file: &File) -> Result<(), CustodyRefusal> {
+    file.sync_all().map_err(|_| CustodyRefusal::PublishFailed)
+}
+
+fn validate_private_dir_soft(file: &File) -> bool {
+    match identity_of(file.as_fd()) {
+        Ok(identity) => {
+            is_directory(identity.mode) && identity.uid == euid() && identity.mode & 0o7777 == 0o700
+        }
+        Err(_) => false,
+    }
+}
+
+fn rmdir_beneath(root: &File, relative_path: &RelativePath) -> Result<(), PathError> {
+    let joined = relative_path.joined();
+    let (parent, name) = match joined.rsplit_once('/') {
+        Some((parent, name)) => (Some(parent), name),
+        None => (None, joined.as_str()),
+    };
+    let parent_fd = match parent {
+        Some(parent) => Some(open_beneath(
+            root.as_fd(),
+            &RelativePath::parse(parent).map_err(|_| PathError::Empty)?,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        )?),
+        None => None,
+    };
+    let c_name = CString::new(name).map_err(|_| PathError::Nul)?;
+    let base = parent_fd
+        .as_ref()
+        .map_or_else(|| root.as_raw_fd(), |fd| fd.as_raw_fd());
+    // SAFETY: unlinkat receives a confined parent dirfd, a single NUL-terminated
+    // component and AT_REMOVEDIR; it never follows a final symlink.
+    let result = unsafe { libc::unlinkat(base, c_name.as_ptr(), libc::AT_REMOVEDIR) };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(match error.raw_os_error() {
+            Some(libc::ENOSYS) | Some(libc::EINVAL) => PathError::Unsupported,
+            Some(libc::EDQUOT) => PathError::QuotaExceeded,
+            _ => PathError::Io(error.kind()),
+        });
+    }
+    Ok(())
+}
+
+fn list_live_names(root: &File) -> Result<Vec<Vec<u8>>, CustodyRefusal> {
+    // Open an independent directory description for "." beneath the confined
+    // root so repeated scans never share a consumed readdir offset.
+    let dot = CString::new(".").map_err(|_| CustodyRefusal::LiveRootUnavailable)?;
+    // SAFETY: openat receives the confined root dirfd, a fixed "." component and
+    // O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC; it cannot escape the root.
+    let fresh_fd = unsafe {
+        libc::openat(
+            root.as_raw_fd(),
+            dot.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fresh_fd < 0 {
+        return Err(CustodyRefusal::LiveRootUnavailable);
+    }
+    // SAFETY: fresh_fd is a valid open directory descriptor owned by us.
+    let dir = unsafe { libc::fdopendir(fresh_fd) };
+    if dir.is_null() {
+        // SAFETY: fdopendir failed, so we still own fresh_fd.
+        unsafe { libc::close(fresh_fd) };
+        return Err(CustodyRefusal::LiveRootUnavailable);
+    }
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: dir is a valid DIR*; readdir returns a pointer valid until the
+        // next readdir call and d_name is a NUL-terminated C string.
+        let entry = unsafe { libc::readdir(dir) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: entry is non-null and d_name is NUL-terminated.
+        let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }
+            .to_bytes()
+            .to_vec();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        if names.len() >= MAX_LIVE_ENTRIES {
+            // SAFETY: dir is still owned; closedir releases the dup descriptor.
+            unsafe { libc::closedir(dir) };
+            return Err(CustodyRefusal::LiveEntryCap);
+        }
+        names.push(bytes);
+    }
+    // SAFETY: dir is a valid DIR* and is released exactly once here.
+    unsafe { libc::closedir(dir) };
+    Ok(names)
+}
+
+/// Opens the trusted loader root and proves it is the enrolled loader bind:
+/// real directory, helper-owned, not group/other writable, and the exact
+/// device+inode attested by the trusted host record.
+fn open_live_root(request: &CustodyRequest) -> Result<File, CustodyRefusal> {
+    let root = open_root(
+        &request.live_root,
+        CustodyRefusal::LiveRootUnavailable,
+        CustodyRefusal::LiveRootUnsafe,
+    )?;
+    let identity = identity_of(root.as_fd()).map_err(|_| CustodyRefusal::LiveRootUnavailable)?;
+    if !is_directory(identity.mode)
+        || identity.uid != euid()
+        || identity.mode & 0o200 == 0
+        || identity.mode & 0o022 != 0
+    {
+        return Err(CustodyRefusal::LiveRootUnsafe);
+    }
+    if identity.dev.to_string() != request.live_device
+        || identity.ino.to_string() != request.live_inode
+    {
+        return Err(CustodyRefusal::LiveRootMismatch);
+    }
+    Ok(root)
+}
+
+/// Hashes and identity-checks one regular leaf beneath the live root (fixed
+/// `0400`, one link, helper-owned, stable before/after). `missing` selects the
+/// refusal code when the leaf is absent.
+fn verify_live_leaf(
+    live_root: &File,
+    leaf: &str,
+    expected_sha256: &str,
+    expected_bytes: u64,
+    deadline: Instant,
+    missing: CustodyRefusal,
+) -> Result<CustodyFingerprint, CustodyRefusal> {
+    let relative_path = RelativePath::parse(leaf).map_err(|_| CustodyRefusal::LiveLeafUnsafe)?;
+    let fd = open_beneath(
+        live_root.as_fd(),
+        &relative_path,
+        libc::O_RDONLY | libc::O_NOFOLLOW,
+        0,
+    )
+    .map_err(|error| map_open(error, missing, CustodyRefusal::LiveLeafUnsafe))?;
+    let mut file = File::from(fd);
+    let before = identity_of(file.as_fd()).map_err(|_| CustodyRefusal::LiveLeafUnsafe)?;
+    if !is_regular(before.mode)
+        || before.nlink != 1
+        || before.uid != euid()
+        || before.mode & 0o7777 != LIVE_FILE_MODE
+    {
+        return Err(CustodyRefusal::LiveLeafUnsafe);
+    }
+    if before.len != expected_bytes {
+        return Err(CustodyRefusal::LiveHashMismatch);
+    }
+    let (total, digest) = hash_stream(
+        &mut file,
+        expected_bytes,
+        deadline,
+        CustodyRefusal::LiveHashMismatch,
+        CustodyRefusal::LiveLeafUnsafe,
+    )?;
+    if total != expected_bytes || digest != expected_sha256 {
+        return Err(CustodyRefusal::LiveHashMismatch);
+    }
+    let after = identity_of(file.as_fd()).map_err(|_| CustodyRefusal::LiveLeafUnsafe)?;
+    if !same_identity(&before, &after) {
+        return Err(CustodyRefusal::LiveChanged);
+    }
+    Ok(CustodyFingerprint {
+        leaf: leaf.to_string(),
+        inode: after.ino.to_string(),
+        device: after.dev.to_string(),
+        bytes: after.len,
+        sha256: digest,
+    })
+}
+
+fn validate_publish(request: &CustodyRequest) -> Result<(), CustodyRefusal> {
+    let action = request.action.ok_or(CustodyRefusal::InvalidRequest)?;
+    let enabled = request
+        .target_enabled
+        .ok_or(CustodyRefusal::InvalidRequest)?;
+    if request.target_state != "stopped" {
+        return Err(CustodyRefusal::TargetNotStopped);
+    }
+    if request.phase != "SUCCEEDED" {
+        return Err(CustodyRefusal::InvalidRequest);
+    }
+    if !is_decimal(&request.live_device) || !is_decimal(&request.live_inode) {
+        return Err(CustodyRefusal::InvalidRequest);
+    }
+    let leaf = live_leaf_for(&request.package_id);
+    if let Some(previous) = &request.previous {
+        if previous.leaf != leaf {
+            return Err(CustodyRefusal::InvalidRequest);
+        }
+    }
+    match action {
+        PublishAction::Install => {
+            if enabled || request.previous.is_some() {
+                return Err(CustodyRefusal::InvalidRequest);
+            }
+        }
+        PublishAction::Enable => {
+            if !enabled || request.previous.is_some() {
+                return Err(CustodyRefusal::InvalidRequest);
+            }
+        }
+        PublishAction::Disable => {
+            if enabled || request.previous.is_none() {
+                return Err(CustodyRefusal::InvalidRequest);
+            }
+        }
+        PublishAction::Update => {
+            if enabled != request.previous.is_some() {
+                return Err(CustodyRefusal::InvalidRequest);
+            }
+        }
+        PublishAction::Remove | PublishAction::Rollback => {}
+    }
+    Ok(())
+}
+
+fn create_scratch(live_root: &File, operation_id: &str) -> Result<(), CustodyRefusal> {
+    let tmp_rel = RelativePath::parse(SCRATCH_NAME).map_err(|_| CustodyRefusal::InvalidRequest)?;
+    match open_beneath(
+        live_root.as_fd(),
+        &tmp_rel,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        0,
+    ) {
+        Ok(_) => return Err(CustodyRefusal::ScratchPresent),
+        Err(PathError::Io(std::io::ErrorKind::NotFound)) => {}
+        Err(PathError::Unsupported) => return Err(CustodyRefusal::ConfinementUnavailable),
+        Err(_) => return Err(CustodyRefusal::LiveRootUnsafe),
+    }
+    let tmp_name = CString::new(SCRATCH_NAME).map_err(|_| CustodyRefusal::InvalidRequest)?;
+    // SAFETY: mkdirat receives the confined live root dirfd and a fixed single
+    // component name.
+    let result = unsafe { libc::mkdirat(live_root.as_raw_fd(), tmp_name.as_ptr(), 0o700) };
+    if result != 0 {
+        return Err(CustodyRefusal::LiveRootUnsafe);
+    }
+    sync_dir(live_root).map_err(|_| CustodyRefusal::LiveRootUnsafe)?;
+    let tmp_fd = open_beneath(
+        live_root.as_fd(),
+        &tmp_rel,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        0,
+    )
+    .map_err(|_| CustodyRefusal::LiveRootUnsafe)?;
+    let tmp_dir = File::from(tmp_fd);
+    if !validate_private_dir_soft(&tmp_dir) {
+        return Err(CustodyRefusal::LiveRootUnsafe);
+    }
+    let op_name = CString::new(operation_id).map_err(|_| CustodyRefusal::InvalidRequest)?;
+    // SAFETY: mkdirat receives the confined scratch dirfd and a validated UUID
+    // component.
+    let result = unsafe { libc::mkdirat(tmp_dir.as_raw_fd(), op_name.as_ptr(), 0o700) };
+    if result != 0 {
+        return Err(CustodyRefusal::ScratchPresent);
+    }
+    sync_dir(&tmp_dir).map_err(|_| CustodyRefusal::LiveRootUnsafe)?;
+    Ok(())
+}
+
+/// Removes the per-op scratch directory and the fixed scratch parent if they
+/// are empty; never follows a link and never touches anything else.
+fn cleanup_scratch(live_root: &File, operation_id: &str) -> Result<(), PathError> {
+    let op_rel = RelativePath::parse(&format!("{SCRATCH_NAME}/{operation_id}"))
+        .map_err(|_| PathError::Empty)?;
+    let tmp_rel = RelativePath::parse(SCRATCH_NAME).map_err(|_| PathError::Empty)?;
+    if let Ok(fd) = open_beneath(
+        live_root.as_fd(),
+        &op_rel,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        0,
+    ) {
+        let dir = File::from(fd);
+        if !validate_private_dir_soft(&dir) {
+            return Err(PathError::Io(std::io::ErrorKind::Other));
+        }
+        for name in ["package.jar", "displaced.jar"] {
+            let rel = RelativePath::parse(&format!("{SCRATCH_NAME}/{operation_id}/{name}"))
+                .map_err(|_| PathError::Empty)?;
+            if let Ok(entry) = open_beneath(
+                live_root.as_fd(),
+                &rel,
+                libc::O_RDONLY | libc::O_NOFOLLOW,
+                0,
+            ) {
+                let file = File::from(entry);
+                let meta = identity_of(file.as_fd())
+                    .map_err(|_| PathError::Io(std::io::ErrorKind::Other))?;
+                drop(file);
+                if !is_regular(meta.mode)
+                    || meta.nlink != 1
+                    || meta.uid != euid()
+                    || meta.mode & 0o7777 != LIVE_FILE_MODE
+                {
+                    return Err(PathError::Io(std::io::ErrorKind::Other));
+                }
+                unlink_beneath(live_root, &rel)?;
+            }
+        }
+        rmdir_beneath(live_root, &op_rel)?;
+    }
+    if open_beneath(
+        live_root.as_fd(),
+        &tmp_rel,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        0,
+    )
+    .is_ok()
+    {
+        rmdir_beneath(live_root, &tmp_rel)?;
+    }
+    live_root
+        .sync_all()
+        .map_err(|_| PathError::Io(std::io::ErrorKind::Other))
+}
+
+/// Copies the verified sealed store copy into the loader scratch slot with a
+/// counting bounded stream, fsync and exact `0400`; the copy is hashed and
+/// compared to the trusted digest. Anything else refuses before the live tree
+/// is touched.
+fn stage_scratch_copy(
+    live_root: &File,
+    state_root: &File,
+    request: &CustodyRequest,
+    scratch_rel: &RelativePath,
+    deadline: Instant,
+) -> Result<(), CustodyRefusal> {
+    let store_rel = store_path(request)?;
+    let store_fd =
+        open_beneath(state_root.as_fd(), &store_rel, libc::O_RDONLY, 0).map_err(|error| {
+            map_open(
+                error,
+                CustodyRefusal::StoreMissing,
+                CustodyRefusal::StoreUnsafe,
+            )
+        })?;
+    let mut source = File::from(store_fd);
+    let source_before =
+        identity_of(source.as_fd()).map_err(|_| CustodyRefusal::StoreUnavailable)?;
+    if !is_regular(source_before.mode)
+        || source_before.nlink != 1
+        || source_before.uid != euid()
+        || source_before.mode & 0o7777 != LIVE_FILE_MODE
+        || source_before.len != request.bytes
+    {
+        return Err(CustodyRefusal::StoreUnsafe);
+    }
+    let fd = open_beneath(
+        live_root.as_fd(),
+        scratch_rel,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+        0o600,
+    )
+    .map_err(|error| match error {
+        PathError::Unsupported => CustodyRefusal::ConfinementUnavailable,
+        _ => CustodyRefusal::PublishFailed,
+    })?;
+    let mut destination = File::from(fd);
+    let copied = (|| -> Result<(), CustodyRefusal> {
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; CHUNK_BYTES];
+        let mut total: u64 = 0;
+        loop {
+            if Instant::now() > deadline {
+                return Err(CustodyRefusal::DeadlineExceeded);
+            }
+            let read = source
+                .read(&mut buffer)
+                .map_err(|_| CustodyRefusal::StoreUnavailable)?;
+            if read == 0 {
+                break;
+            }
+            total += read as u64;
+            if total > request.bytes {
+                return Err(CustodyRefusal::StoreHashMismatch);
+            }
+            hasher.update(&buffer[..read]);
+            destination
+                .write_all(&buffer[..read])
+                .map_err(|_| CustodyRefusal::PublishFailed)?;
+        }
+        if total != request.bytes {
+            return Err(CustodyRefusal::StoreSizeMismatch);
+        }
+        if hex_encode(&hasher.finalize()[..]) != request.sha256 {
+            return Err(CustodyRefusal::StoreHashMismatch);
+        }
+        let source_after =
+            identity_of(source.as_fd()).map_err(|_| CustodyRefusal::StoreUnavailable)?;
+        if !same_identity(&source_before, &source_after) {
+            return Err(CustodyRefusal::StoreChanged);
+        }
+        destination
+            .sync_all()
+            .map_err(|_| CustodyRefusal::PublishFailed)?;
+        fchmod(&destination, LIVE_FILE_MODE).map_err(|_| CustodyRefusal::PublishFailed)?;
+        destination
+            .sync_all()
+            .map_err(|_| CustodyRefusal::PublishFailed)?;
+        let staged = identity_of(destination.as_fd()).map_err(|_| CustodyRefusal::PublishFailed)?;
+        if !is_regular(staged.mode)
+            || staged.nlink != 1
+            || staged.uid != euid()
+            || staged.mode & 0o7777 != LIVE_FILE_MODE
+            || staged.len != request.bytes
+        {
+            return Err(CustodyRefusal::PublishFailed);
+        }
+        Ok(())
+    })();
+    drop(destination);
+    drop(source);
+    if let Err(error) = copied {
+        let _ = unlink_beneath(live_root, scratch_rel);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Host effect boundary for publish/rollback (design §3 action table).
+///
+/// Preconditions (journal non-terminal, live root identity/ownership, exact
+/// live entry layout, expected previous orientation, verified off-tree bytes)
+/// refuse with typed codes before any live change. After the durable RUNNING
+/// journal and the single rename/exchange, any failure is `PUBLISH_FAILED`
+/// (uncertain outcome) so the backend fences rather than claiming no change.
+fn publish(request: &CustodyRequest, deadline: Instant) -> Result<CustodyOutcome, CustodyRefusal> {
+    validate_publish(request)?;
+    let enabled = request.target_enabled.unwrap_or(false);
+    let leaf = live_leaf_for(&request.package_id);
+    let live_rel = RelativePath::parse(&leaf).map_err(|_| CustodyRefusal::InvalidRequest)?;
+    let state_root = open_root(
+        &request.state_root,
+        CustodyRefusal::StateRootUnavailable,
+        CustodyRefusal::StateRootUnsafe,
+    )?;
+    if let Some(current) = read_existing_journal(&state_root, request)? {
+        let running_index = phase_index("RUNNING").ok_or(CustodyRefusal::JournalSchema)?;
+        if is_terminal_phase(&current.phase)
+            || phase_index(&current.phase).ok_or(CustodyRefusal::JournalSchema)? >= running_index
+        {
+            return Err(CustodyRefusal::JournalPhaseRegression);
+        }
+    }
+    let live_root = open_live_root(request)?;
+    let names = list_live_names(&live_root)?;
+    let mut leaf_present = false;
+    for raw in &names {
+        let name = std::str::from_utf8(raw).map_err(|_| CustodyRefusal::LiveLeafUnexpected)?;
+        if name == SCRATCH_NAME {
+            return Err(CustodyRefusal::ScratchPresent);
+        }
+        if name == leaf {
+            leaf_present = true;
+            continue;
+        }
+        if !is_live_leaf(name) {
+            return Err(CustodyRefusal::LiveLeafUnexpected);
+        }
+    }
+    match &request.previous {
+        Some(previous) => {
+            if !leaf_present {
+                return Err(CustodyRefusal::LiveLeafMissing);
+            }
+            let observed = verify_live_leaf(
+                &live_root,
+                &leaf,
+                &previous.sha256,
+                previous.bytes,
+                deadline,
+                CustodyRefusal::LiveLeafMissing,
+            )?;
+            if (previous.inode != "0" && observed.inode != previous.inode)
+                || (previous.device != "0" && observed.device != previous.device)
+            {
+                return Err(CustodyRefusal::LiveChanged);
+            }
+        }
+        None => {
+            if leaf_present {
+                return Err(CustodyRefusal::LiveLeafUnexpected);
+            }
+        }
+    }
+    // Reverify the trusted off-tree bytes (and the predecessor checkpoint when
+    // it differs) before any use: no fallback to inbox, archives or another
+    // release.
+    verify_store_leaf(&state_root, request, deadline)?;
+    if let Some(previous) = &request.previous {
+        if previous.sha256 != request.sha256 {
+            verify_store_copy(
+                &state_root,
+                &request.server_id,
+                &request.package_id,
+                &previous.sha256,
+                previous.bytes,
+                deadline,
+            )?;
+        }
+    }
+
+    let op_prefix = format!("{SCRATCH_NAME}/{}", request.operation_id);
+    let scratch_jar_rel = RelativePath::parse(&format!("{op_prefix}/package.jar"))
+        .map_err(|_| CustodyRefusal::InvalidRequest)?;
+    let scratch_displaced_rel = RelativePath::parse(&format!("{op_prefix}/displaced.jar"))
+        .map_err(|_| CustodyRefusal::InvalidRequest)?;
+
+    create_scratch(&live_root, &request.operation_id)?;
+    if enabled {
+        if let Err(error) =
+            stage_scratch_copy(&live_root, &state_root, request, &scratch_jar_rel, deadline)
+        {
+            let _ = cleanup_scratch(&live_root, &request.operation_id);
+            return Err(error);
+        }
+    }
+    if write_journal_fields(
+        &state_root,
+        request,
+        "RUNNING",
+        &request.previous,
+        &None,
+        deadline,
+    )
+    .is_err()
+    {
+        let _ = cleanup_scratch(&live_root, &request.operation_id);
+        return Err(CustodyRefusal::JournalWrite);
+    }
+
+    let mutation = (|| -> Result<Option<CustodyFingerprint>, CustodyRefusal> {
+        if enabled {
+            match &request.previous {
+                Some(previous) => {
+                    rename_exchange(live_root.as_fd(), &scratch_jar_rel, &live_rel)
+                        .map_err(|_| CustodyRefusal::PublishFailed)?;
+                    sync_dir(&live_root)?;
+                    let displaced = verify_live_leaf(
+                        &live_root,
+                        &format!("{op_prefix}/package.jar"),
+                        &previous.sha256,
+                        previous.bytes,
+                        deadline,
+                        CustodyRefusal::PublishFailed,
+                    )
+                    .map_err(|_| CustodyRefusal::PublishFailed)?;
+                    if (previous.inode != "0" && displaced.inode != previous.inode)
+                        || (previous.device != "0" && displaced.device != previous.device)
+                    {
+                        return Err(CustodyRefusal::PublishFailed);
+                    }
+                    // Proved redundant: the exact displaced digest is durable
+                    // in the verified store copy. Delete the displaced bytes.
+                    unlink_beneath(&live_root, &scratch_jar_rel)
+                        .map_err(|_| CustodyRefusal::PublishFailed)?;
+                }
+                None => match rename_no_replace(live_root.as_fd(), &scratch_jar_rel, &live_rel) {
+                    Ok(()) => {}
+                    Err(PathError::Io(std::io::ErrorKind::AlreadyExists)) => {
+                        return Err(CustodyRefusal::LiveLeafUnexpected);
+                    }
+                    Err(_) => return Err(CustodyRefusal::PublishFailed),
+                },
+            }
+            sync_dir(&live_root)?;
+            let actual = verify_live_leaf(
+                &live_root,
+                &leaf,
+                &request.sha256,
+                request.bytes,
+                deadline,
+                CustodyRefusal::PublishFailed,
+            )
+            .map_err(|_| CustodyRefusal::PublishFailed)?;
+            Ok(Some(actual))
+        } else {
+            if let Some(previous) = &request.previous {
+                rename_no_replace(live_root.as_fd(), &live_rel, &scratch_displaced_rel)
+                    .map_err(|_| CustodyRefusal::PublishFailed)?;
+                sync_dir(&live_root)?;
+                let displaced = verify_live_leaf(
+                    &live_root,
+                    &format!("{op_prefix}/displaced.jar"),
+                    &previous.sha256,
+                    previous.bytes,
+                    deadline,
+                    CustodyRefusal::PublishFailed,
+                )
+                .map_err(|_| CustodyRefusal::PublishFailed)?;
+                if (previous.inode != "0" && displaced.inode != previous.inode)
+                    || (previous.device != "0" && displaced.device != previous.device)
+                {
+                    return Err(CustodyRefusal::PublishFailed);
+                }
+                unlink_beneath(&live_root, &scratch_displaced_rel)
+                    .map_err(|_| CustodyRefusal::PublishFailed)?;
+                sync_dir(&live_root)?;
+            }
+            match open_beneath(
+                live_root.as_fd(),
+                &live_rel,
+                libc::O_RDONLY | libc::O_NOFOLLOW,
+                0,
+            ) {
+                Err(PathError::Io(std::io::ErrorKind::NotFound)) => Ok(None),
+                _ => Err(CustodyRefusal::PublishFailed),
+            }
+        }
+    })();
+    let actual = mutation?;
+    cleanup_scratch(&live_root, &request.operation_id)
+        .map_err(|_| CustodyRefusal::PublishFailed)?;
+    let final_names = list_live_names(&live_root).map_err(|_| CustodyRefusal::PublishFailed)?;
+    if final_names.len() > MAX_LIVE_ENTRIES {
+        return Err(CustodyRefusal::PublishFailed);
+    }
+    for raw in &final_names {
+        let name = std::str::from_utf8(raw).map_err(|_| CustodyRefusal::PublishFailed)?;
+        if name == SCRATCH_NAME {
+            return Err(CustodyRefusal::PublishFailed);
+        }
+        if name != leaf && !is_live_leaf(name) {
+            return Err(CustodyRefusal::PublishFailed);
+        }
+    }
+    if enabled != actual.is_some() {
+        return Err(CustodyRefusal::PublishFailed);
+    }
+    if write_journal_fields(
+        &state_root,
+        request,
+        "SUCCEEDED",
+        &request.previous,
+        &actual,
+        deadline,
+    )
+    .is_err()
+    {
+        return Err(CustodyRefusal::PublishFailed);
+    }
+    let (inode, device) = match &actual {
+        Some(fingerprint) => (fingerprint.inode.clone(), fingerprint.device.clone()),
+        None => (String::new(), String::new()),
+    };
+    Ok(CustodyOutcome {
+        verb: CustodyVerb::Publish,
+        sha256: request.sha256.clone(),
+        bytes: request.bytes,
+        inode,
+        device,
+        store: "verified",
+        journal: Some("written"),
+        phase: Some("SUCCEEDED".to_string()),
+        entries: Some(final_names.len()),
     })
 }
 
@@ -1226,6 +2117,7 @@ pub fn run(request: &CustodyRequest) -> Result<CustodyOutcome, CustodyRefusal> {
         CustodyVerb::Intake => intake(request, deadline),
         CustodyVerb::Verify => verify(request, deadline),
         CustodyVerb::Journal => journal(request, deadline),
+        CustodyVerb::Publish => publish(request, deadline),
     }
 }
 
@@ -1278,6 +2170,23 @@ pub fn receipt_ok_json(
             "packageId": request.package_id,
             "phase": outcome.phase.clone().unwrap_or_default(),
             "journal": outcome.journal.unwrap_or(""),
+        }),
+        CustodyVerb::Publish => serde_json::json!({
+            "version": 1,
+            "status": "OK",
+            "verb": outcome.verb.as_str(),
+            "policy": request.policy,
+            "serverId": request.server_id,
+            "enrollmentId": request.enrollment_id,
+            "operationId": request.operation_id,
+            "packageId": request.package_id,
+            "sha256": outcome.sha256,
+            "bytes": outcome.bytes,
+            "inode": outcome.inode,
+            "device": outcome.device,
+            "entries": outcome.entries.unwrap_or(0),
+            "journal": outcome.journal.unwrap_or(""),
+            "phase": outcome.phase.clone().unwrap_or_default(),
         }),
     };
     serde_json::to_string(&value).map_err(|_| "receipt serialization failed".to_string())

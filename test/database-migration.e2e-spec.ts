@@ -305,7 +305,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(41);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(42);
     await expect(serversTableExists(databaseUrl)).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'audit_log')).resolves.toBe(true);
     await expect(tableExists(databaseUrl, 'server_backups')).resolves.toBe(true);
@@ -400,6 +400,16 @@ describe('Database migrations (PostgreSQL e2e)', () => {
         databaseUrl,
         'server_extension_operations',
         'server_extension_operations_d8_receipt_size_check',
+      ),
+    ).resolves.toBe(true);
+    await expect(
+      columnExists(databaseUrl, 'server_extension_operations', 'refresh_row_id'),
+    ).resolves.toBe(true);
+    await expect(
+      hasCheckConstraint(
+        databaseUrl,
+        'server_extension_operations',
+        'server_extension_operations_refresh_row_check',
       ),
     ).resolves.toBe(true);
     await expect(
@@ -579,6 +589,24 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       const oversized = JSON.stringify({ pad: 'x'.repeat(2048) });
       await expect(insert(oversized, 'b'.repeat(64))).rejects.toMatchObject({ code: '23514' });
       await insert('{"version":1}', 'b'.repeat(64));
+      await sql`DELETE FROM server_extension_operations`;
+
+      // The live refresh-row binding accepts a canonical UUID and refuses
+      // anything else (the same row shape the effect recheck reads back).
+      const insertRefresh = (value: string | null) => sql`
+        INSERT INTO server_extension_operations (
+          id, server_id, enrollment_id, actor_id, idempotency_key, action,
+          package_id, release_id, state, intent_hash, refresh_row_id
+        ) VALUES (
+          ${crypto.randomUUID()}, ${crypto.randomUUID()},
+          ${crypto.randomUUID()}, ${crypto.randomUUID()}, ${crypto.randomUUID()},
+          'install', ${crypto.randomUUID()}, ${crypto.randomUUID()}, 'ADMITTED',
+          ${'a'.repeat(64)}, ${value}
+        )
+      `;
+      await expect(insertRefresh('not-a-uuid')).rejects.toMatchObject({ code: '23514' });
+      await expect(insertRefresh('A'.repeat(36))).rejects.toMatchObject({ code: '23514' });
+      await insertRefresh(crypto.randomUUID());
       await sql`DELETE FROM server_extension_operations`;
       await expect(sql`
         UPDATE server_extension_sets
@@ -770,7 +798,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(41);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(42);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -782,7 +810,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
       runProductionMigrations(databaseUrl, realMigrationsFolder),
     ]);
 
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(41);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(42);
     await expect(hasCreatingStatus(databaseUrl)).resolves.toBe(true);
   });
 
@@ -812,7 +840,7 @@ describe('Database migrations (PostgreSQL e2e)', () => {
     await expect(countRefreshTokens(databaseUrl)).resolves.toBe(1);
 
     await runProductionMigrations(databaseUrl, realMigrationsFolder);
-    await expect(journalRowCount(databaseUrl)).resolves.toBe(41);
+    await expect(journalRowCount(databaseUrl)).resolves.toBe(42);
     await expect(readServerAccessType(databaseUrl, serverId)).resolves.toBe('OPEN');
     await expect(hasAccessTypeEnum(databaseUrl)).resolves.toBe(true);
     await expect(hasServerAccessCheck(databaseUrl)).resolves.toBe(true);

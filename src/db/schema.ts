@@ -1636,6 +1636,7 @@ export const serverExtensionOperations = pgTable(
     state: text('state').notNull(),
     reason: text('reason'),
     requestId: text('request_id'),
+    refreshRowId: text('refresh_row_id'),
     intentHash: text('intent_hash').notNull(),
     catalogRevision: text('catalog_revision'),
     d8Receipt: jsonb('d8_receipt'),
@@ -1722,6 +1723,10 @@ export const serverExtensionOperations = pgTable(
     check(
       'server_extension_operations_intent_hash_check',
       sql`${table.intentHash} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'server_extension_operations_refresh_row_check',
+      sql`${table.refreshRowId} IS NULL OR ${table.refreshRowId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`,
     ),
     check(
       'server_extension_operations_catalog_revision_check',

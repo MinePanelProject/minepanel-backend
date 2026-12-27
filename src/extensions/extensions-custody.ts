@@ -8,10 +8,10 @@ import { parseExtensionStrictJson } from './extensions-strict-json';
 /** Typed helper custody contract (design §2.1): `custody <verb>`. */
 export const EXTENSIONS_CUSTODY_POLICY = 'extensions-custody-v1';
 
-export const EXTENSIONS_CUSTODY_VERBS = ['intake', 'verify', 'journal'] as const;
+export const EXTENSIONS_CUSTODY_VERBS = ['intake', 'verify', 'journal', 'publish'] as const;
 export type ExtensionCustodyVerb = (typeof EXTENSIONS_CUSTODY_VERBS)[number];
 
-/** Pre-effect phases this boundary may journal (no effect/publish wiring yet). */
+/** Pre-effect durable phases this boundary may journal (publish ends SUCCEEDED). */
 export const EXTENSIONS_CUSTODY_PHASES = [
   'ADMITTED',
   'STAGED',
@@ -19,6 +19,20 @@ export const EXTENSIONS_CUSTODY_PHASES = [
   'RUNNING',
 ] as const;
 export type ExtensionCustodyPhase = (typeof EXTENSIONS_CUSTODY_PHASES)[number];
+
+/** Terminal phase the publish verb records in the journal and receipt. */
+export const EXTENSIONS_CUSTODY_PUBLISH_PHASE = 'SUCCEEDED' as const;
+
+/** Typed publish action set shared with the helper boundary (design §3). */
+export const EXTENSIONS_CUSTODY_ACTIONS = [
+  'install',
+  'update',
+  'enable',
+  'disable',
+  'remove',
+  'rollback',
+] as const;
+export type ExtensionCustodyAction = (typeof EXTENSIONS_CUSTODY_ACTIONS)[number];
 
 /** Design §4: stage/publish ≤90 s, bounded helper ≤128 MiB / 0.5 vCPU / 32 PIDs. */
 export const EXTENSIONS_CUSTODY_TIMEOUT_MS = 20_000;
@@ -30,6 +44,8 @@ export const EXTENSIONS_CUSTODY_RECEIPT_MAX_BYTES = 4_096;
 
 export const EXTENSIONS_CUSTODY_INBOX_TARGET = '/inbox';
 export const EXTENSIONS_CUSTODY_STATE_TARGET = '/state';
+export const EXTENSIONS_CUSTODY_LIVE_TARGET = '/loader';
+export const EXTENSIONS_CUSTODY_MAX_LIVE_ENTRIES = 256;
 
 export const SERVER_EXTENSIONS_INBOX_DIR_ENV = 'SERVER_EXTENSIONS_INBOX_DIR';
 
@@ -61,6 +77,9 @@ export type ExtensionCustodyRefusal =
   | 'SLOT_EXISTS'
   | 'SLOT_MISSING'
   | 'JOURNAL_REFUSED'
+  | 'LIVE_TREE_REFUSED'
+  | 'INSUFFICIENT_RESOURCES'
+  | 'EFFECT_UNCERTAIN'
   | 'CUSTODY_IO_FAILED';
 
 export interface ExtensionCustodyFingerprint {
@@ -85,6 +104,30 @@ export interface ExtensionCustodyRequest {
   readonly actual: ExtensionCustodyFingerprint | null;
   readonly inboxRoot: string | null;
   readonly stateRoot: string;
+}
+
+/**
+ * Trusted publish request (design §3 action table): the typed action, the
+ * target enabled state, the expected previous live orientation (null when the
+ * slot is disabled/absent) and the attested loader bind identity. Roots are
+ * daemon-host paths used only to build the read-write mounts; the helper
+ * always sees the fixed container targets.
+ */
+export interface ExtensionCustodyPublishFields {
+  readonly action: ExtensionCustodyAction;
+  readonly targetEnabled: boolean;
+  readonly previous: ExtensionCustodyFingerprint | null;
+  readonly liveRoot: string;
+  readonly liveDevice: string;
+  readonly liveInode: string;
+  readonly targetState: 'stopped';
+}
+
+export interface ExtensionCustodyPublishRequest
+  extends Omit<ExtensionCustodyRequest, 'verb' | 'phase'>,
+    ExtensionCustodyPublishFields {
+  readonly verb: 'publish';
+  readonly phase: typeof EXTENSIONS_CUSTODY_PUBLISH_PHASE;
 }
 
 export interface ExtensionCustodyInboxReceipt {
@@ -134,10 +177,29 @@ export interface ExtensionCustodyJournalReceipt {
   readonly phase: ExtensionCustodyPhase;
 }
 
+export interface ExtensionCustodyPublishReceipt {
+  readonly kind: 'publish';
+  readonly version: 1;
+  readonly status: 'OK';
+  readonly policy: string;
+  readonly serverId: string;
+  readonly enrollmentId: string;
+  readonly operationId: string;
+  readonly packageId: string;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly inode: string;
+  readonly device: string;
+  readonly entries: number;
+  readonly journal: 'written';
+  readonly phase: 'SUCCEEDED';
+}
+
 export type ExtensionCustodyReceipt =
   | ExtensionCustodyInboxReceipt
   | ExtensionCustodyVerifyReceipt
-  | ExtensionCustodyJournalReceipt;
+  | ExtensionCustodyJournalReceipt
+  | ExtensionCustodyPublishReceipt;
 
 export type ExtensionCustodyResult =
   | { readonly ok: true; readonly receipt: ExtensionCustodyReceipt }
@@ -208,6 +270,82 @@ export const isValidExtensionCustodyRequest = (request: ExtensionCustodyRequest)
   return inboxRoot !== stateRoot;
 };
 
+export const isExtensionCustodyAction = (value: unknown): value is ExtensionCustodyAction =>
+  typeof value === 'string' && EXTENSIONS_CUSTODY_ACTIONS.some((action) => action === value);
+
+export const isValidExtensionCustodyPublishRequest = (
+  request: ExtensionCustodyPublishRequest,
+): boolean => {
+  const base: ExtensionCustodyRequest = {
+    ...request,
+    phase: 'RUNNING',
+  };
+  if (!isValidExtensionCustodyRequest(base)) return false;
+  if (request.verb !== 'publish' || request.phase !== EXTENSIONS_CUSTODY_PUBLISH_PHASE) {
+    return false;
+  }
+  if (!isExtensionCustodyAction(request.action)) return false;
+  if (request.targetState !== 'stopped') return false;
+  if (request.inboxRoot !== null) return false;
+  if (request.expected !== null || request.actual !== null) return false;
+  if (!isValidFingerprint(request.previous)) return false;
+  const liveRoot = parseExtensionCustodyRoot(request.liveRoot);
+  if (liveRoot === null || liveRoot !== request.liveRoot) return false;
+  if (liveRoot === request.stateRoot) return false;
+  if (!DIGITS_PATTERN.test(request.liveDevice) || !DIGITS_PATTERN.test(request.liveInode)) {
+    return false;
+  }
+  const leaf = `mp-${request.packageId}.jar`;
+  if (request.previous !== null && request.previous.leaf !== leaf) return false;
+  if (request.action === 'install' && (request.targetEnabled || request.previous !== null)) {
+    return false;
+  }
+  if (request.action === 'enable' && (!request.targetEnabled || request.previous !== null)) {
+    return false;
+  }
+  if (request.action === 'disable' && (request.targetEnabled || request.previous === null)) {
+    return false;
+  }
+  if (request.action === 'update' && request.targetEnabled !== (request.previous !== null)) {
+    return false;
+  }
+  return true;
+};
+
+/** Read-write loader bind plus the private off-tree state root (no inbox). */
+export const extensionCustodyPublishBinds = (
+  request: ExtensionCustodyPublishRequest,
+): readonly string[] =>
+  Object.freeze([
+    `${request.liveRoot}:${EXTENSIONS_CUSTODY_LIVE_TARGET}:rw`,
+    `${request.stateRoot}:${EXTENSIONS_CUSTODY_STATE_TARGET}:rw`,
+  ]);
+
+export const extensionCustodyPublishEnv = (
+  request: ExtensionCustodyPublishRequest,
+): Readonly<Record<string, string>> =>
+  Object.freeze({
+    ...extensionCustodyEnv({
+      serverId: request.serverId,
+      enrollmentId: request.enrollmentId,
+      operationId: request.operationId,
+      packageId: request.packageId,
+      releaseId: request.releaseId,
+      sha256: request.sha256,
+      bytes: request.bytes,
+      phase: request.phase,
+      expected: request.expected,
+      actual: request.actual,
+    }),
+    FS_CUSTODY_LIVE_ROOT: EXTENSIONS_CUSTODY_LIVE_TARGET,
+    FS_CUSTODY_LIVE_DEVICE: request.liveDevice,
+    FS_CUSTODY_LIVE_INODE: request.liveInode,
+    FS_CUSTODY_ACTION: request.action,
+    FS_CUSTODY_TARGET_ENABLED: request.targetEnabled ? 'true' : 'false',
+    FS_CUSTODY_TARGET_STATE: request.targetState,
+    ...fingerprintEnv('FS_CUSTODY_PREVIOUS', request.previous),
+  });
+
 export const extensionCustodyContainerName = (operationId: string): string =>
   `minepanel-ext-custody-${operationId}`;
 
@@ -241,8 +379,21 @@ const fingerprintEnv = (prefix: string, fingerprint: ExtensionCustodyFingerprint
   };
 };
 
+export type ExtensionCustodyEnvFields = Pick<
+  ExtensionCustodyRequest,
+  | 'serverId'
+  | 'enrollmentId'
+  | 'operationId'
+  | 'packageId'
+  | 'releaseId'
+  | 'sha256'
+  | 'bytes'
+  | 'expected'
+  | 'actual'
+> & { readonly phase: string };
+
 export const extensionCustodyEnv = (
-  request: ExtensionCustodyRequest,
+  request: ExtensionCustodyEnvFields,
 ): Readonly<Record<string, string>> =>
   Object.freeze({
     FS_CUSTODY_POLICY: EXTENSIONS_CUSTODY_POLICY,
@@ -382,6 +533,23 @@ const JOURNAL_RECEIPT_KEYS = [
   'journal',
   'phase',
 ];
+const PUBLISH_RECEIPT_KEYS = [
+  'version',
+  'status',
+  'verb',
+  'policy',
+  'serverId',
+  'enrollmentId',
+  'operationId',
+  'packageId',
+  'sha256',
+  'bytes',
+  'inode',
+  'device',
+  'entries',
+  'journal',
+  'phase',
+];
 
 const hasExactKeySet = (record: Record<string, unknown>, keys: readonly string[]): boolean => {
   const actual = Object.keys(record);
@@ -400,7 +568,7 @@ export type ExtensionCustodyReceiptParse =
  */
 export const parseExtensionCustodyReceipt = (
   line: string,
-  request: ExtensionCustodyRequest,
+  request: ExtensionCustodyRequest | ExtensionCustodyPublishRequest,
 ): ExtensionCustodyReceiptParse => {
   let parsed: unknown;
   try {
@@ -456,6 +624,7 @@ export const parseExtensionCustodyReceipt = (
       !DIGITS_PATTERN.test(device) ||
       store !== 'created' ||
       (journal !== 'written' && journal !== 'verified') ||
+      !isExtensionCustodyPhase(phase) ||
       phase !== request.phase
     ) {
       return { kind: 'invalid' };
@@ -477,7 +646,7 @@ export const parseExtensionCustodyReceipt = (
         device,
         store: 'created',
         journal,
-        phase: request.phase,
+        phase,
       },
     };
   }
@@ -515,6 +684,62 @@ export const parseExtensionCustodyReceipt = (
         inode,
         device,
         store: 'verified',
+      },
+    };
+  }
+  if (verb === 'publish') {
+    if (!hasExactKeySet(record, PUBLISH_RECEIPT_KEYS)) return { kind: 'invalid' };
+    const sha256 = parseReceiptString(record, 'sha256');
+    const bytes = parseReceiptCount(record, 'bytes');
+    const inode = parseReceiptString(record, 'inode');
+    const device = parseReceiptString(record, 'device');
+    const entriesRaw = record.entries;
+    const journal = parseReceiptString(record, 'journal');
+    const phase = parseReceiptString(record, 'phase');
+    if (
+      sha256 !== request.sha256 ||
+      bytes !== request.bytes ||
+      inode === null ||
+      device === null ||
+      typeof entriesRaw !== 'number' ||
+      !Number.isSafeInteger(entriesRaw) ||
+      entriesRaw < 0 ||
+      entriesRaw > EXTENSIONS_CUSTODY_MAX_LIVE_ENTRIES ||
+      journal !== 'written' ||
+      phase !== 'SUCCEEDED' ||
+      phase !== request.phase
+    ) {
+      return { kind: 'invalid' };
+    }
+    const livePresent = inode.length > 0 || device.length > 0;
+    if (livePresent && (!DIGITS_PATTERN.test(inode) || !DIGITS_PATTERN.test(device))) {
+      return { kind: 'invalid' };
+    }
+    if (!livePresent && (inode.length > 0 || device.length > 0)) return { kind: 'invalid' };
+    if ('targetEnabled' in request) {
+      // SAFETY: the guard above only selects publish requests, whose
+      // targetEnabled is a boolean field of the trusted request.
+      const targetEnabled = (request as ExtensionCustodyPublishRequest).targetEnabled;
+      if (livePresent !== targetEnabled) return { kind: 'invalid' };
+    }
+    return {
+      kind: 'ok',
+      receipt: {
+        kind: 'publish',
+        version: 1,
+        status: 'OK',
+        policy,
+        serverId,
+        enrollmentId,
+        operationId,
+        packageId,
+        sha256,
+        bytes,
+        inode,
+        device,
+        entries: entriesRaw,
+        journal: 'written',
+        phase: 'SUCCEEDED',
       },
     };
   }
@@ -575,6 +800,17 @@ export const EXTENSION_CUSTODY_HELPER_REASONS = [
   'JOURNAL_IDENTITY_MISMATCH',
   'JOURNAL_PHASE_REGRESSION',
   'JOURNAL_WRITE',
+  'LIVE_ROOT_UNAVAILABLE',
+  'LIVE_ROOT_UNSAFE',
+  'LIVE_ROOT_MISMATCH',
+  'TARGET_NOT_STOPPED',
+  'LIVE_ENTRY_CAP',
+  'SCRATCH_PRESENT',
+  'LIVE_LEAF_UNEXPECTED',
+  'LIVE_LEAF_MISSING',
+  'LIVE_LEAF_UNSAFE',
+  'LIVE_HASH_MISMATCH',
+  'LIVE_CHANGED',
 ] as const;
 
 const HELPER_REASON_SET: ReadonlySet<string> = new Set(EXTENSION_CUSTODY_HELPER_REASONS);
@@ -600,10 +836,26 @@ export const mapExtensionCustodyHelperRefusal = (reason: string): ExtensionCusto
     reason === 'STORE_UNSAFE' ||
     reason === 'STATE_ROOT_UNSAFE' ||
     reason === 'STATE_DIR_UNSAFE' ||
-    reason === 'CONFINEMENT_UNAVAILABLE'
+    reason === 'CONFINEMENT_UNAVAILABLE' ||
+    reason === 'LIVE_ROOT_UNAVAILABLE' ||
+    reason === 'LIVE_ROOT_UNSAFE' ||
+    reason === 'LIVE_ROOT_MISMATCH' ||
+    reason === 'LIVE_LEAF_UNSAFE'
   ) {
     return 'CUSTODY_UNSAFE';
   }
+  if (reason === 'TARGET_NOT_STOPPED') return 'HOST_CUSTODY';
+  if (reason === 'LIVE_ENTRY_CAP') return 'INSUFFICIENT_RESOURCES';
+  if (
+    reason === 'SCRATCH_PRESENT' ||
+    reason === 'LIVE_LEAF_UNEXPECTED' ||
+    reason === 'LIVE_LEAF_MISSING' ||
+    reason === 'LIVE_HASH_MISMATCH' ||
+    reason === 'LIVE_CHANGED'
+  ) {
+    return 'LIVE_TREE_REFUSED';
+  }
+  if (reason === 'PUBLISH_FAILED') return 'EFFECT_UNCERTAIN';
   if (reason === 'STORE_EXISTS' || reason === 'STAGE_EXISTS') return 'SLOT_EXISTS';
   if (reason === 'STORE_MISSING') return 'SLOT_MISSING';
   if (

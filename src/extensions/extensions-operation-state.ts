@@ -59,6 +59,8 @@ export const EXTENSION_OPERATION_REASONS = [
   'HOST_DRAIN',
   'AUTHORITY_LOST',
   'LEASE_EXPIRED',
+  'EFFECT_REFUSED',
+  'EFFECT_UNCERTAIN',
   'UNKNOWN',
 ] as const;
 export type ExtensionOperationReason = (typeof EXTENSION_OPERATION_REASONS)[number];

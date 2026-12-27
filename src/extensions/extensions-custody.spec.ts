@@ -522,7 +522,10 @@ describe('extensions custody policy contract', () => {
     expect(mapExtensionCustodyHelperRefusal('STORE_MISSING')).toBe('SLOT_MISSING');
     expect(mapExtensionCustodyHelperRefusal('JOURNAL_SEAL')).toBe('JOURNAL_REFUSED');
     expect(mapExtensionCustodyHelperRefusal('JOURNAL_PHASE_REGRESSION')).toBe('JOURNAL_REFUSED');
-    expect(mapExtensionCustodyHelperRefusal('PUBLISH_FAILED')).toBe('CUSTODY_IO_FAILED');
+    expect(mapExtensionCustodyHelperRefusal('PUBLISH_FAILED')).toBe('EFFECT_UNCERTAIN');
+    expect(mapExtensionCustodyHelperRefusal('LIVE_HASH_MISMATCH')).toBe('LIVE_TREE_REFUSED');
+    expect(mapExtensionCustodyHelperRefusal('TARGET_NOT_STOPPED')).toBe('HOST_CUSTODY');
+    expect(mapExtensionCustodyHelperRefusal('LIVE_ENTRY_CAP')).toBe('INSUFFICIENT_RESOURCES');
   });
 
   it('shares the canonical v1 journal fixture with the Rust helper writer', () => {

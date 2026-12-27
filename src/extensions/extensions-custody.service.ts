@@ -20,9 +20,14 @@ import {
   EXTENSIONS_CUSTODY_MEMORY_BYTES,
   EXTENSIONS_CUSTODY_NANO_CPUS,
   EXTENSIONS_CUSTODY_PIDS,
+  EXTENSIONS_CUSTODY_PUBLISH_PHASE,
   EXTENSIONS_CUSTODY_RECEIPT_MAX_BYTES,
   EXTENSIONS_CUSTODY_TIMEOUT_MS,
+  type ExtensionCustodyAction,
+  type ExtensionCustodyFingerprint,
   type ExtensionCustodyPhase,
+  type ExtensionCustodyPublishReceipt,
+  type ExtensionCustodyPublishRequest,
   type ExtensionCustodyReceipt,
   type ExtensionCustodyRefusal,
   type ExtensionCustodyRequest,
@@ -32,9 +37,12 @@ import {
   extensionCustodyContainerName,
   extensionCustodyEnv,
   extensionCustodyLabels,
+  extensionCustodyPublishBinds,
+  extensionCustodyPublishEnv,
   isExtensionCustodyPhase,
   isExtensionCustodyVerb,
   isKnownExtensionCustodyHelperReason,
+  isValidExtensionCustodyPublishRequest,
   isValidExtensionCustodyRequest,
   mapExtensionCustodyHelperRefusal,
   parseExtensionCustodyImage,
@@ -59,7 +67,38 @@ export interface ExtensionsCustodyRunInput {
   readonly operationId: string;
   readonly verb: ExtensionCustodyVerb;
   readonly phase?: ExtensionCustodyPhase;
+  /**
+   * Release the effect operates on when the operation row carries no release
+   * (enable/disable/remove target the slot's current release). Only used by
+   * the worker effect path; the catalog approval is still rechecked.
+   */
+  readonly releaseId?: string;
 }
+
+export interface ExtensionsCustodyPublishRunInput {
+  readonly operationId: string;
+  readonly action: ExtensionCustodyAction;
+  readonly targetEnabled: boolean;
+  readonly releaseId: string;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly previous: ExtensionCustodyFingerprint | null;
+  readonly liveRoot: string;
+  readonly liveDevice: string;
+  readonly liveInode: string;
+}
+
+export type ExtensionCustodyPublishResult =
+  | { readonly ok: true; readonly receipt: ExtensionCustodyPublishReceipt }
+  | {
+      readonly ok: false;
+      readonly refusal: ExtensionCustodyRefusal;
+      readonly helperReason?: string;
+    };
+
+type CustodyHelperInvocation =
+  | { readonly kind: 'base'; readonly request: ExtensionCustodyRequest }
+  | { readonly kind: 'publish'; readonly request: ExtensionCustodyPublishRequest };
 
 interface CustodyOperationRow extends Record<string, unknown> {
   readonly id: string;
@@ -75,7 +114,7 @@ interface CustodyAuditInput {
   readonly operationId: string;
   readonly verb: ExtensionCustodyVerb;
   readonly outcome: 'SUCCESS' | 'FAILURE';
-  readonly phase?: ExtensionCustodyPhase;
+  readonly phase?: ExtensionCustodyPhase | typeof EXTENSIONS_CUSTODY_PUBLISH_PHASE;
   readonly reason?: ExtensionCustodyRefusal;
 }
 
@@ -158,10 +197,13 @@ export class ExtensionsCustodyService {
     }
     if (
       row.packageId === null ||
-      row.releaseId === null ||
       !isCanonicalExtensionUuid(row.packageId) ||
-      !isCanonicalExtensionUuid(row.releaseId)
+      (row.releaseId === null && input.releaseId === undefined)
     ) {
+      return { ok: false, refusal: 'INVALID_REQUEST' };
+    }
+    const releaseId = row.releaseId ?? input.releaseId ?? null;
+    if (releaseId === null || !isCanonicalExtensionUuid(releaseId)) {
       return { ok: false, refusal: 'INVALID_REQUEST' };
     }
 
@@ -198,7 +240,7 @@ export class ExtensionsCustodyService {
       const snapshot = await control.loadCatalog();
       release = snapshot.catalog.releases.find(
         (candidate) =>
-          candidate.releaseId === row.releaseId &&
+          candidate.releaseId === releaseId &&
           candidate.packageId === row.packageId &&
           candidate.serverIds.includes(row.serverId),
       );
@@ -239,7 +281,7 @@ export class ExtensionsCustodyService {
       enrollmentId: row.enrollmentId,
       operationId: row.id,
       packageId: row.packageId,
-      releaseId: row.releaseId,
+      releaseId,
       sha256: release.sha256,
       bytes: release.bytes,
       phase,
@@ -266,7 +308,7 @@ export class ExtensionsCustodyService {
       return { ok: false, refusal: 'HELPER_UNAVAILABLE' };
     }
 
-    const result = await this.invokeHelper(request, image);
+    const result = await this.invokeHelper({ kind: 'base', request }, image);
     if (!result.ok) {
       // Record only a coarse refusal code; never digests, paths or bytes.
       if (result.refusal !== 'INVALID_REQUEST') {
@@ -288,16 +330,201 @@ export class ExtensionsCustodyService {
     return { ok: true, receipt: result.receipt };
   }
 
+  /**
+   * Host effect boundary (design §3 action table): executes the admitted
+   * publish/rollback through the existing `custody publish` helper mode. The
+   * trusted request is rebuilt from committed DB state, the host custody
+   * record and the boot-pinned catalog approval (never from caller-supplied
+   * paths); the only caller inputs are the typed action, target enabled state
+   * and expected previous live orientation of the operation being effected,
+   * and the catalog digest/bytes must match. Typed receipt only.
+   */
+  async runPublish(
+    input: ExtensionsCustodyPublishRunInput,
+  ): Promise<ExtensionCustodyPublishResult> {
+    if (!this.boot.enabled || !this.boot.writesEnabled) {
+      return { ok: false, refusal: 'WRITES_DISABLED' };
+    }
+    if (
+      !isCanonicalExtensionUuid(input.operationId) ||
+      !isCanonicalExtensionUuid(input.releaseId) ||
+      !/^[0-9a-f]{64}$/u.test(input.sha256) ||
+      !Number.isSafeInteger(input.bytes) ||
+      input.bytes <= 0 ||
+      input.bytes > EXTENSIONS_MAX_JAR_BYTES
+    ) {
+      return { ok: false, refusal: 'INVALID_REQUEST' };
+    }
+
+    let row: CustodyOperationRow | undefined;
+    try {
+      const rows = await this.db.execute<CustodyOperationRow>(sql`
+        SELECT
+          id::text AS id,
+          server_id AS "serverId",
+          enrollment_id::text AS "enrollmentId",
+          state,
+          package_id::text AS "packageId",
+          release_id::text AS "releaseId",
+          target_container_id AS "targetContainerId"
+        FROM server_extension_operations
+        WHERE id = ${input.operationId}
+        LIMIT 1
+      `);
+      row = rows[0];
+    } catch (error) {
+      this.logger.warn(`publish operation read failed: ${errorName(error)}`);
+      return { ok: false, refusal: 'DB_UNAVAILABLE' };
+    }
+    if (row === undefined) return { ok: false, refusal: 'OPERATION_NOT_FOUND' };
+    if (
+      !isCanonicalExtensionUuid(row.serverId) ||
+      !isCanonicalExtensionUuid(row.enrollmentId) ||
+      row.packageId === null ||
+      !isCanonicalExtensionUuid(row.packageId) ||
+      row.targetContainerId === null ||
+      row.state !== 'RUNNING'
+    ) {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+
+    const custody = await this.fence.custody(row.serverId);
+    if (custody.kind !== 'enrolled') return { ok: false, refusal: 'HOST_CUSTODY' };
+    const record = custody.record;
+    if (
+      record.serverId !== row.serverId ||
+      record.enrollmentId !== row.enrollmentId ||
+      record.containerId !== row.targetContainerId ||
+      record.state !== 'active' ||
+      record.recoveryHold ||
+      !isSupportedExtensionProfile(record.profile)
+    ) {
+      return { ok: false, refusal: 'HOST_CUSTODY' };
+    }
+
+    let release:
+      | {
+          readonly releaseId: string;
+          readonly packageId: string;
+          readonly serverIds: readonly string[];
+          readonly profile: typeof record.profile;
+          readonly bytes: number;
+          readonly sha256: string;
+        }
+      | undefined;
+    try {
+      const control = new ExtensionsControlStore(this.boot.controlDir, {
+        installationId: record.installationId,
+      });
+      const snapshot = await control.loadCatalog();
+      release = snapshot.catalog.releases.find(
+        (candidate) =>
+          candidate.releaseId === input.releaseId &&
+          candidate.packageId === row.packageId &&
+          candidate.serverIds.includes(row.serverId),
+      );
+    } catch (error) {
+      this.logger.warn(`publish catalog read failed: ${errorName(error)}`);
+      return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
+    }
+    if (release === undefined) return { ok: false, refusal: 'APPROVAL_REQUIRED' };
+    if (
+      release.profile.provider !== record.profile.provider ||
+      release.profile.minecraftVersion !== record.profile.minecraftVersion ||
+      release.profile.loaderVersion !== record.profile.loaderVersion ||
+      release.profile.jvmVersion !== record.profile.jvmVersion ||
+      release.profile.image !== record.profile.image ||
+      release.profile.platform !== record.profile.platform ||
+      release.sha256 !== input.sha256 ||
+      release.bytes !== input.bytes
+    ) {
+      return { ok: false, refusal: 'APPROVAL_REQUIRED' };
+    }
+
+    const stateRoot = parseExtensionCustodyRoot(
+      this.configService.get<string>(SERVER_EXTENSIONS_STATE_DIR_ENV),
+    );
+    const liveRoot = parseExtensionCustodyRoot(input.liveRoot);
+    if (stateRoot === null || liveRoot === null || stateRoot === liveRoot) {
+      return { ok: false, refusal: 'CUSTODY_DIRS_UNAVAILABLE' };
+    }
+    if (input.action === 'install' && (input.targetEnabled || input.previous !== null)) {
+      return { ok: false, refusal: 'INVALID_REQUEST' };
+    }
+    const request: ExtensionCustodyPublishRequest = {
+      verb: 'publish',
+      serverId: row.serverId,
+      enrollmentId: row.enrollmentId,
+      operationId: row.id,
+      packageId: row.packageId,
+      releaseId: release.releaseId,
+      sha256: release.sha256,
+      bytes: release.bytes,
+      phase: 'SUCCEEDED',
+      expected: null,
+      actual: null,
+      inboxRoot: null,
+      stateRoot,
+      action: input.action,
+      targetEnabled: input.targetEnabled,
+      previous: input.previous,
+      liveRoot,
+      liveDevice: input.liveDevice,
+      liveInode: input.liveInode,
+      targetState: 'stopped',
+    };
+    if (!isValidExtensionCustodyPublishRequest(request)) {
+      return { ok: false, refusal: 'INVALID_REQUEST' };
+    }
+
+    const image = parseExtensionCustodyImage(
+      this.configService.get<string>(EXTENSIONS_INSPECTOR_IMAGE_ENV),
+    );
+    if (image === null || this.dockerService === undefined || this.dockerService === null) {
+      return { ok: false, refusal: 'HELPER_UNAVAILABLE' };
+    }
+    const result = await this.invokeHelper({ kind: 'publish', request }, image);
+    if (!result.ok) {
+      if (result.refusal !== 'INVALID_REQUEST') {
+        await this.recordAudit({
+          operationId: request.operationId,
+          verb: 'publish',
+          outcome: 'FAILURE',
+          reason: result.refusal,
+        });
+      }
+      return result;
+    }
+    if (result.receipt.kind !== 'publish') {
+      return { ok: false, refusal: 'RECEIPT_MISMATCH' };
+    }
+    await this.recordAudit({
+      operationId: request.operationId,
+      verb: 'publish',
+      outcome: 'SUCCESS',
+      phase: 'SUCCEEDED',
+    });
+    return { ok: true, receipt: result.receipt };
+  }
+
   private async invokeHelper(
-    request: ExtensionCustodyRequest,
+    invocation: CustodyHelperInvocation,
     image: string,
   ): Promise<ExtensionCustodyResult> {
     const docker = this.dockerService;
     if (docker === undefined || docker === null) {
       return { ok: false, refusal: 'HELPER_UNAVAILABLE' };
     }
+    const request = invocation.request;
     const labels = extensionCustodyLabels(request);
-    const binds = [...extensionCustodyBinds(request)];
+    const binds =
+      invocation.kind === 'publish'
+        ? [...extensionCustodyPublishBinds(invocation.request)]
+        : [...extensionCustodyBinds(invocation.request)];
+    const env =
+      invocation.kind === 'publish'
+        ? extensionCustodyPublishEnv(invocation.request)
+        : extensionCustodyEnv(invocation.request);
     let containerId: string | null = null;
     try {
       try {
@@ -305,7 +532,7 @@ export class ExtensionsCustodyService {
           name: extensionCustodyContainerName(request.operationId),
           image,
           cmd: ['custody', request.verb],
-          env: extensionCustodyEnv(request),
+          env,
           labels,
           binds,
           memoryBytes: EXTENSIONS_CUSTODY_MEMORY_BYTES,

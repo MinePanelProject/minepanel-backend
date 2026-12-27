@@ -81,7 +81,9 @@ const buildService = (
   const resolveContext = jest.fn();
   const execute = jest.fn().mockResolvedValue(replayRows);
   const transaction = jest.fn();
-  const refreshVerify = jest.fn().mockResolvedValue(undefined);
+  const refreshVerify = jest
+    .fn()
+    .mockResolvedValue({ refreshRowId: '11111111-1111-4111-8111-111111111111', refreshExp: 0 });
   const auditRecord = jest.fn();
   const eventEmit = jest.fn();
   const assertTargetIdleInTx = jest.fn();

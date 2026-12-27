@@ -266,9 +266,10 @@ export class ExtensionsOperationsService implements OnModuleInit {
   private async verifyRefreshSession(
     refreshToken: string | undefined,
     userId: string,
-  ): Promise<void> {
+  ): Promise<{ readonly refreshRowId: string }> {
     try {
-      await this.refreshVerifier.verify(refreshToken, userId);
+      const verified = await this.refreshVerifier.verify(refreshToken, userId);
+      return { refreshRowId: verified.refreshRowId };
     } catch (error) {
       if (error instanceof ConsoleSessionInvalidError) throw extensionUnauthorized();
       if (error instanceof ConsoleStreamStateUnavailableError) throw extensionUnavailable();
@@ -292,7 +293,7 @@ export class ExtensionsOperationsService implements OnModuleInit {
     if (intentHash === null) throw extensionValidation();
 
     const caller = await this.extensions.authorizeAdminCaller(serverId, userId);
-    await this.verifyRefreshSession(input.refreshToken, userId);
+    const refreshSession = await this.verifyRefreshSession(input.refreshToken, userId);
 
     const existing = await this.findReplayRow(userId, serverId, request.idempotencyKey);
     if (existing !== undefined) return this.replayResult(existing, intentHash);
@@ -530,13 +531,13 @@ export class ExtensionsOperationsService implements OnModuleInit {
           INSERT INTO server_extension_operations (
             id, server_id, enrollment_id, actor_id, idempotency_key, action,
             package_id, release_id, backup_id, state, reason, request_id,
-            intent_hash, catalog_revision, d8_receipt, d8_receipt_sha256,
+            refresh_row_id, intent_hash, catalog_revision, d8_receipt, d8_receipt_sha256,
             target_container_id, worker_slot_key, deadline_at, created_at, updated_at
           ) VALUES (
             ${operationId}, ${serverId}, ${context.enrollmentId}, ${userId},
             ${request.idempotencyKey}, ${request.action}, ${request.packageId},
             ${request.releaseId ?? null}, ${request.backupId ?? null}, 'ADMITTED',
-            NULL, ${requestId}, ${intentHash}, ${context.catalogSha256},
+            NULL, ${requestId}, ${refreshSession.refreshRowId}, ${intentHash}, ${context.catalogSha256},
             ${d8Verification?.ok ? JSON.stringify(d8Verification.receipt) : null}::text::jsonb,
             ${d8Verification?.ok ? d8Verification.receiptSha256 : null},
             ${context.targetContainerId}, ${workerSlotKey},

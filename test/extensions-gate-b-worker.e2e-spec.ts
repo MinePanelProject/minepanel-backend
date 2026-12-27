@@ -124,6 +124,8 @@ interface FixtureCatalog {
   readonly catalogSha: string;
   readonly adminCookie: string;
   readonly admin2Cookie: string;
+  readonly adminRefreshRowId: string;
+  readonly admin2RefreshRowId: string;
   readonly databaseName: string;
   readonly ownerRole: string;
   readonly appRole: string;
@@ -531,7 +533,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
     const journal = await ownerSql<{ count: number }[]>`
       SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations
     `;
-    expect(journal[0]?.count).toBe(41);
+    expect(journal[0]?.count).toBe(42);
     await expect(
       appSql`TRUNCATE server_extension_operations`.then(
         () => false,
@@ -666,8 +668,10 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       `;
       return issued.cookie;
     };
-    const adminRefresh = await makeRefresh(uuid(), adminId);
-    const admin2Refresh = await makeRefresh(uuid(), admin2Id);
+    const adminRefreshRowId = uuid();
+    const admin2RefreshRowId = uuid();
+    const adminRefresh = await makeRefresh(adminRefreshRowId, adminId);
+    const admin2Refresh = await makeRefresh(admin2RefreshRowId, admin2Id);
     fixture = {
       serverId,
       secondServerId,
@@ -687,6 +691,8 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       catalogSha: sha(catalogJson),
       adminCookie: await signCookie(jwt, adminId, `ext-bw-admin-${suffix}`, adminRefresh),
       admin2Cookie: await signCookie(jwt, admin2Id, `ext-bw-admin2-${suffix}`, admin2Refresh),
+      adminRefreshRowId,
+      admin2RefreshRowId,
       databaseName,
       ownerRole,
       appRole,
@@ -1455,11 +1461,12 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
     await ownerSql`
       INSERT INTO server_extension_operations (
         id, server_id, enrollment_id, actor_id, idempotency_key, action, package_id,
-        release_id, state, intent_hash, catalog_revision, target_container_id,
+        release_id, state, refresh_row_id, intent_hash, catalog_revision, target_container_id,
         worker_slot_key, deadline_at, created_at, updated_at
       ) VALUES (
         ${seededId}, ${fixture.secondServerId}, ${fixture.secondEnrollmentId}, ${fixture.admin2Id},
         ${uuid()}, 'install', ${unknownPackageId}, ${unknownReleaseId}, 'ADMITTED',
+        ${fixture.admin2RefreshRowId},
         ${sha('seeded-approval')}, ${fixture.catalogSha}, ${SECOND_CONTAINER_ID},
         ${extensionWorkerSlotKey(INSTALLATION_ID)},
         clock_timestamp() + interval '90 seconds', clock_timestamp(), clock_timestamp()

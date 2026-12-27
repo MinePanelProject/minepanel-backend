@@ -288,6 +288,13 @@
       "when": 1798384614375,
       "tag": "0040_whole_calypso",
       "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1798389123072,
+      "tag": "0041_sticky_toxin",
+      "breakpoints": true
     }
   ]
 }

@@ -145,6 +145,23 @@ export interface ExtensionPrestartStartInput {
   readonly custody: ExtensionCustodyView;
 }
 
+export interface ExtensionPrestartEffectScanInput {
+  readonly serverId: string;
+  readonly enrollmentId: string;
+  readonly containerId: string;
+  readonly expected: readonly {
+    readonly leaf: string;
+    readonly sha256: string;
+    readonly bytes: number;
+  }[];
+}
+
+export interface ExtensionPrestartEffectScanResult {
+  readonly entries: number;
+  readonly rootDevice: string;
+  readonly rootInode: string;
+}
+
 export interface ExtensionPrestartFinalInput {
   readonly serverId: string;
   readonly containerId: string;
@@ -460,8 +477,71 @@ export class ExtensionsPrestartService {
     return { kind: 'verified-start', proof };
   }
 
+  /**
+   * Post-effect verification boundary (design §3): rehashes the live loader
+   * tree through the same stopped-tree `prestart` helper scan against the
+   * proposed terminal enabled set, without reading or mutating the DB
+   * inventory (the projection is committed only after this scan passes). The
+   * helper receipt must still bind to the attested loader device/inode.
+   */
+  async scanEffectTree(
+    input: ExtensionPrestartEffectScanInput,
+  ): Promise<ExtensionPrestartEffectScanResult> {
+    const custody = await this.fence.custody(input.serverId);
+    if (custody.kind === 'unavailable') return this.refuse('CUSTODY_UNAVAILABLE');
+    if (custody.kind === 'quarantined') return this.refuse('CUSTODY_MISMATCH');
+    if (custody.kind !== 'enrolled') return this.refuse('TARGET_MISMATCH');
+    const record = custody.record;
+    if (record.state !== 'active' || record.recoveryHold) return this.refuse('HOLD_ACTIVE');
+    if (record.enrollmentId !== input.enrollmentId) return this.refuse('ENROLLMENT_MISMATCH');
+    if (record.containerId !== input.containerId) return this.refuse('TARGET_MISMATCH');
+    if (!isSupportedExtensionProfile(record.profile)) return this.refuse('TARGET_MISMATCH');
+    const provider = record.profile.provider;
+    const request: ExtensionPrestartRequest = {
+      serverId: input.serverId,
+      enrollmentId: input.enrollmentId,
+      expected: input.expected,
+    };
+    if (!isValidExtensionPrestartRequest(request)) return this.refuse('INVENTORY_MISMATCH');
+    const rawBindSource =
+      this.configService.get<string>('MC_DATA_BIND_SOURCE') ??
+      this.configService.get<string>('MC_DATA_PATH') ??
+      '/mc-data';
+    const bindSource = parseExtensionPrestartBindSource(rawBindSource);
+    if (bindSource === null) return this.refuse('HELPER_UNAVAILABLE');
+    const loaderDirHost = extensionPrestartLoaderDir({
+      bindSource,
+      serverId: input.serverId,
+      provider,
+    });
+    const image = parseExtensionCustodyImage(
+      this.configService.get<string>(EXTENSIONS_INSPECTOR_IMAGE_ENV),
+    );
+    if (image === null || this.dockerService === undefined || this.dockerService === null) {
+      return this.refuse('HELPER_UNAVAILABLE');
+    }
+    if (!this.lane.tryAcquire()) return this.refuse('WORKER_LANE');
+    let receipt: ExtensionPrestartReceipt;
+    try {
+      receipt = await this.runHelperScan({ loaderDirHost }, request);
+    } finally {
+      this.lane.release();
+    }
+    if (
+      receipt.rootDevice !== record.loaderBind.device ||
+      receipt.rootInode !== record.loaderBind.inode
+    ) {
+      return this.refuse('HOST_BINDING_MISMATCH');
+    }
+    return {
+      entries: receipt.entries,
+      rootDevice: receipt.rootDevice,
+      rootInode: receipt.rootInode,
+    };
+  }
+
   private async runHelperScan(
-    context: PrestartPreflightContext,
+    context: { readonly loaderDirHost: string },
     request: ExtensionPrestartRequest,
   ): Promise<ExtensionPrestartReceipt> {
     const docker = this.dockerService;
