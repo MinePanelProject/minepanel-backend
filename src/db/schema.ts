@@ -1627,6 +1627,7 @@ export const serverExtensionOperations = pgTable(
     state: text('state').notNull(),
     reason: text('reason'),
     requestId: text('request_id'),
+    intentHash: text('intent_hash').notNull(),
     catalogRevision: text('catalog_revision'),
     targetContainerId: text('target_container_id'),
     workerSlotKey: text('worker_slot_key'),
@@ -1648,10 +1649,18 @@ export const serverExtensionOperations = pgTable(
     uniqueIndex('server_extension_operations_active_target_unique')
       .on(table.serverId)
       .where(sql`${table.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')`),
+    uniqueIndex('server_extension_operations_active_actor_unique')
+      .on(table.actorId)
+      .where(sql`${table.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')`),
     uniqueIndex('server_extension_operations_worker_slot_unique')
       .on(table.workerSlotKey)
       .where(
         sql`${table.workerSlotKey} IS NOT NULL AND ${table.state} IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS')`,
+      ),
+    index('server_extension_operations_terminal_finished_idx')
+      .on(table.finishedAt, table.id)
+      .where(
+        sql`${table.state} IN ('SUCCEEDED','FAILED','RESOLVED') AND ${table.finishedAt} IS NOT NULL`,
       ),
     index('server_extension_operations_server_actor_created_idx').on(
       table.serverId,
@@ -1692,6 +1701,10 @@ export const serverExtensionOperations = pgTable(
     check(
       'server_extension_operations_reason_check',
       sql`${table.reason} IS NULL OR ${table.reason} ~ '^[A-Z][A-Z0-9_]{0,63}$'`,
+    ),
+    check(
+      'server_extension_operations_intent_hash_check',
+      sql`${table.intentHash} ~ '^[0-9a-f]{64}$'`,
     ),
     check(
       'server_extension_operations_catalog_revision_check',

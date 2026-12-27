@@ -48,7 +48,7 @@ const writeEnvelope = (
     requestId,
   });
   res.statusCode = statusCode;
-  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Cache-Control', 'no-store, private');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -64,11 +64,21 @@ export class ExtensionsHttpFilter implements ExceptionFilter {
     const req = context.getRequest<Request>();
     const requestId = requestIdFor(req, res);
     if (cause instanceof ExtensionDomainError) {
+      if (cause.retryAfterSeconds !== undefined && cause.retryAfterSeconds > 0) {
+        res.setHeader('Retry-After', String(cause.retryAfterSeconds));
+      }
       writeEnvelope(res, cause.statusCode, cause.code, cause.publicMessage, requestId);
       return;
     }
     if (cause instanceof HttpException) {
       const status = cause.getStatus();
+      if (status === 429 && res.getHeader('Retry-After') === undefined) {
+        res.setHeader('Retry-After', '60');
+      }
+      if (status === 429) {
+        writeEnvelope(res, 429, 'RATE_LIMITED', 'Too many requests', requestId);
+        return;
+      }
       const raw = cause.getResponse();
       let error = STATUS_ERROR[status] ?? (status >= 500 ? 'INTERNAL_SERVER_ERROR' : 'HTTP_ERROR');
       let message = status >= 500 ? 'Internal server error' : 'Request failed';

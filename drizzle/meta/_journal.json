@@ -267,6 +267,13 @@
       "when": 1798340094161,
       "tag": "0037_extensions_gate_a",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1798372851070,
+      "tag": "0038_extensions_gate_b_operations",
+      "breakpoints": true
     }
   ]
 }

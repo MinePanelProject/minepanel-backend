@@ -661,7 +661,8 @@ describe('Database role separation (PostgreSQL e2e)', () => {
         entry.tag !== '0034_notifications_webhook' &&
         entry.tag !== '0035_famous_speed_demon' &&
         entry.tag !== '0036_cuddly_red_shift' &&
-        entry.tag !== '0037_extensions_gate_a',
+        entry.tag !== '0037_extensions_gate_a' &&
+        entry.tag !== '0038_extensions_gate_b_operations',
     );
     await fs.mkdir(path.join(folder, 'meta'), { recursive: true });
     await fs.writeFile(path.join(folder, 'meta', '_journal.json'), JSON.stringify(journal));

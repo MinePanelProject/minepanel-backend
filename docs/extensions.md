@@ -1,12 +1,15 @@
 # Extensions (plugin/mod management, Item 14) — Gate A flag-off contract
 
-Status: **Gate A implementation in progress, flag-off, not merged, not VERIFIED**. Design rev 2
+Status: **Gate A merged, Gate B in progress (flag-off, not merged, not VERIFIED)**. Design rev 2
 adopted 2026-12-26
 (`plans/minepanel-phase3-item14-plugin-mod-management-design-20261226.md`; Argus re-review ADOPT
 0 P0/0 P1/5 P2). `SPEC.md` remains the contract authority; this document describes the Gate A
-seam only (proof seams, schema/grants, policy, ingress/status and reciprocal fences). No write
-path, operation admission, artifact intake, worker or deployment exists yet: Gates B–D are
-remaining. All flags default `false`; nothing is enabled, deployed or exposed.
+seam plus the Gate B flag-off increments delivered so far. Gate B is **not complete**: the
+Operations write path admission (`POST P/operations`, replay/conflict, persistence, audit/event,
+budgets and retention cleanup) is implemented behind the flag-off boot snapshot, while
+dispatch/worker/publication/rollback, D-8 receipt wiring, prestart verifier wiring, inspector
+container, worker lane and the operator maintenance command remain. All flags default `false`;
+`EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`; nothing is enabled, deployed or exposed.
 
 ## What Gate A installs and what it does not
 
@@ -50,7 +53,7 @@ Not installed in Gate A (Gates B–D):
 | Variable | Default | Notes |
 |---|---|---|
 | `SERVER_EXTENSIONS_ENABLED` | `false` | Exact `true`/`false` master flag for the subtree, controller, Swagger, capability and custody checks. Any other value disables the feature and logs a static warning. |
-| `SERVER_EXTENSIONS_WRITES_ENABLED` | `false` | Exact `true`/`false` write request. Requires the master flag; in Gate A it is parsed and warns that no write path is installed, and effective `writesEnabled` remains `false`. Any invalid value disables writes with a static warning. |
+| `SERVER_EXTENSIONS_WRITES_ENABLED` | `false` | Exact `true`/`false` write request. Requires the master flag; `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`, so effective `writesEnabled` stays `false` even when requested (static warning; all mutation shapes remain a bodyless 404). Any invalid value disables writes with a static warning. |
 | `SERVER_EXTENSIONS_CONTROL_DIR` | empty | Canonical absolute host path mounted read-only for custody (design: `/run/minepanel/extensions-v1`, host source `/var/lib/minepanel/extensions-v1/control`). Relative, non-canonical (`.`, `..`, trailing slash, surrounding whitespace) values warn and leave custody `unavailable` (`503 ExtensionUnavailable`). |
 
 `resolveExtensionsBootSnapshot` freezes `enabled`, `writesRequested`, effective `writesEnabled`,
@@ -113,6 +116,7 @@ returns `401`. `PLUGIN_MANAGEMENT`, ownership, roles and file-manager grants con
 |---|---|
 | `GET P` | `200 {version:1,profile,availability,inventoryRevision,items,approvedReleases}`. `profile` is `paper\|fabric\|null`; `availability` is `ready\|not_enrolled\|unsupported\|busy\|quarantined\|unavailable`. `items` `{packageId,releaseId,state,rollback}` (≤24, sorted by `packageId`), rollback null or `{releaseId,enabled,backupId}` only with checkpoint evidence; `approvedReleases` `{packageId,releaseId,version,bytes,requires,conflicts}` (≤24, sorted by IDs, base pins omitted). `inventoryRevision` is 64 lowercase hex bound to enrollment, binding generation, set revision and catalog SHA-256, or `null` without a reconciled baseline. |
 | `GET P/operations/:operationId` | `200 {operationId,action,state,reason,createdAt,finishedAt}` looked up by the same server **and** the original actor; foreign, different-server, expired (terminal older than 7 days) or missing IDs are indistinguishable `404`. Unresolved operations are never aged out. No admin browse/recovery API. |
+| `POST P/operations` | Flag-gated admission route (only registered when the boot snapshot has master + effective writes enabled; `EXTENSIONS_WRITE_PATH_INSTALLED=false` keeps that unreachable in shipped config). Requires cookie `JwtAuthGuard`, DB-fresh visible ACTIVE non-recovery ADMIN, and a live matching refresh cookie verified by `RefreshSessionVerifier` (invalid/expired refresh → `401`, state unavailable → `503`). Headers: canonical lowercase UUID `Idempotency-Key` and one strong `If-Match: "<64-hex inventory revision>"`. Exact body `{action,packageId,confirm:true}` plus `releaseId` only for install/update/rollback and `backupId` only for update/remove/rollback. Success `202 {operationId,state:'ADMITTED'}`; authorized exact replay (same actor/server/key and canonical intent hash) is `200` with the existing ID/state before mutable eligibility/proof checks and never redispatches; same key with changed canonical input/revision/scope is `409 ExtensionIdempotencyConflict`. Stale revision is `412 ExtensionRevisionStale`. Admission persists the operation row, immutable historical target/catalog/request fields, intent hash, audit `server.extension.intent` and system event `server.extension.operation.changed` in one transaction under the lifecycle fence. Update/remove remain fail-closed `409 ExtensionBackupRequired` until D-8 backup evidence/receipt wiring lands. |
 
 Response bounds: compact JSON ≤18,688 bytes total (`EXTENSIONS_GET_BUDGET_BYTES`), ≤256 bytes
 per item, ≤512 bytes per release, 32 KiB hard cap; over-budget projections fail closed `503`.
@@ -214,7 +218,17 @@ forward-only, no legacy backfill, no backup schema change:
 | `server_extension_enrollments` | `server_id` PK/FK → `servers.id` ON DELETE RESTRICT; unique `enrollment_id`, canonical UUID/profile/generation CHECKs, `recovery_hold` | `SELECT` only |
 | `server_extension_sets` | `server_id` PK/FK → enrollments ON DELETE RESTRICT; 64-hex `revision`, optional `verified_boot_generation`, `last_finalized_at` | `SELECT, INSERT, UPDATE` |
 | `server_extensions` | `(server_id, package_id)` PK, FK → sets ON DELETE RESTRICT; `release_id`, `digest`, `size_bytes` ≤32 MiB, `state IN (enabled,disabled,removed)`, unique `(server_id, live_leaf)` with `live_leaf = 'mp-'||package_id||'.jar'`, predecessor triple/checkpoint CHECKs, `protected_until_boot`, `last_operation_id` | `SELECT, INSERT, UPDATE` (no DELETE) |
-| `server_extension_operations` | `id` UUID PK, no FKs to servers/enrollments/actors/backups (historical, survives deletes); unique `(actor_id, server_id, idempotency_key)`, partial unique active target per server, partial unique `worker_slot_key`, actor/created/state indexes, action/state/reason/UUID/hex/timestamp CHECKs | `SELECT, INSERT, UPDATE, DELETE` (DELETE only for indexed terminal cleanup) |
+| `server_extension_operations` | `id` UUID PK, no FKs to servers/enrollments/actors/backups (historical, survives deletes); unique `(actor_id, server_id, idempotency_key)`, partial unique active target per server, partial unique active actor, partial unique `worker_slot_key`, indexed `(finished_at,id)` terminal retention index, actor/created/state indexes, action/state/reason/UUID/hex/timestamp CHECKs plus `intent_hash` 64-hex CHECK | `SELECT, INSERT, UPDATE, DELETE` (DELETE only for indexed terminal cleanup) |
+
+Migration `drizzle/0038_extensions_gate_b_operations.sql` (journal row 39) is forward-only and
+adds `server_extension_operations.intent_hash` (canonical request hash, NOT NULL + 64-hex CHECK;
+no legacy rows exist because Gate A installed no write path), `active_actor_unique` and the
+partial `(finished_at,id)` terminal cleanup index. No table-level grant change was needed (the
+runtime role already has SELECT/INSERT/UPDATE/DELETE on the operations table; TRUNCATE/REFERENCES/
+TRIGGER remain revoked). Admission persists `request_id`, `catalog_revision`, `target_container_id`,
+`worker_slot_key`, `intent_hash`, action/package/release/backup and enrollment/actor/server IDs;
+bounded retention cleanup deletes terminal rows older than 7 days (and trims terminal rows beyond
+256/host) in batches of 100 while never deleting active or `AMBIGUOUS` unresolved rows.
 
 `applyRuntimeGrants` re-applies the least-privilege grants **after** the blanket table/default
 sweeps and verifies them with `has_table_privilege` checks that raise if the runtime role retains
@@ -224,9 +238,27 @@ only enforces RESTRICT on server delete while enrolled and blocks delete unless 
 host tombstone plus `server.extension.resolve` (`kind: 'retire'`) audit exists.
 
 Audit/event vocabulary added (append-only): `server.extension.intent`,
-`server.extension.result`, `server.extension.resolve` audit actions, target types
-`server_extension_enrollment`/`server_extension_operation`, and system event
-`server.extension.operation.changed`. No evidence rows are emitted by Gate A read routes.
+`server.extension.result`, `server.extension.resolve` audit actions and
+`server.extension.operation.changed` system event; the admission route
+emits `intent` + `operation.changed` in the same transaction as the operation row (operations
+history/retention never deletes audit/events). Gate A read routes emit no evidence rows.
+
+Mutation ingress additions (still pre-parser): when the boot snapshot enables the write path, the
+exact collection path `POST /api/servers/<uuid>/extensions/operations` is accepted only with
+strict `application/json` identity framing (`Content-Length` 1..2048 bytes, no
+`Transfer-Encoding`, no non-identity `Content-Encoding`, no method override, no query, no
+duplicate sensitive headers including `If-Match`/`Idempotency-Key`/`Content-Type`), strict JSON
+syntax (duplicate keys/control characters/trailing content rejected before Nest parsing), CORS
+headers only for the exact configured origin and no browser-marked missing Origin (browser
+requests without an Origin or with a foreign/null/same-host non-canonical Origin are `403`;
+Origin-less CLI requests pass prior to CSRF checks). Mutations carry `6 reads/min/user` unchanged
+plus `3 writes/min/user`, the shared `12/min/source` total, `12 reads/min/host` reads and the
+global Nest 10/min/IP/handler throttle; `429 RATE_LIMITED` returns real `Retry-After`. Admission
+also enforces one host-global worker slot keyed by trusted installation, one active operation per
+server and per actor, and 24 newly admitted operations per rolling 24 hours (DB clock, `429` with
+derived `Retry-After`). A second operation while one is active or while backup/restore/file/RCON
+work is present returns `409 ExtensionBusy` (unique conflicts map to the same code). No dispatch,
+worker, effect or publication is performed by admission.
 
 ## Reciprocal fences and unenrolled behavior
 
@@ -305,20 +337,25 @@ STOPPED row or manifest timestamp. Assumption (pilot): Docker, backend and Postg
 host realtime clock; clock/boot continuity is qualified by the operator, not by a new clock
 service.
 
-`src/extensions/extensions.resources.ts` (`evaluateExtensionResourceBudget`) encodes the design
-§4 pilot ceilings as a pure seam: ≤4 enrolled, ≤24 slots, ≤16 active JARs, ≤256 loader entries,
-≤32 MiB/JAR, ≤256 MiB expanded, ≤64 MiB single entry, ≤8,192 ZIP entries, ≤64 KiB descriptor,
-≤512 MiB/4,096 inodes per server with ≥16 MiB/64 inode reserve, ≥1 GiB/1,024 inode host floor,
-one host-global worker lane and 24 admitted operations/day. Nothing enforces these yet; Gate B
-wires them into admission/worker checks.
+`src/extensions/extensions.resources.ts` encodes the design §4 pilot ceilings as pure seams.
+Admission enforces the DB-known subset (`evaluateExtensionAdmissionResources`: ≤4 enrolled, ≤24
+slots, ≤16 active JARs, ≤32 MiB selected approved JAR, 24 admitted operations/rolling day); the
+artifact-expanded/loader-entry/project/host disk/inode/worker-lane ceilings stay with the
+dispatch/worker stages because they require host inspection. Gate A's broader
+`evaluateExtensionResourceBudget` remains available for those later checks.
 
 ## Verification
 
 Gate A acceptance evidence is recorded in
 `workspaces/hephaestus/minepanel-item14-extensions-a-GateA-20261227.md` (base/HEAD, commands,
-results, residual risks). Unit suites under `src/extensions/` cover flags/control-dir parsing,
-strict JSON/catalog/host-record parsing, anchored custody (mode/hardlink/symlink/mismatch),
-ingress off/on behavior, Swagger/capability gating, readiness/D-8/resource/read-budget seams.
+results, residual risks). Gate B increment 1/2 evidence is recorded in
+`workspaces/hephaestus/minepanel-item14-extensions-b-GateB-20261227.md`. Unit suites under
+`src/extensions/` cover flags/control-dir parsing, strict JSON/catalog/host-record parsing,
+anchored custody (mode/hardlink/symlink/mismatch), ingress off/on behavior (including the
+operations-collection POST framing/origin/duplicate-header gates), Swagger/capability gating,
+readiness/D-8/resource/read-budget seams, operation state/hash canonicalization (including
+rollback fields), admission ordering (authorization → refresh → exact replay/conflict before
+mutable context; flag-off fail-closed) and ZIP/descriptor/intake/prestart foundations.
 `test/extensions-gate-a.e2e-spec.ts` runs against disposable PostgreSQL 16 through the real
 bootstrap/runtime roles covering: disabled uniform 404 with zero DB/Docker/network work, enabled
 bounded read surface (24 slots/24 releases/≤18,688 bytes), capability/Swagger gating, auth/
@@ -328,15 +365,25 @@ in-tx refusal paths (enrolled active start/restart 503 with no Docker side effec
 mismatch across start/backup/restore/file/delete `assert*InTx`, file-enrollment retire refusal
 without partial DB update, delete requiring retired tombstone + matching committed retirement
 audit/binding + no unresolved operations, changed custody between reads failing closed), and
-fresh/upgrade/double-regrant migration/privilege assertions. Service ordering regressions
-(restart refusal before stop; revalidation refusal before start) are also unit-tested in
-`servers.service.spec.ts`. Migration/roles/account-linking suites are updated for journal row 38.
+fresh/upgrade/double-regrant migration/privilege assertions. `test/extensions-gate-b-operations.e2e-spec.ts`
+uses a fresh role-separated PostgreSQL 16 database (owner/app roles, migration chain row 39,
+runtime `TRUNCATE` denial) and a real root-owned custody fixture to cover: master-off and
+writes-off bodyless 404 with zero DB/Docker/network work while reads remain; ADMIN/visibility/
+refresh-session ordering; missing/duplicate/invalid headers and body-shape 400 envelopes;
+202 admission persistence of immutable fields + audit/intent + operation.changed; exact replay
+200 with one row; changed-input 409 `ExtensionIdempotencyConflict`; stale If-Match 412; 422 slot
+ceiling; 503 unreadable custody; 409 busy for active target, actor/worker slot and non-stopped
+target; same-server/same-actor GET visibility; write and rolling daily 429 budgets with
+`Retry-After`; indexed retention cleanup (7-day expiry, unresolved preserved, 256-row cap) and
+mutation-route Swagger gating. Service ordering regressions (restart refusal before stop;
+revalidation refusal before start) are also unit-tested in `servers.service.spec.ts`.
+Migration/roles/account-linking suites are updated for journal row 39.
 
-## Gate B foundation (flag-off, incomplete)
+## Gate B progress (flag-off, incomplete)
 
 Gate B write path is **not complete**; `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`, both
-flags remain default `false`, no write route, admission service, worker or deployment is
-installed. The bounded pure/foundation seams committed so far:
+flags remain default `false`, and the operator provisioned custody mount stays unprovisioned. The
+bounded seams delivered so far:
 
 - `src/extensions/extensions-artifact.ts`: bounded streaming ZIP validator (central/local header
   and CRC checks, encryption/ZIP64/multidisk/method refusal, traversal/absolute/backslash/NUL,
@@ -351,7 +398,8 @@ installed. The bounded pure/foundation seams committed so far:
   backup-checkpoint requirements for update/remove/rollback, and pilot slot/active caps.
 - `src/extensions/extensions-operation-state.ts`: bounded operation state machine
   (`ADMITTED → STAGED → PUBLISH_INTENT → SUCCEEDED/FAILED/AMBIGUOUS/RESOLVED` with `RUNNING`)
-  and canonical request intent hashing for replay/conflict semantics.
+  and canonical request intent hashing for replay/conflict semantics (release/backup required
+  sets match design §5, including rollback).
 - `src/extensions/extensions-intake.ts`: bounded intake copy with exclusive `0600` store seal,
   fsync of file and parent, source stability/size/hash approval checks, destination re-verification
   on reuse, and sealed bounded v1 journal parser/writer (server/enrollment/op, orientation
@@ -360,24 +408,39 @@ installed. The bounded pure/foundation seams committed so far:
   entries, no link following, per-file SHA-256 ≤32 MiB) and pure prestart evaluator covering
   missing/mismatched bytes, unexpected/executable/symlink entries, scratch, hold, catalog drift,
   custody/approval and target mismatch.
+- **Operations admission (increment 2):** `extensions-operations.controller.ts`,
+  `extensions-operations.service.ts` and `extensions-operations.input.ts` wire the flag-gated
+  `POST P/operations` route to `ExtensionsService` authorization/catalog/custody/revision,
+  `ExtensionsFenceService` and lifecycle fence (`7332 → server row → operation rows`), profile
+  tuple, transition/dependency validator, admission resource subset, canonical intent hash,
+  replay/conflict (`200`/`409`), unique-violation mapping (`409 ExtensionBusy`), audit/event in
+  the admission transaction, write/read/daily budgets, one active actor/target host-global slot
+  and bounded `cleanupRetention`. Migration `0038` adds `intent_hash`, active-actor unique and the
+  terminal `(finished_at,id)` cleanup index. The route/controller exists only when the boot
+  snapshot's effective writes flag is true (production snapshot stays false via
+  `EXTENSIONS_WRITE_PATH_INSTALLED=false`).
 
-Not installed yet in Gate B (remaining blockers): `POST P/operations` controller/admission
-service/idempotency/revision checks and operation persistence wiring (including the missing
-request-hash column/retention quota enforcement), inspector container/worker protocol, actual
-intake/store/journal invocation with host dirfds/openat2, real prestart verifier wiring into
-`assertStartInTx`/lifecycle (enrolled targets stay fail-closed `503`), D-8 receipt persistence and
-rollback checkpoint wiring, worker lane/quota admission enforcement, operator
-`extensions-maintenance` command and de-enrollment/tombstone production flow, real
-helper-lock/PG17/Docker fixtures and independent Argus review.
+Not installed yet in Gate B (remaining blockers): post-admission `STAGED`/`PUBLISH_INTENT`/
+terminal worker transitions and proved pre-effect refusal/terminal recording after `202`;
+inspector container/worker protocol; actual intake/store/journal invocation with host
+dirfds/openat2; real prestart verifier wiring into `assertStartInTx`/lifecycle (enrolled targets
+stay fail-closed `503`); D-8 receipt persistence and rollback/update/remove wiring (update/remove
+stay `409 ExtensionBackupRequired`, rollback requires existing checkpoint rows); dispatch-time
+catalog/approval 250 ms recheck and revocation fixtures; worker lane/drain/watchdog/quarantine
+and full artifact/host quota enforcement; operator `extensions-maintenance` command and
+de-enrollment/tombstone production flow; real helper-lock/PG17/Docker fixtures and independent
+Argus review.
 
 ## Remaining gates (not started here)
 
-- **Gate B:** flag-off write path — ZIP/descriptor parser and inspector caps, artifact intake and
-  store/journal, operation admission/idempotency/If-Match/state machine, dependency resolution
-  and reverse-dependency checks, prestart verifier, dispatch-time catalog/approval recheck and
-  revocation fixtures, D-8 receipt persistence/rollback, custody quarantine/delete/tombstone
-  operator flow, worker lane/quota enforcement, full error/timeouts/leak sentinels, PG17/real
-  helper-lock coexistence, independent Argus review.
+- **Gate B:** flag-off write path — remaining work: post-admission state machine/worker transitions
+  and pre-effect failure recording, inspector container/networkless worker protocol, artifact
+  intake/store/journal invocation, prestart verifier wiring and lifecycle start gates, D-8 receipt
+  persistence/rollback/update/remove wiring, dispatch-time catalog/approval recheck and revocation
+  fixtures, worker lane/quota/drain/quarantine, operator `extensions-maintenance` command and
+  de-enrollment/tombstone flow, full error/timeouts/leak sentinels, PG17/real helper-lock
+  coexistence, independent Argus review. Operations admission (increment 2) is implemented behind
+  the flag-off boot snapshot and does not complete Gate B.
 - **Gate C:** controlled integration on disposable real Docker with exact digests, Caddy/TLS,
   backup/restore refusal and quarantined recovery drills, EDQUOT/same-FS probes, crash/restart
   behavior.

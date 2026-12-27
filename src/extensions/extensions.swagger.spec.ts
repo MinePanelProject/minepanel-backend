@@ -9,6 +9,7 @@ import { EXTENSIONS_BOOT_SNAPSHOT } from './extensions.config';
 const makeDoc = () => ({
   paths: {
     '/api/servers/{id}/extensions': { get: {}, post: {} },
+    '/api/servers/{id}/extensions/operations': { post: {} },
     '/api/servers/{id}/extensions/operations/{operationId}': { get: {} },
     '/api/servers/{id}/extensions-x': { get: {} },
     '/api/info': { get: {} },
@@ -35,6 +36,15 @@ describe('extensions capability and Swagger gating', () => {
       '/api/servers/{id}/extensions/operations/{operationId}',
     ]);
     expect(Object.keys(on.paths['/api/servers/{id}/extensions'] ?? {})).toEqual(['get']);
+    const writes = makeDoc();
+    filterDocumentForExtensions(writes, { enabled: true, writesEnabled: true });
+    expect(Object.keys(writes.paths['/api/servers/{id}/extensions'] ?? {})).toEqual(['get']);
+    expect(Object.keys(writes.paths['/api/servers/{id}/extensions/operations'] ?? {})).toEqual([
+      'post',
+    ]);
+    const writesOff = makeDoc();
+    filterDocumentForExtensions(writesOff, { enabled: true, writesEnabled: false });
+    expect(writesOff.paths['/api/servers/{id}/extensions/operations']).toBeUndefined();
   });
 
   it('advertises capabilities.servers.extensions only when master is on', async () => {

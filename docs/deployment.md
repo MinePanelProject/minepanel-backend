@@ -460,13 +460,22 @@ approval; keep all notification flags false.
 | Variable | Default | Values | Notes |
 |---|---|---|---|
 | `SERVER_EXTENSIONS_ENABLED` | `false` | exact `true`/`false` | Boot-only. Invalid disables and logs a static warning. Installs the exact-subtree `/api/servers/:id/extensions` pre-parser ingress, the ADMIN-only read routes, Swagger paths and `/api/info` `capabilities.servers.extensions` (`version: 1, manage: true, writes: boolean`). While off, every method/alias/encoding/preflight/HEAD under that subtree is a uniform bodyless `Cache-Control: no-store` 404 before body parsing/auth/throttle/DB/Docker/network. |
-| `SERVER_EXTENSIONS_WRITES_ENABLED` | `false` | exact `true`/`false` | Boot-only; requires the master flag. Gate A installs no write path: `true` only logs a static warning and the effective `writes` flag stays `false` (all mutation shapes remain a bodyless 404). |
+| `SERVER_EXTENSIONS_WRITES_ENABLED` | `false` | exact `true`/`false` | Boot-only; requires the master flag. `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`, so effective writes stay `false` even when requested (static warning; every mutation shape including `POST /operations` remains a bodyless 404). Gate B increment 2 ships the flag-gated admission implementation in code only; keep both flags off. |
 | `SERVER_EXTENSIONS_CONTROL_DIR` | empty | canonical absolute path | Host custody mount (design `/run/minepanel/extensions-v1` from `/var/lib/minepanel/extensions-v1/control`), read-only for the backend. Empty leaves custody unconfigured (`not_enrolled`/`unavailable`); relative, `.`/`..` or trailing-slash values warn and disable custody. The base `docker-compose.yml` passes the variable through but must not mount the custody tree until Gates B–D pass (`check-deployment-contract.mjs` currently forbids `extensions-v1` there). |
 
 Gate A ships migration `0037_extensions_gate_a.sql` (four tables: enrollments, sets, extensions,
-operations with least-privilege runtime grants) and reciprocal fences blocking lifecycle,
+operations with least-privilege runtime grants); Gate B increment 2 ships forward-only
+`0038_extensions_gate_b_operations.sql` (operations `intent_hash` NOT NULL + 64-hex CHECK,
+active-actor unique and terminal `(finished_at,id)` retention indexes; runtime grants unchanged)
+and the flag-gated `POST /api/servers/:id/extensions/operations` admission implementation behind
+the still-false boot snapshot. Admission enforces ADMIN + live refresh visibility ordering,
+canonical UUID `Idempotency-Key`/strong `If-Match`, exact body shape, replay/conflict, stale
+revision, fences/budgets and persists `ADMITTED` with audit/event in one transaction; no worker,
+dispatch, publication, submission/activation, prestart verifier or maintenance command exists
+yet. Reciprocal fences still block lifecycle/
 backup, restore, file and RCON work on active extension operations, plus restore/file/delete
-refusal on enrolled targets. No default enrollment, no write path, no worker, no host maintenance
-command and no enablement: keep both flags `false` and leave `SERVER_EXTENSIONS_CONTROL_DIR`
+refusal on enrolled targets. No default enrollment, no effective write path (admission code stays
+flag-off), no worker, no host maintenance command and no enablement: keep both flags `false` and
+leave `SERVER_EXTENSIONS_CONTROL_DIR`
 empty until Gate B–D evidence and explicit owner approval. Full Gate A contract, custody layout,
 pinned Paper/Fabric readiness proof and remaining gates: [docs/extensions.md](./extensions.md).

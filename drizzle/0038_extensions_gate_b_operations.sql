@@ -1,0 +1,4 @@
+ALTER TABLE "server_extension_operations" ADD COLUMN "intent_hash" text NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX "server_extension_operations_active_actor_unique" ON "server_extension_operations" USING btree ("actor_id") WHERE "server_extension_operations"."state" IN ('ADMITTED','STAGED','PUBLISH_INTENT','RUNNING','AMBIGUOUS');--> statement-breakpoint
+CREATE INDEX "server_extension_operations_terminal_finished_idx" ON "server_extension_operations" USING btree ("finished_at","id") WHERE "server_extension_operations"."state" IN ('SUCCEEDED','FAILED','RESOLVED') AND "server_extension_operations"."finished_at" IS NOT NULL;--> statement-breakpoint
+ALTER TABLE "server_extension_operations" ADD CONSTRAINT "server_extension_operations_intent_hash_check" CHECK ("server_extension_operations"."intent_hash" ~ '^[0-9a-f]{64}$');

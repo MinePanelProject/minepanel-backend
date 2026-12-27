@@ -616,13 +616,14 @@ describe('Item 14 Gate A extensions (PostgreSQL 16 e2e)', () => {
     if (enrollmentId === undefined) throw new Error('missing enrollment fixture');
     await sqlClient`
       INSERT INTO server_extension_operations (
-        id, server_id, enrollment_id, actor_id, idempotency_key, action, state, reason, created_at, finished_at
+        id, server_id, enrollment_id, actor_id, idempotency_key, action, state, reason,
+        intent_hash, created_at, finished_at
       ) VALUES
-        (${visibleId}, ${serverId}, ${enrollmentId}, ${adminId}, ${uuid()}, 'install', 'SUCCEEDED', 'OK', now() - interval '1 day', now() - interval '1 day'),
-        (${otherActorId}, ${serverId}, ${enrollmentId}, ${modId}, ${uuid()}, 'install', 'SUCCEEDED', 'OK', now(), now()),
-        (${otherServerId}, ${privateServerId}, ${enrollmentId}, ${adminId}, ${uuid()}, 'install', 'SUCCEEDED', 'OK', now(), now()),
-        (${expiredId}, ${serverId}, ${enrollmentId}, ${adminId}, ${uuid()}, 'install', 'SUCCEEDED', 'OK', now() - interval '8 days', now() - interval '8 days'),
-        (${unresolvedId}, ${serverId}, ${enrollmentId}, ${adminId}, ${uuid()}, 'install', 'AMBIGUOUS', 'UNKNOWN', now() - interval '30 days', null)
+        (${visibleId}, ${serverId}, ${enrollmentId}, ${adminId}, ${uuid()}, 'install', 'SUCCEEDED', 'OK', ${sha()}, now() - interval '1 day', now() - interval '1 day'),
+        (${otherActorId}, ${serverId}, ${enrollmentId}, ${modId}, ${uuid()}, 'install', 'SUCCEEDED', 'OK', ${sha()}, now(), now()),
+        (${otherServerId}, ${privateServerId}, ${enrollmentId}, ${adminId}, ${uuid()}, 'install', 'SUCCEEDED', 'OK', ${sha()}, now(), now()),
+        (${expiredId}, ${serverId}, ${enrollmentId}, ${adminId}, ${uuid()}, 'install', 'SUCCEEDED', 'OK', ${sha()}, now() - interval '8 days', now() - interval '8 days'),
+        (${unresolvedId}, ${serverId}, ${enrollmentId}, ${adminId}, ${uuid()}, 'install', 'AMBIGUOUS', 'UNKNOWN', ${sha()}, now() - interval '30 days', null)
     `;
     const base = `/api/servers/${serverId}/extensions/operations`;
     const ok = await request(enabledApp.app.getHttpServer())
@@ -674,8 +675,8 @@ describe('Item 14 Gate A extensions (PostgreSQL 16 e2e)', () => {
     const opId = uuid();
     await sqlClient`
       INSERT INTO server_extension_operations (
-        id, server_id, enrollment_id, actor_id, idempotency_key, action, state
-      ) VALUES (${opId}, ${serverId}, ${enrollmentId}, ${adminId}, ${uuid()}, 'install', 'ADMITTED')
+        id, server_id, enrollment_id, actor_id, idempotency_key, action, state, intent_hash
+      ) VALUES (${opId}, ${serverId}, ${enrollmentId}, ${adminId}, ${uuid()}, 'install', 'ADMITTED', ${sha()})
     `;
     const db = enabledApp.app.get<DrizzleDB>(DRIZZLE);
     await db.transaction(async (tx) => {
@@ -898,8 +899,8 @@ describe('Item 14 Gate A extensions (PostgreSQL 16 e2e)', () => {
       const activeOpId = uuid();
       await sqlClient`
         INSERT INTO server_extension_operations (
-          id, server_id, enrollment_id, actor_id, idempotency_key, action, state
-        ) VALUES (${activeOpId}, ${fenceServerId}, ${uuid()}, ${adminId}, ${uuid()}, 'install', 'ADMITTED')
+          id, server_id, enrollment_id, actor_id, idempotency_key, action, state, intent_hash
+        ) VALUES (${activeOpId}, ${fenceServerId}, ${uuid()}, ${adminId}, ${uuid()}, 'install', 'ADMITTED', ${sha()})
       `;
       await sqlClient`
         UPDATE server_file_enrollment
@@ -974,8 +975,8 @@ describe('Item 14 Gate A extensions (PostgreSQL 16 e2e)', () => {
       const activeOpId = uuid();
       await sqlClient`
         INSERT INTO server_extension_operations (
-          id, server_id, enrollment_id, actor_id, idempotency_key, action, state
-        ) VALUES (${activeOpId}, ${delServerId}, ${delEnrollmentId}, ${adminId}, ${uuid()}, 'install', 'ADMITTED')
+          id, server_id, enrollment_id, actor_id, idempotency_key, action, state, intent_hash
+        ) VALUES (${activeOpId}, ${delServerId}, ${delEnrollmentId}, ${adminId}, ${uuid()}, 'install', 'ADMITTED', ${sha()})
       `;
       await expect(serversService.deleteServer(delServerId, principal)).rejects.toMatchObject({
         status: 409,
@@ -1023,9 +1024,12 @@ describe('Item 14 Gate A extensions (PostgreSQL 16 e2e)', () => {
       const journal = JSON.parse(await fsp.readFile(journalPath, 'utf8')) as {
         entries: Array<{ tag: string }>;
       };
-      journal.entries = journal.entries.filter((entry) => entry.tag !== '0037_extensions_gate_a');
+      journal.entries = journal.entries.filter(
+        (entry) => !entry.tag.startsWith('0037_') && !entry.tag.startsWith('0038_'),
+      );
       await fsp.writeFile(journalPath, JSON.stringify(journal), 'utf8');
       await fsp.rm(path.join(tempMigrations, '0037_extensions_gate_a.sql'));
+      await fsp.rm(path.join(tempMigrations, '0038_extensions_gate_b_operations.sql'));
 
       const fresh = await createDb('fresh');
       const ownerUrl = makeUrl(ownerRole, `owner_${suffix}`, fresh.name);

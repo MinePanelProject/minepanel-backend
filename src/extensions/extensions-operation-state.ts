@@ -90,14 +90,12 @@ export const hashExtensionOperationIntent = (
   if (!isCanonicalExtensionUuid(input.packageId)) return null;
   if (input.releaseId !== undefined && !isCanonicalExtensionUuid(input.releaseId)) return null;
   if (input.backupId !== undefined && !isCanonicalExtensionUuid(input.backupId)) return null;
-  if (
-    ['install', 'update'].includes(input.action) !== (input.releaseId !== undefined) ||
-    ['update', 'remove'].includes(input.action) !== (input.backupId !== undefined)
-  ) {
-    return null;
-  }
-  if (input.action === 'rollback' && input.backupId === undefined) return null;
-  if (input.action === 'rollback' && input.releaseId === undefined) return null;
+  const releaseRequired =
+    input.action === 'install' || input.action === 'update' || input.action === 'rollback';
+  const backupRequired =
+    input.action === 'update' || input.action === 'remove' || input.action === 'rollback';
+  if (releaseRequired !== (input.releaseId !== undefined)) return null;
+  if (backupRequired !== (input.backupId !== undefined)) return null;
   const canonical = canonicalIntent([
     ['version', '1'],
     ['serverId', input.serverId],

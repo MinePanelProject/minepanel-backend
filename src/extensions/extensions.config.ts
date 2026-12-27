@@ -30,9 +30,10 @@ export interface ExtensionsBootSnapshot {
 }
 
 /**
- * Gate A installs no extension write path: the master flag gates the read
+ * The flag-off Gate B increment 2 admission implementation exists, but the
+ * effective write path stays uninstalled: the master flag gates the read
  * surface and ingress, the writes flag is parsed and advertised for contract
- * completeness but mutations stay fail-closed until Gate B.
+ * completeness, and mutations stay fail-closed until enablement evidence.
  */
 export const EXTENSIONS_WRITE_PATH_INSTALLED = false;
 
@@ -59,7 +60,7 @@ export const resolveExtensionsBootSnapshot = (configService: {
   }
   if (master.value && writes.value && !EXTENSIONS_WRITE_PATH_INSTALLED) {
     warnings.push(
-      `${SERVER_EXTENSIONS_WRITES_ENABLED_ENV} is true but no extension write path is installed in Gate A; writes remain disabled`,
+      `${SERVER_EXTENSIONS_WRITES_ENABLED_ENV} is true but no extension write path is installed yet; writes remain disabled`,
     );
   }
   const rawControlDir = configService.get(SERVER_EXTENSIONS_CONTROL_DIR_ENV);
@@ -72,9 +73,8 @@ export const resolveExtensionsBootSnapshot = (configService: {
   return Object.freeze({
     enabled: master.value,
     writesRequested: writes.value,
-    // Writes stay fail-closed until the Gate B write path is installed, even
-    // when both boot flags are true; the boot snapshot advertises the
-    // effective write capability only.
+    // Writes stay fail-closed until enablement evidence, even when both boot
+    // flags are true; the boot snapshot advertises the effective capability.
     writesEnabled: master.value && writes.value && EXTENSIONS_WRITE_PATH_INSTALLED,
     controlDir,
     warnings: Object.freeze([...warnings]),

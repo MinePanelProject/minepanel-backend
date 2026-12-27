@@ -458,6 +458,30 @@ describe('Gate B operation state and request hash', () => {
     expect(
       hashExtensionOperationIntent({
         ...base,
+        action: 'rollback',
+        releaseId: uuid(),
+        backupId: uuid(),
+      }),
+    ).toMatch(/^[0-9a-f]{64}$/u);
+    expect(
+      hashExtensionOperationIntent({
+        ...base,
+        action: 'rollback',
+        releaseId: undefined,
+        backupId: uuid(),
+      }),
+    ).toBeNull();
+    expect(
+      hashExtensionOperationIntent({
+        ...base,
+        action: 'rollback',
+        releaseId: uuid(),
+        backupId: undefined,
+      }),
+    ).toBeNull();
+    expect(
+      hashExtensionOperationIntent({
+        ...base,
         action: 'update',
         backupId: undefined,
       }),
