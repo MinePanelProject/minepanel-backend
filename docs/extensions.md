@@ -8,9 +8,9 @@ seam plus the Gate B flag-off increments delivered so far. Gate B is **not compl
 Operations write path admission (`POST P/operations`, replay/conflict, persistence, audit/event,
 budgets and retention cleanup), the worker/effect state machine, prestart verifier, D-8 receipt
 wiring and the operator `extensions-maintenance` command with its durable out-of-process drain
-are implemented behind the flag-off boot snapshot, while a real long-lived worker process, the
-real-Docker inspector/custody/prestart helper fixtures, PG17/real-lock coexistence and the
-independent review remain. All flags default `false`;
+are implemented behind the flag-off boot snapshot (increments 2–10), while the real-Docker
+inspector/custody/prestart helper fixtures and the independent review remain; PG17 e2e
+evidence and real helper-lock coexistence are recorded in increment 11. All flags default `false`;
 `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`; nothing is enabled, deployed or exposed.
 
 ## What Gate A installs and what it does not
@@ -681,6 +681,19 @@ bounded seams delivered so far:
   free of digests/paths/credentials). Runbook and systemd example: "Extensions worker"
   below and `docs/deployment.md`.
 
+- **PG17 e2e evidence and real helper-lock coexistence (increment 11, flag-off):** the full
+  Gate B e2e surface (migrate + `test/extensions-gate-*.e2e-spec.ts` + `database-migration`,
+  `database-roles`, `servers-lifecycle`) runs green on a disposable `postgres:17-alpine`
+  container with no code, migration or test change and the same suite/test counts as PG16.
+  `fs-helper/tests/lock_coexistence_fixture.rs` is the deterministic real-process drill: a
+  live helper server holding `<backup-root>/.ops/helper.lock` refuses a second helper on the
+  same roots (`fs-helper backup store is not ready`, exit 1) and leaves the backup root
+  unchanged, keeps serving authenticated `/healthz` and `/v1/capacity`, and the one-shot
+  `verify-pair` mode verifies a real `v1/<serverId>/<backupId>` pair tree while the store
+  flock is held without opening the store, mutating the tree or disturbing the holder; after
+  SIGTERM the lock is released and a fresh helper takes it on the same roots. Flags stay
+  `false`; no route, schema, migration or activation change.
+
 - **Operator maintenance command and durable drain (increment 9, flag-off):**
   `scripts/extensions-maintenance.mjs` (`bun run extensions:maintenance <verb>`) is the
   version-matched, host-only operator command from design §2.1/§5/§6 with five verbs: `enroll`,
@@ -747,11 +760,12 @@ bounded seams delivered so far:
   bootstrap/runtime roles; only the Docker daemon/helper container boundary is mocked).
 
 Not installed yet in Gate B (remaining blockers): the real-Docker/Pi helper container
-fixtures (custody publish, inspector, real prestart scan and D-8 verify-pair),
-real helper-lock/PG17 coexistence and independent Argus review. The durable operator drain,
-the `extensions-maintenance` command/de-enrollment/tombstone flow (increment 9) and the
+fixtures (custody publish, inspector, real prestart scan and D-8 verify-pair) and
+independent Argus review. The durable operator drain,
+the `extensions-maintenance` command/de-enrollment/tombstone flow (increment 9), the
 gated long-lived `extensions-worker` process with its loop/bounds/single-instance/shutdown
-and error/timeout/leak sentinel coverage (increment 10) are implemented flag-off.
+and error/timeout/leak sentinel coverage (increment 10), and the PG17 e2e evidence plus real
+helper-lock coexistence drill (increment 11) are implemented flag-off.
 
 ## Operator maintenance (`extensions-maintenance`, flag-off)
 
@@ -925,15 +939,16 @@ enablement; never place the URL in a command line.
 
 ## Remaining gates (not started here)
 
-- **Gate B:** flag-off write path — remaining work: PG17/real helper-lock coexistence,
-  real-Docker helper fixtures (inspector, custody publish, prestart scan and D-8 verify-pair)
-  and independent Argus review. Operations admission (increment 2), the service-level
+- **Gate B:** flag-off write path — remaining work: real-Docker helper fixtures (inspector,
+  custody publish, prestart scan and D-8 verify-pair) and independent Argus review.
+  Operations admission (increment 2), the service-level
   worker/dispatch/drain/watchdog enforcement (increment 3), the prestart verifier wiring
   (increment 6), the D-8 pair receipt + verification/checkpoint/rollback transitions
   (increment 7), the real worker effect dispatch with inventory projection, effect-start
   freshness and quota ceilings (increment 8), the operator `extensions-maintenance` command
-  with its durable out-of-process drain (increment 9) and the gated long-lived
-  `extensions-worker` process with error/timeout/leak sentinel coverage (increment 10) are
+  with its durable out-of-process drain (increment 9), the gated long-lived
+  `extensions-worker` process with error/timeout/leak sentinel coverage (increment 10) and
+  the PG17 e2e evidence plus real helper-lock coexistence drill (increment 11) are
   implemented behind the flag-off boot snapshot and do not complete Gate B.
 - **Gate C:** controlled integration on disposable real Docker with exact digests, Caddy/TLS,
   backup/restore refusal and quarantined recovery drills, EDQUOT/same-FS probes, crash/restart
