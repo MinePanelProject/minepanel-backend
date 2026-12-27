@@ -746,9 +746,11 @@ bounded seams delivered so far:
     before/after identity) is unchanged; symlink, hardlink, cross-mount parent and directory
     bind still refuse (`custody_bind_mount.rs` is a harness-less test binary that re-executes
     itself and enters a private user+mount namespace from `main`, since `unshare(CLONE_NEWUSER)`
-    is refused on libtest's worker thread; the parent parses the child output and fails on the
-    `skip:` sentinel or a missing verified marker, so an unavailable user namespace fails the
-    run instead of passing vacuous).
+    is refused on libtest's worker thread; the child reports a machine-checkable outcome
+    (`verified`, or a `skipped` marker carrying the errno) and the parent accepts a skip only
+    when its own fresh-process capability probe also cannot unshare, printing an explicit
+    `SKIPPED: unprivileged-userns-unavailable (errno N)` line; a skip the probe cannot confirm,
+    a failed child or a missing verified marker still fails the run).
   - Intake is idempotent for a **verified identical** content-addressed leaf: on
     `rename_no_replace` `AlreadyExists` the staged copy is dropped, the existing leaf is
     verified (regular, `nlink == 1`, `0400`, euid-owned, exact length + SHA-256, stable

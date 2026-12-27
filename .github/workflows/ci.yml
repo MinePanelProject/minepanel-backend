@@ -170,6 +170,13 @@ jobs:
       - name: Install Rust components
         run: rustup component add rustfmt clippy
 
+      # The runner kernel restricts unprivileged user namespaces (AppArmor),
+      # which the bind-mount custody fixture needs to enter its private
+      # user+mount namespace. Best effort: when the restriction stays, the
+      # fixture only reports SKIPPED after its own capability probe confirms it.
+      - name: Relax unprivileged user namespace restriction
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Rust format, clippy and unit tests as uid 1000
         run: |
           RUSTUP_SRC="${RUSTUP_HOME:-/home/runner/.rustup}"

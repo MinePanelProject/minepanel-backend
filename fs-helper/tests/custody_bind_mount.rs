@@ -3,9 +3,15 @@
 //! `unshare(CLONE_NEWUSER)` is refused with `EINVAL` from a multithreaded
 //! process, and libtest runs every `#[test]` on a worker thread, so this proof
 //! is a harness-less test binary: `main` re-executes itself and the child body
-//! runs on the single main thread. The parent parses the child output and fails
-//! on the `skip:` sentinel or on a missing verified marker, so a skip or an
-//! early return can never leave the mount-topology proof green and vacuous.
+//! runs on the single main thread. The child reports a distinct
+//! machine-checkable outcome (`verified`, or `skipped` carrying the refusal
+//! errno). The parent accepts a skip ONLY after an independent fresh-process
+//! capability probe also shows unprivileged user namespaces are unavailable in
+//! this environment, and then prints an explicit loud
+//! `SKIPPED: unprivileged-userns-unavailable (errno N)` line. Every other
+//! outcome (probe works but the child skipped, a failed child, a missing
+//! verified marker) fails the run, so the mount-topology proof can never be
+//! green and vacuous.
 
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -20,47 +26,142 @@ mod support;
 use support::{mode_of, sha256_hex, Fixture, PAYLOAD, RELEASE_ID};
 
 const CHILD_ENV: &str = "FS_HELPER_CUSTODY_BIND_MOUNT_CHILD";
+const PROBE_ENV: &str = "FS_HELPER_CUSTODY_BIND_MOUNT_PROBE";
 const VERIFIED_MARKER: &str = "bind-mount custody fixture: verified";
-const SKIP_SENTINEL: &str = "skip:";
+const SKIP_MARKER: &str = "bind-mount custody fixture: skipped:";
+const FAILED_MARKER: &str = "bind-mount custody fixture: failed:";
+const PROBE_PREFIX: &str = "bind-mount custody fixture probe:";
+const KERNEL_STATE_UNAVAILABLE: &str = "userns-unavailable";
+const KERNEL_STATE_OK: &str = "userns-ok";
+const KERNEL_STATE_MAPPING_FAILED: &str = "userns-mapping-failed";
 const SECOND_RELEASE_ID: &str = "77777777-7777-4777-8777-777777777777";
 const SECOND_OPERATION_ID: &str = "88888888-8888-4888-8888-888888888888";
 
+/// Why entering a private user+mount namespace failed.
+enum NamespaceFailure {
+    /// `unshare(CLONE_NEWUSER | CLONE_NEWNS)` was refused by the kernel.
+    Unavailable(i32),
+    /// The user namespace opened but an id mapping write failed.
+    Mapping(i32),
+}
+
+/// Result of the parent's independent capability probe.
+enum ProbeOutcome {
+    NamespaceEntered,
+    Unavailable(i32),
+    Other(String),
+}
+
 fn main() {
+    if std::env::var_os(PROBE_ENV).is_some() {
+        probe_main();
+        return;
+    }
     if std::env::var_os(CHILD_ENV).is_some() {
         child_main();
         return;
     }
+    parent_main();
+}
+
+fn parent_main() {
     let exe = std::env::current_exe().expect("current exe");
-    let output = Command::new(exe)
+    let output = Command::new(&exe)
         .env(CHILD_ENV, "1")
         .output()
         .expect("spawn bind-mount child");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !stderr.contains(SKIP_SENTINEL),
-        "bind-mount child skipped its assertions instead of exercising the mount topology \
-         (unprivileged user namespaces unavailable?): stderr={stderr}"
+    let status = output.status;
+
+    if status.success() && stdout.contains(VERIFIED_MARKER) {
+        println!("{VERIFIED_MARKER}");
+        return;
+    }
+    if status.success() && stdout.contains(SKIP_MARKER) {
+        match run_probe(&exe) {
+            ProbeOutcome::Unavailable(errno) => {
+                println!("SKIPPED: unprivileged-userns-unavailable (errno {errno})");
+                return;
+            }
+            ProbeOutcome::NamespaceEntered => panic!(
+                "bind-mount child skipped its assertions although an independent capability probe \
+                 entered an unprivileged user namespace in a fresh process: child stdout={stdout} \
+                 stderr={stderr}"
+            ),
+            ProbeOutcome::Other(detail) => panic!(
+                "bind-mount child skipped its assertions and the capability probe did not confirm \
+                 an unavailable unprivileged user namespace ({detail}): child stdout={stdout} \
+                 stderr={stderr}"
+            ),
+        }
+    }
+    panic!(
+        "bind-mount child did not verify the mount topology: status={status} stdout={stdout} \
+         stderr={stderr}"
     );
-    assert!(
-        output.status.success(),
-        "bind-mount child failed: status={} stdout={stdout} stderr={stderr}",
-        output.status
-    );
-    assert!(
-        stdout.contains(VERIFIED_MARKER),
-        "bind-mount child returned without running its assertions (missing verified marker): \
-         stdout={stdout} stderr={stderr}"
-    );
-    println!("{VERIFIED_MARKER}");
+}
+
+/// Independent capability probe: a fresh process that attempts the same
+/// unshare and id mapping as the child, so a skip is only accepted when this
+/// environment genuinely forbids unprivileged user namespaces.
+fn run_probe(exe: &Path) -> ProbeOutcome {
+    let output = Command::new(exe)
+        .env(PROBE_ENV, "1")
+        .output()
+        .expect("spawn unprivileged-userns capability probe");
+    if !output.status.success() {
+        return ProbeOutcome::Other(format!("probe exited with {}", output.status));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Some(line) = stdout
+        .lines()
+        .find(|line| line.contains(KERNEL_STATE_UNAVAILABLE))
+    {
+        if let Some(errno) = parse_probe_errno(line) {
+            return ProbeOutcome::Unavailable(errno);
+        }
+        return ProbeOutcome::Other(format!("probe reported no errno: {line}"));
+    }
+    if stdout
+        .lines()
+        .any(|line| line.contains(PROBE_PREFIX) && line.contains(KERNEL_STATE_OK))
+    {
+        return ProbeOutcome::NamespaceEntered;
+    }
+    ProbeOutcome::Other(format!(
+        "probe printed no recognized outcome: stdout={stdout}"
+    ))
+}
+
+fn parse_probe_errno(line: &str) -> Option<i32> {
+    let (_, value) = line.split_once("errno=")?;
+    value.trim().parse::<i32>().ok()
+}
+
+fn probe_main() {
+    match enter_user_mount_namespace() {
+        Ok(()) => println!("{PROBE_PREFIX} {KERNEL_STATE_OK}"),
+        Err(NamespaceFailure::Unavailable(errno)) => {
+            println!("{PROBE_PREFIX} {KERNEL_STATE_UNAVAILABLE} errno={errno}");
+        }
+        Err(NamespaceFailure::Mapping(errno)) => {
+            println!("{PROBE_PREFIX} {KERNEL_STATE_MAPPING_FAILED} errno={errno}");
+        }
+    }
 }
 
 fn child_main() {
-    if !enter_user_mount_namespace() {
-        eprintln!(
-            "skip: unprivileged user namespaces unavailable for the bind-mount custody fixture"
-        );
-        return;
+    match enter_user_mount_namespace() {
+        Ok(()) => {}
+        Err(NamespaceFailure::Unavailable(errno)) => {
+            println!("{SKIP_MARKER} {KERNEL_STATE_UNAVAILABLE} errno={errno}");
+            return;
+        }
+        Err(NamespaceFailure::Mapping(errno)) => {
+            eprintln!("{FAILED_MARKER} user namespace id mapping failed errno={errno}");
+            std::process::exit(1);
+        }
     }
     bind_mount_child_body();
     println!("{VERIFIED_MARKER}");
@@ -94,9 +195,9 @@ fn detach_mount(target: &Path) {
 }
 
 /// Enters a private user+mount namespace so the fixture can bind-mount the
-/// inbox leaf without privileges. Returns false when the kernel forbids
-/// unprivileged user namespaces.
-fn enter_user_mount_namespace() -> bool {
+/// inbox leaf without privileges. Reports the kernel refusal errno when
+/// unprivileged user namespaces are unavailable.
+fn enter_user_mount_namespace() -> Result<(), NamespaceFailure> {
     // Capture the parent uid/gid BEFORE unshare: inside a fresh user namespace
     // the unmapped caller reads as 65534, and mapping that id is refused, which
     // used to make every run take the skip path.
@@ -107,16 +208,17 @@ fn enter_user_mount_namespace() -> bool {
     // SAFETY: unshare(2) affects only the calling process, which is single
     // threaded here because `main` is the only thread.
     if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
-        return false;
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(NamespaceFailure::Unavailable(errno));
     }
-    if fs::write("/proc/self/setgroups", "deny").is_err() {
-        return false;
+    if let Err(error) = fs::write("/proc/self/setgroups", "deny") {
+        return Err(NamespaceFailure::Mapping(error.raw_os_error().unwrap_or(0)));
     }
-    if fs::write("/proc/self/uid_map", format!("0 {uid} 1\n")).is_err() {
-        return false;
+    if let Err(error) = fs::write("/proc/self/uid_map", format!("0 {uid} 1\n")) {
+        return Err(NamespaceFailure::Mapping(error.raw_os_error().unwrap_or(0)));
     }
-    if fs::write("/proc/self/gid_map", format!("0 {gid} 1\n")).is_err() {
-        return false;
+    if let Err(error) = fs::write("/proc/self/gid_map", format!("0 {gid} 1\n")) {
+        return Err(NamespaceFailure::Mapping(error.raw_os_error().unwrap_or(0)));
     }
     // SAFETY: makes the inherited mounts private in the new child namespace.
     unsafe {
@@ -128,7 +230,7 @@ fn enter_user_mount_namespace() -> bool {
             std::ptr::null(),
         );
     }
-    true
+    Ok(())
 }
 
 fn bind_mount_child_body() {
