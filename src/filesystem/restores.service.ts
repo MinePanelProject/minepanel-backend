@@ -153,6 +153,9 @@ export class RestoresService {
     const backup = await this.loadBackup(serverId, backupId);
     const proof = await this.loadProof(config, server, backup);
     const requestId = currentRequestId() ?? null;
+    if (extensionCustody !== undefined) {
+      await this.extensionsFence?.revalidateCustody(serverId, extensionCustody);
+    }
 
     const created = await this.db.transaction(async (tx) => {
       await setClaimLockBudget(tx);

@@ -399,6 +399,21 @@ export class ServersService implements OnModuleInit {
     });
     const containerId = prepared.row.containerId;
     if (containerId === null) throw new InternalServerErrorException('Restore container missing');
+    if (extensionCustody !== undefined) {
+      try {
+        await this.extensionsFence?.revalidateCustody(serverId, extensionCustody);
+      } catch (error) {
+        await this.transition(
+          serverId,
+          'STARTING',
+          'STOPPED',
+          containerId,
+          undefined,
+          prepared.actorId,
+        );
+        throw error;
+      }
+    }
     try {
       await this.dockerService.startContainer(containerId);
     } catch (error) {
@@ -743,6 +758,15 @@ export class ServersService implements OnModuleInit {
       throw new ConflictException('Server is not in STOPPED state');
     }
 
+    if (extensionCustody !== undefined) {
+      try {
+        await this.extensionsFence?.revalidateCustody(id, extensionCustody);
+      } catch (error) {
+        await this.transition(id, 'STARTING', 'STOPPED', containerId, undefined, principal.id);
+        throw error;
+      }
+    }
+
     try {
       await this.dockerService.startContainer(containerId);
     } catch (error) {
@@ -879,6 +903,9 @@ export class ServersService implements OnModuleInit {
       await lockServerRowForUpdate(tx, id);
       this.assertTargetIdle(tx, id);
       await assertNoActiveLifecycle(tx, id);
+      if (extensionCustody !== undefined) {
+        await this.extensionsFence?.assertStartInTx(tx, id, extensionCustody);
+      }
       return this.transitionInTx(
         tx,
         id,
@@ -951,6 +978,15 @@ export class ServersService implements OnModuleInit {
 
       if (!starting) {
         throw new ConflictException('Server is not in STOPPED state');
+      }
+
+      if (extensionCustody !== undefined) {
+        try {
+          await this.extensionsFence?.revalidateCustody(id, extensionCustody);
+        } catch (error) {
+          await this.transition(id, 'STARTING', 'STOPPED', containerId, undefined, principal.id);
+          throw error;
+        }
       }
 
       try {
@@ -1034,6 +1070,14 @@ export class ServersService implements OnModuleInit {
     }
 
     let removedByResolution = false;
+    if (extensionCustody !== undefined) {
+      try {
+        await this.extensionsFence?.revalidateCustody(id, extensionCustody);
+      } catch (error) {
+        await this.transition(id, 'STOPPING', 'STOPPED', row.containerId, undefined, principal.id);
+        throw error;
+      }
+    }
     if (deleting.containerId) {
       try {
         await this.dockerService.removeContainer(deleting.containerId);

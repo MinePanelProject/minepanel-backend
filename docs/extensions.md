@@ -253,9 +253,35 @@ lookup otherwise) enforces:
   tombstone and matching retirement audit, else `409 ExtensionQuarantined`.
 - Reconciliation on boot skips transitions for enrolled targets.
 - File enrollment/create/delete (`file-enrollment.service`, `file-create.service`) refuse
-  enrolled targets and active extension operations (`ExtensionQuarantined`/`ExtensionBusy`).
+  enrolled targets and active extension operations (`ExtensionQuarantined`/`ExtensionBusy`);
+  `FileEnrollmentService.retire` checks host custody outside the transaction and the in-tx
+  enrollment/active-operation guards before any DB update (no partial retirement).
 - RCON reservation/start (`rcon-admission.service`) treats an active extension operation as
   fenced (`RconTargetBusyError`).
+
+Start/restart ordering: `restartServer` runs the same custody and in-tx enrollment guard inside
+the `RUNNING → STOPPING` transaction before any Docker stop, so an enrolled/hold/mismatched
+target is refused (503/409) with the container still running; the start path revalidates custody
+again immediately before Docker start.
+
+Delete tombstone contract: a `retired` host record (`recoveryHold` false) permits delete only
+when the DB has no enrollment row, no live `server_extension_sets`/`server_extensions`
+projections and no active/unresolved `server_extension_operations`, and the latest committed
+`server.extension.resolve` audit row (`outcome: SUCCESS`, `metadata.kind: retire`) matches the
+tombstone identity fields: `serverId`, `installationId`, `enrollmentId`, `bindingGeneration`,
+`containerId` and `profile`. Missing or mismatched evidence (including a different binding
+generation) refuses `409 ExtensionQuarantined`.
+
+Custody revalidation (TOCTOU): every effect seat performs the outside-transaction custody read,
+then the bounded in-tx DB guard, then a fresh fail-closed host revalidation
+(`ExtensionsFenceService.revalidateCustody` or a fresh `assertBackupCustody` dispatch check)
+immediately before the external effect — never filesystem I/O under SQL locks. Changed,
+missing or malformed custody refuses before the effect (`409 ExtensionQuarantined`, unknown →
+`503 ExtensionUnavailable`). The residual gap between that final host read and the Docker/helper
+call is inherently bounded (the host rotation protocol creates the closed window; a host
+operator bypassing rotation during those milliseconds is outside the panel's assurance, as SPEC
+§17.2.1 already bounds revocation TOCTOU). Restore execution's later helper effect remains
+gated through restore admission until Gate B wires the verifier/worker seat.
 
 Target-changing configuration/replacement endpoints do not exist in this backend revision; the
 fences are placed on every existing lifecycle/backup/restore/file/RCON path that can conflict.
@@ -297,9 +323,14 @@ ingress off/on behavior, Swagger/capability gating, readiness/D-8/resource/read-
 bootstrap/runtime roles covering: disabled uniform 404 with zero DB/Docker/network work, enabled
 bounded read surface (24 slots/24 releases/≤18,688 bytes), capability/Swagger gating, auth/
 visibility/role/query/HEAD/preflight/origin behavior, catalog drift 412 and missing 503,
-same-server/same-actor operation visibility with 7-day terminal retention, reciprocal fences, and
-fresh/upgrade/double-regrant migration/privilege assertions. Migration/roles/account-linking
-suites are updated for journal row 38.
+same-server/same-actor operation visibility with 7-day terminal retention, reciprocal fences,
+in-tx refusal paths (enrolled active start/restart 503 with no Docker side effect, hold/custody
+mismatch across start/backup/restore/file/delete `assert*InTx`, file-enrollment retire refusal
+without partial DB update, delete requiring retired tombstone + matching committed retirement
+audit/binding + no unresolved operations, changed custody between reads failing closed), and
+fresh/upgrade/double-regrant migration/privilege assertions. Service ordering regressions
+(restart refusal before stop; revalidation refusal before start) are also unit-tested in
+`servers.service.spec.ts`. Migration/roles/account-linking suites are updated for journal row 38.
 
 ## Remaining gates (not started here)
 

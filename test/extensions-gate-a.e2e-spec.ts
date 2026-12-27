@@ -16,6 +16,7 @@ import cookieParser from 'cookie-parser';
 import postgres from 'postgres';
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
+import { AuditService } from '../src/audit/audit.service';
 import { buildCorsOptions } from '../src/common/cors-options';
 import { getCanonicalCorsOrigin } from '../src/common/cors-origin';
 import { DbExceptionFilter } from '../src/common/filters/db-exception.filter';
@@ -32,13 +33,17 @@ import {
 import { extensionsCorsDelegate, extensionsIngress } from '../src/extensions/extensions.ingress';
 import { ExtensionsFenceService } from '../src/extensions/extensions-fence.service';
 import { ExtensionsReadBudget } from '../src/extensions/extensions-read-budget';
+import { FileEnrollmentService } from '../src/filesystem/file-enrollment.service';
 import {
   assertNoActiveLifecycle,
   hasActiveLifecycle,
   hasExtensionEnrollment,
 } from '../src/servers/lifecycle-fence';
 import { type ProcessOwnershipGuard } from '../src/servers/process-ownership';
+import { RconAdmissionService } from '../src/servers/rcon-admission.service';
+import { ServersService } from '../src/servers/servers.service';
 import { setupSwagger } from '../src/swagger';
+import { SystemEventsService } from '../src/system-events/system-events.service';
 import { assertSafeTestDatabase } from './test-database';
 
 jest.setTimeout(180_000);
@@ -175,24 +180,30 @@ describe('Item 14 Gate A extensions (PostgreSQL 16 e2e)', () => {
       JWT_EXPIRES_IN: '15m',
       ENCRYPTION_KEY: '0'.repeat(64),
       SETUP_TOKEN: 'extensions-gate-a-e2e-setup-token',
+      MC_DATA_PATH: os.tmpdir(),
+      MIN_FREE_DISK_MB: '1',
     });
     const ownership: ProcessOwnershipGuard = { canAdmit: () => true, ownerEpoch: 1 };
+    const containerDouble = {
+      inspect: jest.fn().mockResolvedValue({
+        Id: CONTAINER_ID,
+        Name: '/extensions-server',
+        Config: { Image: PROFILE.image },
+        State: {
+          Status: 'running',
+          Running: true,
+          StartedAt: '2026-01-01T00:00:00.000000000Z',
+        },
+        RestartCount: 0,
+      }),
+      start: jest.fn().mockResolvedValue(undefined),
+      remove: jest.fn().mockResolvedValue(undefined),
+    };
     const dockerode = {
       ping: jest.fn().mockResolvedValue(true),
+      info: jest.fn().mockResolvedValue({ MemTotal: 16 * 1024 ** 3, NCPU: 4 }),
       listContainers: jest.fn().mockResolvedValue([]),
-      getContainer: jest.fn().mockReturnValue({
-        inspect: jest.fn().mockResolvedValue({
-          Id: CONTAINER_ID,
-          Name: '/extensions-server',
-          Config: { Image: PROFILE.image },
-          State: {
-            Status: 'running',
-            Running: true,
-            StartedAt: '2026-01-01T00:00:00.000000000Z',
-          },
-          RestartCount: 0,
-        }),
-      }),
+      getContainer: jest.fn().mockReturnValue(containerDouble),
     };
     const moduleRef = await Test.createTestingModule({
       imports: [
@@ -691,6 +702,298 @@ describe('Item 14 Gate A extensions (PostgreSQL 16 e2e)', () => {
     await expect(fence.assertDeleteCustody(serverId)).rejects.toMatchObject({
       response: { error: 'ExtensionQuarantined' },
     });
+  });
+
+  it('in-tx start/restart refusals for enrolled targets leave state and Docker untouched', async () => {
+    const fence = enabledApp.app.get(ExtensionsFenceService);
+    const serversService = enabledApp.app.get(ServersService);
+    const docker = enabledApp.app.get(DockerService);
+    const startSpy = jest.spyOn(docker, 'startContainer');
+    const stopSpy = jest.spyOn(docker, 'stopContainer');
+    const principal = { id: adminId, role: 'ADMIN' as const };
+    const custody = await fence.custody(serverId);
+    expect(custody).toMatchObject({ kind: 'enrolled', state: 'active' });
+    const db = enabledApp.app.get<DrizzleDB>(DRIZZLE);
+    await db.transaction(async (tx) => {
+      await expect(fence.assertStartInTx(tx, serverId, custody)).rejects.toMatchObject({
+        status: 503,
+        response: expect.objectContaining({ error: 'ExtensionUnavailable' }),
+      });
+    });
+    await expect(serversService.startServer(serverId, principal)).rejects.toMatchObject({
+      status: 503,
+      response: expect.objectContaining({ error: 'ExtensionUnavailable' }),
+    });
+    expect(startSpy).not.toHaveBeenCalled();
+    const stopped = await sqlClient<{ status: string }[]>`
+      SELECT status FROM servers WHERE id = ${serverId}
+    `;
+    expect(stopped[0]?.status).toBe('STOPPED');
+    await sqlClient`UPDATE servers SET status = 'RUNNING' WHERE id = ${serverId}`;
+    await expect(serversService.restartServer(serverId, principal)).rejects.toMatchObject({
+      status: 503,
+      response: expect.objectContaining({ error: 'ExtensionUnavailable' }),
+    });
+    expect(stopSpy).not.toHaveBeenCalled();
+    expect(startSpy).not.toHaveBeenCalled();
+    const running = await sqlClient<{ status: string }[]>`
+      SELECT status FROM servers WHERE id = ${serverId}
+    `;
+    expect(running[0]?.status).toBe('RUNNING');
+    await sqlClient`UPDATE servers SET status = 'STOPPED' WHERE id = ${serverId}`;
+    startSpy.mockRestore();
+    stopSpy.mockRestore();
+  });
+
+  it('in-tx hold/custody mismatch refusals and changed custody between reads fail closed', async () => {
+    const fence = enabledApp.app.get(ExtensionsFenceService);
+    const db = enabledApp.app.get<DrizzleDB>(DRIZZLE);
+    const hostPath = path.join(controlRoot, 'enrollments', `${serverId}.json`);
+    restoreOwnership(controlRoot);
+    const originalHost = await fsp.readFile(hostPath, 'utf8');
+    chownRoot(controlRoot);
+    const enrollmentId = (
+      await sqlClient<{ enrollment_id: string }[]>`
+        SELECT enrollment_id FROM server_extension_enrollments WHERE server_id = ${serverId}
+      `
+    )[0]?.enrollment_id;
+    if (enrollmentId === undefined) throw new Error('missing enrollment fixture');
+    const writeHost = async (value: unknown): Promise<void> => {
+      restoreOwnership(controlRoot);
+      await fsp.rm(hostPath, { force: true });
+      await writeControlFile(`enrollments/${serverId}.json`, value);
+      chownRoot(controlRoot);
+    };
+    try {
+      const custody = await fence.custody(serverId);
+      expect(custody.kind).toBe('enrolled');
+      await writeHost(hostRecord(serverId, enrollmentId));
+      const rebuilt = await fence.custody(serverId);
+      await writeHost({ ...hostRecord(serverId, enrollmentId), bindingGeneration: 'gen-2' });
+      await expect(fence.revalidateCustody(serverId, rebuilt)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+      });
+      await writeHost({ ...hostRecord(serverId, enrollmentId), recoveryHold: true });
+      const held = await fence.custody(serverId);
+      expect(held).toMatchObject({ kind: 'enrolled', state: 'active', hold: true });
+      await expect(fence.assertBackupCustody(serverId)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+      });
+      await db.transaction(async (tx) => {
+        await expect(fence.assertStartInTx(tx, serverId, held)).rejects.toMatchObject({
+          status: 409,
+          response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+        });
+        await expect(fence.assertBackupInTx(tx, serverId, held)).rejects.toMatchObject({
+          status: 409,
+          response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+        });
+        await expect(fence.assertRestoreInTx(tx, serverId, held)).rejects.toMatchObject({
+          status: 409,
+          response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+        });
+        await expect(fence.assertFileInTx(tx, serverId, held)).rejects.toMatchObject({
+          status: 409,
+          response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+        });
+        await expect(fence.assertDeleteInTx(tx, serverId, held)).rejects.toMatchObject({
+          status: 409,
+          response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+        });
+      });
+
+      const dbOnlyServerId = uuid();
+      const dbOnlyPort = 39000 + Math.floor(Math.random() * 800);
+      await sqlClient`
+        INSERT INTO servers (id, name, provider, version, port, container_id, status, owner_id, access_type, online_mode)
+        VALUES (${dbOnlyServerId}, ${`ext-db-only-${dbOnlyServerId.slice(0, 8)}`}, 'PAPER', '1.21.1', ${dbOnlyPort}, ${'e'.repeat(64)}, 'STOPPED', ${adminId}, 'OPEN', true)
+      `;
+      await sqlClient`
+        INSERT INTO server_extension_enrollments (server_id, enrollment_id, profile, binding_generation, recovery_hold)
+        VALUES (${dbOnlyServerId}, ${uuid()}, 'paper', 'gen-1', false)
+      `;
+      try {
+        const unenrolled = await fence.custody(dbOnlyServerId);
+        expect(unenrolled.kind).toBe('unenrolled');
+        await db.transaction(async (tx) => {
+          await expect(fence.assertStartInTx(tx, dbOnlyServerId, unenrolled)).rejects.toMatchObject(
+            {
+              status: 409,
+              response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+            },
+          );
+          await expect(
+            fence.assertBackupInTx(tx, dbOnlyServerId, unenrolled),
+          ).rejects.toMatchObject({
+            status: 409,
+            response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+          });
+          await expect(
+            fence.assertRestoreInTx(tx, dbOnlyServerId, unenrolled),
+          ).rejects.toMatchObject({
+            status: 409,
+            response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+          });
+          await expect(fence.assertFileInTx(tx, dbOnlyServerId, unenrolled)).rejects.toMatchObject({
+            status: 409,
+            response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+          });
+          await expect(
+            fence.assertDeleteInTx(tx, dbOnlyServerId, unenrolled),
+          ).rejects.toMatchObject({
+            status: 409,
+            response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+          });
+        });
+      } finally {
+        await sqlClient`DELETE FROM server_extension_enrollments WHERE server_id = ${dbOnlyServerId}`;
+        await sqlClient`DELETE FROM servers WHERE id = ${dbOnlyServerId}`;
+      }
+    } finally {
+      restoreOwnership(controlRoot);
+      await fsp.rm(hostPath, { force: true });
+      await fsp.writeFile(hostPath, originalHost, { mode: 0o440 });
+      await fsp.chmod(hostPath, 0o440);
+      chownRoot(controlRoot);
+    }
+  });
+
+  it('retire refuses enrolled or active-extension-operation targets without partial updates', async () => {
+    const db = enabledApp.app.get<DrizzleDB>(DRIZZLE);
+    const enrollmentService = new FileEnrollmentService(
+      db,
+      enabledApp.app.get(AuditService),
+      enabledApp.app.get(SystemEventsService),
+      enabledApp.app.get(RconAdmissionService),
+      enabledApp.app.get(ExtensionsFenceService),
+    );
+    const fenceServerId = uuid();
+    const fencePort = 39800 + Math.floor(Math.random() * 800);
+    await sqlClient`DELETE FROM server_file_enrollment`;
+    await sqlClient`
+      INSERT INTO server_file_enrollment (
+        id, server_id, workspace_identity, profile, state, epoch,
+        helper_epoch, workspace_device, workspace_inode, enrolled_by
+      ) VALUES (
+        'singleton', ${serverId}, ${uuid()}, 'files-v1', 'ACTIVE', 1,
+        'epoch-1', '1', '2', ${adminId}
+      )
+    `;
+    try {
+      await expect(enrollmentService.retire(adminId, serverId)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+      });
+      const afterEnrolledRefusal = await sqlClient<{ state: string }[]>`
+        SELECT state FROM server_file_enrollment WHERE id = 'singleton'
+      `;
+      expect(afterEnrolledRefusal[0]?.state).toBe('ACTIVE');
+
+      await sqlClient`
+        INSERT INTO servers (id, name, provider, version, port, container_id, status, owner_id, access_type, online_mode)
+        VALUES (${fenceServerId}, ${`ext-retire-${fenceServerId.slice(0, 8)}`}, 'PAPER', '1.21.1', ${fencePort}, ${'f'.repeat(64)}, 'STOPPED', ${adminId}, 'OPEN', true)
+      `;
+      const activeOpId = uuid();
+      await sqlClient`
+        INSERT INTO server_extension_operations (
+          id, server_id, enrollment_id, actor_id, idempotency_key, action, state
+        ) VALUES (${activeOpId}, ${fenceServerId}, ${uuid()}, ${adminId}, ${uuid()}, 'install', 'ADMITTED')
+      `;
+      await sqlClient`
+        UPDATE server_file_enrollment
+        SET server_id = ${fenceServerId}, workspace_identity = ${uuid()}
+        WHERE id = 'singleton'
+      `;
+      await expect(enrollmentService.retire(adminId, fenceServerId)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ExtensionBusy' }),
+      });
+      const afterBusyRefusal = await sqlClient<{ state: string }[]>`
+        SELECT state FROM server_file_enrollment WHERE id = 'singleton'
+      `;
+      expect(afterBusyRefusal[0]?.state).toBe('ACTIVE');
+      await sqlClient`DELETE FROM server_extension_operations WHERE id = ${activeOpId}`;
+    } finally {
+      await sqlClient`DELETE FROM server_file_enrollment`;
+      await sqlClient`DELETE FROM server_extension_operations WHERE server_id = ${fenceServerId}`;
+      await sqlClient`DELETE FROM servers WHERE id = ${fenceServerId}`;
+    }
+  });
+
+  it('delete requires a retired tombstone matching committed retirement evidence and no live operations', async () => {
+    const serversService = enabledApp.app.get(ServersService);
+    const docker = enabledApp.app.get(DockerService);
+    const removeSpy = jest.spyOn(docker, 'removeContainer');
+    const delServerId = uuid();
+    const delPort = 40100 + Math.floor(Math.random() * 800);
+    const delEnrollmentId = uuid();
+    const delContainerId = 'd'.repeat(64);
+    await sqlClient`
+      INSERT INTO servers (id, name, provider, version, port, container_id, status, owner_id, access_type, online_mode)
+      VALUES (${delServerId}, ${`ext-delete-${delServerId.slice(0, 8)}`}, 'PAPER', '1.21.1', ${delPort}, ${delContainerId}, 'STOPPED', ${adminId}, 'OPEN', true)
+    `;
+    restoreOwnership(controlRoot);
+    await writeControlFile(`enrollments/${delServerId}.json`, {
+      ...hostRecord(delServerId, delEnrollmentId),
+      state: 'retired',
+      containerId: delContainerId,
+    });
+    chownRoot(controlRoot);
+    const insertRetireAudit = async (bindingGeneration: string): Promise<void> => {
+      const metadata = {
+        kind: 'retire',
+        serverId: delServerId,
+        installationId: INSTALLATION_ID,
+        enrollmentId: delEnrollmentId,
+        bindingGeneration,
+        containerId: delContainerId,
+        profile: PROFILE.provider,
+      };
+      await sqlClient`
+        INSERT INTO audit_log (id, actor_type, action, target_type, target_id, outcome, metadata)
+        VALUES (
+          ${uuid()}, 'SYSTEM', 'server.extension.resolve', 'server_extension_enrollment',
+          ${delServerId}, 'SUCCESS', ${sqlClient.json(metadata)}
+        )
+      `;
+    };
+    const principal = { id: adminId, role: 'ADMIN' as const };
+    try {
+      await expect(serversService.deleteServer(delServerId, principal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+      });
+      await insertRetireAudit('gen-wrong');
+      await expect(serversService.deleteServer(delServerId, principal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ExtensionQuarantined' }),
+      });
+      await insertRetireAudit('gen-1');
+      const activeOpId = uuid();
+      await sqlClient`
+        INSERT INTO server_extension_operations (
+          id, server_id, enrollment_id, actor_id, idempotency_key, action, state
+        ) VALUES (${activeOpId}, ${delServerId}, ${delEnrollmentId}, ${adminId}, ${uuid()}, 'install', 'ADMITTED')
+      `;
+      await expect(serversService.deleteServer(delServerId, principal)).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ error: 'ExtensionBusy' }),
+      });
+      expect(removeSpy).not.toHaveBeenCalled();
+      await sqlClient`DELETE FROM server_extension_operations WHERE id = ${activeOpId}`;
+      await serversService.deleteServer(delServerId, principal);
+      expect(removeSpy).toHaveBeenCalledWith(delContainerId);
+      const remaining = await sqlClient<{ id: string }[]>`
+        SELECT id FROM servers WHERE id = ${delServerId}
+      `;
+      expect(remaining).toHaveLength(0);
+    } finally {
+      removeSpy.mockRestore();
+      await sqlClient`DELETE FROM server_extension_operations WHERE server_id = ${delServerId}`;
+      await sqlClient`DELETE FROM servers WHERE id = ${delServerId}`;
+    }
   });
 
   it('fresh/upgrade/regrant migrations and least-privilege grants on disposable PG16', async () => {

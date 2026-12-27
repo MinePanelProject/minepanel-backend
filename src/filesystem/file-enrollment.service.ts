@@ -187,9 +187,15 @@ export class FileEnrollmentService {
   }
 
   async retire(operatorId: string, serverId: string): Promise<void> {
+    const extensionCustody = await this.extensionsFence?.assertFileCustody(serverId);
     await this.db.transaction(async (tx) => {
       await lockLifecycle(tx);
       await this.requireOperator(tx, operatorId);
+      if (extensionCustody !== undefined) {
+        await this.extensionsFence?.assertFileInTx(tx, serverId, extensionCustody);
+      }
+      await assertNoExtensionEnrollment(tx, serverId);
+      await assertNoActiveExtensionOperation(tx, serverId);
       const [row] = await tx
         .select()
         .from(serverFileEnrollment)
