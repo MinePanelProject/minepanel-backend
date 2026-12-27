@@ -378,6 +378,9 @@ const makeDockerode = (state: HelperResponderState) => {
         mounts: (hostConfig.Binds ?? []).map(parseBind),
         exitCode: outcome.exitCode,
         logs: outcome.logs,
+        restartPolicyName: 'no',
+        startedAt: '2026-01-01T00:00:00.000000000Z',
+        finishedAt: '2026-01-01T00:00:01.000000000Z',
       };
       if (outcome.waitError !== undefined) entry.waitError = outcome.waitError;
       state.containers.set(id, entry);
@@ -1214,6 +1217,13 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     const [row] = await operationRow(operationId);
     expect(row).toMatchObject({ state: 'FAILED', reason: 'INSUFFICIENT_RESOURCES' });
     expect(await slotRow(fixture.p5.packageId)).toHaveLength(0);
+    // Drop the synthetic fillers so later cases on the shared server can admit
+    // again (the 24-slot ceiling is global per server).
+    await ownerSql`
+      DELETE FROM server_extensions
+      WHERE server_id = ${fixture.serverId}
+        AND package_id::text LIKE '00000000-0000-4000-8000-%'
+    `;
   });
 
   it('installs A, updates to B and rolls back to A reusing the verified store leaf', async () => {
@@ -1284,9 +1294,18 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       FS_CUSTODY_SHA256: digestA,
       FS_CUSTODY_RELEASE_ID: fixture.p6.releaseId,
     });
+    // Rollback order: D-8 pair/checkpoint verification at admission and at the
+    // dispatch rechecks, the intake (verified repeat), the intent journal, the
+    // publish/rollback and the post-effect prestart scan.
     expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'verify-pair',
+      'custody verify',
+      'verify-pair',
+      'custody verify',
       'custody intake',
       'custody journal',
+      'verify-pair',
+      'custody verify',
       'custody publish',
       'prestart',
     ]);

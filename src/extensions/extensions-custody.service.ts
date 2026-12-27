@@ -15,8 +15,8 @@ import {
 } from './extensions.config';
 import { isSupportedExtensionProfile } from './extensions.profiles';
 import { EXTENSIONS_MAX_JAR_BYTES } from './extensions.resources';
-import { ExtensionsControlStore, isCanonicalExtensionUuid } from './extensions-control';
 import type { ExtensionsCatalogSnapshot } from './extensions-control';
+import { ExtensionsControlStore, isCanonicalExtensionUuid } from './extensions-control';
 import {
   EXTENSIONS_CUSTODY_MEMORY_BYTES,
   EXTENSIONS_CUSTODY_NANO_CPUS,

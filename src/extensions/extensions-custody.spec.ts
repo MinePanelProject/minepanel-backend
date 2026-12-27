@@ -483,14 +483,17 @@ describe('extensions custody policy contract', () => {
       parseExtensionCustodyReceipt(receiptLine(intake), makeRequest({ sha256: 'd'.repeat(64) }))
         .kind,
     ).toBe('invalid');
+    // The bare receipt line (timestamp stripped by the line parser) is the
+    // input to the strict receipt parser.
+    const intakeLine = parseExtensionCustodyReceiptLine(receiptLine(intake)) ?? '';
     expect(
       parseExtensionCustodyReceipt(
-        receiptLine(intake).replace('"store":"created"', '"store":"verified"'),
+        intakeLine.replace('"store":"created"', '"store":"verified"'),
         intake,
       ).kind,
     ).toBe('ok');
     const verifiedRepeat = parseExtensionCustodyReceipt(
-      receiptLine(intake)
+      intakeLine
         .replace('"store":"created"', '"store":"verified"')
         .replace('"journal":"written"', '"journal":"verified"'),
       intake,
@@ -502,7 +505,7 @@ describe('extensions custody policy contract', () => {
     }
     expect(
       parseExtensionCustodyReceipt(
-        receiptLine(intake).replace('"store":"created"', '"store":"unchanged"'),
+        intakeLine.replace('"store":"created"', '"store":"unchanged"'),
         intake,
       ).kind,
     ).toBe('invalid');
