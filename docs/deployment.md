@@ -514,13 +514,17 @@ inventory projection and quotas (migration `0041_sticky_toxin.sql`, journal row 
 increment 9 adds the host-only operator command `extensions-maintenance` (enroll, rebaseline,
 retire, tombstone, drain) with its durable out-of-process drain; durability uses the existing
 four relations (no new migration) and the command's own gate refuses `WRITES_DISABLED` while
-the effective write path is not installed. Reciprocal fences still block lifecycle/backup,
-restore, file and RCON work on active extension operations, plus restore/file/delete refusal on
-enrolled targets. No default enrollment, no effective write path (admission code stays
-flag-off), no long-lived worker and no enablement: keep both flags `false` and leave
+the effective write path is not installed. Gate B increment 10 adds the gated host-only
+long-lived `extensions-worker` process (bounded durable-drain loop with interval/jitter, PG
+session advisory-lock single instance, SIGTERM/SIGINT after the in-flight pass settles,
+single-JSON-line output) plus the flag-off error/timeout/leak sentinel tests; it refuses
+`WRITES_DISABLED` while the write path is uninstalled. Reciprocal fences still block
+lifecycle/backup, restore, file and RCON work on active extension operations, plus
+restore/file/delete refusal on enrolled targets. No default enrollment, no effective write
+path (admission code stays flag-off) and no enablement: keep both flags `false` and leave
 `SERVER_EXTENSIONS_CONTROL_DIR` empty until Gate B–D evidence and explicit owner approval.
 
-#### Extensions operator maintenance (proposed, flag-off)
+#### Extensions operator maintenance and worker (proposed, flag-off)
 
 A version-matched, host-only command for design §2.1/§5/§6 (no HTTP route, no daemon, not in
 the runtime image — run from the repository checkout at the database migration version):
@@ -563,3 +567,49 @@ tools until safe disposition. Both flags stay `false`, `EXTENSIONS_WRITE_PATH_IN
 precondition, refusal and rollback runbook: [docs/extensions.md](./extensions.md) ("Operator
 maintenance"). Full Gate A contract, custody layout, pinned Paper/Fabric readiness proof and
 remaining gates: [docs/extensions.md](./extensions.md).
+
+**`extensions-worker` (long-lived worker process, proposed and gated).** The same
+version-matched, host-only checkout also exposes `bun run extensions:worker`: a bounded loop
+over the same durable drain + watchdog pass as `drain` (`--interval-ms <100..3600000>`,
+`--jitter-ms <0..600000>` at most the interval, `--limit <1..16>`, optional
+`--passes <0..9999>` with `0` = until signal). A dedicated PostgreSQL session advisory lock
+(key `7333`) enforces a single instance: a second worker exits
+`{"ok":false,"verb":"worker","refusal":"WORKER_ALREADY_RUNNING"}` with code `3`. `SIGTERM`
+and `SIGINT` stop the loop between passes so the in-flight pass settles its operation; one
+JSON line with bounded counters is printed on exit, never a path, digest, byte count, URL or
+credential. Exit codes match `extensions-maintenance` (`0`/`2`/`3`/`4`/`5`); it refuses
+`WRITES_DISABLED` (exit `4`) while `EXTENSIONS_WRITE_PATH_INSTALLED=false`, so the unit stays
+inert until enablement. Example unit for a future enablement (keep disabled and both
+extension flags `false` now):
+
+```ini
+[Unit]
+Description=MinePanel extensions worker (Item 14, flag-off)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/minepanel-backend
+EnvironmentFile=/etc/minepanel/extensions-worker.env
+ExecStart=/usr/local/bin/bun run extensions:worker --interval-ms 5000 --jitter-ms 1000 --limit 4
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=120
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The environment file uses the same operator variables as the maintenance command
+(`EXTENSIONS_MAINTENANCE_DATABASE_URL` owner/break-glass URL, `FS_DEPLOYMENT_ID`,
+`SERVER_EXTENSIONS_CONTROL_DIR`, `SERVER_EXTENSIONS_STATE_DIR`,
+`MC_DATA_BIND_SOURCE`/`MC_DATA_PATH`) plus `SERVER_EXTENSIONS_ENABLED=false` and
+`SERVER_EXTENSIONS_WRITES_ENABLED=false` until Gates B–D and explicit owner approval exist.
+Full runbook and sentinel coverage: [docs/extensions.md](./extensions.md) ("Extensions
+worker").

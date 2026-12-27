@@ -657,6 +657,30 @@ bounded seams delivered so far:
   the effect dispatch itself (stage/publish/install) and its `RUNNING` effect-start 250 ms
   check, live refresh-row recheck inside the effect.
 
+- **Long-lived worker process and error/timeout/leak sentinels (increment 10, flag-off):**
+  `scripts/extensions-worker.mjs` (`bun run extensions:worker`) is the host-only long-lived
+  worker entrypoint wired like the maintenance command: it resolves the same CLI policy and
+  boot snapshot, refuses `WRITES_DISABLED` (exit 4) before any DB/Docker work while the
+  effective write path is not installed, then runs a bounded loop of the landed durable
+  drain + watchdog pass with configurable interval/jitter (`--interval-ms`, `--jitter-ms`,
+  `--limit`, optional `--passes` bound; 0 = until signal). Single-instance is a dedicated
+  PostgreSQL session advisory lock (key `7333`); a second process exits `WORKER_ALREADY_RUNNING`
+  (exit 3). SIGTERM/SIGINT abort only between passes, so the in-flight pass settles its
+  operation before exit; the guard is released in `finally` and is dropped automatically if
+  the process dies. Output is one JSON line with bounded counters only (`passes`, `examined`,
+  `succeeded`, `failed`, `ambiguous`, `refused`, `remaining`, `watchdog`, `stopped`), never
+  a path, digest, byte count, URL or credential. No new SQL, schema, queue or state machine:
+  the pass calls the same `runExtensionsDurableDrain`/effect path as `drain`. Flag-off
+  evidence: `extensions-worker-cli.spec.ts` (argv/defaults/refusal matrix, loop bounds,
+  jitter, abort-after-settle, guard busy/unavailable, release on failure, no secret/path in
+  output) and PG16 `extensions-gate-b-maintenance.e2e-spec.ts` worker-lane cases (real
+  bootstrap/owner/runtime roles, real advisory-lock single-instance refusal, one loop pass,
+  crash/restart idempotency, helper timeout uncertain fencing to `AMBIGUOUS` with no
+  projection or temp/journal residue, SIGTERM during an operation leaving a terminal row and
+  no duplicate effect on restart, watchdog untouched live leases/terminal rows, audit/events
+  free of digests/paths/credentials). Runbook and systemd example: "Extensions worker"
+  below and `docs/deployment.md`.
+
 - **Operator maintenance command and durable drain (increment 9, flag-off):**
   `scripts/extensions-maintenance.mjs` (`bun run extensions:maintenance <verb>`) is the
   version-matched, host-only operator command from design §2.1/§5/§6 with five verbs: `enroll`,
@@ -722,12 +746,12 @@ bounded seams delivered so far:
   `extensions-effect.spec.ts`, PG16 `extensions-gate-b-effect.e2e-spec.ts` (real
   bootstrap/runtime roles; only the Docker daemon/helper container boundary is mocked).
 
-Not installed yet in Gate B (remaining blockers): a real long-lived worker process running
-the effect outside the operator drain, the real-Docker/Pi helper container fixtures (custody
-publish, inspector, real prestart scan and D-8 verify-pair), the full error/timeout/leak
-sentinels, real helper-lock/PG17 coexistence and independent Argus review. The durable
-operator drain and the `extensions-maintenance` command/de-enrollment/tombstone flow are
-implemented flag-off (increment 9).
+Not installed yet in Gate B (remaining blockers): the real-Docker/Pi helper container
+fixtures (custody publish, inspector, real prestart scan and D-8 verify-pair),
+real helper-lock/PG17 coexistence and independent Argus review. The durable operator drain,
+the `extensions-maintenance` command/de-enrollment/tombstone flow (increment 9) and the
+gated long-lived `extensions-worker` process with its loop/bounds/single-instance/shutdown
+and error/timeout/leak sentinel coverage (increment 10) are implemented flag-off.
 
 ## Operator maintenance (`extensions-maintenance`, flag-off)
 
@@ -826,22 +850,91 @@ against real bootstrap/runtime roles (runtime role refused for operator verbs, n
 for custody), escrow/evidence tree, preserved operation history and the durable drain end to
 end with the mocked Docker boundary (`SUCCEEDED` projection, AMBIGUOUS crash fencing, live
 lease skip + resume, terminal immutability, `7332` contention, CLI exit codes and flag-off
-gate). A real long-lived worker process, real-Docker helper containers and the independent
-Argus review remain open Gate B items.
+gate). Real-Docker helper containers and the independent Argus review remain open Gate B
+items; the gated long-lived worker process is increment 10 below.
+
+## Extensions worker (`extensions-worker`, flag-off)
+
+Host-only, version-matched long-lived worker process for design §6. It uses the same
+operator environment and write-path gate as the maintenance command (owner/break-glass
+`EXTENSIONS_MAINTENANCE_DATABASE_URL`, never the runtime role; `FS_DEPLOYMENT_ID`,
+`SERVER_EXTENSIONS_CONTROL_DIR`, `SERVER_EXTENSIONS_STATE_DIR`,
+`MC_DATA_BIND_SOURCE`/`MC_DATA_PATH`). While the effective extension write path is not
+installed (`EXTENSIONS_WRITE_PATH_INSTALLED=false`) it refuses `WRITES_DISABLED` (exit 4)
+before any database or Docker work, exactly like `drain`; both boot flags stay `false`.
+
+```
+bun run extensions:worker [--interval-ms <100..3600000>] [--jitter-ms <0..600000>] \
+  [--limit <1..16>] [--passes <0..9999>]
+```
+
+- **Loop:** each pass is one `runExtensionsDurableDrain` call (bounded batch + bounded
+  watchdog); the next pass starts only after `interval + jitter` (jitter must not exceed the
+  interval), so an idle pass never spins. `--passes 0` (default) runs until a signal; a
+  positive value bounds the loop. No queue, no new SQL, no schema and no second state machine.
+- **Single instance:** a session advisory lock (PostgreSQL key `7333`) is held on a dedicated
+  connection for the process lifetime. A second worker exits with the typed refusal
+  `WORKER_ALREADY_RUNNING` (exit 3) before any pass; the lock is released on shutdown and
+  automatically dropped if the process dies.
+- **Shutdown:** `SIGTERM`/`SIGINT` stop the loop between passes so the in-flight pass settles
+  its operation (resumable `ADMITTED` or terminal/`AMBIGUOUS`, never half-written). A restart
+  after a crash does not duplicate an effect: terminal rows and live leases are never
+  selected, and post-intent attempts fence `AMBIGUOUS LEASE_EXPIRED`.
+- **Output and exit codes:** one JSON line on stdout
+  (`ok`, `verb: "worker"`, `passes`, `examined`, `succeeded`, `failed`, `ambiguous`,
+  `refused`, `remaining`, `watchdog`, `stopped`); refusals print
+  `{"ok":false,"verb":"worker","refusal":"<CODE>"}` on stderr. Exit codes match the
+  maintenance command: `0` ok, `2` usage, `3` policy/precondition (including
+  `WORKER_ALREADY_RUNNING`, `DATABASE_ROLE_INSUFFICIENT`), `4` flag/write-path gate
+  (`WRITES_DISABLED`), `5` environment/database unavailable (`DATABASE_UNAVAILABLE`,
+  `UNKNOWN`). No path, digest, byte count, URL or credential is ever printed, and audit/event
+  rows stay coarse (`action`/`from`/`to`/`reason`).
+- **Gating:** keep both extension flags `false` and the custody mount unprovisioned. The
+  worker is inert until enablement evidence and owner approval exist; it is a host process
+  run from the repository checkout (the runtime image ships only `dist/`), not an HTTP route.
+
+Suggested systemd unit (example only; do not enable while the flags stay off):
+
+```ini
+[Unit]
+Description=MinePanel extensions worker (Item 14, flag-off)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/minepanel-backend
+EnvironmentFile=/etc/minepanel/extensions-worker.env
+ExecStart=/usr/local/bin/bun run extensions:worker --interval-ms 5000 --jitter-ms 1000 --limit 4
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=120
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The environment file carries the same operator variables as the maintenance runbook plus
+`SERVER_EXTENSIONS_ENABLED=false` and `SERVER_EXTENSIONS_WRITES_ENABLED=false` until
+enablement; never place the URL in a command line.
 
 ## Remaining gates (not started here)
 
-- **Gate B:** flag-off write path — remaining work: a real long-lived worker process for the
-  effect dispatch (currently service-level through DI and the one-shot operator drain), full
-  error/timeout/leak sentinels, PG17/real helper-lock coexistence, real-Docker helper fixtures
-  (inspector, custody publish, prestart scan and D-8 verify-pair), independent Argus review.
-  Operations admission (increment 2), the service-level worker/dispatch/drain/watchdog
-  enforcement (increment 3), the prestart verifier wiring (increment 6), the D-8 pair receipt +
-  verification/checkpoint/rollback transitions (increment 7), the real worker effect dispatch
-  with inventory projection, effect-start freshness and quota ceilings (increment 8) and the
-  operator `extensions-maintenance` command with its durable out-of-process drain
-  (increment 9) are implemented behind the flag-off boot snapshot and do not complete
-  Gate B.
+- **Gate B:** flag-off write path — remaining work: PG17/real helper-lock coexistence,
+  real-Docker helper fixtures (inspector, custody publish, prestart scan and D-8 verify-pair)
+  and independent Argus review. Operations admission (increment 2), the service-level
+  worker/dispatch/drain/watchdog enforcement (increment 3), the prestart verifier wiring
+  (increment 6), the D-8 pair receipt + verification/checkpoint/rollback transitions
+  (increment 7), the real worker effect dispatch with inventory projection, effect-start
+  freshness and quota ceilings (increment 8), the operator `extensions-maintenance` command
+  with its durable out-of-process drain (increment 9) and the gated long-lived
+  `extensions-worker` process with error/timeout/leak sentinel coverage (increment 10) are
+  implemented behind the flag-off boot snapshot and do not complete Gate B.
 - **Gate C:** controlled integration on disposable real Docker with exact digests, Caddy/TLS,
   backup/restore refusal and quarantined recovery drills, EDQUOT/same-FS probes, crash/restart
   behavior.
