@@ -341,6 +341,42 @@ node scripts/install-git-hooks.mjs --check     # or: bun run hooks:check
   for agent branches. Personal/other workflow changes are also pushed in batched, verified
   increments after reviewing active CI. Review agents stay read-only.
 
+### 6.7 Gate harness (`scripts/gates.sh`)
+
+`scripts/gates.sh` is the single-file gate harness (contract v3.3: bash entry plus an embedded
+Python body) that runs one named gate and emits a JSON record. It complements the pre-push hook in
+§6.5, which stays the local pre-push entry point.
+
+```bash
+bash scripts/gates.sh --mode selftest --json
+bash scripts/gates.sh --mode <unit|rust|e2e> --dispatch-base <40-hex> --expect <40-hex> \
+     --tier <light|standard|critical> --workdir <worktree> [--evidence-dir <dir>] [--inc <seg>] [--json]
+bash scripts/gates.sh --mode witness --red <40-hex> --witness-side <red|green> --file <rel> \
+     --expect-failure '<normalized literal>' [--expect <40-hex>]   # plus the base/tier/workdir flags
+```
+
+Modes:
+* `selftest` — harness self-check; accepts only `--mode` and `--json` and prints the full row matrix.
+* `unit`, `rust`, `e2e` — gate modes: each runs the command list, capability requirements and
+  `json_report`/`spec_glob` settings of that mode in `pipeline.adapter.json` against a worktree whose
+  tip is `--expect` and whose dispatch base is `--dispatch-base`.
+* `witness` — red/green single-file proof; both sides execute the `--red` blob of `scripts/gates.sh`
+  itself, with `--file`, `--expect-failure` and `--witness-side red|green`.
+* `preflight` — chair-side stage: only the Aether-owned wrapper
+  `/home/debian/hermes-workspace/scripts/pipeline/preflight-entry.sh` passes `--mode preflight` and
+  `--dispatch-base` and runs the dispatch-base blob; calling `bash scripts/gates.sh --mode preflight`
+  directly is refused with exit 70 `entry_not_dispatch_base`.
+
+`pipeline.adapter.json` holds the two path lists the harness and hook share: `prepush_security_paths`
+(the pre-push classifier's security-sensitive paths, `scripts/pre-push.mjs`) and `boundary_paths`
+(the critical-review boundary for tier promotion; a change touching one is refused with exit 86
+`tier_underclassified`). Evidence records go under `--evidence-dir`, else the adapter's `evidence_dir`
+key if set, else `GATES_EVIDENCE_DIR`, else `~/.local/state/gates-evidence`; a root inside any worktree
+of the repository is refused with exit 70 `evidence_root_in_checkout`, an existing record with 85
+`evidence_exists`. `bash scripts/gates.sh --mode selftest --json` is the self-check; the PR workflow
+`.github/workflows/pipeline-selftest.yml` runs it, prints sha256 pins of `scripts/gates.sh`,
+`pipeline.adapter.json` and `scripts/gates-e2e.sh`, and uploads `gates-selftest.json` plus the pins.
+
 ---
 
 ## 7. Working across the MinePanel repositories
