@@ -456,19 +456,27 @@ quota are measured, not passed at the floor:
   custody, inspector, publish or prestart helper runs. `PROBE_UNAVAILABLE` is also a settleable
   dispatch refusal; there is no "assume ok" fallback and no counter is passed at the floor.
 - **Honest limits:** the used bytes/inodes are a real walk of the mounted roots and the host
-  free counters are a real `statvfs(3)`; a **kernel-enforced** ext4/XFS project quota with
-  `EDQUOT` on both bytes and inodes (design §4 "Verify inheritance, quota ID/actual counters …
-  both byte/inode `EDQUOT`") needs a root/loop-mounted quota volume and is still an
-  enable-gate item. The unit tests use an injectable counters source; the PG16 e2e mocks the
-  Docker daemon and the helper container boundary (the probe receipt comes from the test
-  responder), so no real helper container or quota volume has been exercised yet.
+  free counters are a real `statvfs(3)`. What was actually executed on rpi-torino (flag-off,
+  no container): the helper binary `storage-probe` run directly as uid 1000 against temporary
+  roots (measured host counters and a real tree walk) and against the D-8 loop-mounted ext4
+  `prjquota` volume at `/srv/minepanel-quota/stage` (project 42 inheritance `P`), plus the
+  refusal/exit-code matrix (`LOADER_UNAVAILABLE` and `UNSAFE_ENTRY` exit 1 with a typed JSON
+  refusal, bad config/extra arg exit 2). Still open: a real Docker run of the probe helper
+  container (image/labels/two `:ro` mounts proof) and a **kernel-enforced** extension project
+  quota with byte and inode `EDQUOT` at the design §4 512 MiB / 4,096 inode limit (setting that
+  quota needs root/`setquota` on the loop-backed volume; the D-8 drill on that volume already
+  showed both `EDQUOT`s are reachable there). The unit tests use an injectable counters
+  source; the PG16 e2e mocks the Docker daemon and the helper container boundary (the probe
+  receipt comes from the test responder).
 
 ## Verification
 
 Gate A acceptance evidence is recorded in
 `workspaces/hephaestus/minepanel-item14-extensions-a-GateA-20261227.md` (base/HEAD, commands,
 results, residual risks). Gate B increment 1/2 evidence is recorded in
-`workspaces/hephaestus/minepanel-item14-extensions-b-GateB-20261227.md`. Unit suites under
+`workspaces/hephaestus/minepanel-item14-extensions-b-GateB-20261227.md`, and Gate C
+increment evidence (increment 1 activation blockers and increment 2 measured storage floors)
+in `workspaces/hephaestus/minepanel-item14-extensions-c-GateC-20261228.md`. Unit suites under
 `src/extensions/` cover flags/control-dir parsing, strict JSON/catalog/host-record parsing,
 anchored custody (mode/hardlink/symlink/mismatch), ingress off/on behavior (including the
 operations-collection POST framing/origin/duplicate-header gates), Swagger/capability gating,
