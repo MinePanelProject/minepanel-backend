@@ -12,11 +12,7 @@ import { ExtensionDomainError } from './extensions.errors';
 import { evaluateExtensionResourceBudget } from './extensions.resources';
 import { type ExtensionAuthorizedCaller, ExtensionsService } from './extensions.service';
 import type { ExtensionCatalogRelease } from './extensions-control';
-import type {
-  ExtensionCustodyFingerprint,
-  ExtensionCustodyRefusal,
-  ExtensionCustodyResult,
-} from './extensions-custody';
+import type { ExtensionCustodyRefusal, ExtensionCustodyResult } from './extensions-custody';
 import { parseExtensionCustodyRoot } from './extensions-custody';
 import { ExtensionsCustodyService } from './extensions-custody.service';
 import {
@@ -38,11 +34,6 @@ import type {
   ExtensionOperationReason,
   ExtensionOperationState,
 } from './extensions-operation-state';
-import {
-  extensionLiveLeaf,
-  extensionPrestartLoaderDir,
-  parseExtensionPrestartBindSource,
-} from './extensions-prestart';
 import { ExtensionsPrestartService } from './extensions-prestart.service';
 import { ExtensionsStorageProbeService } from './extensions-storage-probe.service';
 import {
@@ -276,27 +267,20 @@ export class ExtensionsEffectService {
     }
     const nextSlot = transition.nextSlot;
     const nextItems = applySlotSnapshot(context.items, nextSlot);
-    const nextRelease = this.findRelease(
-      context.catalogReleases,
-      nextSlot.packageId,
-      nextSlot.releaseId,
-    );
-    if (nextRelease === undefined) {
+    // Reduction (disable/remove) introduces or activates no bytes: it uses
+    // the recorded slot digest/length and needs neither current catalog
+    // approval of the outgoing release nor an inspection proof (design §2.1).
+    const activation = action !== 'disable' && action !== 'remove';
+    const nextRelease = activation
+      ? this.findRelease(context.catalogReleases, nextSlot.packageId, nextSlot.releaseId)
+      : undefined;
+    if (activation && nextRelease === undefined) {
       const settled = await this.settlePreEffect(lease, 'APPROVAL_REQUIRED');
       return fail('recheck', 'APPROVAL_REQUIRED', settled);
     }
-    const currentSlot = context.items.find((item) => item.packageId === nextSlot.packageId);
-    const previous = this.previousFingerprint(currentSlot, context.catalogReleases);
-    if (previous === 'unapproved') {
-      const settled = await this.settlePreEffect(lease, 'APPROVAL_REQUIRED');
-      return fail('recheck', 'APPROVAL_REQUIRED', settled);
-    }
-    const expected = expectedEnabledItems(
-      nextItems,
-      context.catalogReleases,
-      nextSlot.packageId,
-      nextRelease,
-    );
+    const releaseDigest = nextRelease !== undefined ? nextRelease.sha256 : nextSlot.digest;
+    const releaseBytes = nextRelease !== undefined ? nextRelease.bytes : nextSlot.sizeBytes;
+    const expected = expectedEnabledItems(nextItems);
     if (expected === null) {
       const settled = await this.settlePreEffect(lease, 'APPROVAL_REQUIRED');
       return fail('recheck', 'APPROVAL_REQUIRED', settled);
@@ -306,12 +290,7 @@ export class ExtensionsEffectService {
       return fail('recheck', 'BACKUP_REQUIRED', settled);
     }
 
-    const budget = await this.checkQuotaBudget(
-      lease,
-      nextItems,
-      nextRelease.bytes,
-      context.provider,
-    );
+    const budget = await this.checkQuotaBudget(lease, nextItems, releaseBytes, context.provider);
     if (budget !== null) {
       const settled = await this.failPreEffectLease(lease, budget);
       return fail('quota', budget, settled);
@@ -343,23 +322,28 @@ export class ExtensionsEffectService {
     }
 
     // 3b) Mandatory networkless inspector gate on the verified sealed bytes.
-    //     Every path that publishes (install, update, rollback of a stored
-    //     leaf, enable, and the quarantine-only disable/remove) must pass
-    //     here between custody intake and any durable intent/publication; a
-    //     refusal settles FAILED pre-effect with zero helper publish,
-    //     live-tree change or inventory projection.
-    const inspected = await this.runInspectorGate({
-      operationId,
-      serverId: lease.serverId,
-      packageId: nextSlot.packageId,
-      release: nextRelease,
-    });
-    if (!inspected.ok) {
-      const settled =
-        inspected.reason === null
-          ? await this.readState(operationId)
-          : await this.failPreEffectLease(stagedLease, inspected.reason);
-      return fail('inspect', inspected.refusal, settled);
+    //     Actions that introduce or activate bytes (install, update, enable,
+    //     rollback) must pass here between custody staging and any durable
+    //     intent/publication; a refusal settles FAILED pre-effect with zero
+    //     helper publish, live-tree change or inventory projection.
+    //     Quarantine-only reductions (disable/remove) activate nothing and
+    //     intentionally skip inspection and current catalog approval.
+    let inspectedReceipt: ExtensionInspectorReceipt | null = null;
+    if (activation && nextRelease !== undefined) {
+      const inspected = await this.runInspectorGate({
+        operationId,
+        serverId: lease.serverId,
+        packageId: nextSlot.packageId,
+        release: nextRelease,
+      });
+      if (!inspected.ok) {
+        const settled =
+          inspected.reason === null
+            ? await this.readState(operationId)
+            : await this.failPreEffectLease(stagedLease, inspected.reason);
+        return fail('inspect', inspected.refusal, settled);
+      }
+      inspectedReceipt = inspected.receipt;
     }
 
     // 4) Durable PUBLISH_INTENT (audited intent before any effect) + journal.
@@ -451,15 +435,18 @@ export class ExtensionsEffectService {
     const publish = await this.custody.runPublish({
       operationId,
       authorization: boundary.authorization,
-      inspection: inspectionProof({
-        receipt: inspected.receipt,
-        packageId: nextSlot.packageId,
-        releaseId: nextRelease.releaseId,
-        catalogSha256: context.catalogSha256,
-        attempts: boundary.authorization.attempts,
-        incarnation: boundary.authorization.incarnation,
-      }),
-      inspectionReceipt: inspected.receipt,
+      inspection:
+        inspectedReceipt === null
+          ? null
+          : inspectionProof({
+              receipt: inspectedReceipt,
+              packageId: nextSlot.packageId,
+              releaseId: nextSlot.releaseId,
+              catalogSha256: context.catalogSha256,
+              attempts: boundary.authorization.attempts,
+              incarnation: boundary.authorization.incarnation,
+            }),
+      inspectionReceipt: inspectedReceipt,
       reauthorize: () =>
         this.worker.verifyLiveBoundary(runningLease, {
           catalogSha256: effectStart.evidence.catalogSha256,
@@ -529,8 +516,8 @@ export class ExtensionsEffectService {
         : null;
     const completed = await this.worker.completeEffect(runningLease, {
       slot: nextSlot,
-      digest: nextRelease.sha256,
-      sizeBytes: nextRelease.bytes,
+      digest: releaseDigest,
+      sizeBytes: releaseBytes,
       predecessorReceiptJson,
     });
     if (!completed.ok) {
@@ -695,31 +682,6 @@ export class ExtensionsEffectService {
     );
   }
 
-  private previousFingerprint(
-    slot: ExtensionSlotSnapshot | undefined,
-    releases: readonly ExtensionCatalogRelease[],
-  ): ExtensionCustodyFingerprint | null | 'unapproved' {
-    if (slot === undefined || slot.state !== 'enabled') return null;
-    const release = this.findRelease(releases, slot.packageId, slot.releaseId);
-    if (release === undefined) return 'unapproved';
-    return {
-      leaf: extensionLiveLeaf(slot.packageId),
-      inode: '0',
-      device: '0',
-      bytes: release.bytes,
-      sha256: release.sha256,
-    };
-  }
-
-  private loaderDirHost(serverId: string, provider: 'paper' | 'fabric'): string {
-    const rawBindSource =
-      this.configService.get<string>('MC_DATA_BIND_SOURCE') ??
-      this.configService.get<string>('MC_DATA_PATH') ??
-      '/mc-data';
-    const bindSource = parseExtensionPrestartBindSource(rawBindSource) ?? '/mc-data';
-    return extensionPrestartLoaderDir({ bindSource, serverId, provider });
-  }
-
   /**
    * Effect-time resource budget (design §4). The DB-countable ceilings
    * (enrolled servers, slots, active JARs, the 32 MiB JAR cap and the host
@@ -842,32 +804,32 @@ const applySlotSnapshot = (
   return next;
 };
 
+const SLOT_SHA256_PATTERN = /^[0-9a-f]{64}$/u;
+
 /**
- * Builds the prestart expected list for the proposed terminal enabled set.
- * Every enabled member must still be approved with matching digest/bytes.
+ * Builds the prestart expected list for the proposed terminal enabled set
+ * from the recorded slot digest/length. Reduction may keep unchanged enabled
+ * items whose release was delisted (boot still refuses them); the live bytes
+ * are still compared against the recorded digest deterministically.
  */
 const expectedEnabledItems = (
   nextItems: readonly ExtensionSlotSnapshot[],
-  releases: readonly ExtensionCatalogRelease[],
-  effectedPackageId: string,
-  effectedRelease: ExtensionCatalogRelease,
 ): { leaf: string; sha256: string; bytes: number }[] | null => {
   const expected: { leaf: string; sha256: string; bytes: number }[] = [];
   const seen = new Set<string>();
   for (const item of nextItems) {
     if (item.state !== 'enabled') continue;
-    const release =
-      item.packageId === effectedPackageId && item.releaseId === effectedRelease.releaseId
-        ? effectedRelease
-        : releases.find(
-            (candidate) =>
-              candidate.releaseId === item.releaseId && candidate.packageId === item.packageId,
-          );
-    if (release === undefined) return null;
-    const leaf = extensionLiveLeaf(item.packageId);
+    if (
+      !SLOT_SHA256_PATTERN.test(item.digest) ||
+      !Number.isSafeInteger(item.sizeBytes) ||
+      item.sizeBytes < 1
+    ) {
+      return null;
+    }
+    const leaf = `mp-${item.packageId}.jar`;
     if (seen.has(leaf)) return null;
     seen.add(leaf);
-    expected.push({ leaf, sha256: release.sha256, bytes: release.bytes });
+    expected.push({ leaf, sha256: item.digest, bytes: item.sizeBytes });
   }
   return expected;
 };

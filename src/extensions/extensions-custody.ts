@@ -11,6 +11,10 @@ export const EXTENSIONS_CUSTODY_POLICY = 'extensions-custody-v1';
 export const EXTENSIONS_CUSTODY_VERBS = ['intake', 'verify', 'journal', 'publish'] as const;
 export type ExtensionCustodyVerb = (typeof EXTENSIONS_CUSTODY_VERBS)[number];
 
+/** Base custody verbs accepted by `ExtensionsCustodyService.run()` only. */
+export const EXTENSIONS_CUSTODY_BASE_VERBS = ['intake', 'verify', 'journal'] as const;
+export type ExtensionCustodyBaseVerb = (typeof EXTENSIONS_CUSTODY_BASE_VERBS)[number];
+
 /** Pre-effect durable phases this boundary may journal (publish ends SUCCEEDED). */
 export const EXTENSIONS_CUSTODY_PHASES = [
   'ADMITTED',
@@ -46,8 +50,10 @@ export const EXTENSIONS_CUSTODY_INBOX_TARGET = '/inbox';
 export const EXTENSIONS_CUSTODY_STATE_TARGET = '/state';
 export const EXTENSIONS_CUSTODY_LIVE_TARGET = '/loader';
 export const EXTENSIONS_CUSTODY_MAX_LIVE_ENTRIES = 256;
+export const EXTENSIONS_CUSTODY_MAX_EXPECTED_LIVE = 24;
 
 export const SERVER_EXTENSIONS_INBOX_DIR_ENV = 'SERVER_EXTENSIONS_INBOX_DIR';
+export const EXTENSIONS_CUSTODY_EXPECTED_LIVE_ENV = 'FS_CUSTODY_EXPECTED_LIVE';
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
 const DIGITS_PATTERN = /^[0-9]{1,20}$/u;
@@ -100,6 +106,13 @@ export interface ExtensionCustodyFingerprint {
   readonly sha256: string;
 }
 
+/** One expected sibling leaf of the complete anchored live pre-state. */
+export interface ExtensionCustodyExpectedLiveLeaf {
+  readonly leaf: string;
+  readonly sha256: string;
+  readonly bytes: number;
+}
+
 export interface ExtensionCustodyRequest {
   readonly verb: ExtensionCustodyVerb;
   readonly serverId: string;
@@ -127,6 +140,8 @@ export interface ExtensionCustodyPublishFields {
   readonly action: ExtensionCustodyAction;
   readonly targetEnabled: boolean;
   readonly previous: ExtensionCustodyFingerprint | null;
+  /** Complete expected live pre-state excluding the target leaf (design §3). */
+  readonly expectedLive: readonly ExtensionCustodyExpectedLiveLeaf[];
   readonly liveRoot: string;
   readonly liveDevice: string;
   readonly liveInode: string;
@@ -240,6 +255,9 @@ export const parseExtensionCustodyRoot = (raw: string | undefined): string | nul
 export const isExtensionCustodyVerb = (value: unknown): value is ExtensionCustodyVerb =>
   typeof value === 'string' && EXTENSIONS_CUSTODY_VERBS.some((verb) => verb === value);
 
+export const isExtensionCustodyBaseVerb = (value: unknown): value is ExtensionCustodyBaseVerb =>
+  typeof value === 'string' && EXTENSIONS_CUSTODY_BASE_VERBS.some((verb) => verb === value);
+
 export const isExtensionCustodyPhase = (value: unknown): value is ExtensionCustodyPhase =>
   typeof value === 'string' && EXTENSIONS_CUSTODY_PHASES.some((phase) => phase === value);
 
@@ -288,6 +306,31 @@ export const isValidExtensionCustodyRequest = (request: ExtensionCustodyRequest)
 export const isExtensionCustodyAction = (value: unknown): value is ExtensionCustodyAction =>
   typeof value === 'string' && EXTENSIONS_CUSTODY_ACTIONS.some((action) => action === value);
 
+const isValidExpectedLive = (
+  expectedLive: readonly ExtensionCustodyExpectedLiveLeaf[],
+  targetLeaf: string,
+): boolean => {
+  if (!Array.isArray(expectedLive) || expectedLive.length > EXTENSIONS_CUSTODY_MAX_EXPECTED_LIVE) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const entry of expectedLive) {
+    if (
+      !LIVE_LEAF_PATTERN.test(entry.leaf) ||
+      entry.leaf === targetLeaf ||
+      seen.has(entry.leaf) ||
+      !SHA256_PATTERN.test(entry.sha256) ||
+      !Number.isSafeInteger(entry.bytes) ||
+      entry.bytes <= 0 ||
+      entry.bytes > EXTENSIONS_MAX_JAR_BYTES
+    ) {
+      return false;
+    }
+    seen.add(entry.leaf);
+  }
+  return true;
+};
+
 export const isValidExtensionCustodyPublishRequest = (
   request: ExtensionCustodyPublishRequest,
 ): boolean => {
@@ -312,6 +355,7 @@ export const isValidExtensionCustodyPublishRequest = (
   }
   const leaf = `mp-${request.packageId}.jar`;
   if (request.previous !== null && request.previous.leaf !== leaf) return false;
+  if (!isValidExpectedLive(request.expectedLive, leaf)) return false;
   if (request.action === 'install' && (request.targetEnabled || request.previous !== null)) {
     return false;
   }
@@ -359,6 +403,9 @@ export const extensionCustodyPublishEnv = (
     FS_CUSTODY_TARGET_ENABLED: request.targetEnabled ? 'true' : 'false',
     FS_CUSTODY_TARGET_STATE: request.targetState,
     ...fingerprintEnv('FS_CUSTODY_PREVIOUS', request.previous),
+    [EXTENSIONS_CUSTODY_EXPECTED_LIVE_ENV]: request.expectedLive
+      .map((entry) => `${entry.leaf}:${entry.sha256}:${entry.bytes}`)
+      .join(','),
   });
 
 export const extensionCustodyContainerName = (operationId: string): string =>

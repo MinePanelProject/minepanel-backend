@@ -20,6 +20,7 @@
 //! - sealed store: `<state-root>/<serverId>/packages/<packageId>/<sha256>.jar`
 //! - journal: `<state-root>/<serverId>/ops/<opId>/journal.json`
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
 use std::fmt::Write as _;
 use std::fs::File;
@@ -47,6 +48,7 @@ pub const INBOX_ROOT_DEFAULT: &str = "/inbox";
 pub const STATE_ROOT_DEFAULT: &str = "/state";
 pub const LIVE_ROOT_DEFAULT: &str = "/loader";
 pub const MAX_LIVE_ENTRIES: usize = 256;
+pub const MAX_EXPECTED_LIVE: usize = 24;
 pub const LIVE_FILE_MODE: u32 = 0o400;
 pub const SCRATCH_NAME: &str = ".minepanel-tmp";
 
@@ -256,10 +258,20 @@ pub struct CustodyRequest {
     pub action: Option<PublishAction>,
     pub target_enabled: Option<bool>,
     pub previous: Option<CustodyFingerprint>,
+    pub expected_live: Vec<ExpectedLiveLeaf>,
     pub live_root: PathBuf,
     pub live_device: String,
     pub live_inode: String,
     pub target_state: String,
+}
+
+/// One expected sibling leaf of the complete anchored live pre-state supplied
+/// by the trusted backend for `publish` (P1-06).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedLiveLeaf {
+    pub leaf: String,
+    pub sha256: String,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -515,7 +527,7 @@ pub fn parse_request(
         .filter(|value| *value > 0 && *value <= MAX_DEADLINE_SECONDS)
         .unwrap_or(DEFAULT_DEADLINE_SECONDS);
     let live_root = parse_root(env("FS_CUSTODY_LIVE_ROOT"), LIVE_ROOT_DEFAULT)?;
-    let (action, target_enabled, previous, live_device, live_inode, target_state) =
+    let (action, target_enabled, previous, expected_live, live_device, live_inode, target_state) =
         if verb == CustodyVerb::Publish {
             let action_raw = required_env(env, "FS_CUSTODY_ACTION")?;
             let action = PublishAction::parse(&action_raw)
@@ -538,10 +550,12 @@ pub fn parse_request(
                 return Err("FS_CUSTODY_LIVE_DEVICE/INODE is invalid".to_string());
             }
             let previous = parse_previous_fingerprint(env, &package_id)?;
+            let expected_live = parse_expected_live(env, &package_id)?;
             (
                 Some(action),
                 Some(target_enabled),
                 previous,
+                expected_live,
                 live_device,
                 live_inode,
                 target_state,
@@ -551,6 +565,7 @@ pub fn parse_request(
                 None,
                 None,
                 None,
+                Vec::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -575,11 +590,70 @@ pub fn parse_request(
         action,
         target_enabled,
         previous,
+        expected_live,
         live_root,
         live_device,
         live_inode,
         target_state,
     })
+}
+
+/// Parses the complete expected sibling live leaves supplied by the trusted
+/// backend for `publish` (`leaf:sha256:bytes` comma-separated, may be empty).
+/// The target leaf must not appear; duplicates, non-live names or malformed
+/// values are invalid requests. Missing env is an invalid request: the
+/// helper never verifies only the target leaf pre-effect.
+fn parse_expected_live(
+    env: &dyn Fn(&str) -> Option<String>,
+    package_id: &str,
+) -> Result<Vec<ExpectedLiveLeaf>, String> {
+    let raw = env("FS_CUSTODY_EXPECTED_LIVE")
+        .ok_or_else(|| "FS_CUSTODY_EXPECTED_LIVE is required".to_string())?;
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let target_leaf = format!("mp-{package_id}.jar");
+    let mut entries = Vec::new();
+    let mut seen = BTreeSet::new();
+    for part in raw.split(',') {
+        if entries.len() >= MAX_EXPECTED_LIVE {
+            return Err("FS_CUSTODY_EXPECTED_LIVE is too large".to_string());
+        }
+        let mut fields = part.split(':');
+        let leaf = fields.next().unwrap_or_default();
+        let sha256 = fields.next().unwrap_or_default();
+        let bytes_raw = fields.next().unwrap_or_default();
+        if fields.next().is_some() {
+            return Err("FS_CUSTODY_EXPECTED_LIVE entry is invalid".to_string());
+        }
+        if !is_live_leaf(leaf) || leaf == target_leaf {
+            return Err("FS_CUSTODY_EXPECTED_LIVE leaf is invalid".to_string());
+        }
+        if !seen.insert(leaf.to_string()) {
+            return Err("FS_CUSTODY_EXPECTED_LIVE leaf is duplicated".to_string());
+        }
+        if !is_sha256(sha256) {
+            return Err("FS_CUSTODY_EXPECTED_LIVE sha256 is invalid".to_string());
+        }
+        if bytes_raw.is_empty()
+            || (bytes_raw != "0" && bytes_raw.starts_with('0'))
+            || !bytes_raw.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err("FS_CUSTODY_EXPECTED_LIVE bytes is invalid".to_string());
+        }
+        let bytes = bytes_raw
+            .parse::<u64>()
+            .map_err(|_| "FS_CUSTODY_EXPECTED_LIVE bytes is invalid".to_string())?;
+        if bytes == 0 || bytes > MAX_JAR_BYTES {
+            return Err("FS_CUSTODY_EXPECTED_LIVE bytes is invalid".to_string());
+        }
+        entries.push(ExpectedLiveLeaf {
+            leaf: leaf.to_string(),
+            sha256: sha256.to_string(),
+            bytes,
+        });
+    }
+    Ok(entries)
 }
 
 /// Parses the expected live orientation supplied by the trusted backend for
@@ -1926,7 +2000,13 @@ fn publish(request: &CustodyRequest, deadline: Instant) -> Result<CustodyOutcome
     }
     let live_root = open_live_root(request)?;
     let names = list_live_names(&live_root)?;
+    let expected_map: BTreeMap<&str, &ExpectedLiveLeaf> = request
+        .expected_live
+        .iter()
+        .map(|entry| (entry.leaf.as_str(), entry))
+        .collect();
     let mut leaf_present = false;
+    let mut seen_expected: BTreeSet<&str> = BTreeSet::new();
     for raw in &names {
         let name = std::str::from_utf8(raw).map_err(|_| CustodyRefusal::LiveLeafUnexpected)?;
         if name == SCRATCH_NAME {
@@ -1936,9 +2016,30 @@ fn publish(request: &CustodyRequest, deadline: Instant) -> Result<CustodyOutcome
             leaf_present = true;
             continue;
         }
-        if !is_live_leaf(name) {
-            return Err(CustodyRefusal::LiveLeafUnexpected);
+        if expected_map.contains_key(name) {
+            if !seen_expected.insert(name) {
+                return Err(CustodyRefusal::LiveLeafUnexpected);
+            }
+            continue;
         }
+        // Any unexpected name — including a managed-looking `mp-<uuid>.jar`
+        // not in the complete expected pre-state — refuses before mutation.
+        return Err(CustodyRefusal::LiveLeafUnexpected);
+    }
+    // Verify the complete anchored sibling pre-state (identity, mode, link
+    // count, exact length and byte hash) before any live change.
+    for expected in &request.expected_live {
+        if !seen_expected.contains(expected.leaf.as_str()) {
+            return Err(CustodyRefusal::LiveLeafMissing);
+        }
+        verify_live_leaf(
+            &live_root,
+            &expected.leaf,
+            &expected.sha256,
+            expected.bytes,
+            deadline,
+            CustodyRefusal::LiveLeafMissing,
+        )?;
     }
     match &request.previous {
         Some(previous) => {

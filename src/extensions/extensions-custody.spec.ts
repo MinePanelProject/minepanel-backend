@@ -85,6 +85,7 @@ type DockerDouble = {
   inspectRestoreContainer: jest.Mock;
   readRestoreContainerLogs: jest.Mock;
   removeContainer: jest.Mock;
+  inspectContainerRunEvidence: jest.Mock;
 };
 type DbDouble = { execute: jest.Mock; transaction: jest.Mock };
 type FenceDouble = { custody: jest.Mock };
@@ -203,6 +204,9 @@ const publishRow = (overrides: Record<string, unknown> = {}) => ({
 const slotRow = (overrides: Record<string, unknown> = {}) => ({
   slotReleaseId: RELEASE_ID,
   slotState: 'disabled',
+  slotDigest: SHA,
+  slotSizeBytes: String(BYTES),
+  enabledSiblings: [],
   predecessorReleaseId: null,
   predecessorEnabled: null,
   enrollmentId: ENROLLMENT_ID,
@@ -288,8 +292,8 @@ const inspectionProof = (
 const publishInput = (
   overrides: {
     readonly authorization?: ExtensionEffectAuthorization;
-    readonly inspection?: ReturnType<typeof inspectionProof>;
-    readonly inspectionReceipt?: ExtensionInspectorReceipt;
+    readonly inspection?: ReturnType<typeof inspectionProof> | null;
+    readonly inspectionReceipt?: ExtensionInspectorReceipt | null;
     readonly reauthorize?: jest.Mock;
   } = {},
 ) => ({
@@ -362,6 +366,20 @@ const makeDocker = (): DockerDouble => {
     }),
     readRestoreContainerLogs: jest.fn().mockResolvedValue(''),
     removeContainer: jest.fn().mockResolvedValue(undefined),
+    inspectContainerRunEvidence: jest.fn(async () => ({
+      id: CONTAINER_ID,
+      managedLabel: 'true',
+      serverIdLabel: SERVER_ID,
+      status: 'exited',
+      running: false,
+      paused: false,
+      restarting: false,
+      dead: false,
+      pid: 0,
+      restartPolicyName: 'no',
+      startedAt: '2026-01-01T00:00:00.000000000Z',
+      finishedAt: '2026-01-01T00:01:00.000000000Z',
+    })),
   };
   return docker;
 };
@@ -417,7 +435,7 @@ const receiptLine = (request: ExtensionCustodyRequest): string => {
   })}\n`;
 };
 
-const publishReceiptLine = (): string =>
+const publishReceiptLine = (targetEnabled = true, entries = 1): string =>
   `${JSON.stringify({
     version: 1,
     status: 'OK',
@@ -429,9 +447,9 @@ const publishReceiptLine = (): string =>
     packageId: PACKAGE_ID,
     sha256: SHA,
     bytes: BYTES,
-    inode: '21',
-    device: '22',
-    entries: 1,
+    inode: targetEnabled ? '21' : '',
+    device: targetEnabled ? '22' : '',
+    entries,
     journal: 'written',
     phase: 'SUCCEEDED',
   })}\n`;
@@ -1432,5 +1450,172 @@ describe('extensions custody service boundary', () => {
       expect(result.receipt.bytes).toBe(BYTES);
     }
     expect(audit.record).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses the publish verb on the base run boundary before any DB or helper work', async () => {
+    const db: DbDouble = { execute: jest.fn(), transaction: jest.fn() };
+    const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
+    const docker = makeDocker();
+    const audit: AuditDouble = { record: jest.fn().mockResolvedValue(undefined) };
+    const service = serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
+    // SAFETY: the runtime guard test intentionally passes the publish verb
+    // where the base run() boundary types only intake/verify/journal.
+    const legacy = { operationId: OPERATION_ID, verb: 'publish' } as never;
+    expect(await service.run(legacy)).toEqual({ ok: false, refusal: 'INVALID_REQUEST' });
+    expect(db.execute).not.toHaveBeenCalled();
+    expect(fence.custody).not.toHaveBeenCalled();
+    expect(docker.createRestoreContainer).not.toHaveBeenCalled();
+    expect(audit.record).not.toHaveBeenCalled();
+  });
+
+  it('publishes a quarantine-only disable reduction without inspection and proves the stopped target', async () => {
+    const db: DbDouble = {
+      execute: jest
+        .fn()
+        .mockResolvedValueOnce([publishRow({ action: 'disable', releaseId: null })])
+        .mockResolvedValueOnce([slotRow({ slotState: 'enabled' })])
+        .mockResolvedValueOnce([{ live: 1 }])
+        .mockResolvedValueOnce([{ live: 1 }]),
+      transaction: jest.fn(),
+    };
+    const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
+    const docker = makeDocker();
+    docker.readRestoreContainerLogs.mockResolvedValue(publishReceiptLine(false, 0));
+    const audit: AuditDouble = { record: jest.fn().mockResolvedValue(undefined) };
+    const service = serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
+    const result = await service.runPublish(
+      publishInput({ inspection: null, inspectionReceipt: null }),
+    );
+    expect(result.ok).toBe(true);
+    expect(docker.createRestoreContainer).toHaveBeenCalledTimes(1);
+    expect(docker.inspectContainerRunEvidence).toHaveBeenCalledTimes(2);
+    expect(docker.inspectContainerRunEvidence).toHaveBeenCalledWith(CONTAINER_ID);
+    // SAFETY: the runner's only createRestoreContainer call passes a spec
+    // whose Env map records the publish request env.
+    const spec = docker.createRestoreContainer.mock.calls[0]?.[0] as {
+      env: Readonly<Record<string, string>>;
+    };
+    expect(spec.env.FS_CUSTODY_ACTION).toBe('disable');
+    expect(spec.env.FS_CUSTODY_SHA256).toBe(SHA);
+    expect(spec.env.FS_CUSTODY_BYTES).toBe(String(BYTES));
+    expect(spec.env.FS_CUSTODY_PREVIOUS_SHA256).toBe(SHA);
+    expect(spec.env.FS_CUSTODY_PREVIOUS_BYTES).toBe(String(BYTES));
+    expect(spec.env.FS_CUSTODY_EXPECTED_LIVE).toBe('');
+  });
+
+  it('refuses publish for every action when the stopped-target Docker proof fails', async () => {
+    const attempt = async (action: string, evidence: Record<string, unknown> | null) => {
+      const slotOverrides: Record<string, unknown> =
+        action === 'install'
+          ? { slotReleaseId: null, slotState: null, slotDigest: null, slotSizeBytes: null }
+          : action === 'disable' || action === 'remove'
+            ? { slotState: 'enabled' }
+            : action === 'rollback'
+              ? {
+                  slotState: 'disabled',
+                  predecessorReleaseId: RELEASE_ID,
+                  predecessorEnabled: true,
+                }
+              : {};
+      const db: DbDouble = {
+        execute: jest
+          .fn()
+          .mockResolvedValueOnce([
+            publishRow({
+              action,
+              releaseId:
+                action === 'install' || action === 'update' || action === 'rollback'
+                  ? RELEASE_ID
+                  : null,
+            }),
+          ])
+          .mockResolvedValueOnce([slotRow(slotOverrides)]),
+        transaction: jest.fn(),
+      };
+      const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
+      const docker = makeDocker();
+      if (evidence === null) {
+        docker.inspectContainerRunEvidence.mockRejectedValue(new Error('daemon down'));
+      } else {
+        docker.inspectContainerRunEvidence.mockResolvedValue({
+          id: CONTAINER_ID,
+          managedLabel: 'true',
+          serverIdLabel: SERVER_ID,
+          status: 'exited',
+          running: false,
+          paused: false,
+          restarting: false,
+          dead: false,
+          pid: 0,
+          restartPolicyName: 'no',
+          startedAt: '2026-01-01T00:00:00.000000000Z',
+          finishedAt: '2026-01-01T00:01:00.000000000Z',
+          ...evidence,
+        });
+      }
+      const audit: AuditDouble = { record: jest.fn().mockResolvedValue(undefined) };
+      const service = serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
+      const quarantine = action === 'disable' || action === 'remove';
+      const result = await service.runPublish(
+        publishInput(quarantine ? { inspection: null, inspectionReceipt: null } : {}),
+      );
+      return { result, docker, audit };
+    };
+    for (const action of ['install', 'update', 'enable', 'disable', 'remove', 'rollback']) {
+      const running = await attempt(action, { running: true, status: 'running', pid: 99 });
+      expect(running.result).toEqual({ ok: false, refusal: 'TARGET_BUSY' });
+      expect(running.docker.createRestoreContainer).not.toHaveBeenCalled();
+      expect(running.docker.startContainer).not.toHaveBeenCalled();
+      expect(running.audit.record).not.toHaveBeenCalled();
+    }
+    const policy = await attempt('enable', { restartPolicyName: 'unless-stopped' });
+    expect(policy.result).toEqual({ ok: false, refusal: 'TARGET_BUSY' });
+    const labels = await attempt('enable', { serverIdLabel: 'other' });
+    expect(labels.result).toEqual({ ok: false, refusal: 'HOST_CUSTODY' });
+    const unavailable = await attempt('enable', null);
+    expect(unavailable.result).toEqual({ ok: false, refusal: 'HELPER_UNAVAILABLE' });
+  });
+
+  it('re-validates the inspection proof against the strict receipt inside runPublish', async () => {
+    const baseReceipt = inspectorReceipt();
+    const tampered = {
+      ...baseReceipt,
+      descriptor: { ...baseReceipt.descriptor, loaderIds: ['OtherPlugin'] },
+    };
+    const cases: {
+      readonly overrides: Parameters<typeof publishInput>[0];
+      readonly refusal: string;
+    }[] = [
+      {
+        overrides: { inspectionReceipt: tampered },
+        refusal: 'APPROVAL_REQUIRED',
+      },
+      {
+        overrides: {
+          inspectionReceipt: { ...baseReceipt, slotBytes: BYTES + 1 },
+        },
+        refusal: 'APPROVAL_REQUIRED',
+      },
+      {
+        overrides: { inspection: null },
+        refusal: 'APPROVAL_REQUIRED',
+      },
+    ];
+    for (const entry of cases) {
+      const db: DbDouble = {
+        execute: jest.fn().mockResolvedValueOnce([publishRow()]).mockResolvedValueOnce([slotRow()]),
+        transaction: jest.fn(),
+      };
+      const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
+      const docker = makeDocker();
+      const audit: AuditDouble = { record: jest.fn().mockResolvedValue(undefined) };
+      const service = serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
+      expect(await service.runPublish(publishInput(entry.overrides))).toEqual({
+        ok: false,
+        refusal: entry.refusal,
+      });
+      expect(docker.createRestoreContainer).not.toHaveBeenCalled();
+      expect(docker.inspectContainerRunEvidence).not.toHaveBeenCalled();
+    }
   });
 });

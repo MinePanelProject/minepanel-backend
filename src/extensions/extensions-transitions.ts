@@ -1,6 +1,10 @@
 /* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof */
 
-import { EXTENSIONS_MAX_ACTIVE_JARS, EXTENSIONS_MAX_SLOTS } from './extensions.resources';
+import {
+  EXTENSIONS_MAX_ACTIVE_JARS,
+  EXTENSIONS_MAX_JAR_BYTES,
+  EXTENSIONS_MAX_SLOTS,
+} from './extensions.resources';
 import {
   type ExtensionCatalogRelease,
   type ExtensionProfilePin,
@@ -23,6 +27,9 @@ export interface ExtensionSlotSnapshot {
   readonly packageId: string;
   readonly releaseId: string;
   readonly state: ExtensionSlotState;
+  /** Recorded sealed digest/length of the slot's current release (design §2.1). */
+  readonly digest: string;
+  readonly sizeBytes: number;
   readonly predecessorReleaseId: string | null;
   readonly predecessorEnabled: boolean | null;
   readonly predecessorBackupId: string | null;
@@ -151,6 +158,8 @@ const buildNextSlot = (
           packageId,
           releaseId,
           state: 'disabled',
+          digest: release.sha256,
+          sizeBytes: release.bytes,
           ...clearPredecessor,
           protectedUntilBoot: false,
         },
@@ -180,6 +189,8 @@ const buildNextSlot = (
           packageId,
           releaseId,
           state: current.state === 'enabled' ? 'enabled' : 'disabled',
+          digest: release.sha256,
+          sizeBytes: release.bytes,
           predecessorReleaseId: current.releaseId,
           predecessorEnabled: current.state === 'enabled',
           predecessorBackupId: backupFields.backupId,
@@ -211,6 +222,8 @@ const buildNextSlot = (
           packageId,
           releaseId: current.releaseId,
           state: 'removed',
+          digest: current.digest,
+          sizeBytes: current.sizeBytes,
           predecessorReleaseId: current.releaseId,
           predecessorEnabled: current.state === 'enabled',
           predecessorBackupId: backupFields.backupId,
@@ -245,6 +258,8 @@ const buildNextSlot = (
           packageId,
           releaseId: current.predecessorReleaseId,
           state: current.predecessorEnabled ? 'enabled' : 'disabled',
+          digest: restoredRelease.sha256,
+          sizeBytes: restoredRelease.bytes,
           ...clearPredecessor,
           protectedUntilBoot: false,
         },
@@ -258,6 +273,7 @@ const buildNextSlot = (
 const validateEnabledSet = (
   items: readonly ExtensionSlotSnapshot[],
   catalogByRelease: ReadonlyMap<string, ExtensionCatalogRelease>,
+  requireApproved: boolean,
 ): readonly ExtensionTransitionRejection[] => {
   const reasons: ExtensionTransitionRejection[] = [];
   const enabled = items.filter((item) => item.state === 'enabled');
@@ -265,19 +281,28 @@ const validateEnabledSet = (
   const loaderOwners = new Map<string, string>();
   const enabledReleaseByPackage = new Map<string, ExtensionCatalogRelease>();
   const releaseOwners = new Map<string, string>();
+  const packageByRelease = new Map<string, string>();
   for (const item of enabled) {
+    if (releaseOwners.has(item.releaseId)) reasons.push('DUPLICATE_PACKAGE');
+    releaseOwners.set(item.releaseId, item.packageId);
+    packageByRelease.set(item.releaseId, item.packageId);
     const release = catalogByRelease.get(item.releaseId);
     if (release === undefined) {
-      reasons.push('APPROVAL_REQUIRED');
+      // Reduction (disable/remove) may reduce a revoked set without
+      // re-approving unchanged surviving bytes (design §2.1); activating or
+      // introducing bytes still requires every enabled release approved.
+      if (requireApproved) reasons.push('APPROVAL_REQUIRED');
       continue;
     }
     if (release.packageId !== item.packageId) {
       reasons.push('INVALID_INPUT');
       continue;
     }
+    if (release.sha256 !== item.digest || release.bytes !== item.sizeBytes) {
+      reasons.push('APPROVAL_REQUIRED');
+      continue;
+    }
     enabledReleaseByPackage.set(item.packageId, release);
-    if (releaseOwners.has(item.releaseId)) reasons.push('DUPLICATE_PACKAGE');
-    releaseOwners.set(item.releaseId, item.packageId);
     for (const loaderId of release.loaderIds) {
       const key = `${release.profile.provider}:${loaderId.toLowerCase()}`;
       const owner = loaderOwners.get(key);
@@ -286,10 +311,6 @@ const validateEnabledSet = (
     }
   }
   if (reasons.length > 0) return reasons;
-  const packageByRelease = new Map<string, string>();
-  for (const [packageId, release] of enabledReleaseByPackage) {
-    packageByRelease.set(release.releaseId, packageId);
-  }
   const graph = new Map<string, Set<string>>();
   for (const [packageId, release] of enabledReleaseByPackage) {
     const deps = new Set<string>();
@@ -350,6 +371,14 @@ export const evaluateExtensionTransition = (
   const packageIds = new Set<string>();
   for (const item of input.items) {
     if (!isCanonicalExtensionUuid(item.packageId) || !isCanonicalExtensionUuid(item.releaseId)) {
+      return failWith('INVALID_INPUT');
+    }
+    if (
+      !SHA256_PATTERN.test(item.digest) ||
+      !Number.isSafeInteger(item.sizeBytes) ||
+      item.sizeBytes < 1 ||
+      item.sizeBytes > EXTENSIONS_MAX_JAR_BYTES
+    ) {
       return failWith('INVALID_INPUT');
     }
     if (packageIds.has(item.packageId)) return failWith('DUPLICATE_PACKAGE');
@@ -414,7 +443,8 @@ export const evaluateExtensionTransition = (
   }
   if (!replaced) nextItems.push(built.nextSlot);
   if (nextItems.length > EXTENSIONS_MAX_SLOTS) return failWith('SLOT_CAP');
-  const reasons = validateEnabledSet(nextItems, catalogByRelease);
+  const requireApproved = input.action !== 'disable' && input.action !== 'remove';
+  const reasons = validateEnabledSet(nextItems, catalogByRelease, requireApproved);
   if (reasons.length > 0) return { ok: false, reasons };
   const proposedEnabled = nextItems
     .filter((item) => item.state === 'enabled')

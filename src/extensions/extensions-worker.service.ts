@@ -1044,6 +1044,18 @@ export class ExtensionsWorkerService {
     const resourceRefusal = dispatchRefusalForResources(resources);
     if (resourceRefusal !== null) return { ok: false, refusal: resourceRefusal };
 
+    // Fresh exact Docker stopped-target proof for EVERY publish action
+    // (install/enable/disable included, P1-06): stopped state, run state,
+    // restart policy `no` and the enrolled container/host binding must be
+    // proven on the live daemon before the dispatch evidence is issued.
+    if (this.d8 === undefined) return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
+    const stoppedTarget = await this.d8.verifyStoppedTarget({
+      serverId: row.serverId,
+      containerId: row.targetContainerId,
+      record: context.hostRecord,
+    });
+    if (!stoppedTarget.ok) return { ok: false, refusal: stoppedTarget.refusal };
+
     // Final policy/approval/custody read after every helper/Docker call; the
     // 250 ms freshness window starts when this final read begins and is
     // enforced right here and again at the effect-capable `RUNNING` transition.

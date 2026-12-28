@@ -59,12 +59,25 @@ const slotFor = (
   packageId,
   releaseId,
   state: 'disabled',
+  digest: sha(),
+  sizeBytes: 1024,
   predecessorReleaseId: null,
   predecessorEnabled: null,
   predecessorBackupId: null,
   predecessorReceiptSha256: null,
   ...overrides,
 });
+
+const slotOf = (
+  packageId: string,
+  release: ExtensionCatalogRelease,
+  overrides: Partial<ExtensionSlotSnapshot> = {},
+): ExtensionSlotSnapshot =>
+  slotFor(packageId, release.releaseId, {
+    digest: release.sha256,
+    sizeBytes: release.bytes,
+    ...overrides,
+  });
 
 const baseInput = (
   overrides: Partial<ExtensionTransitionInput> = {},
@@ -137,7 +150,7 @@ describe('Gate B transition and dependency validation', () => {
         serverId,
         action: 'enable',
         packageId: pkgB,
-        items: [slotFor(pkgA, relA.releaseId, { state: 'enabled' }), slotFor(pkgB, relB.releaseId)],
+        items: [slotOf(pkgA, relA, { state: 'enabled' }), slotOf(pkgB, relB)],
         approvedReleases: [relA, relB],
       }),
     });
@@ -147,7 +160,7 @@ describe('Gate B transition and dependency validation', () => {
         serverId,
         action: 'enable',
         packageId: pkgB,
-        items: [slotFor(pkgA, relA.releaseId), slotFor(pkgB, relB.releaseId)],
+        items: [slotOf(pkgA, relA), slotOf(pkgB, relB)],
         approvedReleases: [relA, relB],
       }),
     });
@@ -157,10 +170,7 @@ describe('Gate B transition and dependency validation', () => {
         serverId,
         action: 'disable',
         packageId: pkgA,
-        items: [
-          slotFor(pkgA, relA.releaseId, { state: 'enabled' }),
-          slotFor(pkgB, relB.releaseId, { state: 'enabled' }),
-        ],
+        items: [slotOf(pkgA, relA, { state: 'enabled' }), slotOf(pkgB, relB, { state: 'enabled' })],
         approvedReleases: [relA, relB],
       }),
     });
@@ -176,10 +186,7 @@ describe('Gate B transition and dependency validation', () => {
           serverId,
           action: 'enable',
           packageId: pkgB,
-          items: [
-            slotFor(pkgA, relA.releaseId, { state: 'enabled' }),
-            slotFor(pkgB, conflictRel.releaseId),
-          ],
+          items: [slotOf(pkgA, relA, { state: 'enabled' }), slotOf(pkgB, conflictRel)],
           approvedReleases: [relA, conflictRel],
         }),
       }),
@@ -191,10 +198,7 @@ describe('Gate B transition and dependency validation', () => {
           serverId,
           action: 'enable',
           packageId: pkgB,
-          items: [
-            slotFor(pkgA, relA.releaseId, { state: 'enabled' }),
-            slotFor(pkgB, dupLoaderB.releaseId),
-          ],
+          items: [slotOf(pkgA, relA, { state: 'enabled' }), slotOf(pkgB, dupLoaderB)],
           approvedReleases: [relA, dupLoaderB],
         }),
       }),
@@ -215,10 +219,7 @@ describe('Gate B transition and dependency validation', () => {
           serverId,
           action: 'enable',
           packageId: pkgB,
-          items: [
-            slotFor(pkgA, cycleA.releaseId, { state: 'enabled' }),
-            slotFor(pkgB, cycleB.releaseId),
-          ],
+          items: [slotOf(pkgA, cycleA, { state: 'enabled' }), slotOf(pkgB, cycleB)],
           approvedReleases: [cycleA, cycleB],
         }),
       }),
@@ -230,7 +231,7 @@ describe('Gate B transition and dependency validation', () => {
           serverId,
           action: 'enable',
           packageId: pkgA,
-          items: [slotFor(pkgA, unapproved.releaseId)],
+          items: [slotOf(pkgA, unapproved)],
           approvedReleases: [],
         }),
       }),
@@ -248,7 +249,7 @@ describe('Gate B transition and dependency validation', () => {
     });
     const backupId = uuid();
     const receipt = sha();
-    const current = slotFor(packageId, rel1.releaseId, { state: 'enabled' });
+    const current = slotOf(packageId, rel1, { state: 'enabled' });
     const updateOk = evaluateExtensionTransition({
       ...baseInput({
         serverId,
@@ -366,7 +367,7 @@ describe('Gate B transition and dependency validation', () => {
         serverId,
         action: 'enable',
         packageId: rel1.packageId,
-        items: [slotFor(packageId, rel1.releaseId, { state: 'disabled' })],
+        items: [slotOf(packageId, rel1, { state: 'disabled' })],
         approvedReleases: [rel1],
       }),
       backupId: uuid(),
@@ -392,6 +393,174 @@ describe('Gate B transition and dependency validation', () => {
         releaseId: extraRelease.releaseId,
       }),
     ).toEqual({ ok: false, reasons: ['SLOT_CAP'] });
+  });
+  it('lets reduction disable/remove a delisted enabled release while refusing activation', () => {
+    const serverId = uuid();
+    const packageId = uuid();
+    const outgoing = releaseFor(packageId, { serverIds: [serverId], loaderIds: ['pkg'] });
+    const enabledB = slotOf(packageId, outgoing, { state: 'enabled' });
+    const backupId = uuid();
+    const receipt = sha();
+
+    const disable = evaluateExtensionTransition({
+      ...baseInput({
+        serverId,
+        action: 'disable',
+        packageId,
+        items: [enabledB],
+        approvedReleases: [],
+      }),
+    });
+    expect(disable.ok).toBe(true);
+    if (disable.ok) {
+      expect(disable.nextSlot).toMatchObject({
+        state: 'disabled',
+        digest: enabledB.digest,
+        sizeBytes: enabledB.sizeBytes,
+      });
+    }
+    const remove = evaluateExtensionTransition({
+      ...baseInput({
+        serverId,
+        action: 'remove',
+        packageId,
+        items: [enabledB],
+        approvedReleases: [],
+      }),
+      backupId,
+      backupReceiptSha256: receipt,
+    });
+    expect(remove.ok).toBe(true);
+    if (remove.ok) {
+      expect(remove.nextSlot.state).toBe('removed');
+      expect(remove.nextSlot.digest).toBe(enabledB.digest);
+    }
+
+    // Reduction stays possible while another delisted enabled item remains.
+    const otherPkg = uuid();
+    const otherRelease = releaseFor(otherPkg, { serverIds: [serverId], loaderIds: ['other'] });
+    const otherEnabled = slotOf(otherPkg, otherRelease, { state: 'enabled' });
+    const reduce = evaluateExtensionTransition({
+      ...baseInput({
+        serverId,
+        action: 'disable',
+        packageId,
+        items: [enabledB, otherEnabled],
+        approvedReleases: [],
+      }),
+    });
+    expect(reduce.ok).toBe(true);
+    if (reduce.ok) {
+      expect(reduce.proposedEnabled).toEqual([
+        { packageId: otherPkg, releaseId: otherRelease.releaseId },
+      ]);
+    }
+
+    // Reverse-dependency checks stay: an approved enabled dependent blocks
+    // disabling its delisted dependency.
+    const dependentPkg = uuid();
+    const dependent = releaseFor(dependentPkg, {
+      serverIds: [serverId],
+      loaderIds: ['dependent'],
+      requires: [outgoing.releaseId],
+    });
+    const reverseBreak = evaluateExtensionTransition({
+      ...baseInput({
+        serverId,
+        action: 'disable',
+        packageId,
+        items: [enabledB, slotOf(dependentPkg, dependent, { state: 'enabled' })],
+        approvedReleases: [dependent],
+      }),
+    });
+    expect(reverseBreak).toEqual({ ok: false, reasons: ['DEPENDENCY_UNSATISFIED'] });
+
+    // Rollback to approved A works while the outgoing enabled B is delisted.
+    const releaseA = releaseFor(packageId, {
+      serverIds: [serverId],
+      loaderIds: ['pkg'],
+      version: '0.9.0',
+    });
+    const releaseB = releaseFor(packageId, { serverIds: [serverId], loaderIds: ['pkg'] });
+    const predecessorSlot = slotOf(packageId, releaseB, {
+      state: 'enabled',
+      predecessorReleaseId: releaseA.releaseId,
+      predecessorEnabled: true,
+      predecessorBackupId: backupId,
+      predecessorReceiptSha256: receipt,
+      protectedUntilBoot: true,
+    });
+    const rollback = evaluateExtensionTransition({
+      ...baseInput({
+        serverId,
+        action: 'rollback',
+        packageId,
+        items: [predecessorSlot],
+        approvedReleases: [releaseA],
+      }),
+      releaseId: releaseA.releaseId,
+      backupId,
+    });
+    expect(rollback.ok).toBe(true);
+    if (rollback.ok) {
+      expect(rollback.nextSlot).toMatchObject({
+        releaseId: releaseA.releaseId,
+        state: 'enabled',
+        digest: releaseA.sha256,
+        sizeBytes: releaseA.bytes,
+        predecessorReleaseId: null,
+      });
+    }
+    // Rollback to a non-approved predecessor still refuses.
+    expect(
+      evaluateExtensionTransition({
+        ...baseInput({
+          serverId,
+          action: 'rollback',
+          packageId,
+          items: [predecessorSlot],
+          approvedReleases: [],
+        }),
+        releaseId: releaseA.releaseId,
+        backupId,
+      }),
+    ).toEqual({ ok: false, reasons: ['RELEASE_NOT_APPROVED'] });
+
+    // Introducing or activating a non-approved release still refuses.
+    expect(
+      evaluateExtensionTransition({
+        ...baseInput({
+          serverId,
+          action: 'enable',
+          packageId,
+          items: [enabledB],
+          approvedReleases: [],
+        }),
+      }),
+    ).toEqual({ ok: false, reasons: ['ACTION_NOT_APPLICABLE'] });
+    expect(
+      evaluateExtensionTransition({
+        ...baseInput({
+          serverId,
+          action: 'enable',
+          packageId,
+          items: [slotOf(packageId, outgoing, { state: 'disabled' })],
+          approvedReleases: [],
+        }),
+      }),
+    ).toEqual({ ok: false, reasons: ['APPROVAL_REQUIRED'] });
+    expect(
+      evaluateExtensionTransition({
+        ...baseInput({
+          serverId,
+          action: 'install',
+          packageId: uuid(),
+          items: [],
+          approvedReleases: [],
+        }),
+        releaseId: uuid(),
+      }),
+    ).toEqual({ ok: false, reasons: ['RELEASE_NOT_APPROVED'] });
   });
 });
 
@@ -725,7 +894,7 @@ describe('Gate B predecessor protection and checkpoint inheritance', () => {
         serverId,
         action: 'update',
         packageId,
-        items: [slotFor(packageId, currentRelease.releaseId)],
+        items: [slotOf(packageId, currentRelease)],
         approvedReleases: [currentRelease, nextRelease],
       }),
       releaseId: nextRelease.releaseId,
@@ -762,7 +931,7 @@ describe('Gate B predecessor protection and checkpoint inheritance', () => {
       });
     }
     // enable/disable inherit the protection flag unchanged.
-    const enabledSlot = slotFor(packageId, currentRelease.releaseId, {
+    const enabledSlot = slotOf(packageId, currentRelease, {
       state: 'enabled',
       protectedUntilBoot: true,
     });

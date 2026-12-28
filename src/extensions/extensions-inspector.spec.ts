@@ -452,16 +452,71 @@ describe('extensions inspector runner', () => {
     await temp.cleanup();
   });
 
-  it('rehashes the slot before any container start and refuses a digest mismatch', async () => {
-    const temp = await writeTempSlot(Buffer.concat([zipBytes, Buffer.from([0x00])]));
-    const target = { ...makeTarget(temp.slotPath), slotBytes: zipBytes.length + 1 };
+  it('inspects through the helper in a containerized topology without opening the host slot path', async () => {
+    const target = makeTarget(
+      `/var/lib/minepanel/extensions-v1/state/${SERVER_ID}/packages/${PACKAGE_ID}/${zipSha256}.jar`,
+    );
+    const openSpy = jest.spyOn(fs, 'open');
     const docker = makeDocker();
+    docker.inspectRestoreContainer.mockResolvedValue(inspectIdentity(target));
+    docker.readRestoreContainerLogs.mockResolvedValue(
+      `2026-01-01T00:00:00Z ${receiptFor(target)}\n`,
+    );
     const result = await serviceFor(bootOn, makeConfig(INSPECTOR_IMAGE), docker).inspectSealedSlot({
       target,
       expectation,
     });
-    expect(result).toEqual({ ok: false, refusal: 'SLOT_HASH_MISMATCH' });
-    expect(docker.createRestoreContainer).not.toHaveBeenCalled();
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.receipt.slotSha256).toBe(zipSha256);
+      expect(result.receipt.slotBytes).toBe(zipBytes.length);
+    }
+    expect(openSpy).not.toHaveBeenCalled();
+    openSpy.mockRestore();
+    expect(docker.createRestoreContainer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        binds: [`${target.slotPath}:/inspect/artifact.jar:ro`],
+      }),
+    );
+    expect(docker.removeContainer).toHaveBeenCalledWith('container-id', true);
+  });
+
+  it('maps the helper slot refusals to typed refusals without a host fallback', async () => {
+    const temp = await writeTempSlot(zipBytes);
+    const target = makeTarget(temp.slotPath);
+    for (const reason of [
+      'SLOT_UNAVAILABLE',
+      'SLOT_UNSAFE',
+      'SLOT_SIZE_MISMATCH',
+      'SLOT_HASH_MISMATCH',
+      'SLOT_CHANGED',
+    ] as const) {
+      const docker = makeDocker();
+      docker.waitRestoreContainer.mockResolvedValue({ exitCode: 1 });
+      docker.inspectRestoreContainer.mockResolvedValue(inspectIdentity(target));
+      docker.readRestoreContainerLogs.mockResolvedValue(
+        `${JSON.stringify({ version: 1, status: 'REFUSED', reason })}\n`,
+      );
+      const result = await serviceFor(
+        bootOn,
+        makeConfig(INSPECTOR_IMAGE),
+        docker,
+      ).inspectSealedSlot({ target, expectation });
+      expect(result).toEqual({ ok: false, refusal: reason });
+      expect(docker.removeContainer).toHaveBeenCalledWith('container-id', true);
+    }
+    const unknownDocker = makeDocker();
+    unknownDocker.waitRestoreContainer.mockResolvedValue({ exitCode: 1 });
+    unknownDocker.inspectRestoreContainer.mockResolvedValue(inspectIdentity(target));
+    unknownDocker.readRestoreContainerLogs.mockResolvedValue(
+      `${JSON.stringify({ version: 1, status: 'REFUSED', reason: 'SOMETHING_ELSE' })}\n`,
+    );
+    expect(
+      await serviceFor(bootOn, makeConfig(INSPECTOR_IMAGE), unknownDocker).inspectSealedSlot({
+        target,
+        expectation,
+      }),
+    ).toEqual({ ok: false, refusal: 'CONTAINER_FAILED' });
     await temp.cleanup();
   });
 

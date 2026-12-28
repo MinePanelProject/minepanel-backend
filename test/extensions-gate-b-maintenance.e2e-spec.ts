@@ -355,12 +355,17 @@ const makeDockerode = (state: HelperState) => {
       return {
         Id: entry.id,
         Name: `/mc-${entry.id}`,
-        Config: { Image: entry.image },
+        Config: { Image: entry.image, Labels: entry.labels },
+        HostConfig: { RestartPolicy: { Name: 'no' } },
         State: {
           Status: entry.status,
           Running: entry.running,
-          StartedAt: '2026-01-01T00:00:00.000000000Z',
-          FinishedAt: '',
+          Paused: false,
+          Restarting: false,
+          Dead: false,
+          Pid: entry.running ? 1234 : 0,
+          StartedAt: '2026-12-27T09:00:00Z',
+          FinishedAt: '2026-12-27T09:30:00Z',
           ExitCode: 0,
           OOMKilled: false,
         },
@@ -1503,6 +1508,18 @@ describe('Item 14 Gate B extensions maintenance and durable drain (PostgreSQL 16
       partBServerId = await createServerRow(partB, partBAdminId);
       partBContainerId = containerIdFor(partBServerId);
       partBEnrollmentId = uuid();
+      dockerState.containers.set(partBContainerId, {
+        id: partBContainerId,
+        helper: false,
+        running: false,
+        status: 'exited',
+        image: PROFILE.image,
+        labels: { 'minepanel.managed': 'true', 'minepanel.server-id': partBServerId },
+        env: {},
+        mounts: [],
+        exitCode: 0,
+        logs: '',
+      });
       await partB.ownerSql`
         INSERT INTO server_extension_enrollments
           (server_id, enrollment_id, profile, binding_generation, recovery_hold)

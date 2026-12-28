@@ -106,6 +106,8 @@ const slot = (overrides: Partial<ExtensionSlotSnapshot> = {}): ExtensionSlotSnap
   packageId: PACKAGE_ID,
   releaseId: RELEASE_ID,
   state: 'disabled',
+  digest: sha(`release-${RELEASE_ID}`),
+  sizeBytes: 4096,
   predecessorReleaseId: null,
   predecessorEnabled: null,
   predecessorBackupId: null,
@@ -749,12 +751,64 @@ describe('Gate B effect dispatch (unit)', () => {
     });
     const disableResult = await disable.service.executeOperation(OPERATION_ID);
     expect(disableResult).toMatchObject({ ok: true, state: 'SUCCEEDED', entries: 0 });
+    expect(disable.inspectSealedSlot).not.toHaveBeenCalled();
     expect(disable.runPublish).toHaveBeenCalledWith({
       operationId: OPERATION_ID,
       authorization: effectAuthorization(),
-      inspection: inspectionProof(RELEASE_ID),
-      inspectionReceipt: inspectorReceipt(RELEASE_ID),
+      inspection: null,
+      inspectionReceipt: null,
       reauthorize: expect.any(Function),
+    });
+  });
+
+  it('reduces a delisted enabled release with no inspector, no approval and no bytes loaded', async () => {
+    const delistedReleaseId = '88888888-8888-4888-8888-888888888888';
+    for (const action of ['disable', 'remove'] as const) {
+      const harness = buildEffect({
+        items: [
+          slot({
+            releaseId: delistedReleaseId,
+            state: 'enabled',
+            digest: sha('delisted-bytes'),
+            sizeBytes: 2048,
+          }),
+        ],
+        releases: [],
+        operation: {
+          action,
+          packageId: PACKAGE_ID,
+          releaseId: null,
+          backupId: action === 'remove' ? '77777777-7777-4777-8777-777777777777' : null,
+          d8ReceiptSha256: action === 'remove' ? sha('d8-receipt') : null,
+          d8ReceiptJson: action === 'remove' ? '{"version":1}' : null,
+        },
+        custody: [okCustody('journal'), okCustody('journal')],
+        publish: [publishOk(false)],
+      });
+      const result = await harness.service.executeOperation(OPERATION_ID);
+      expect(result).toMatchObject({ ok: true, state: 'SUCCEEDED', entries: 0 });
+      expect(harness.inspectSealedSlot).not.toHaveBeenCalled();
+      expect(harness.runPublish).toHaveBeenCalledWith({
+        operationId: OPERATION_ID,
+        authorization: effectAuthorization(),
+        inspection: null,
+        inspectionReceipt: null,
+        reauthorize: expect.any(Function),
+      });
+      expect(harness.completeEffect.mock.calls[0]?.[1]).toMatchObject({
+        digest: sha('delisted-bytes'),
+        sizeBytes: 2048,
+      });
+    }
+    // Introducing a non-approved release still refuses before any helper.
+    const refusal = buildEffect({
+      releases: [],
+      custody: [],
+    });
+    expect(await refusal.service.executeOperation(OPERATION_ID)).toMatchObject({
+      ok: false,
+      stage: 'recheck',
+      refusal: 'APPROVAL_REQUIRED',
     });
   });
 

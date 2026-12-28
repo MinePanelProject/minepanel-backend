@@ -14,10 +14,10 @@ import {
   type ExtensionsBootSnapshot,
   resolveExtensionsBootSnapshot,
 } from './extensions.config';
+import { evaluateExtensionStoppedTarget } from './extensions.d8';
 import { isSupportedExtensionProfile } from './extensions.profiles';
 import { EXTENSIONS_MAX_JAR_BYTES } from './extensions.resources';
 import { extensionInventoryRevision } from './extensions.service';
-import { verifyExtensionArtifactApproval } from './extensions-artifact';
 import type {
   ExtensionCatalogRelease,
   ExtensionHostRecord,
@@ -33,6 +33,8 @@ import {
   EXTENSIONS_CUSTODY_RECEIPT_MAX_BYTES,
   EXTENSIONS_CUSTODY_TIMEOUT_MS,
   type ExtensionCustodyAction,
+  type ExtensionCustodyBaseVerb,
+  type ExtensionCustodyExpectedLiveLeaf,
   type ExtensionCustodyFingerprint,
   type ExtensionCustodyPhase,
   type ExtensionCustodyPublishReceipt,
@@ -48,8 +50,8 @@ import {
   extensionCustodyLabels,
   extensionCustodyPublishBinds,
   extensionCustodyPublishEnv,
+  isExtensionCustodyBaseVerb,
   isExtensionCustodyPhase,
-  isExtensionCustodyVerb,
   isKnownExtensionCustodyHelperReason,
   isValidExtensionCustodyPublishRequest,
   isValidExtensionCustodyRequest,
@@ -77,8 +79,11 @@ import {
   EXTENSIONS_INSPECTOR_IMAGE_ENV,
   EXTENSIONS_INSPECTOR_POLICY,
   type ExtensionInspectorReceipt,
+  type ExtensionInspectorTarget,
   extensionInspectorReceiptSha256,
+  extensionInspectorSlotPath,
   SERVER_EXTENSIONS_STATE_DIR_ENV,
+  validateExtensionInspectorReceipt,
 } from './extensions-inspector';
 import { EXTENSION_OPERATION_ACTIVE_STATES } from './extensions-operation-state';
 import {
@@ -91,7 +96,8 @@ const errorName = (error: unknown): string =>
 
 export interface ExtensionsCustodyRunInput {
   readonly operationId: string;
-  readonly verb: ExtensionCustodyVerb;
+  /** Base verbs only; `publish` is refused and `runPublish` is its sole entry. */
+  readonly verb: ExtensionCustodyBaseVerb;
   readonly phase?: ExtensionCustodyPhase;
   /**
    * Release the effect operates on when the operation row carries no release
@@ -122,11 +128,12 @@ export interface ExtensionsCustodyPublishRunInput {
   /**
    * Attempt-scoped inspection proof bound to this operation attempt, package,
    * release, policy, catalog context, sealed digest/bytes and receipt
-   * identity.
+   * identity. Null only for quarantine-only `disable`/`remove` transitions,
+   * which introduce or activate no bytes.
    */
-  readonly inspection: ExtensionEffectInspectionProof;
-  /** Parsed inspection receipt whose identity the proof binds. */
-  readonly inspectionReceipt: ExtensionInspectorReceipt;
+  readonly inspection: ExtensionEffectInspectionProof | null;
+  /** Parsed inspection receipt whose identity the proof binds (null for quarantine-only). */
+  readonly inspectionReceipt: ExtensionInspectorReceipt | null;
   /**
    * Re-authorizes the exact attempt after the stopped helper container was
    * prepared and identity-proved, immediately before Docker start. Returns a
@@ -176,6 +183,9 @@ interface CustodyPublishRow extends CustodyOperationRow {
 interface CustodySlotRow extends Record<string, unknown> {
   readonly slotReleaseId: string | null;
   readonly slotState: string | null;
+  readonly slotDigest: string | null;
+  readonly slotSizeBytes: string | null;
+  readonly enabledSiblings: unknown;
   readonly predecessorReleaseId: string | null;
   readonly predecessorEnabled: boolean | null;
   readonly enrollmentId: string;
@@ -186,7 +196,6 @@ interface CustodySlotRow extends Record<string, unknown> {
 
 interface CustodyPublishPlan {
   readonly action: ExtensionCustodyAction;
-  readonly releaseId: string;
   readonly targetEnabled: boolean;
   readonly previous: ExtensionCustodyFingerprint | null;
   readonly liveRoot: string;
@@ -213,7 +222,9 @@ const isActiveState = (state: string): boolean =>
  * host custody control records, the boot catalog approval and validated
  * daemon-host roots, invokes the one-shot networkless helper container and
  * writes only a coarse operation-scoped audit row (no digests, paths or
- * raw bytes). It is not wired to any effect/publish path.
+ * raw bytes). `run()` serves only the base verbs (`intake`, `verify`,
+ * `journal`); `runPublish()` is the sole publish/effect entry and is wired to
+ * the effect pipeline (`ExtensionsEffectService.executeOperation`).
  *
  * No SQL transaction, lock or statement is open while the helper runs: the
  * operation row is a single bounded read that completes before the helper
@@ -309,7 +320,7 @@ export class ExtensionsCustodyService {
     if (!this.boot.enabled || !this.boot.writesEnabled) {
       return { ok: false, refusal: 'WRITES_DISABLED' };
     }
-    if (!isCanonicalExtensionUuid(input.operationId) || !isExtensionCustodyVerb(input.verb)) {
+    if (!isCanonicalExtensionUuid(input.operationId) || !isExtensionCustodyBaseVerb(input.verb)) {
       return { ok: false, refusal: 'INVALID_REQUEST' };
     }
     const phase: ExtensionCustodyPhase = input.phase ?? 'STAGED';
@@ -374,7 +385,10 @@ export class ExtensionsCustodyService {
     }
 
     // 3) Boot-pinned catalog approval (drift-checked) for exactly this
-    //    server/package/release.
+    //    server/package/release. `intake`/`verify` introduce or activate
+    //    bytes and require current approval; `journal` for a quarantine-only
+    //    reduction may instead use the recorded slot digest/length of the
+    //    outgoing slot (design §2.1).
     const pinned = await this.verifyPinnedCatalog(record.installationId);
     if (!pinned.ok) return { ok: false, refusal: pinned.refusal };
     const release = pinned.snapshot.catalog.releases.find(
@@ -383,15 +397,49 @@ export class ExtensionsCustodyService {
         candidate.packageId === row.packageId &&
         candidate.serverIds.includes(row.serverId),
     );
-    if (release === undefined) return { ok: false, refusal: 'APPROVAL_REQUIRED' };
-    if (
-      release.profile.provider !== record.profile.provider ||
-      release.profile.minecraftVersion !== record.profile.minecraftVersion ||
-      release.profile.loaderVersion !== record.profile.loaderVersion ||
-      release.profile.jvmVersion !== record.profile.jvmVersion ||
-      release.profile.image !== record.profile.image ||
-      release.profile.platform !== record.profile.platform
-    ) {
+    let requestDigest: string;
+    let requestBytes: number;
+    if (release !== undefined) {
+      if (
+        release.profile.provider !== record.profile.provider ||
+        release.profile.minecraftVersion !== record.profile.minecraftVersion ||
+        release.profile.loaderVersion !== record.profile.loaderVersion ||
+        release.profile.jvmVersion !== record.profile.jvmVersion ||
+        release.profile.image !== record.profile.image ||
+        release.profile.platform !== record.profile.platform
+      ) {
+        return { ok: false, refusal: 'APPROVAL_REQUIRED' };
+      }
+      requestDigest = release.sha256;
+      requestBytes = release.bytes;
+    } else if (input.verb === 'journal') {
+      let recorded:
+        | { digest: string | null; sizeBytes: string | null; slotReleaseId: string | null }
+        | undefined;
+      try {
+        const rows = await this.db.execute<{
+          digest: string | null;
+          sizeBytes: string | null;
+          slotReleaseId: string | null;
+        }>(sql`
+          SELECT digest, size_bytes::text AS "sizeBytes", release_id::text AS "slotReleaseId"
+          FROM server_extensions
+          WHERE server_id = ${row.serverId} AND package_id = ${row.packageId}
+          LIMIT 1
+        `);
+        recorded = rows[0];
+      } catch (error) {
+        this.logger.warn(`custody recorded slot read failed: ${errorName(error)}`);
+        return { ok: false, refusal: 'DB_UNAVAILABLE' };
+      }
+      if (recorded === undefined || recorded.slotReleaseId !== releaseId) {
+        return { ok: false, refusal: 'APPROVAL_REQUIRED' };
+      }
+      const parsed = parseRecordedSlot(recorded.digest, recorded.sizeBytes);
+      if (parsed === null) return { ok: false, refusal: 'CUSTODY_UNSAFE' };
+      requestDigest = parsed.sha256;
+      requestBytes = parsed.bytes;
+    } else {
       return { ok: false, refusal: 'APPROVAL_REQUIRED' };
     }
 
@@ -417,8 +465,8 @@ export class ExtensionsCustodyService {
       operationId: row.id,
       packageId: row.packageId,
       releaseId,
-      sha256: release.sha256,
-      bytes: release.bytes,
+      sha256: requestDigest,
+      bytes: requestBytes,
       phase,
       expected: null,
       actual: null,
@@ -545,6 +593,21 @@ export class ExtensionsCustodyService {
         SELECT
           s.release_id::text AS "slotReleaseId",
           s.state AS "slotState",
+          s.digest AS "slotDigest",
+          s.size_bytes::text AS "slotSizeBytes",
+          COALESCE((
+            SELECT jsonb_agg(
+              jsonb_build_object(
+                'packageId', x.package_id::text,
+                'digest', x.digest,
+                'bytes', x.size_bytes::text
+              ) ORDER BY x.package_id
+            )
+            FROM server_extensions x
+            WHERE x.server_id = st.server_id
+              AND x.state = 'enabled'
+              AND x.package_id <> ${packageId}
+          ), '[]'::jsonb) AS "enabledSiblings",
           s.predecessor_release_id::text AS "predecessorReleaseId",
           s.predecessor_enabled AS "predecessorEnabled",
           e.enrollment_id::text AS "enrollmentId",
@@ -591,30 +654,51 @@ export class ExtensionsCustodyService {
     const releases = pinned.snapshot.catalog.releases;
     const releaseId = planReleaseId(action, row, slot);
     if (releaseId === null) return { ok: false, refusal: 'INVALID_REQUEST' };
-    const release = releases.find(
+    const quarantineOnly = action === 'disable' || action === 'remove';
+    const approved = releases.find(
       (candidate) =>
         candidate.releaseId === releaseId &&
         candidate.packageId === packageId &&
         candidate.serverIds.includes(row.serverId),
     );
-    if (release === undefined) return { ok: false, refusal: 'APPROVAL_REQUIRED' };
-    if (
-      release.profile.provider !== record.profile.provider ||
-      release.profile.minecraftVersion !== record.profile.minecraftVersion ||
-      release.profile.loaderVersion !== record.profile.loaderVersion ||
-      release.profile.jvmVersion !== record.profile.jvmVersion ||
-      release.profile.image !== record.profile.image ||
-      release.profile.platform !== record.profile.platform
-    ) {
-      return { ok: false, refusal: 'APPROVAL_REQUIRED' };
+    let release: ExtensionCatalogRelease | null = null;
+    let releaseDigest: string;
+    let releaseBytes: number;
+    if (quarantineOnly) {
+      // Quarantine-only reduction never introduces or activates bytes: use
+      // the recorded slot digest/length and custody; current catalog approval
+      // of the outgoing release is not required (design §2.1).
+      const recorded = parseRecordedSlot(slot.slotDigest, slot.slotSizeBytes);
+      if (recorded === null || slot.slotReleaseId !== releaseId) {
+        return { ok: false, refusal: 'CUSTODY_UNSAFE' };
+      }
+      if (
+        approved !== undefined &&
+        (approved.sha256 !== recorded.sha256 ||
+          approved.bytes !== recorded.bytes ||
+          !extensionProfileMatchesRecord(approved.profile, record))
+      ) {
+        return { ok: false, refusal: 'APPROVAL_REQUIRED' };
+      }
+      releaseDigest = recorded.sha256;
+      releaseBytes = recorded.bytes;
+    } else {
+      if (approved === undefined) return { ok: false, refusal: 'APPROVAL_REQUIRED' };
+      if (!extensionProfileMatchesRecord(approved.profile, record)) {
+        return { ok: false, refusal: 'APPROVAL_REQUIRED' };
+      }
+      release = approved;
+      releaseDigest = approved.sha256;
+      releaseBytes = approved.bytes;
     }
+    const expectedLive = parseEnabledSiblings(slot.enabledSiblings, packageId);
+    if (expectedLive === null) return { ok: false, refusal: 'CUSTODY_UNSAFE' };
 
     const derived = this.derivePublishPlan({
       action,
       packageId,
+      releaseId,
       slot,
-      release,
-      releases,
       record,
       serverId: row.serverId,
       catalogSha256,
@@ -635,9 +719,9 @@ export class ExtensionsCustodyService {
       enrollmentId: row.enrollmentId,
       operationId: row.id,
       packageId,
-      releaseId: release.releaseId,
-      sha256: release.sha256,
-      bytes: release.bytes,
+      releaseId,
+      sha256: releaseDigest,
+      bytes: releaseBytes,
       phase: 'SUCCEEDED',
       expected: null,
       actual: null,
@@ -646,6 +730,7 @@ export class ExtensionsCustodyService {
       action,
       targetEnabled: plan.targetEnabled,
       previous: plan.previous,
+      expectedLive,
       liveRoot,
       liveDevice: plan.liveDevice,
       liveInode: plan.liveInode,
@@ -665,6 +750,8 @@ export class ExtensionsCustodyService {
       row,
       plan,
       release,
+      record,
+      stateRoot,
       catalogSha256,
       inspection: input.inspection,
       inspectionReceipt: input.inspectionReceipt,
@@ -716,9 +803,8 @@ export class ExtensionsCustodyService {
   private derivePublishPlan(input: {
     readonly action: ExtensionCustodyAction;
     readonly packageId: string;
+    readonly releaseId: string;
     readonly slot: CustodySlotRow;
-    readonly release: ExtensionCatalogRelease;
-    readonly releases: readonly ExtensionCatalogRelease[];
     readonly record: ExtensionHostRecord;
     readonly serverId: string;
     readonly catalogSha256: string;
@@ -728,28 +814,20 @@ export class ExtensionsCustodyService {
         readonly ok: false;
         readonly refusal: ExtensionCustodyRefusal;
       } {
-    const { action, slot, release, record } = input;
+    const { action, slot, record } = input;
     const hasSlot = slot.slotReleaseId !== null && slot.slotState !== null;
-    const currentSlotRelease =
-      slot.slotReleaseId === null
-        ? undefined
-        : input.releases.find(
-            (candidate) =>
-              candidate.releaseId === slot.slotReleaseId && candidate.packageId === input.packageId,
-          );
     const currentEnabled = slot.slotState === 'enabled';
-    const previous =
-      currentEnabled && currentSlotRelease !== undefined
-        ? {
-            leaf: `mp-${input.packageId}.jar`,
-            inode: '0',
-            device: '0',
-            bytes: currentSlotRelease.bytes,
-            sha256: currentSlotRelease.sha256,
-          }
-        : null;
-    if (currentEnabled && currentSlotRelease === undefined) {
-      return { ok: false, refusal: 'APPROVAL_REQUIRED' };
+    let previous: ExtensionCustodyFingerprint | null = null;
+    if (currentEnabled) {
+      const recorded = parseRecordedSlot(slot.slotDigest, slot.slotSizeBytes);
+      if (recorded === null) return { ok: false, refusal: 'CUSTODY_UNSAFE' };
+      previous = {
+        leaf: `mp-${input.packageId}.jar`,
+        inode: '0',
+        device: '0',
+        bytes: recorded.bytes,
+        sha256: recorded.sha256,
+      };
     }
     let targetEnabled: boolean;
     switch (action) {
@@ -781,7 +859,7 @@ export class ExtensionsCustodyService {
         if (!hasSlot || slot.slotState === 'removed') {
           return { ok: false, refusal: 'INVALID_REQUEST' };
         }
-        if (slot.predecessorReleaseId !== release.releaseId) {
+        if (slot.predecessorReleaseId === null || slot.predecessorReleaseId !== input.releaseId) {
           return { ok: false, refusal: 'INVALID_REQUEST' };
         }
         if (slot.predecessorEnabled === null) {
@@ -790,12 +868,11 @@ export class ExtensionsCustodyService {
         targetEnabled = slot.predecessorEnabled;
         break;
     }
-    const bindSource =
-      parseExtensionPrestartBindSource(
-        this.configService.get<string>('MC_DATA_BIND_SOURCE') ??
-          this.configService.get<string>('MC_DATA_PATH') ??
-          '/mc-data',
-      ) ?? '/mc-data';
+    const rawBind =
+      this.configService.get<string>('MC_DATA_BIND_SOURCE') ??
+      this.configService.get<string>('MC_DATA_PATH');
+    const bindSource = parseExtensionPrestartBindSource(rawBind);
+    if (bindSource === null) return { ok: false, refusal: 'CUSTODY_DIRS_UNAVAILABLE' };
     const liveRoot = extensionPrestartLoaderDir({
       bindSource,
       serverId: input.serverId,
@@ -805,7 +882,6 @@ export class ExtensionsCustodyService {
       ok: true,
       plan: {
         action,
-        releaseId: release.releaseId,
         targetEnabled,
         previous: action === 'install' || action === 'enable' ? null : previous,
         liveRoot,
@@ -845,10 +921,12 @@ export class ExtensionsCustodyService {
     input: {
       readonly row: CustodyPublishRow;
       readonly plan: CustodyPublishPlan;
-      readonly release: ExtensionCatalogRelease;
+      readonly release: ExtensionCatalogRelease | null;
+      readonly record: ExtensionHostRecord;
+      readonly stateRoot: string;
       readonly catalogSha256: string;
-      readonly inspection: ExtensionEffectInspectionProof;
-      readonly inspectionReceipt: ExtensionInspectorReceipt;
+      readonly inspection: ExtensionEffectInspectionProof | null;
+      readonly inspectionReceipt: ExtensionInspectorReceipt | null;
     },
     authorization: ExtensionEffectAuthorization,
   ): Promise<ExtensionCustodyRefusal | null> {
@@ -858,6 +936,7 @@ export class ExtensionsCustodyService {
       row.refreshRowId === null ||
       row.incarnation === null ||
       row.packageId === null ||
+      row.targetContainerId === null ||
       !Number.isSafeInteger(row.attempts)
     ) {
       return 'AUTHORITY_LOST';
@@ -881,42 +960,113 @@ export class ExtensionsCustodyService {
     if (authorization.inventoryRevision !== input.plan.inventoryRevision) {
       return 'TARGET_CHANGED';
     }
-    if (input.inspectionReceipt.policy !== EXTENSIONS_INSPECTOR_POLICY) {
-      return 'APPROVAL_REQUIRED';
+    const quarantineOnly = input.plan.action === 'disable' || input.plan.action === 'remove';
+    if (quarantineOnly) {
+      // Reduction introduces or activates no bytes: no inspection proof is
+      // required, and a proof cannot be smuggled in for a quarantine-only
+      // transition.
+      if (input.release !== null || input.inspection !== null || input.inspectionReceipt !== null) {
+        return 'INVALID_REQUEST';
+      }
+    } else {
+      if (input.release === null || input.inspection === null || input.inspectionReceipt === null) {
+        return 'APPROVAL_REQUIRED';
+      }
+      const release = input.release;
+      const slotPath = extensionInspectorSlotPath({
+        stateRoot: input.stateRoot,
+        serverId: row.serverId,
+        packageId: row.packageId,
+        sha256: release.sha256,
+      });
+      if (slotPath === null) return 'APPROVAL_REQUIRED';
+      const target: ExtensionInspectorTarget = {
+        serverId: row.serverId,
+        operationId: row.id,
+        packageId: row.packageId,
+        profile: release.profile,
+        slotPath,
+        slotBytes: release.bytes,
+        slotSha256: release.sha256,
+      };
+      const canonical = validateExtensionInspectorReceipt(input.inspectionReceipt, {
+        target,
+        expectation: {
+          version: release.version,
+          loaderIds: release.loaderIds,
+          requires: release.requires,
+          conflicts: release.conflicts,
+        },
+      });
+      if (canonical === null) return 'APPROVAL_REQUIRED';
+      if (
+        canonical.policy !== EXTENSIONS_INSPECTOR_POLICY ||
+        canonical.serverId !== row.serverId ||
+        canonical.operationId !== row.id ||
+        canonical.slotSha256 !== release.sha256 ||
+        canonical.slotBytes !== release.bytes ||
+        canonical.profile !== release.profile.provider
+      ) {
+        return 'APPROVAL_REQUIRED';
+      }
+      const expectation: ExtensionEffectInspectionExpectation = {
+        operationId: row.id,
+        serverId: row.serverId,
+        attempts: row.attempts,
+        incarnation: row.incarnation,
+        packageId: row.packageId,
+        releaseId: release.releaseId,
+        policy: EXTENSIONS_INSPECTOR_POLICY,
+        catalogSha256: input.catalogSha256,
+        slotSha256: release.sha256,
+        slotBytes: release.bytes,
+        profile: release.profile.provider,
+        receiptSha256: extensionInspectorReceiptSha256(canonical),
+      };
+      if (!isEffectInspectionBound(input.inspection, expectation)) {
+        return 'APPROVAL_REQUIRED';
+      }
     }
+    // Fresh exact Docker stopped-target proof for EVERY publish action
+    // (install/enable/disable included, P1-06): exact enrolled container id,
+    // labels, genuinely stopped state, restart policy `no` and a real run
+    // tuple are proven on the live daemon at this gate (and again right
+    // before start).
+    const docker = this.dockerService;
+    if (docker === undefined || docker === null) return 'HELPER_UNAVAILABLE';
     if (
-      input.inspectionReceipt.serverId !== row.serverId ||
-      input.inspectionReceipt.operationId !== row.id ||
-      input.inspectionReceipt.slotSha256 !== input.release.sha256 ||
-      input.inspectionReceipt.slotBytes !== input.release.bytes ||
-      input.inspectionReceipt.profile !== input.release.profile.provider
+      input.record.serverId !== row.serverId ||
+      input.record.enrollmentId !== row.enrollmentId ||
+      input.record.containerId !== row.targetContainerId
     ) {
-      return 'APPROVAL_REQUIRED';
+      return 'HOST_CUSTODY';
     }
-    const approval = verifyExtensionArtifactApproval(input.inspectionReceipt.descriptor, {
-      profile: input.release.profile,
-      version: input.release.version,
-      loaderIds: input.release.loaderIds,
-      requires: input.release.requires,
-      conflicts: input.release.conflicts,
+    let run: Awaited<ReturnType<DockerService['inspectContainerRunEvidence']>>;
+    try {
+      run = await docker.inspectContainerRunEvidence(row.targetContainerId);
+    } catch (error) {
+      this.logger.warn(`publish target inspect failed: ${errorName(error)}`);
+      return 'HELPER_UNAVAILABLE';
+    }
+    const stopped = evaluateExtensionStoppedTarget({
+      containerId: run.id,
+      expectedContainerId: row.targetContainerId,
+      managedLabel: run.managedLabel,
+      serverIdLabel: run.serverIdLabel,
+      expectedServerId: row.serverId,
+      running: run.running,
+      paused: run.paused,
+      restarting: run.restarting,
+      dead: run.dead,
+      status: run.status,
+      pid: run.pid,
+      restartPolicyName: run.restartPolicyName,
+      startedAt: run.startedAt,
+      finishedAt: run.finishedAt,
     });
-    if (!approval.ok) return 'APPROVAL_REQUIRED';
-    const expectation: ExtensionEffectInspectionExpectation = {
-      operationId: row.id,
-      serverId: row.serverId,
-      attempts: row.attempts,
-      incarnation: row.incarnation,
-      packageId: row.packageId,
-      releaseId: input.release.releaseId,
-      policy: EXTENSIONS_INSPECTOR_POLICY,
-      catalogSha256: input.catalogSha256,
-      slotSha256: input.release.sha256,
-      slotBytes: input.release.bytes,
-      profile: input.release.profile.provider,
-      receiptSha256: extensionInspectorReceiptSha256(input.inspectionReceipt),
-    };
-    if (!isEffectInspectionBound(input.inspection, expectation)) {
-      return 'APPROVAL_REQUIRED';
+    if (!stopped.ok) {
+      if (stopped.reason === 'NOT_STOPPED') return 'TARGET_BUSY';
+      return 'HOST_CUSTODY';
     }
     // Fresh session-row validity at the last gate: a revoked or expired
     // refresh session cannot proceed to the Docker effect, and the lease
@@ -1126,6 +1276,75 @@ export class ExtensionsCustodyService {
     }
   }
 }
+
+const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
+const DIGITS_PATTERN = /^[0-9]{1,20}$/u;
+const MAX_EXPECTED_LIVE_SIBLINGS = 24;
+
+const parseRecordedSlot = (
+  digest: string | null,
+  sizeRaw: string | null,
+): { readonly sha256: string; readonly bytes: number } | null => {
+  if (digest === null || !SHA256_PATTERN.test(digest)) return null;
+  if (sizeRaw === null || !DIGITS_PATTERN.test(sizeRaw)) return null;
+  const bytes = Number(sizeRaw);
+  if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > EXTENSIONS_MAX_JAR_BYTES) return null;
+  return { sha256: digest, bytes };
+};
+
+const extensionProfileMatchesRecord = (
+  releaseProfile: ExtensionCatalogRelease['profile'],
+  record: ExtensionHostRecord,
+): boolean =>
+  releaseProfile.provider === record.profile.provider &&
+  releaseProfile.minecraftVersion === record.profile.minecraftVersion &&
+  releaseProfile.loaderVersion === record.profile.loaderVersion &&
+  releaseProfile.jvmVersion === record.profile.jvmVersion &&
+  releaseProfile.image === record.profile.image &&
+  releaseProfile.platform === record.profile.platform;
+
+const parseEnabledSiblings = (
+  raw: unknown,
+  targetPackageId: string,
+): ExtensionCustodyExpectedLiveLeaf[] | null => {
+  let value: unknown = raw;
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(value) || value.length > MAX_EXPECTED_LIVE_SIBLINGS) return null;
+  const seen = new Set<string>();
+  const result: ExtensionCustodyExpectedLiveLeaf[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
+    // SAFETY: parseEnabledSiblings is the JSON boundary and every field below
+    // is read through the strict type/pattern guards in this function.
+    const record = entry as Record<string, unknown>;
+    const packageId = record.packageId;
+    const digest = record.digest;
+    const bytesRaw = record.bytes;
+    if (
+      typeof packageId !== 'string' ||
+      !isCanonicalExtensionUuid(packageId) ||
+      packageId === targetPackageId ||
+      typeof digest !== 'string' ||
+      !SHA256_PATTERN.test(digest)
+    ) {
+      return null;
+    }
+    const bytesText = typeof bytesRaw === 'string' ? bytesRaw : null;
+    const parsed = parseRecordedSlot(digest, bytesText);
+    if (parsed === null) return null;
+    const leaf = `mp-${packageId}.jar`;
+    if (seen.has(leaf)) return null;
+    seen.add(leaf);
+    result.push({ leaf, sha256: parsed.sha256, bytes: parsed.bytes });
+  }
+  return result;
+};
 
 /** Release the publish plan operates on, derived from the locked row and slot. */
 const planReleaseId = (

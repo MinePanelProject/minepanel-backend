@@ -1351,11 +1351,11 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       'storage-probe',
       'storage-probe',
       'custody journal',
-      'inspect',
       'custody journal',
       'custody publish',
       'prestart',
     ]);
+    expect(inspectSpecs(writesOnApp)).toHaveLength(0);
   });
 
   it('refuses pre-effect when the live refresh row is expired, with zero helper calls', async () => {
@@ -2136,9 +2136,11 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       `${digestA}.jar`,
     );
 
-    // Missing sealed checkpoint leaf: the inspector rehash fails closed.
+    // Missing sealed checkpoint leaf: the helper refuses SLOT_UNAVAILABLE and
+    // the effect settles pre-effect without any publish.
     await fsp.rm(leafPath);
     writesOnApp.dockerState.helperSpecs.length = 0;
+    writesOnApp.dockerState.inspectRefusal = 'SLOT_UNAVAILABLE';
     const missingId = await admit({
       action: 'rollback',
       packageId: fixture.p13.packageId,
@@ -2147,6 +2149,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       confirm: true,
     });
     const missing = await writesOnApp.effect.executeOperation(missingId);
+    writesOnApp.dockerState.inspectRefusal = null;
     expect(missing).toEqual({
       ok: false,
       operationId: missingId,
@@ -2166,6 +2169,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     tampered[0] = 0x7b;
     await fsp.writeFile(leafPath, tampered, { mode: 0o400 });
     await fsp.chmod(leafPath, 0o400);
+    writesOnApp.dockerState.inspectRefusal = 'SLOT_HASH_MISMATCH';
     const tamperId = await admit({
       action: 'rollback',
       packageId: fixture.p13.packageId,
@@ -2174,6 +2178,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       confirm: true,
     });
     const tamperResult = await writesOnApp.effect.executeOperation(tamperId);
+    writesOnApp.dockerState.inspectRefusal = null;
     expect(tamperResult).toEqual({
       ok: false,
       operationId: tamperId,

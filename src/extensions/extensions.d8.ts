@@ -66,15 +66,27 @@ const parseTime = (value: string | null): number | null => {
  * ExtensionUnavailable/clock refusal. Never falls back to a STOPPED row or
  * manifest timestamp.
  */
-export const evaluateD8BackupEvidence = (
+export type ExtensionStoppedTargetDecision =
+  | {
+      readonly ok: true;
+      readonly startedAt: string;
+      readonly finishedAt: string;
+    }
+  | { readonly ok: false; readonly reason: 'TARGET_MISMATCH' | 'NOT_STOPPED' | 'RUN_INVALID' };
+
+/**
+ * Fresh exact stopped-target proof shared by every publish action (P1-06):
+ * the exact enrolled container id, managed/server labels, a genuinely stopped
+ * state (exited, no live PID, not paused/restarting/dead), restart policy
+ * `no` and a real completed run tuple (`StartedAt < FinishedAt`).
+ */
+export const evaluateExtensionStoppedTarget = (
   container: D8ContainerEvidence,
-  backup: D8BackupEvidence,
-): D8EvidenceDecision => {
+): ExtensionStoppedTargetDecision => {
   if (
     container.containerId !== container.expectedContainerId ||
     container.managedLabel !== 'true' ||
-    container.serverIdLabel !== container.expectedServerId ||
-    backup.serverId !== backup.expectedServerId
+    container.serverIdLabel !== container.expectedServerId
   ) {
     return { ok: false, reason: 'TARGET_MISMATCH' };
   }
@@ -94,6 +106,20 @@ export const evaluateD8BackupEvidence = (
   if (runStarted === null || runFinished === null || runStarted >= runFinished) {
     return { ok: false, reason: 'RUN_INVALID' };
   }
+  return { ok: true, startedAt: container.startedAt, finishedAt: container.finishedAt };
+};
+
+export const evaluateD8BackupEvidence = (
+  container: D8ContainerEvidence,
+  backup: D8BackupEvidence,
+): D8EvidenceDecision => {
+  const target = evaluateExtensionStoppedTarget(container);
+  if (!target.ok) return { ok: false, reason: target.reason };
+  if (backup.serverId !== backup.expectedServerId) {
+    return { ok: false, reason: 'TARGET_MISMATCH' };
+  }
+  const runFinished = parseTime(container.finishedAt);
+  if (runFinished === null) return { ok: false, reason: 'RUN_INVALID' };
   if (!backup.clockContinuityKnown) {
     return { ok: false, reason: 'CLOCK_UNTRUSTED' };
   }

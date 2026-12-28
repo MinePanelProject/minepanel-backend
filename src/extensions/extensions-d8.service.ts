@@ -25,6 +25,7 @@ import {
   type D8ContainerEvidence,
   type ExtensionD8Receipt,
   evaluateD8BackupEvidence,
+  evaluateExtensionStoppedTarget,
   extensionD8ReceiptSha256,
   parseExtensionD8Receipt,
 } from './extensions.d8';
@@ -106,6 +107,16 @@ export type ExtensionD8VerificationRefusal =
   | 'UNAVAILABLE';
 
 export type ExtensionD8Action = 'update' | 'remove' | 'rollback';
+
+export type ExtensionStoppedTargetRefusal =
+  | 'HOST_CUSTODY'
+  | 'TARGET_BUSY'
+  | 'TARGET_CHANGED'
+  | 'CATALOG_UNAVAILABLE';
+
+export type ExtensionStoppedTargetResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly refusal: ExtensionStoppedTargetRefusal };
 
 export interface ExtensionD8VerifyInput {
   readonly operationId: string;
@@ -301,6 +312,64 @@ export class ExtensionsD8Service {
     return parseExtensionCustodyImage(
       this.configService.get<string>(EXTENSIONS_INSPECTOR_IMAGE_ENV),
     );
+  }
+
+  /**
+   * Fresh exact Docker stopped-target proof required before every publish
+   * action (P1-06): the enrolled host binding and container id must match the
+   * trusted record, and the live daemon must report a genuinely stopped
+   * managed container (`exited`, no PID, not paused/restarting/dead, restart
+   * policy `no`) with a real completed run tuple. No backup age or
+   * current-run comparison happens here; the historical D-8 receipt exemption
+   * stays limited to the rollback backup evidence itself.
+   */
+  async verifyStoppedTarget(input: {
+    readonly serverId: string;
+    readonly containerId: string;
+    readonly record: ExtensionHostRecord;
+  }): Promise<ExtensionStoppedTargetResult> {
+    const record = input.record;
+    if (
+      !isCanonicalExtensionUuid(input.serverId) ||
+      !SHA256_PATTERN.test(input.containerId) ||
+      record.serverId !== input.serverId ||
+      record.containerId !== input.containerId ||
+      record.state !== 'active' ||
+      record.recoveryHold ||
+      !isSupportedExtensionProfile(record.profile)
+    ) {
+      return { ok: false, refusal: 'HOST_CUSTODY' };
+    }
+    const docker = this.dockerAvailable();
+    if (docker === null) return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
+    let run: Awaited<ReturnType<DockerService['inspectContainerRunEvidence']>>;
+    try {
+      run = await docker.inspectContainerRunEvidence(input.containerId);
+    } catch (error) {
+      this.logger.warn(`stopped target inspect failed: ${errorName(error)}`);
+      return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
+    }
+    const evidence: D8ContainerEvidence = {
+      containerId: run.id,
+      expectedContainerId: input.containerId,
+      managedLabel: run.managedLabel,
+      serverIdLabel: run.serverIdLabel,
+      expectedServerId: input.serverId,
+      running: run.running,
+      paused: run.paused,
+      restarting: run.restarting,
+      dead: run.dead,
+      status: run.status,
+      pid: run.pid,
+      restartPolicyName: run.restartPolicyName,
+      startedAt: run.startedAt,
+      finishedAt: run.finishedAt,
+    };
+    const decision = evaluateExtensionStoppedTarget(evidence);
+    if (decision.ok) return { ok: true };
+    if (decision.reason === 'NOT_STOPPED') return { ok: false, refusal: 'TARGET_BUSY' };
+    if (decision.reason === 'TARGET_MISMATCH') return { ok: false, refusal: 'HOST_CUSTODY' };
+    return { ok: false, refusal: 'TARGET_CHANGED' };
   }
 
   /**

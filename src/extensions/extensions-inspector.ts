@@ -45,6 +45,7 @@ export type ExtensionInspectorRefusal =
   | 'SLOT_UNSAFE'
   | 'SLOT_SIZE_MISMATCH'
   | 'SLOT_HASH_MISMATCH'
+  | 'SLOT_CHANGED'
   | 'CONTAINER_CREATE_FAILED'
   | 'CONTAINER_FAILED'
   | 'CONTAINER_TIMEOUT'
@@ -459,6 +460,60 @@ export const parseExtensionInspectorPolicyRefusal = (text: string): string | nul
   const reason = parseReceiptString(record, 'reason');
   if (reason === null || !/^[A-Z0-9_]{1,64}$/u.test(reason)) return null;
   return reason;
+};
+
+/**
+ * Maps the helper's bounded slot refusal codes to the typed inspector
+ * refusal. Returns null for every other code (artifact rejections are handled
+ * separately). The backend never reads the slot itself: the hash-before-parse
+ * proof runs inside the networkless helper container.
+ */
+export const mapExtensionInspectorSlotRefusal = (
+  reason: string,
+): ExtensionInspectorRefusal | null => {
+  if (reason === 'SLOT_UNAVAILABLE') return 'SLOT_UNAVAILABLE';
+  if (reason === 'SLOT_UNSAFE') return 'SLOT_UNSAFE';
+  if (reason === 'SLOT_SIZE_MISMATCH') return 'SLOT_SIZE_MISMATCH';
+  if (reason === 'SLOT_HASH_MISMATCH') return 'SLOT_HASH_MISMATCH';
+  if (reason === 'SLOT_CHANGED') return 'SLOT_CHANGED';
+  return null;
+};
+
+/**
+ * Re-validates a parsed inspector receipt as an object through the existing
+ * strict line parser, against the exact target and approval expectation.
+ * Returns the canonical parsed receipt or null. Used by the publish boundary
+ * so the inspection proof is checked against a strict re-parse of the receipt
+ * it claims to bind (P2.5).
+ */
+export const validateExtensionInspectorReceipt = (
+  receipt: ExtensionInspectorReceipt,
+  expected: {
+    readonly target: ExtensionInspectorTarget;
+    readonly expectation: ExtensionInspectorApprovalExpectation;
+  },
+): ExtensionInspectorReceipt | null => {
+  const line = JSON.stringify({
+    version: receipt.version,
+    status: receipt.status,
+    policy: receipt.policy,
+    serverId: receipt.serverId,
+    operationId: receipt.operationId,
+    slotSha256: receipt.slotSha256,
+    slotBytes: receipt.slotBytes,
+    profile: receipt.profile,
+    kind: receipt.descriptor.kind,
+    loaderIds: receipt.descriptor.loaderIds,
+    artifactVersion: receipt.descriptor.version,
+    requires: receipt.descriptor.requires,
+    conflicts: receipt.descriptor.conflicts,
+    entryClass: receipt.descriptor.entryClass,
+    zipEntries: receipt.zipEntries,
+    expandedBytes: receipt.expandedBytes,
+    descriptorBytes: receipt.descriptorBytes,
+  });
+  const parsed = parseExtensionInspectorReceipt(line, expected);
+  return parsed.kind === 'ok' ? parsed.receipt : null;
 };
 
 const ARTIFACT_REJECTIONS: ReadonlySet<string> = new Set<ExtensionArtifactRejection>([

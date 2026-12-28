@@ -462,7 +462,7 @@ approval; keep all notification flags false.
 | `SERVER_EXTENSIONS_ENABLED` | `false` | exact `true`/`false` | Boot-only. Invalid disables and logs a static warning. Installs the exact-subtree `/api/servers/:id/extensions` pre-parser ingress, the ADMIN-only read routes, Swagger paths and `/api/info` `capabilities.servers.extensions` (`version: 1, manage: true, writes: boolean`). While off, every method/alias/encoding/preflight/HEAD under that subtree is a uniform bodyless `Cache-Control: no-store` 404 before body parsing/auth/throttle/DB/Docker/network. |
 | `SERVER_EXTENSIONS_WRITES_ENABLED` | `false` | exact `true`/`false` | Boot-only; requires the master flag. `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`, so effective writes stay `false` even when requested (static warning; every mutation shape including `POST /operations` remains a bodyless 404). Gate B increment 2 ships the flag-gated admission implementation in code only; keep both flags off. |
 | `SERVER_EXTENSIONS_CONTROL_DIR` | empty | canonical absolute path | Host custody mount (design `/run/minepanel/extensions-v1` from `/var/lib/minepanel/extensions-v1/control`), read-only for the backend. Empty leaves custody unconfigured (`not_enrolled`/`unavailable`); relative, `.`/`..` or trailing-slash values warn and disable custody. The base `docker-compose.yml` passes the variable through but must not mount the custody tree until Gates B–D pass (`check-deployment-contract.mjs` currently forbids `extensions-v1` there). |
-| `SERVER_EXTENSIONS_STATE_DIR` | empty | canonical absolute path | Host root of the private off-tree extension store (`<root>/<serverId>/packages/<packageId>/<sha256>.jar` and `<root>/<serverId>/ops/<opId>/journal.json`, design §2.1). The networkless inspector binds only the exact sealed slot read-only; the custody helper uses the state root as `/state:rw`; the storage probe binds the state root read-only as `/state` and measures its `statvfs(3)` counters and the per-server subtree `<state>/<serverId>`; empty refuses inspection (`INSPECTOR_UNAVAILABLE`/`INVALID_REQUEST`), intake (`CUSTODY_DIRS_UNAVAILABLE`) and the storage probe (`INVALID_REQUEST` → `503 ExtensionUnavailable` at admission, `PROBE_UNAVAILABLE` pre-effect). Base compose passes it through only; no mount is added while the flags stay off. |
+| `SERVER_EXTENSIONS_STATE_DIR` | empty | canonical absolute path | Host root of the private off-tree extension store (`<root>/<serverId>/packages/<packageId>/<sha256>.jar` and `<root>/<serverId>/ops/<opId>/journal.json`, design §2.1). The backend process never opens or mounts this store; it passes host pathnames to one-shot helper containers through the Docker daemon, so a containerized backend that cannot see the store is the supported placement: the networkless inspector bind-mounts only the exact sealed slot read-only at `/inspect/artifact.jar` and rehashes it in-helper, the custody helper uses the state root as `/state:rw`, the storage probe binds the state root read-only as `/state` and measures its `statvfs(3)` counters and the per-server subtree `<state>/<serverId>`; empty refuses inspection (`INSPECTOR_UNAVAILABLE`/`INVALID_REQUEST`), intake (`CUSTODY_DIRS_UNAVAILABLE`) and the storage probe (`INVALID_REQUEST` → `503 ExtensionUnavailable` at admission, `PROBE_UNAVAILABLE` pre-effect). Base compose passes it through only; no mount is added while the flags stay off. |
 | `SERVER_EXTENSIONS_INBOX_DIR` | empty | canonical absolute path | Host root of the operator-curated read-only inbox (`<root>/<releaseId>.jar`, design `/var/lib/minepanel/extensions-v1/inbox`, root:minepanel-ext-ro `0440`). The custody helper binds only the exact approved leaf read-only during intake; empty refuses intake (`CUSTODY_DIRS_UNAVAILABLE`). Base compose passes it through only; no mount is added while the flags stay off. |
 | `EXTENSIONS_INSPECTOR_IMAGE` | empty | `<repo>@sha256:<64 hex>` | Digest-pinned helper image for every one-shot networkless helper container (fs-helper modes `inspect`, `custody <verb>`, `prestart`, `verify-pair`, `storage-probe`). Tags, missing digests or whitespace are refused. Empty leaves the inspector/probe/helper unavailable; nothing runs while the flags are off. |
 
@@ -482,10 +482,11 @@ committed `FAILED` refusal recording, the host drain flag (`503` on new admissio
 for new claims, existing work settles), the bounded watchdog (`FAILED LEASE_EXPIRED` before
 publish intent, `AMBIGUOUS LEASE_EXPIRED` after) and worker-lane/quarantine enforcement. Gate B
 increment 4 adds the bounded artifact-inspection approval cross-check and the networkless
-inspector execution path: `ExtensionsInspectorService` rehashes the sealed slot, starts one
-digest-pinned networkless one-shot helper container (`inspect` mode, `:ro` slot bind only,
+inspector execution path: `ExtensionsInspectorService` starts one
+digest-pinned networkless one-shot helper container (`inspect` mode, exact slot `:ro` bind only,
 `1000:1000`, caps dropped, no-new-privileges, read-only rootfs, 16 MiB /tmp, 128 MiB / 0.5 vCPU /
-32 PIDs, 25 s hard deadline), proves image/labels/mounts and binds the bounded receipt to
+32 PIDs, 25 s hard deadline), lets the helper rehash and validate the sealed slot without the
+backend ever opening the store path, proves image/labels/mounts and binds the bounded receipt to
 server/op/slot/digest/policy. With the flags off it returns `WRITES_DISABLED` before any
 filesystem, Docker or database work. Gate B increment 5 adds the host custody layout and the
 networkless helper `custody <intake|verify|journal>` mode (anchored dirfds under
@@ -529,7 +530,13 @@ helper container. Gate C increment 2 adds the measured design §4 storage floors
 `storage-probe` helper mode measures host `statvfs(3)` free bytes/inodes and the per-server
 project usage (private store plus loader tree) and the backend refuses `422 InsufficientResources`
 at admission / `INSUFFICIENT_RESOURCES` or `PROBE_UNAVAILABLE` pre-effect, fail-closed when the
-filesystem cannot report its counters. Reciprocal fences still block
+filesystem cannot report its counters. Gate C increment 5 closes four activation blockers:
+the inspector hashes the exact `:ro` sealed leaf in the helper so the backend never opens the
+store path (containerized topology supported), reduction (`disable`/`remove`) no longer
+requires re-approval or inspection of outgoing bytes while boot still refuses remaining
+revoked enabled items, every publish action (install/enable/disable/rollback included) proves
+a fresh exact stopped target and complete anchored Rust live pre-state before mutation, and
+`ExtensionsCustodyService.run()` refuses `publish` as the sole-entry boundary. Reciprocal fences still block
 lifecycle/backup, restore, file and RCON work on active extension operations, plus
 restore/file/delete refusal on enrolled targets. No default enrollment, no effective write
 path (admission code stays flag-off) and no enablement: keep both flags `false` and leave

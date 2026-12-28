@@ -160,13 +160,25 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
   const DEFAULT_CONTAINER_INSPECT = {
     Id: CONTAINER_ID,
     Name: '/extensions-server',
-    Config: { Image: PROFILE.image },
+    Config: {
+      Image: PROFILE.image,
+      Labels: { 'minepanel.managed': 'true', 'minepanel.server-id': '' },
+    },
+    HostConfig: { RestartPolicy: { Name: 'no' } },
     State: {
-      Status: 'running',
-      Running: true,
+      Status: 'exited',
+      Running: false,
+      Paused: false,
+      Restarting: false,
+      Dead: false,
+      Pid: 0,
       StartedAt: '2026-01-01T00:00:00.000000000Z',
+      FinishedAt: '2026-01-01T00:01:00.000000000Z',
     },
     RestartCount: 0,
+  };
+  const setDefaultContainerInspect = (serverId: string): void => {
+    DEFAULT_CONTAINER_INSPECT.Config.Labels['minepanel.server-id'] = serverId;
   };
   let containerInspectValue: unknown = DEFAULT_CONTAINER_INSPECT;
 
@@ -783,6 +795,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
 
   beforeEach(async () => {
     if (ownerSql !== undefined) await ownerSql`DELETE FROM server_extension_operations`;
+    if (fixture !== undefined) setDefaultContainerInspect(fixture.serverId);
     containerInspectValue = DEFAULT_CONTAINER_INSPECT;
     for (const built of [writesOnApp, writesOffApp, catalogApp]) {
       if (built === undefined) continue;
@@ -1495,6 +1508,51 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
           ownerSql`UPDATE servers SET container_id = ${ALT_CONTAINER_ID} WHERE id = ${fixture.serverId}`,
         revert: () =>
           ownerSql`UPDATE servers SET container_id = ${CONTAINER_ID} WHERE id = ${fixture.serverId}`,
+      },
+      {
+        refusal: 'TARGET_BUSY',
+        mutate: async () => {
+          containerInspectValue = {
+            ...DEFAULT_CONTAINER_INSPECT,
+            State: {
+              ...DEFAULT_CONTAINER_INSPECT.State,
+              Status: 'running',
+              Running: true,
+              Pid: 4242,
+              FinishedAt: '0001-01-01T00:00:00Z',
+            },
+          };
+        },
+        revert: async () => {
+          containerInspectValue = DEFAULT_CONTAINER_INSPECT;
+        },
+      },
+      {
+        refusal: 'TARGET_BUSY',
+        mutate: async () => {
+          containerInspectValue = {
+            ...DEFAULT_CONTAINER_INSPECT,
+            HostConfig: { RestartPolicy: { Name: 'unless-stopped' } },
+          };
+        },
+        revert: async () => {
+          containerInspectValue = DEFAULT_CONTAINER_INSPECT;
+        },
+      },
+      {
+        refusal: 'HOST_CUSTODY',
+        mutate: async () => {
+          containerInspectValue = {
+            ...DEFAULT_CONTAINER_INSPECT,
+            Config: {
+              ...DEFAULT_CONTAINER_INSPECT.Config,
+              Labels: { 'minepanel.managed': 'true', 'minepanel.server-id': 'not-this-server' },
+            },
+          };
+        },
+        revert: async () => {
+          containerInspectValue = DEFAULT_CONTAINER_INSPECT;
+        },
       },
       {
         refusal: 'INSUFFICIENT_RESOURCES',
@@ -2271,7 +2329,10 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       const rechecked = await instance.recheckDispatch(lease);
       expect(rechecked.ok).toBe(true);
       if (!rechecked.ok) throw new Error(`rollback recheck refused: ${rechecked.refusal}`);
-      expect(d8.inspectContainerRunEvidence).not.toHaveBeenCalled();
+      // P1-06: every publish action, rollback included, needs a fresh exact
+      // stopped-target Docker proof; the historical receipt age/run exemption
+      // applies only to the D-8 backup evidence itself.
+      expect(d8.inspectContainerRunEvidence).toHaveBeenCalledWith(CONTAINER_ID);
       const dispatchedRow = await operationReceipt(operationId);
       expect(dispatchedRow?.sha).toBe(rechecked.evidence.receiptSha256);
 
@@ -2618,7 +2679,10 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
           ${sha(`${fixture.p1ReleaseId}-bytes`)}, 1024, 'enabled', ${`mp-${fixture.p1PackageId}.jar`}
         )
       `;
-      // Cannot remove p2 while the revoked enabled p1 remains in the set.
+      // Reduction stays allowed while the revoked enabled p1 remains in the
+      // set: no outgoing/unchanged bytes are re-approved here, boot refuses
+      // the remaining revoked enabled item instead.
+      let blockedOperationId: string | null = null;
       {
         const revision = await revisionFor(appD);
         appD.app.get(ExtensionsReadBudget).reset();
@@ -2627,8 +2691,11 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
           ifMatch: `"${revision}"`,
           body: { action: 'remove', packageId: fixture.p2PackageId, backupId, confirm: true },
         });
-        expect(blocked.status).toBe(409);
-        expect(blocked.body).toMatchObject({ statusCode: 409, error: 'ExtensionApprovalRequired' });
+        expect(blocked.status).toBe(202);
+        blockedOperationId = String(blocked.body.operationId);
+      }
+      if (blockedOperationId !== null) {
+        await ownerSql`DELETE FROM server_extension_operations WHERE id = ${blockedOperationId}`;
       }
       // Removing the revoked p1 package (disabled-only outcome after removal) succeeds.
       {

@@ -11,9 +11,10 @@ import type { ExtensionTransitionRejection } from './extensions-transitions';
 
 /**
  * The earlier of the final policy and approval reads must be at most 250 ms
- * old when an effect-capable dispatch starts (design §3 dispatch). No effect
- * exists in this increment; the pure check is exported so the future worker
- * applies the same rule.
+ * old when an effect-capable dispatch starts (design §3 dispatch). The pure
+ * check is applied by every effect boundary (worker dispatch recheck, the
+ * worker effect-boundary gate and the custody publish boundary); no effect
+ * exists in this increment beyond that gated path.
  */
 export const EXTENSIONS_DISPATCH_FRESHNESS_MS = 250;
 

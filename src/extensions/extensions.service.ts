@@ -496,6 +496,8 @@ export class ExtensionsService implements OnModuleInit {
         packageId: row.packageId,
         releaseId: row.releaseId,
         state,
+        digest: row.digest,
+        sizeBytes: row.sizeBytes,
         predecessorReleaseId: row.predecessorReleaseId,
         predecessorEnabled: row.predecessorEnabled,
         predecessorBackupId: row.predecessorBackupId,

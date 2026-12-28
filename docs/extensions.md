@@ -588,7 +588,7 @@ review). The increments delivered so far:
   (`ARTIFACT_PROFILE_MISMATCH`, `ARTIFACT_ID_MISMATCH`, `ARTIFACT_VERSION_MISMATCH`,
   `ARTIFACT_DEPENDENCY_MISMATCH`, `ARTIFACT_CONFLICT_MISMATCH`). All inspection limits live in
   `EXTENSIONS_ARTIFACT_LIMITS` (no spread magic numbers).
-- **Networkless inspector execution path (increment 4):** `fs-helper` gains an `inspect`
+- **Networkless inspector execution path (increment 4, storage boundary closed in increment 5):** `fs-helper` gains an `inspect`
   one-shot mode (`fs-helper/src/inspect.rs`) that requires uid:gid `1000:1000`, opens the single
   sealed slot with `O_NOFOLLOW`, rehashes it against the approved digest with before/after
   `fstat`, runs the bounded ZIP/descriptor/approval validation (ASCII-only names, CRC/size/
@@ -597,14 +597,19 @@ review). The increments delivered so far:
   with a fixed code). `ExtensionsInspectorService` (`extensions-inspector.ts` policy +
   `extensions-inspector.service.ts`, no DB, no route, no fallback) returns `WRITES_DISABLED`
   before any filesystem/Docker work while the flags are off; otherwise it validates the
-  request, requires a digest-pinned `EXTENSIONS_INSPECTOR_IMAGE`, rehashes the sealed slot
-  (`verifySealedExtensionArtifact`), starts one networkless one-shot container through the
-  existing restore-ephemeral `DockerService.createRestoreContainer` pattern (slot bind
-  `<slot>:/inspect/artifact.jar:ro` only, `NetworkMode: none`, `CapDrop: ALL`,
+  request, requires a digest-pinned `EXTENSIONS_INSPECTOR_IMAGE`, and starts one networkless
+  one-shot container through the existing restore-ephemeral `DockerService.createRestoreContainer`
+  pattern that bind-mounts the exact sealed slot read-only at
+  `/inspect/artifact.jar` (the helper rehashes and strictly validates it in-container;
+  the backend never opens, stats or reads the host store path, so a containerized backend
+  that cannot see the store works, and the daemon resolves the host pathname) with
+  `NetworkMode: none`, `CapDrop: ALL`,
   `no-new-privileges`, read-only rootfs, 16 MiB `/tmp` ≤ 32 MiB design bound, 128 MiB memory,
-  0.5 vCPU, 32 PIDs, 25 s hard deadline), proves image/labels/single read-only mount/stopped
+  0.5 vCPU, 32 PIDs, 25 s hard deadline; it proves image/labels/single read-only mount/stopped
   state, reads the bounded receipt line and binds it to server/op/slot/digest/policy plus the
-  approval cross-check. Worker failure, timeout, identity mismatch and receipt tampering are
+  approval cross-check. Helper slot refusals (`SLOT_UNAVAILABLE`, `SLOT_UNSAFE`,
+  `SLOT_SIZE_MISMATCH`, `SLOT_HASH_MISMATCH`, `SLOT_CHANGED`) stay typed and refuse without a
+  host-local fallback. Worker failure, timeout, identity mismatch and receipt tampering are
   refusals; the container is always removed. New env vars: `EXTENSIONS_INSPECTOR_IMAGE`,
   `SERVER_EXTENSIONS_STATE_DIR` (off/empty defaults in Compose and `.env.example`).
 - `src/extensions/extensions-transitions.ts`: pure dependency/transition validator enforcing one
@@ -989,6 +994,43 @@ review). The increments delivered so far:
     refresh row → pre-effect `AUTHORITY_LOST` with zero helper calls; deadline/refresh cap
     asserted; happy path publishes once), journal-count fixtures bumped to 43, Rust
     `publish_requires_a_matching_durable_publish_intent_journal`. Flags stay `false`.
+
+- **Gate C increment 5 — activation blockers (flag-off):**
+  - **Inspector storage boundary (P1-01).** `ExtensionsInspectorService` no longer opens or
+    rehashes the host slot path in the backend process: the exact sealed leaf is bind-mounted
+    read-only into the networkless helper container (`inspect.rs` hashes before parsing) and
+    only a strict receipt is accepted. Slot refusals map to typed refusals with no local
+    fallback; unit tests assert no host-path open and a containerized topology whose store path
+    is unreadable still inspects through the helper.
+  - **Revocation must not block reduction (P1-03).** `ExtensionSlotSnapshot` carries each
+    slot's recorded `digest`/`sizeBytes`, and `validateEnabledSet` requires current catalog
+    approval only for actions that introduce or activate bytes (`install`, `update`, `enable`,
+    `rollback`). Quarantine-only `disable`/`remove` accept a delisted outgoing release, use the
+    recorded digest/length and custody orientation, skip the inspector gate and settle the slot
+    without loading any bytes; reverse-dependency checks stay, and boot prestart still refuses
+    any remaining enabled item lacking current approval. `ExtensionsCustodyService.run()`
+    accepts only `intake|verify|journal`; `publish` is refused `INVALID_REQUEST` before any
+    DB/FS work and `runPublish` is the sole publish entry (P2.4).
+  - **Stopped target and complete anchored pre-state (P1-06).** Every publish action (not only
+    update/remove) proves the exact stopped target twice: at worker dispatch
+    (`ExtensionsD8Service.verifyStoppedTarget` → container id, managed/server labels, exited
+    state with no live PID, restart policy `no`, real run tuple) and again at the custody
+    publish boundary. The historical-receipt age/run exemption remains limited to the D-8
+    backup evidence. Rust `publish` verifies the complete anchored live pre-state under its
+    reservation before any rename: every expected sibling leaf (supplied as
+    `FS_CUSTODY_EXPECTED_LIVE`) is hash/length/identity checked, and any unexpected name
+    (including managed-looking `mp-<uuid>.jar`) or drift refuses pre-effect with a typed
+    reason and zero live-tree change. Inspection proofs are re-validated through the strict
+    inspector receipt parser against the derived publish target inside `runPublish` (the lock
+    proves the receipt bytes, not caller-supplied fields) (P2.5).
+  - **Coverage.** Unit: no-host-open/containerized inspector; transition matrix (delisted
+    disable/remove/approved rollback refused activation); custody `run()` publish refusal,
+    quarantine-only publish env/recorded digest, per-action Docker target refusal matrix and
+    tampered-receipt matrix; Rust `publish_verifies_complete_anchored_prestate_before_mutation`
+    (clean sibling, drifted sibling, unexpected managed name, missing sibling, missing env).
+    PG16 e2e updated for reduction without inspector, fresh stopped-target proof including
+    rollback, and dispatched target-proof refusals. Flags stay `false`; `SPEC.md`,
+    `ROADMAP.md` and `roadmap.json` untouched.
 
 - **Real worker effect dispatch, projection, effect-start freshness and quotas (increment 8,
   flag-off):** `fs-helper` extends the `custody` mode with one bounded `publish` verb driven

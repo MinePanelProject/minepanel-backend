@@ -624,6 +624,8 @@ describe('Gate B operation admission ordering', () => {
           packageId,
           releaseId: previousReleaseId,
           state: 'disabled' as const,
+          digest: sha('prev'),
+          sizeBytes: 1024,
           predecessorReleaseId: null,
           predecessorEnabled: null,
           predecessorBackupId: null,

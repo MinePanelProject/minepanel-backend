@@ -17,6 +17,16 @@ const PACKAGE_ID: &str = "33333333-3333-4333-8333-333333333333";
 const RELEASE_ID: &str = "55555555-5555-4555-8555-555555555555";
 const OLD_PAYLOAD: &[u8] = b"minepanel-custody-old-live-jar-bytes-0123456789";
 const NEW_PAYLOAD: &[u8] = b"minepanel-custody-new-live-jar-bytes-abcdefghij";
+const OTHER_PACKAGE_ID: &str = "66666666-6666-4666-8666-666666666666";
+const SIBLING_PAYLOAD: &[u8] = b"minepanel-custody-sibling-live-jar-bytes-9876543210";
+
+fn sibling_expected_live(payload: &[u8]) -> String {
+    format!(
+        "mp-{OTHER_PACKAGE_ID}.jar:{}:{}",
+        sha256_hex(payload),
+        payload.len()
+    )
+}
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -190,6 +200,7 @@ impl Fixture {
         env.insert("FS_CUSTODY_LIVE_ROOT", self.live.display().to_string());
         env.insert("FS_CUSTODY_LIVE_DEVICE", self.live_device.clone());
         env.insert("FS_CUSTODY_LIVE_INODE", self.live_inode.clone());
+        env.insert("FS_CUSTODY_EXPECTED_LIVE", String::new());
         if let Some(old) = previous {
             env.insert("FS_CUSTODY_PREVIOUS_LEAF", format!("mp-{PACKAGE_ID}.jar"));
             env.insert("FS_CUSTODY_PREVIOUS_SHA256", sha256_hex(old));
@@ -286,6 +297,16 @@ impl Fixture {
         let path = self.live_leaf_path();
         fs::write(&path, payload).expect("live jar");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).expect("live mode");
+    }
+
+    fn sibling_leaf_path(&self) -> PathBuf {
+        self.live.join(format!("mp-{OTHER_PACKAGE_ID}.jar"))
+    }
+
+    fn seed_sibling_live(&self, payload: &[u8]) {
+        let path = self.sibling_leaf_path();
+        fs::write(&path, payload).expect("sibling live jar");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).expect("sibling live mode");
     }
 
     fn assert_clean_live_tree(&self) {
@@ -568,6 +589,99 @@ fn publish_refuses_size_hash_churn_and_unexpected_entries_pre_mutation() {
         OLD_PAYLOAD
     );
     fixture.assert_clean_live_tree();
+}
+
+#[test]
+fn publish_verifies_complete_anchored_prestate_before_mutation() {
+    // Clean pre-state with an expected enabled sibling publishes and leaves
+    // the sibling bytes untouched.
+    let fixture = Fixture::new();
+    fixture.stage_release(NEW_PAYLOAD);
+    fixture.seed_sibling_live(SIBLING_PAYLOAD);
+    let mut env = fixture.publish_env("enable", true, NEW_PAYLOAD, None);
+    env.insert(
+        "FS_CUSTODY_EXPECTED_LIVE",
+        sibling_expected_live(SIBLING_PAYLOAD),
+    );
+    let clean = fixture.request_from("publish", env).expect("clean request");
+    let outcome = run(&clean).expect("clean prestate publishes");
+    assert_eq!(outcome.entries, Some(2));
+    assert_eq!(
+        fs::read(fixture.sibling_leaf_path()).expect("sibling intact"),
+        SIBLING_PAYLOAD
+    );
+    assert_eq!(
+        fs::read(fixture.live_leaf_path()).expect("target installed"),
+        NEW_PAYLOAD
+    );
+
+    // Drifted sibling bytes refuse pre-effect with a typed reason and zero
+    // live-tree change.
+    let drifted = Fixture::new();
+    drifted.stage_release(NEW_PAYLOAD);
+    drifted.seed_sibling_live(SIBLING_PAYLOAD);
+    let mut altered = SIBLING_PAYLOAD.to_vec();
+    altered[0] ^= 0xff;
+    let sibling_path = drifted.sibling_leaf_path();
+    fs::set_permissions(&sibling_path, fs::Permissions::from_mode(0o600)).expect("writable");
+    fs::write(&sibling_path, &altered).expect("drift sibling");
+    fs::set_permissions(&sibling_path, fs::Permissions::from_mode(0o400)).expect("seal sibling");
+    let mut env = drifted.publish_env("enable", true, NEW_PAYLOAD, None);
+    env.insert(
+        "FS_CUSTODY_EXPECTED_LIVE",
+        sibling_expected_live(SIBLING_PAYLOAD),
+    );
+    let drifted_request = drifted.request_from("publish", env).expect("drift request");
+    assert_eq!(
+        run(&drifted_request).expect_err("drifted sibling"),
+        CustodyRefusal::LiveHashMismatch
+    );
+    assert!(!drifted.live_leaf_path().exists());
+    assert_eq!(fs::read(&sibling_path).expect("sibling intact"), altered);
+    drifted.assert_clean_live_tree();
+    let journal = fs::read_to_string(drifted.journal_path()).expect("journal");
+    assert!(journal.contains("\"phase\":\"PUBLISH_INTENT\""));
+
+    // An unexpected managed-looking sibling name refuses pre-effect with a
+    // typed reason and zero live-tree change.
+    let unexpected = Fixture::new();
+    unexpected.stage_release(NEW_PAYLOAD);
+    unexpected.seed_sibling_live(SIBLING_PAYLOAD);
+    let request = unexpected.publish_request("enable", true, NEW_PAYLOAD, None);
+    assert_eq!(
+        run(&request).expect_err("unexpected managed name"),
+        CustodyRefusal::LiveLeafUnexpected
+    );
+    assert!(!unexpected.live_leaf_path().exists());
+    assert_eq!(
+        fs::read(unexpected.sibling_leaf_path()).expect("sibling intact"),
+        SIBLING_PAYLOAD
+    );
+    unexpected.assert_clean_live_tree();
+
+    // A missing expected sibling leaf refuses pre-effect before any change.
+    let missing = Fixture::new();
+    missing.stage_release(NEW_PAYLOAD);
+    let mut env = missing.publish_env("enable", true, NEW_PAYLOAD, None);
+    env.insert(
+        "FS_CUSTODY_EXPECTED_LIVE",
+        sibling_expected_live(SIBLING_PAYLOAD),
+    );
+    let missing_request = missing
+        .request_from("publish", env)
+        .expect("missing request");
+    assert_eq!(
+        run(&missing_request).expect_err("missing expected sibling"),
+        CustodyRefusal::LiveLeafMissing
+    );
+    assert!(!missing.live_leaf_path().exists());
+    missing.assert_clean_live_tree();
+
+    // A missing expected-live variable is an invalid request (never a silent
+    // target-only check).
+    let mut env = Fixture::new().publish_env("install", false, NEW_PAYLOAD, None);
+    env.remove("FS_CUSTODY_EXPECTED_LIVE");
+    assert!(Fixture::new().request_from("publish", env).is_err());
 }
 
 #[test]
