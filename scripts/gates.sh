@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 # gates.sh — gate harness, pipeline contract v3.3. Single self-contained file.
 # bash gates.sh --mode <selftest|unit|rust|e2e|witness> ... ; bash gates.sh paircheck <red.json> <green.json>
-# Chair-owned preflight entry: bash gates.sh --mode preflight --target <unit|rust|e2e|witness> ...
-#   runs preflight only from the pinned --dispatch-base raw scripts/gates.sh blob (no candidate code, no children).
+# Chair-owned preflight entry (documented exact command line; wrapper lives outside the repo, Aether-owned):
+#   bash /home/debian/hermes-workspace/scripts/pipeline/preflight-entry.sh "<repo_dir>" "<full-40-hex-base-sha>" -- \
+#        --target <unit|rust|e2e|witness> --expect "<full-sha>" [--red "<full-sha>"] \
+#        --tier <light|standard|critical> --workdir "<worktree>" [--evidence-dir <dir>] [--inc <seg>] \
+#        [--file <rel> --expect-failure <regex> --witness-side red|green] [--json]
+#   (the wrapper supplies --mode preflight and --dispatch-base <base> itself).
+#   The wrapper materialises the dispatch-base raw scripts/gates.sh blob and runs it; the receipt carries
+#   the immutable invocation tuple (base SHA, side/red/expect full SHAs, both verified base pins, entry hash).
+#   Direct `bash scripts/gates.sh --mode preflight` is refused 70 entry_not_dispatch_base when the entry
+#   bytes are not the dispatch-base harness blob.
 # Witness execution harness is the --red raw blob on both sides; missing bytes are a structured 70, never local execution.
 set -uo pipefail
-GATES_SELF="${GATES_SELF:-$0}"
+GATES_SELF="$0"
 _tmp="$(mktemp "${TMPDIR:-/tmp}/gates-py.XXXXXX")" || { echo '{"outcome":"harness_error","refusal_reason":"tmp_failed"}'; exit 70; }
 awk 'BEGIN{on=0} /^: <<.__GATES_PY__.$/{on=1;next} /^__GATES_PY__$/{on=0} on{print}' "$0" > "$_tmp" || exit 70
 : <<'__GATES_PY__'
@@ -159,18 +167,57 @@ def validate_adapter(doc):
     for req in ("scripts/gates.sh", "pipeline.adapter.json"):
         if req not in fep:
             return "witness_exec_paths_incomplete"
+    # single immutable image: every docker_image pin and the mem probe must agree on one digest ref
+    modes = doc.get("modes") if isinstance(doc.get("modes"), dict) else {}
+    images = set()
+    for mname in ("e2e", "witness", "unit", "rust"):
+        mc = modes.get(mname)
+        if not isinstance(mc, dict):
+            continue
+        for r in mc.get("requires") or []:
+            if isinstance(r, str) and r.startswith("docker_image:"):
+                images.add(r.split(":", 1)[1])
+    if images:
+        if len(images) != 1:
+            return "image_split"
+        ref = next(iter(images))
+        if not re.match(r"^[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$", ref):
+            return "image_not_immutable"
+        mpi = doc.get("mem_probe_image")
+        if mpi is not None and mpi != ref:
+            return "image_split"
+    return None
+
+
+def valid_rel_path(p):
+    return (isinstance(p, str) and bool(p) and not p.startswith("/") and p != "."
+            and ".." not in p.split("/") and "\\" not in p and "\x00" not in p and "\n" not in p
+            and p == posixpath.normpath(p))
+
+
+def tree_entry(repo, sha, path):
+    """Literal git tree lookup for one exact pathname. Returns (mode, type, oid) or None."""
+    rc, out, _ = git(repo, "ls-tree", "-z", sha, "--", ":(literal)" + path)
+    if rc != 0 or not out:
+        return None
+    for ent in out.split("\0"):
+        if "\t" not in ent:
+            continue
+        meta, name = ent.split("\t", 1)
+        if name != path:
+            continue
+        parts = meta.split()
+        if len(parts) != 3:
+            return None
+        return parts[0], parts[1], parts[2]
     return None
 
 
 def tree_entry_mode(repo, sha, path):
-    rc, out, _ = git(repo, "ls-tree", "-z", sha, "--", path)
-    if rc != 0 or not out:
+    ent = tree_entry(repo, sha, path)
+    if not ent or ent[1] != "blob":
         return None
-    ent = out.split("\0")[0]
-    meta = ent.split("\t", 1)[0].split()
-    if len(meta) != 3 or meta[1] != "blob":
-        return None
-    return meta[0]
+    return ent[0]
 
 
 def load_adapter_at(repo, sha, rel, reason):
@@ -208,10 +255,151 @@ def side_sha(flags, mode):
     return flags["expect"]
 
 
+def git_blob_sha1(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def rewrite_sha_args(argv, mapping):
+    out = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in mapping and i + 1 < len(argv):
+            out += [a, mapping[a]]
+            i += 2
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+def resolve_invocation(flags, argv):
+    """Resolve dispatch-base/expect/red mutable refs to full SHAs once, before any phase."""
+    wd, db = flags.get("workdir"), flags.get("dispatch-base")
+    if not wd or not db:
+        return argv, 83
+    rc, repo, _ = git(wd, "rev-parse", "--show-toplevel")
+    if rc != 0:
+        return argv, 83
+    repo = repo or os.path.abspath(wd)
+    if SHA_RE.match(db):
+        rc, _, _ = git(repo, "cat-file", "-e", f"{db}^{{commit}}")
+        db_full = db if rc == 0 else ""
+    else:
+        rc, db_full, _ = git(repo, "rev-parse", "--verify", f"{db}^{{commit}}")
+        if rc != 0 or not SHA_RE.match(db_full or ""):
+            db_full = ""
+    if not db_full:
+        return argv, 83
+    mapping = {"--dispatch-base": db_full}
+    flags["dispatch-base"] = db_full
+    for k, flag in (("expect", "--expect"), ("red", "--red")):
+        v = flags.get(k)
+        if v:
+            if SHA_RE.match(v):
+                rc2, _, _ = git(repo, "cat-file", "-e", f"{v}^{{commit}}")
+                full = v if rc2 == 0 else None
+            else:
+                rc2, full, _ = git(repo, "rev-parse", "--verify", f"{v}^{{commit}}")
+                if rc2 != 0 or not SHA_RE.match(full or ""):
+                    full = None
+            if full:
+                flags[k] = full
+                mapping[flag] = full
+    return rewrite_sha_args(argv, mapping), None
+
+
+def witness_recipe_check(repo, red_sha, adapter):
+    """Bind witness comparability to the actual resolved red recipe: every tracked file the recipe
+    invokes (setup/teardown/command, config chain, runner deps) must be declared and tracked at red."""
+    declared = list(adapter.get("witness_exec_paths") or []) + list(adapter.get("witness_side_paths") or [])
+
+    def covered(path):
+        return any(path == d or path.startswith(d + "/") for d in declared)
+
+    def tracked(path):
+        rc, _, _ = git(repo, "cat-file", "-e", f"{red_sha}:{path}")
+        return rc == 0
+
+    for p in adapter.get("witness_exec_paths") or []:
+        if not tracked(p):
+            return "witness_exec_missing_at_red:" + p
+    m = (adapter.get("modes") or {}).get("witness") or {}
+    tokens = []
+
+    def collect(c):
+        if isinstance(c, dict):
+            collect(c.get("cmd"))
+        elif isinstance(c, str):
+            tokens.extend(shlex.split(c))
+        elif isinstance(c, list):
+            for x in c:
+                if isinstance(x, str):
+                    tokens.append(x)
+                elif isinstance(x, list):
+                    collect(x)
+    for key in ("setup", "teardown"):
+        for c in m.get(key) or []:
+            collect(c)
+    if m.get("command") is not None:
+        collect(m.get("command"))
+    uses_runner = False
+    config_tok = None
+    prev = ""
+    for t in tokens:
+        if prev == "--config":
+            config_tok = t
+        prev = t
+        if t.startswith("{") or t.startswith("-") or t.startswith("/"):
+            continue
+        cand = t[2:] if t.startswith("./") else t
+        if not cand:
+            continue
+        if cand.startswith("node_modules/"):
+            uses_runner = True
+            continue
+        path_like = "/" in cand or cand.endswith((".sh", ".json", ".mjs", ".cjs", ".js", ".ts", ".py"))
+        if not path_like:
+            continue
+        if tracked(cand) and not covered(cand):
+            return "witness_recipe_undeclared:" + cand
+    if config_tok:
+        cfg = config_tok[2:] if config_tok.startswith("./") else config_tok
+        if tracked(cfg):
+            if not covered(cfg):
+                return "witness_recipe_undeclared:" + cfg
+            rc, raw, _ = git_bytes(repo, "cat-file", "blob", f"{red_sha}:{cfg}")
+            try:
+                cdoc = json.loads(raw.decode("utf-8"))
+            except Exception:
+                return "witness_config_unreadable:" + cfg
+            base = posixpath.dirname(cfg)
+            for key in ("globalSetup", "globalTeardown", "testEnvironment"):
+                v = cdoc.get(key)
+                if not isinstance(v, str):
+                    continue
+                if "<rootDir>" in v:
+                    v = posixpath.normpath(v.replace("<rootDir>", base or "."))
+                if not valid_rel_path(v):
+                    return "witness_config_path:" + str(v)
+                if tracked(v) and not covered(v):
+                    return "witness_recipe_undeclared:" + v
+    if uses_runner:
+        for dep in ("package.json", "bun.lock", "tsconfig.json"):
+            if tracked(dep) and dep not in (adapter.get("witness_exec_paths") or []):
+                return "witness_runner_dep_unpinned:" + dep
+    return None
+
+
 def preflight(flags):
-    """Raises Refusal for 70/83-86. Returns dict of resolved context."""
+    """Raises Refusal for 70/83-86. Returns dict of resolved context. Requires full 40-hex SHAs:
+    refs are resolved once by resolve_invocation before any phase and never re-resolved here."""
     mode = flags["mode"]
     validate(flags)
+    for k in ("dispatch-base", "expect", "red"):
+        v = flags.get(k)
+        if v is not None and not SHA_RE.match(v):
+            raise Refusal(84, "invalid_sha")
     wt = os.path.abspath(flags["workdir"])
     rc, top, _ = git(wt, "rev-parse", "--show-toplevel")
     if rc != 0:
@@ -223,64 +411,96 @@ def preflight(flags):
     if not safe_segment(repo_name):
         raise Refusal(70, "repo_name_invalid")
     db = flags["dispatch-base"]
+    rc, db_chk, _ = git(repo, "rev-parse", "--verify", f"{db}^{{commit}}")
+    if rc != 0 or db_chk != db:
+        raise Refusal(83, "oracle_absent_at_base")
     side = side_sha(flags, mode)
-    rc, side_full, _ = git(repo, "rev-parse", f"{side}^{{commit}}")
-    side_invalid = rc != 0
+    rc, side_full, _ = git(repo, "rev-parse", "--verify", f"{side}^{{commit}}")
+    side_invalid = rc != 0 or side_full != side
     if side_invalid:
         side_full = side
-    rc, db_full, _ = git(repo, "rev-parse", f"{db}^{{commit}}")
-    if rc != 0:
-        db_full = db
+    expect_full = flags.get("expect") if flags.get("expect") else None
+    red_full = flags.get("red") if flags.get("red") else None
 
-    # evidence root and private run namespace must be external to every worktree
+    # evidence root and private run namespace: safe segments, containment, no symlink traversal,
+    # outside every worktree registered in the common repository
     inc = flags.get("inc") or "adhoc"
     if not safe_segment(inc):
         raise Refusal(84, "invalid_path")
     rid, rid_src = run_id()
+    if not safe_segment(rid):
+        raise Refusal(84, "invalid_path")
     ev_root = os.path.abspath(flags.get("evidence-dir") or os.environ.get("GATES_EVIDENCE_DIR")
                               or os.path.expanduser("~/.local/state/gates-evidence"))
-    run_dir = os.path.join(ev_root, repo_name, inc, side_full, rid)
     guards = {os.path.realpath(repo), os.path.realpath(wt)}
     if os.path.basename(common) == ".git":
         guards.add(os.path.realpath(os.path.dirname(common)))
-    for cand in (ev_root, run_dir):
-        cr = os.path.realpath(cand)
-        for g in guards:
-            if cr == g or cr.startswith(g + os.sep):
-                raise Refusal(70, "evidence_root_in_checkout")
+    rc, wtl, _ = git(repo, "worktree", "list", "--porcelain")
+    if rc == 0:
+        for line in wtl.splitlines():
+            if line.startswith("worktree "):
+                guards.add(os.path.realpath(line[len("worktree "):]))
+    ev_root_real = os.path.realpath(ev_root)
+    for g in guards:
+        if ev_root_real == g or ev_root_real.startswith(g + os.sep):
+            raise Refusal(70, "evidence_root_in_checkout")
+    run_dir = ev_root_real
+    for comp in (repo_name, inc, side_full, rid):
+        run_dir = os.path.join(run_dir, comp)
+        if os.path.islink(run_dir):
+            raise Refusal(70, "evidence_path_symlink")
+        if os.path.exists(run_dir) and not os.path.isdir(run_dir):
+            raise Refusal(70, "evidence_path_symlink")
+    if os.path.commonpath([ev_root_real, run_dir]) != ev_root_real:
+        raise Refusal(70, "evidence_path_unsafe")
+    for g in guards:
+        if run_dir == g or run_dir.startswith(g + os.sep):
+            raise Refusal(70, "evidence_root_in_checkout")
     if os.path.exists(run_dir):
         raise Refusal(85, "evidence_exists")
 
-    # 83 oracle present at dispatch base, git status available, oracle clean
-    for p in ("scripts/gates.sh", "pipeline.adapter.json"):
-        rc, _, _ = git(repo, "cat-file", "-e", f"{db_full}:{p}")
+    # 83 oracle present at dispatch base, both raw pins independently verified from cat-file bytes,
+    # git status available, oracle clean
+    pins = {}
+    for label, rel in (("harness", "scripts/gates.sh"), ("adapter", "pipeline.adapter.json")):
+        rc, data, _ = git_bytes(repo, "cat-file", "blob", f"{db}:{rel}")
         if rc != 0:
             raise Refusal(83, "oracle_absent_at_base")
+        rc, blob, _ = git(repo, "rev-parse", f"{db}:{rel}")
+        if rc != 0 or not SHA_RE.match(blob or "") or git_blob_sha1(data) != blob:
+            raise Refusal(70, "base_pin_mismatch")
+        pins[label] = (blob, data)
     rc, dirty_oracle, _ = git(repo, "status", "--porcelain", "--", "scripts/gates.sh", "pipeline.adapter.json")
     if rc != 0:
         raise Refusal(70, "git_status_failed")
     if dirty_oracle.strip():
         raise Refusal(83, "oracle_dirty")
 
-    # 82 ancestry and regular-file witness path
+    # 82 ancestry and literal regular-file witness path (verified blob stored, no second lookup)
     if side_invalid:
         raise Refusal(82, "base_not_ancestor")
+    witness_blob = None
     if mode == "witness":
-        rc, red_full, _ = git(repo, "rev-parse", f"{flags['red']}^{{commit}}")
-        if rc != 0:
+        rc, red_chk, _ = git(repo, "rev-parse", "--verify", f"{red_full}^{{commit}}")
+        if rc != 0 or red_chk != red_full:
             raise Refusal(82, "base_not_ancestor")
-        check_shas = [side_full]
+        rc, _, _ = git(repo, "cat-file", "-e", f"{red_full}:scripts/gates.sh")
+        if rc != 0:
+            raise Refusal(70, "missing_red_harness")
+        check_shas = [(side_full, True)]
         if flags.get("witness-side") == "green":
-            check_shas.append(red_full)
-        for shaf in check_shas:
-            m = tree_entry_mode(repo, shaf, flags["file"])
-            if m not in ("100644", "100755"):
+            check_shas.append((red_full, False))
+        for shaf, is_side in check_shas:
+            ent = tree_entry(repo, shaf, flags["file"])
+            if not ent or ent[1] != "blob" or ent[0] not in ("100644", "100755"):
                 raise Refusal(84, "invalid_path")
-    rc, _, _ = git(repo, "merge-base", "--is-ancestor", db_full, side_full)
+            if is_side:
+                witness_blob = ent[2]
+    rc, _, _ = git(repo, "merge-base", "--is-ancestor", db, side_full)
     if rc != 0:
         raise Refusal(82, "base_not_ancestor")
     if mode == "witness" and flags.get("witness-side") == "green":
-        rc, _, _ = git(repo, "merge-base", "--is-ancestor", flags["red"], side_full)
+        rc, _, _ = git(repo, "merge-base", "--is-ancestor", red_full, side_full)
         if rc != 0:
             raise Refusal(82, "red_not_ancestor_of_expect")
 
@@ -291,7 +511,7 @@ def preflight(flags):
     if st.strip():
         raise Refusal(81, "worktree_dirty")
 
-    # 80 HEAD vs side sha
+    # 80 HEAD vs side sha (verified HEAD reused by the execution phase)
     rc, head, _ = git(wt, "rev-parse", "HEAD")
     if rc != 0:
         raise Refusal(83, "oracle_absent_at_base")
@@ -299,23 +519,18 @@ def preflight(flags):
         raise Refusal(80, "expect_mismatch")
 
     # trusted tier policy: dispatch-base adapter raw blob
-    rc, adjson_b, _ = git_bytes(repo, "cat-file", "blob", f"{db_full}:pipeline.adapter.json")
-    if rc != 0:
-        raise Refusal(83, "oracle_absent_at_base")
     try:
-        base_adapter = json.loads(adjson_b.decode("utf-8"))
+        base_adapter = json.loads(pins["adapter"][1].decode("utf-8"))
     except Exception:
         raise Refusal(83, "oracle_absent_at_base")
     err = validate_adapter(base_adapter)
     if err:
         raise Refusal(70, "adapter_invalid:" + err)
-    rc, base_harness_b, _ = git_bytes(repo, "cat-file", "blob", f"{db_full}:scripts/gates.sh")
-    if rc != 0:
-        raise Refusal(83, "oracle_absent_at_base")
+    base_harness_b = pins["harness"][1]
 
     # 86 tier underclassified, decided from dispatch-base adapter raw blob
     if flags["tier"] in ("light", "standard"):
-        rc, diff_b, _ = git_bytes(repo, "diff", "-z", "--name-only", "--no-renames", db_full, side_full)
+        rc, diff_b, _ = git_bytes(repo, "diff", "-z", "--name-only", "--no-renames", db, side_full)
         if rc != 0:
             raise Refusal(70, "git_diff_failed")
         names = [n.decode("utf-8", "surrogateescape") for n in diff_b.split(b"\0") if n]
@@ -325,25 +540,30 @@ def preflight(flags):
                 raise Refusal(86, "tier_underclassified")
         for p in ("scripts/gates.sh", "pipeline.adapter.json"):
             _, b_side, _ = git(repo, "rev-parse", f"{side_full}:{p}")
-            _, b_db, _ = git(repo, "rev-parse", f"{db_full}:{p}")
+            _, b_db, _ = git(repo, "rev-parse", f"{db}:{p}")
             if b_side != b_db:
                 raise Refusal(86, "tier_underclassified")
 
     # execution recipe: reviewed side adapter for gates, red adapter for both witness sides
     if mode == "witness":
-        rc, red_full, _ = git(repo, "rev-parse", f"{flags['red']}^{{commit}}")
-        if rc != 0:
-            raise Refusal(82, "base_not_ancestor")
         exec_sha, exec_reason = red_full, "missing_red_adapter"
     else:
         exec_sha, exec_reason = side_full, "missing_side_adapter"
     exec_adapter, exec_adapter_b = load_adapter_at(repo, exec_sha, "pipeline.adapter.json", exec_reason)
+    if mode == "witness":
+        werr = witness_recipe_check(repo, red_full, exec_adapter)
+        if werr:
+            raise Refusal(70, werr)
 
-    return {"repo": repo, "repo_name": repo_name, "wt": wt, "db": db_full, "side": side_full,
+    return {"repo": repo, "repo_name": repo_name, "wt": wt, "db": db, "side": side_full,
+            "expect": expect_full, "red": red_full, "head": head, "tier": flags["tier"],
+            "witness_blob": witness_blob,
             "base_adapter": base_adapter, "adapter": exec_adapter,
-            "base_adapter_bytes": adjson_b, "base_harness_bytes": base_harness_b,
+            "base_adapter_bytes": pins["adapter"][1], "base_harness_bytes": base_harness_b,
+            "base_harness_blob": pins["harness"][0], "base_harness_sha256": sha256_bytes(base_harness_b),
+            "base_adapter_blob": pins["adapter"][0], "base_adapter_sha256": sha256_bytes(pins["adapter"][1]),
             "adapter_bytes": exec_adapter_b,
-            "rid": rid, "rid_src": rid_src, "inc": inc, "ev_root": ev_root, "run_dir": run_dir,
+            "rid": rid, "rid_src": rid_src, "inc": inc, "ev_root": ev_root_real, "run_dir": run_dir,
             "mode": mode}
 
 
@@ -423,7 +643,7 @@ def probe_mem_cgroup(adapter):
     """A controller in cgroup.controllers is an advertisement, not enforcement (Item 14: Docker discarded --memory).
     Probe the same Docker context: start a disposable container with a known limit and read the effective limit
     from inside. Enforced only when the limit is numeric and <= requested; otherwise unverified."""
-    image = (adapter or {}).get("mem_probe_image") or os.environ.get("GATES_MEM_PROBE_IMAGE") or "alpine"
+    image = (adapter or {}).get("mem_probe_image") or "alpine"
     limit = 64 * 1024 * 1024
     if shutil.which("docker") is None:
         return False, "unverified:no_docker"
@@ -497,6 +717,10 @@ def run_lifecycle(flags, ctx, logf, record, mconf, body):
     env["GATES_OWNER"] = ctx["rid"]
     env["GATES_RUN_ID"] = ctx["rid"]
     env["GATES_STATE_FILE"] = ctx.get("state_path", "")
+    pins = [r.split(":", 1)[1] for r in (mconf.get("requires") or [])
+            if isinstance(r, str) and r.startswith("docker_image:")]
+    if pins:
+        env["GATES_PG_IMAGE_PIN"] = pins[0]
     ctx["mode_env"] = env
     lifecycle = {"port": port, "owner": ctx["rid"], "setup_rc": None, "teardown_rc": None}
     record["lifecycle"] = lifecycle
@@ -630,14 +854,22 @@ def do_gate_run(flags, ctx, logf, record):
     return 0
 
 
-def witness_result(j, requested_file):
+def witness_result(j, wt, requested_file):
+    """Require the exact canonical suite file under wt and internally consistent native statuses."""
     if not isinstance(j, dict):
         return None, "report_not_object"
+    success = j.get("success")
+    if not isinstance(success, bool):
+        return None, "success_flag"
     tr = j.get("testResults")
     if not isinstance(tr, list) or len(tr) != 1 or not isinstance(tr[0], dict):
         return None, "test_results_shape"
+    suite_status = tr[0].get("status")
+    if suite_status not in ("passed", "failed"):
+        return None, "suite_status"
     name = tr[0].get("name")
-    if not isinstance(name, str) or not (name == requested_file or name.endswith("/" + requested_file)):
+    expected = os.path.realpath(os.path.join(wt, requested_file))
+    if not isinstance(name, str) or not name or os.path.realpath(name) != expected:
         return None, "suite_name"
     ar = tr[0].get("assertionResults")
     if not isinstance(ar, list) or len(ar) != 1 or not isinstance(ar[0], dict):
@@ -649,6 +881,8 @@ def witness_result(j, requested_file):
     status = res.get("status")
     if status not in ("passed", "failed"):
         return None, "assertion_status"
+    if status != suite_status or success != (status == "passed"):
+        return None, "status_conflict"
     msgs = res.get("failureMessages")
     if not isinstance(msgs, list) or not all(isinstance(m, str) for m in msgs):
         return None, "failure_messages"
@@ -665,7 +899,7 @@ def do_witness(flags, ctx, logf, record):
     jpath = ctx["report_path"]
     if os.path.exists(jpath):
         os.remove(jpath)
-    cmd = subst_cmd(mconf.get("command"), file=flags["file"], json=jpath)
+    cmd = subst_cmd(mconf.get("command"), file="./" + flags["file"], json=jpath)
     rc = run_child(cmd, ctx["wt"], logf, jpath, extra_env=ctx.get("mode_env"))
     c = classify_child(rc)
     steps = record.get("steps", [])
@@ -674,6 +908,7 @@ def do_witness(flags, ctx, logf, record):
     record["child_rc"] = c["child_rc"]
     record["signal"] = c["signal"]
     record["witness_path"] = flags["file"]
+    record["expect_failure"] = flags["expect-failure"]
     if c["outcome"] == "signal_or_host":
         record["outcome"] = "signal_or_host"
         return 1
@@ -691,7 +926,7 @@ def do_witness(flags, ctx, logf, record):
     if total != 1 or pending != 0 or passed_n + failed_n != 1:
         record["outcome"], record["refusal_reason"] = "not_run", "invalid_counts"
         return 1
-    res, err = witness_result(j, flags["file"])
+    res, err = witness_result(j, ctx["wt"], flags["file"])
     if err:
         record["outcome"], record["refusal_reason"] = "not_run", "invalid_report:" + err
         return 1
@@ -772,29 +1007,49 @@ def preflight_doc(outcome, reason, code, mode=None):
     return doc
 
 
+def measure_entry():
+    p = os.environ.get("GATES_SELF") or ""
+    if not p:
+        return None, None
+    try:
+        with open(p, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return None, None
+    return data, sha256_bytes(data)
+
+
 def with_exec(doc):
-    b = os.environ.get("GATES_EXEC_BLOB")
-    if b:
-        doc["harness_blob"] = b
-        doc["harness_sha256"] = os.environ.get("GATES_EXEC_SHA256")
-        doc["executed_from"] = os.environ.get("GATES_EXEC_FROM")
+    data, sha = measure_entry()
+    if data is not None:
+        doc["harness_blob"] = git_blob_sha1(data)
+        doc["harness_sha256"] = sha
+        doc["executed_from"] = "entry-bytes"
     return doc
 
 
 def run_preflight_entry(argv, flags):
     """Chair-owned preflight entry: preflight only from the pinned dispatch-base raw blob.
-    No candidate code, no children, no fallback."""
+    No candidate code, no children, no fallback. Entry bytes must equal the base harness blob."""
     wd = flags["workdir"]
     rc, repo, _ = git(wd, "rev-parse", "--show-toplevel")
     repo = repo or os.path.abspath(wd)
     if rc != 0:
         print(json.dumps(preflight_doc("refused", "oracle_absent_at_base", 83, flags.get("target"))))
         return 83
-    rc, db_full, _ = git(repo, "rev-parse", f"{flags['dispatch-base']}^{{commit}}")
+    db = flags["dispatch-base"]
+    if not SHA_RE.match(db):
+        print(json.dumps(preflight_doc("refused", "invalid_sha", 84, flags.get("target"))))
+        return 84
+    rc, base_b, _ = git_bytes(repo, "cat-file", "blob", f"{db}:scripts/gates.sh")
     if rc != 0:
         print(json.dumps(preflight_doc("refused", "oracle_absent_at_base", 83, flags.get("target"))))
         return 83
-    tmp, blob_id, sha = materialize_blob(repo, f"{db_full}:scripts/gates.sh")
+    data, _ = measure_entry()
+    if data is None or data != base_b:
+        print(json.dumps(with_exec(preflight_doc("harness_error", "entry_not_dispatch_base", 70, flags.get("target")))))
+        return 70
+    tmp, blob_id, sha = materialize_blob(repo, f"{db}:scripts/gates.sh")
     if tmp is None:
         if blob_id == "missing":
             print(json.dumps(preflight_doc("refused", "oracle_absent_at_base", 83, flags.get("target"))))
@@ -825,9 +1080,6 @@ def run_preflight_entry(argv, flags):
         i += 1
     env = dict(os.environ)
     env["GATES_STAGE"] = "preflight"
-    env["GATES_EXEC_BLOB"] = blob_id
-    env["GATES_EXEC_SHA256"] = sha
-    env["GATES_EXEC_FROM"] = "dispatch-base"
     env.pop("GATES_SELF", None)
     try:
         p = subprocess.run(["bash", tmp, *target_argv], env=env)
@@ -840,19 +1092,16 @@ def run_preflight_entry(argv, flags):
 
 
 def run_base_preflight(argv, flags):
-    """Normal first stage: preflight only from pinned dispatch-base raw harness blob."""
+    """Normal first stage: preflight only from pinned dispatch-base raw harness blob.
+    argv carries the full SHAs resolved once by resolve_invocation."""
     db, wd = flags.get("dispatch-base"), flags.get("workdir")
-    if not db or not wd:
+    if not db or not wd or not SHA_RE.match(db):
         return None
     rc, repo, _ = git(wd, "rev-parse", "--show-toplevel")
     repo = repo or os.path.abspath(wd)
     if rc != 0:
         return None
-    rc, db_full, _ = git(repo, "rev-parse", f"{db}^{{commit}}")
-    if rc != 0:
-        print(json.dumps(preflight_doc("refused", "oracle_absent_at_base", 83)))
-        return 83
-    tmp, blob_id, sha = materialize_blob(repo, f"{db_full}:scripts/gates.sh")
+    tmp, blob_id, sha = materialize_blob(repo, f"{db}:scripts/gates.sh")
     if tmp is None:
         if blob_id == "missing":
             print(json.dumps(preflight_doc("refused", "oracle_absent_at_base", 83)))
@@ -861,9 +1110,6 @@ def run_base_preflight(argv, flags):
         return 70
     env = dict(os.environ)
     env["GATES_STAGE"] = "preflight"
-    env["GATES_EXEC_BLOB"] = blob_id
-    env["GATES_EXEC_SHA256"] = sha
-    env["GATES_EXEC_FROM"] = "dispatch-base"
     env.pop("GATES_SELF", None)
     try:
         p = subprocess.run(["bash", tmp, *argv], env=env, capture_output=True, text=True)
@@ -888,9 +1134,9 @@ def run_red_harness(argv, flags):
     repo = repo or os.path.abspath(wd)
     if rc != 0:
         return None
-    rc, red_full, _ = git(repo, "rev-parse", f"{flags['red']}^{{commit}}")
-    if rc != 0:
-        return None  # preflight classifies 82
+    red_full = flags.get("red") or ""
+    if not SHA_RE.match(red_full):
+        return None  # preflight classifies
     tmp, blob_id, sha = materialize_blob(repo, f"{red_full}:scripts/gates.sh")
     if tmp is None:
         if blob_id == "missing":
@@ -900,10 +1146,7 @@ def run_red_harness(argv, flags):
         return 70
     env = dict(os.environ)
     env["GATES_STAGE"] = "execute"
-    env["GATES_SELF"] = tmp
-    env["GATES_EXEC_BLOB"] = blob_id
-    env["GATES_EXEC_SHA256"] = sha
-    env["GATES_EXEC_FROM"] = "red"
+    env.pop("GATES_SELF", None)
     try:
         p = subprocess.run(["bash", tmp, *argv], env=env)
         return p.returncode
@@ -970,14 +1213,14 @@ def run_harness(flags, json_out, rest):
         print(json.dumps(record))
         return code
 
-    # executing harness identity measured from the bytes actually run
-    self_path = os.environ.get("GATES_SELF") or sys.argv[0]
+    # executing harness identity measured from the bytes actually run (wrapper pins GATES_SELF=$0)
+    self_path = os.environ.get("GATES_SELF") or ""
     try:
         with open(self_path, "rb") as fh:
             cur_bytes = fh.read()
     except OSError:
         cur_bytes = None
-    expected_ref = f"{flags['red']}:scripts/gates.sh" if mode == "witness" else f"{side}:scripts/gates.sh"
+    expected_ref = f"{ctx['red']}:scripts/gates.sh" if mode == "witness" else f"{side}:scripts/gates.sh"
     _, expected_blob, _ = git(repo, "rev-parse", expected_ref)
     exec_blob = git_blob_id(repo, cur_bytes) if cur_bytes is not None else ""
     if cur_bytes is None or not exec_blob or exec_blob != expected_blob:
@@ -986,29 +1229,35 @@ def run_harness(flags, json_out, rest):
         record["executing_harness_blob"] = exec_blob
         return fail_record(70, "harness_blob_mismatch")
 
-    expect_sha = git(repo, "rev-parse", flags["expect"])[1] if flags.get("expect") else None
-    red_sha = git(repo, "rev-parse", flags["red"])[1] if flags.get("red") else None
+    # execution-boundary cleanliness re-check is enforced before any gate child; verified HEAD reused
     rc_st, st_out, _ = git(wt, "status", "--porcelain")
+    if rc_st != 0:
+        return fail_record(70, "git_status_failed")
+    if st_out.strip():
+        return fail_record(81, "worktree_dirty")
     record.update({
-        "stage": "run", "repo": ctx["repo_name"],
+        "stage": "run", "repo": ctx["repo_name"], "repo_path": repo,
         "json_report_path": report_path,
         "witness_path": flags.get("file"),
-        "head": git(wt, "rev-parse", "HEAD")[1],
-        "expect": expect_sha,
-        "red": red_sha,
-        "dispatch_base": git(repo, "rev-parse", db)[1],
-        "porcelain_empty": rc_st == 0 and st_out.strip() == "",
+        "head": ctx["head"],
+        "expect": ctx.get("expect"),
+        "red": ctx.get("red"),
+        "dispatch_base": ctx["db"],
+        "side": side,
+        "tier": ctx.get("tier"),
+        "porcelain_empty": True,
         "run_id": ctx["rid"], "run_id_source": ctx["rid_src"],
         "harness_blob": exec_blob,
         "harness_sha256": sha256_bytes(cur_bytes),
         "adapter_sha256": sha256_bytes(ctx["adapter_bytes"]),
-        "dispatch_base_harness_sha256": sha256_bytes(ctx["base_harness_bytes"]),
-        "dispatch_base_adapter_sha256": sha256_bytes(ctx["base_adapter_bytes"]),
+        "dispatch_base_harness_blob": ctx["base_harness_blob"],
+        "dispatch_base_adapter_blob": ctx["base_adapter_blob"],
+        "dispatch_base_harness_sha256": ctx["base_harness_sha256"],
+        "dispatch_base_adapter_sha256": ctx["base_adapter_sha256"],
     })
     if mode == "witness":
         record["witness_side"] = flags["witness-side"]
-        _, wb, _ = git(repo, "rev-parse", f"{side}:{flags['file']}")
-        record["witness_blob"] = wb
+        record["witness_blob"] = ctx.get("witness_blob")
         blobs, recipe, werr = witness_evidence(repo, side, ctx["adapter"])
         if werr:
             return fail_record(70, werr)
@@ -1034,86 +1283,186 @@ def run_harness(flags, json_out, rest):
 
 
 # ---- pair check (comparison helper: reads two records, no cross-run state) ----
-PAIR_FIELDS = ("red", "expect", "dispatch_base", "witness_path", "witness_blob", "harness_blob",
-               "harness_sha256", "adapter_sha256", "witness_side_blobs", "witness_recipe_blobs",
+PAIR_FIELDS = ("red", "expect", "dispatch_base", "witness_path", "witness_blob",
+               "harness_blob", "harness_sha256", "adapter_sha256",
+               "dispatch_base_harness_blob", "dispatch_base_adapter_blob",
+               "dispatch_base_harness_sha256", "dispatch_base_adapter_sha256",
+               "witness_side_blobs", "witness_recipe_blobs", "expect_failure",
                "numTotalTests", "numPendingTests", "fullName", "outcome")
+REQUIRED_RECORD_KEYS = ("mode", "outcome", "stage", "harness_rc", "child_rc", "signal",
+                        "witness_side", "head", "red", "dispatch_base", "witness_blob",
+                        "harness_blob", "harness_sha256", "adapter_sha256",
+                        "dispatch_base_harness_blob", "dispatch_base_adapter_blob",
+                        "dispatch_base_harness_sha256", "dispatch_base_adapter_sha256",
+                        "witness_side_blobs", "witness_recipe_blobs", "witness_path", "fullName",
+                        "numTotalTests", "numPendingTests", "numPassedTests", "numFailedTests",
+                        "porcelain_empty", "tier", "repo_path")
+
+
+def repo_git_blob_bytes(repo, sha, rel):
+    if not repo or not SHA_RE.match(str(sha)):
+        return None
+    rc, data, _ = git_bytes(repo, "cat-file", "blob", f"{sha}:{rel}")
+    return data if rc == 0 else None
+
+
+def repo_git_obj(repo, sha, rel):
+    if not repo or not SHA_RE.match(str(sha)):
+        return None
+    rc, v, _ = git(repo, "rev-parse", f"{sha}:{rel}")
+    return v if rc == 0 and SHA_RE.match(v) else None
 
 
 def validate_witness_record(doc):
     errs = []
     if not isinstance(doc, dict):
         return ["record_not_object"]
+    for k in REQUIRED_RECORD_KEYS:
+        if k not in doc:
+            errs.append("missing:" + k)
     if doc.get("mode") != "witness":
         errs.append("mode")
     if doc.get("outcome") != "passed":
         errs.append("outcome")
     if doc.get("stage") != "run":
         errs.append("stage")
-    if doc.get("harness_rc") != 0:
+    if doc.get("porcelain_empty") is not True:
+        errs.append("porcelain_empty")
+    if doc.get("tier") not in ("light", "standard", "critical"):
+        errs.append("tier")
+    if not is_int(doc.get("harness_rc")) or doc.get("harness_rc") != 0:
         errs.append("harness_rc")
     side = doc.get("witness_side")
     if side not in ("red", "green"):
         errs.append("witness_side")
-    for k in ("head", "red", "dispatch_base", "witness_blob", "harness_blob"):
+    repo = doc.get("repo_path")
+    if not isinstance(repo, str) or not os.path.isabs(repo) or not os.path.isdir(repo):
+        errs.append("repo_path")
+        repo = None
+    for k in ("head", "red", "dispatch_base", "witness_blob", "harness_blob",
+              "dispatch_base_harness_blob", "dispatch_base_adapter_blob"):
         v = doc.get(k)
         if not isinstance(v, str) or not SHA_RE.match(v):
             errs.append("sha:" + k)
-    for k in ("adapter_sha256", "harness_sha256"):
+    for k in ("adapter_sha256", "harness_sha256",
+              "dispatch_base_harness_sha256", "dispatch_base_adapter_sha256"):
         v = doc.get(k)
         if not isinstance(v, str) or not HEX64_RE.match(v):
             errs.append("hex:" + k)
+    if not is_int(doc.get("child_rc")):
+        errs.append("child_rc")
+    if "signal" not in doc or doc.get("signal") is not None:
+        errs.append("signal")
     fp = doc.get("fullName")
     if not isinstance(fp, str) or not fp.strip():
         errs.append("fullName")
+    sc = doc.get("side")
+    if not isinstance(sc, str) or not SHA_RE.match(sc):
+        errs.append("side")
+    elif side == "red":
+        if doc.get("head") != doc.get("red") or sc != doc.get("red"):
+            errs.append("red_head")
+    elif side == "green":
+        e = doc.get("expect")
+        if not isinstance(e, str) or not SHA_RE.match(e):
+            errs.append("missing:expect")
+        elif doc.get("head") != e or sc != e:
+            errs.append("green_head")
+        if doc.get("red") == e:
+            errs.append("red_equals_expect")
+    if side == "red" and doc.get("expect") is not None and not (isinstance(doc.get("expect"), str) and SHA_RE.match(doc["expect"])):
+        errs.append("expect")
+    wp = doc.get("witness_path")
+    if not valid_rel_path(wp):
+        errs.append("witness_path")
+    ef = doc.get("expect_failure")
+    if not isinstance(ef, str) or not re.match(r"^\^Error: WITNESS:[A-Za-z0-9_.-]+: .+$", ef or ""):
+        errs.append("expect_failure")
     ws = doc.get("witness_side_blobs")
+    wr = doc.get("witness_recipe_blobs")
     if not isinstance(ws, dict) or not ws:
         errs.append("witness_side_blobs")
     else:
         for k, v in ws.items():
-            if (not isinstance(k, str) or not k or k.startswith("/") or ".." in k.split("/")
-                    or not isinstance(v, str) or not SHA_RE.match(v)):
+            if not valid_rel_path(k) or not isinstance(v, str) or not SHA_RE.match(v):
                 errs.append("witness_side_blobs:values")
                 break
-    wr = doc.get("witness_recipe_blobs")
     if not isinstance(wr, dict) or not wr:
         errs.append("witness_recipe_blobs")
     else:
         for k, v in wr.items():
-            if not isinstance(k, str) or not k or not isinstance(v, str) or not SHA_RE.match(v):
+            if not valid_rel_path(k) or not isinstance(v, str) or not SHA_RE.match(v):
                 errs.append("witness_recipe_blobs:values")
                 break
     counts = [doc.get(k) for k in ("numTotalTests", "numPendingTests", "numPassedTests", "numFailedTests")]
     if not all(is_int(v) for v in counts):
         errs.append("counts_type")
-    elif counts[0] != 1 or counts[1] != 0:
+    elif counts[0] != 1 or counts[1] != 0 or counts[2] + counts[3] != 1:
         errs.append("counts")
     if side == "red":
         if (not is_int(doc.get("numPassedTests")) or doc.get("numPassedTests") != 0
                 or not is_int(doc.get("numFailedTests")) or doc.get("numFailedTests") != 1):
             errs.append("red_counts")
-        if doc.get("child_rc") != 1 or doc.get("signal") is not None:
+        if doc.get("child_rc") != 1 or doc.get("head") != doc.get("red"):
             errs.append("red_child")
-        if doc.get("expect") is not None and not (isinstance(doc.get("expect"), str) and SHA_RE.match(doc["expect"])):
-            errs.append("expect")
-        if doc.get("head") != doc.get("red"):
-            errs.append("red_head")
+        first = doc.get("witness_first_line")
+        if not isinstance(first, str) or not isinstance(ef, str) or not first.startswith(ef[1:]):
+            errs.append("witness_first_line")
     elif side == "green":
         if (not is_int(doc.get("numPassedTests")) or doc.get("numPassedTests") != 1
                 or not is_int(doc.get("numFailedTests")) or doc.get("numFailedTests") != 0):
             errs.append("green_counts")
-        if doc.get("child_rc") != 0 or doc.get("signal") is not None:
+        if doc.get("child_rc") != 0:
             errs.append("green_child")
-        e = doc.get("expect")
-        if not isinstance(e, str) or not SHA_RE.match(e):
-            errs.append("missing:expect")
-        if doc.get("head") != e:
-            errs.append("green_head")
-        if doc.get("red") == e:
-            errs.append("red_equals_expect")
-    wp = doc.get("witness_path")
-    if (not isinstance(wp, str) or not wp or wp.startswith("/") or ".." in wp.split("/")
-            or wp != posixpath.normpath(wp)):
-        errs.append("witness_path")
+    # trusted expected manifest from the pinned red adapter and Git trees
+    red_sha, db = doc.get("red"), doc.get("dispatch_base")
+    if repo and SHA_RE.match(str(red_sha)) and SHA_RE.match(str(db)):
+        red_adapter = repo_git_blob_bytes(repo, red_sha, "pipeline.adapter.json")
+        if red_adapter is None:
+            errs.append("oracle:red_adapter")
+        else:
+            try:
+                adoc = json.loads(red_adapter.decode("utf-8"))
+                aerr = validate_adapter(adoc)
+            except Exception:
+                adoc, aerr = None, "unreadable"
+            if aerr:
+                errs.append("oracle:adapter_invalid")
+            else:
+                exp_side = set(adoc.get("witness_side_paths") or [])
+                exp_exec = set(adoc.get("witness_exec_paths") or [])
+                if isinstance(ws, dict) and set(ws.keys()) != exp_side:
+                    errs.append("witness_side_blobs:keys")
+                if isinstance(wr, dict) and set(wr.keys()) != exp_exec:
+                    errs.append("witness_recipe_blobs:keys")
+                side_sha = doc.get("head")
+                if isinstance(ws, dict) and isinstance(side_sha, str) and SHA_RE.match(side_sha):
+                    for k, v in ws.items():
+                        if repo_git_obj(repo, side_sha, k) != v:
+                            errs.append("witness_side_blobs:git")
+                            break
+                if isinstance(wr, dict) and isinstance(side_sha, str) and SHA_RE.match(side_sha):
+                    for k, v in wr.items():
+                        if repo_git_obj(repo, side_sha, k) != v:
+                            errs.append("witness_recipe_blobs:git")
+                            break
+                    if "scripts/gates.sh" in wr and wr.get("scripts/gates.sh") != doc.get("harness_blob"):
+                        errs.append("witness_recipe_blobs:harness_blob")
+        rh_bytes = repo_git_blob_bytes(repo, red_sha, "scripts/gates.sh")
+        if rh_bytes is None or sha256_bytes(rh_bytes) != doc.get("harness_sha256") or git_blob_sha1(rh_bytes) != doc.get("harness_blob"):
+            errs.append("harness_blob:red_tree")
+        for rel, bk, sk in (("scripts/gates.sh", "dispatch_base_harness_blob", "dispatch_base_harness_sha256"),
+                            ("pipeline.adapter.json", "dispatch_base_adapter_blob", "dispatch_base_adapter_sha256")):
+            b = repo_git_blob_bytes(repo, db, rel)
+            if b is None or git_blob_sha1(b) != doc.get(bk) or sha256_bytes(b) != doc.get(sk):
+                errs.append("base_pin:" + rel)
+        rc, _, _ = git(repo, "merge-base", "--is-ancestor", db, red_sha)
+        if rc != 0:
+            errs.append("dispatch_base:ancestry")
+        if side == "green":
+            rc, _, _ = git(repo, "merge-base", "--is-ancestor", red_sha, doc.get("expect") or "")
+            if rc != 0:
+                errs.append("red:ancestry")
     return sorted(set(errs))
 
 
@@ -1127,6 +1476,13 @@ def paircheck(a_path, b_path):
         print(json.dumps({"outcome": "harness_error", "refusal_reason": "unreadable_record"}))
         return 70
     errs = ["a:" + e for e in validate_witness_record(a)] + ["b:" + e for e in validate_witness_record(b)]
+    if isinstance(a, dict) and isinstance(b, dict):
+        ra, rb = a.get("repo_path"), b.get("repo_path")
+        ca = git(ra, "rev-parse", "--git-common-dir")[1] if isinstance(ra, str) else ""
+        cb = git(rb, "rev-parse", "--git-common-dir")[1] if isinstance(rb, str) else ""
+        if not (isinstance(ra, str) and isinstance(rb, str) and ca and cb
+                and os.path.realpath(os.path.join(ra, ca)) == os.path.realpath(os.path.join(rb, cb))):
+            errs.append("repo_mismatch")
     if errs:
         print(json.dumps({"outcome": "not_run", "errors": errs}))
         return 1
@@ -1240,15 +1596,16 @@ esac
     witness_sh = r'''#!/usr/bin/env bash
 if [ -n "${FIXTURE_WITNESS_MARKER:-}" ]; then printf 'w\n' >> "$FIXTURE_WITNESS_MARKER"; fi
 NAME='test/witness.spec.ts'
+AP="$(pwd -P)"
 ML='Error: WITNESS:f1: EXDEV: cross-device link\n    at Object.<anonymous> (test/witness.spec.ts:10:5)'
 ML2='Error: EXDEV: cross-device link\n    at setup'
-mkf() { printf '%s' "{\"numTotalTests\":1,\"numPendingTests\":0,\"numPassedTests\":0,\"numFailedTests\":1,\"success\":false,\"testResults\":[{\"name\":\"/repo/$1\",\"assertionResults\":[{\"fullName\":\"f1 witness\",\"status\":\"failed\",\"failureMessages\":[\"$2\"]}]}]}" > "$GATES_JSON_REPORT"; }
-mkp() { printf '%s' "{\"numTotalTests\":1,\"numPendingTests\":0,\"numPassedTests\":1,\"numFailedTests\":0,\"success\":true,\"testResults\":[{\"name\":\"/repo/test/witness.spec.ts\",\"assertionResults\":[{\"fullName\":\"f1 witness\",\"status\":\"passed\"$1}]}]}" > "$GATES_JSON_REPORT"; }
+mkf() { printf '%s' "{\"numTotalTests\":1,\"numPendingTests\":0,\"numPassedTests\":0,\"numFailedTests\":1,\"success\":false,\"testResults\":[{\"name\":\"$AP/$1\",\"status\":\"failed\",\"assertionResults\":[{\"fullName\":\"f1 witness\",\"status\":\"failed\",\"failureMessages\":[\"$2\"]}]}]}" > "$GATES_JSON_REPORT"; }
+mkp() { printf '%s' "{\"numTotalTests\":1,\"numPendingTests\":0,\"numPassedTests\":1,\"numFailedTests\":0,\"success\":true,\"testResults\":[{\"name\":\"$AP/test/witness.spec.ts\",\"status\":\"passed\",\"assertionResults\":[{\"fullName\":\"f1 witness\",\"status\":\"passed\"$1}]}]}" > "$GATES_JSON_REPORT"; }
 case "${FIXTURE_WITNESS:-red_match}" in
  red_match) mkf "$NAME" "$ML"; exit 1;;
  setup_err) mkf "$NAME" "$ML2"; exit 1;;
  unmatched) mkf "$NAME" 'Error: WITNESS:f1: quota exceeded'; exit 1;;
- bad_name) mkf 'test/other.spec.ts' "$ML"; exit 1;;
+ bad_name) mkf 'sub/test/witness.spec.ts' "$ML"; exit 1;;
  pass_at_red) mkp ',"failureMessages":[]'; exit 0;;
  green_pass) mkp ',"failureMessages":[]'; exit 0;;
  green_fail) mkf "$NAME" "$ML"; exit 1;;
@@ -1400,6 +1757,7 @@ esac
     newbranch("redrecipe", B)
     a_red = adapter_copy()
     a_red["modes"]["witness"] = {"command": ["bash", "bin/witness2.sh", "{file}"], "json_report": True}
+    a_red["witness_exec_paths"] = list(adapter["witness_exec_paths"]) + ["bin/witness2.sh"]
     write_adapter(a_red)
     writef("bin/witness2.sh", witness2_sh, 0o755)
     R2 = commit("red-only witness recipe")
@@ -1848,6 +2206,10 @@ def main():
         return r.code
     if flags.get("mode") == "selftest":
         return selftest(json_out)
+    argv, rcerr = resolve_invocation(flags, argv)
+    if rcerr:
+        print(json.dumps(preflight_doc("refused", "oracle_absent_at_base", rcerr)))
+        return rcerr
     if flags.get("mode") == "preflight":
         return run_preflight_entry(argv, flags)
     stage = os.environ.get("GATES_STAGE")
@@ -1862,18 +2224,31 @@ def main():
         stage = "execute"
     if stage == "preflight":
         try:
-            preflight(flags)
+            ctx = preflight(flags)
+            data, ehash = measure_entry()
+            if (data is None or ehash != ctx["base_harness_sha256"]
+                    or git_blob_sha1(data) != ctx["base_harness_blob"]):
+                raise Refusal(70, "entry_not_dispatch_base")
+            doc = {
+                "outcome": "passed", "stage": "preflight", "mode": flags["mode"],
+                "tier": flags.get("tier"), "dispatch_base": ctx["db"],
+                "side": ctx["side"], "red": ctx.get("red"), "expect": ctx.get("expect"),
+                "entry_sha256": ehash, "entry_blob": ctx["base_harness_blob"],
+                "base_harness_blob": ctx["base_harness_blob"],
+                "base_harness_sha256": ctx["base_harness_sha256"],
+                "base_adapter_blob": ctx["base_adapter_blob"],
+                "base_adapter_sha256": ctx["base_adapter_sha256"],
+            }
+            print(json.dumps(with_exec(doc)))
+            return 0
         except Refusal as r:
             out = "harness_error" if r.code == 70 else "refused"
             print(json.dumps(with_exec(preflight_doc(out, r.reason, r.code))))
             return r.code
-        doc = with_exec({"outcome": "passed", "stage": "preflight", "mode": flags["mode"]})
-        print(json.dumps(doc))
-        return 0
     return run_harness(flags, json_out, rest)
 
 
 if __name__ == "__main__":
     sys.exit(main())
 __GATES_PY__
-GATES_PY_TMP="$_tmp" GATES_SELF="$GATES_SELF" exec python3 "$_tmp" "$@"
+GATES_PY_TMP="$_tmp" GATES_SELF="$0" exec python3 "$_tmp" "$@"

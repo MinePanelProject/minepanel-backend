@@ -242,6 +242,10 @@
   "witness_exec_paths": [
     "scripts/gates.sh",
     "pipeline.adapter.json",
-    "scripts/gates-e2e.sh"
+    "scripts/gates-e2e.sh",
+    "package.json",
+    "bun.lock",
+    "tsconfig.json",
+    "test/jest-e2e.json"
   ]
 }
