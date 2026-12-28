@@ -16,5 +16,6 @@ pub mod probe;
 pub mod protocol;
 pub mod quota;
 pub mod stage;
+pub mod storage_probe;
 pub mod store;
 pub mod verify;

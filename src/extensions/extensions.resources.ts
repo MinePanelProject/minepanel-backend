@@ -175,9 +175,66 @@ const isNonNegative = (value: number): boolean =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
 /**
+ * Measured storage counters (design §4): host free bytes/free inodes of the
+ * filesystem holding the extension state, and the used bytes/inodes of the
+ * enrolled project (per-server private store plus the profile loader tree).
+ */
+export interface ExtensionStorageCounters {
+  readonly hostFreeBytes: number;
+  readonly hostFreeInodes: number;
+  readonly projectUsedBytes: number;
+  readonly projectUsedInodes: number;
+}
+
+export type ExtensionStorageFloorRefusal =
+  | 'PROJECT_QUOTA'
+  | 'PROJECT_INODE_QUOTA'
+  | 'HOST_DISK_FLOOR'
+  | 'HOST_INODE_FLOOR';
+
+export type ExtensionStorageFloorDecision =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reasons: readonly ExtensionStorageFloorRefusal[] };
+
+/**
+ * Design §4 storage floors and project quota, from measured counters. The
+ * reserve inside the project (≥16 MiB / 64 inodes) is excluded from the usable
+ * budget; pending, retained, displaced and orphan bytes all count. The host
+ * floor is `max(existing disk floor, 1 GiB)` and ≥1,024 free inodes. A counter
+ * that is not a non-negative safe integer refuses closed.
+ */
+export const evaluateExtensionStorageFloors = (
+  counters: ExtensionStorageCounters,
+  hostFloorBytes: number = EXTENSIONS_HOST_MIN_FREE_BYTES,
+): ExtensionStorageFloorDecision => {
+  const fields = [
+    counters.hostFreeBytes,
+    counters.hostFreeInodes,
+    counters.projectUsedBytes,
+    counters.projectUsedInodes,
+    hostFloorBytes,
+  ];
+  if (!fields.every(isNonNegative)) return { ok: false, reasons: ['PROJECT_QUOTA'] };
+  const reasons: ExtensionStorageFloorRefusal[] = [];
+  if (counters.projectUsedBytes + EXTENSIONS_PROJECT_RESERVE_BYTES > EXTENSIONS_PROJECT_MAX_BYTES) {
+    reasons.push('PROJECT_QUOTA');
+  }
+  if (
+    counters.projectUsedInodes + EXTENSIONS_PROJECT_RESERVE_INODES >
+    EXTENSIONS_PROJECT_MAX_INODES
+  ) {
+    reasons.push('PROJECT_INODE_QUOTA');
+  }
+  if (counters.hostFreeBytes < hostFloorBytes) reasons.push('HOST_DISK_FLOOR');
+  if (counters.hostFreeInodes < EXTENSIONS_HOST_MIN_FREE_INODES) reasons.push('HOST_INODE_FLOOR');
+  return reasons.length === 0 ? { ok: true } : { ok: false, reasons };
+};
+
+/**
  * Gate A resource/quota seam (design §4 pilot ceilings). Pending, retained,
  * displaced and orphan bytes count; there is no credit for old bytes before
- * safe removal and no free-space-only fallback.
+ * safe removal and no free-space-only fallback. The four storage counters are
+ * evaluated by the shared {@link evaluateExtensionStorageFloors} rule.
  */
 export const evaluateExtensionResourceBudget = (
   input: ExtensionResourceInput,
@@ -212,14 +269,13 @@ export const evaluateExtensionResourceBudget = (
   if (input.largestEntryBytes > EXTENSIONS_MAX_ENTRY_BYTES) reasons.push('ENTRY_SIZE');
   if (input.zipEntries > EXTENSIONS_MAX_ZIP_ENTRIES) reasons.push('ZIP_ENTRY_CAP');
   if (input.descriptorBytes > EXTENSIONS_MAX_DESCRIPTOR_BYTES) reasons.push('DESCRIPTOR_SIZE');
-  if (input.projectUsedBytes + EXTENSIONS_PROJECT_RESERVE_BYTES > EXTENSIONS_PROJECT_MAX_BYTES) {
-    reasons.push('PROJECT_QUOTA');
-  }
-  if (input.projectUsedInodes + EXTENSIONS_PROJECT_RESERVE_INODES > EXTENSIONS_PROJECT_MAX_INODES) {
-    reasons.push('PROJECT_INODE_QUOTA');
-  }
-  if (input.hostFreeBytes < EXTENSIONS_HOST_MIN_FREE_BYTES) reasons.push('HOST_DISK_FLOOR');
-  if (input.hostFreeInodes < EXTENSIONS_HOST_MIN_FREE_INODES) reasons.push('HOST_INODE_FLOOR');
+  const storage = evaluateExtensionStorageFloors({
+    hostFreeBytes: input.hostFreeBytes,
+    hostFreeInodes: input.hostFreeInodes,
+    projectUsedBytes: input.projectUsedBytes,
+    projectUsedInodes: input.projectUsedInodes,
+  });
+  if (!storage.ok) reasons.push(...storage.reasons);
   if (input.activeWorkers >= EXTENSIONS_WORKER_LANES) reasons.push('WORKER_LANE');
   if (input.admittedOperationsToday >= EXTENSIONS_DAILY_OPERATIONS) {
     reasons.push('DAILY_OPERATION_CAP');

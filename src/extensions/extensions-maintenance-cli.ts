@@ -41,6 +41,7 @@ import {
   runExtensionsMaintenance,
 } from './extensions-maintenance-runner';
 import { ExtensionsPrestartService } from './extensions-prestart.service';
+import { ExtensionsStorageProbeService } from './extensions-storage-probe.service';
 import { ExtensionsWorkerService } from './extensions-worker.service';
 
 export interface ExtensionsMaintenanceCliIo {
@@ -138,6 +139,7 @@ export const buildExtensionsMaintenanceModule = (boot: ExtensionsBootSnapshot): 
     ExtensionsD8Service,
     ExtensionsInspectorService,
     ExtensionsPrestartService,
+    ExtensionsStorageProbeService,
     ExtensionsWorkerService,
     ExtensionsEffectService,
   ],

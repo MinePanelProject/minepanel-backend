@@ -47,6 +47,7 @@ const INSTALLATION_ID = 'gate-b-installation';
 const CONTAINER_ID = 'a'.repeat(64);
 const SECOND_CONTAINER_ID = 'b'.repeat(64);
 const PRIVATE_CONTAINER_ID = 'c'.repeat(64);
+const HELPER_IMAGE = `ghcr.io/minepanelproject/minepanel-fs-helper@sha256:${'d'.repeat(64)}`;
 const PROFILE = {
   provider: 'paper',
   minecraftVersion: '1.21.1',
@@ -113,9 +114,17 @@ interface FixtureCatalog {
 interface BuiltApp {
   readonly app: INestApplication;
   readonly snapshot: ExtensionsBootSnapshot;
+  readonly probeState: ProbeHelperState;
   readonly resetSpies: () => void;
   readonly expectDbAndDockerSilent: () => void;
   readonly expectNoNetwork: () => void;
+  readonly helperCommands: () => string[];
+}
+
+/** Mutable storage-probe helper outcome for the bounded design §4 probe. */
+interface ProbeHelperState {
+  refusal: string | null;
+  receipt: Record<string, unknown> | null;
 }
 
 describe('Item 14 Gate B operation admission (PostgreSQL 16 e2e, runtime roles)', () => {
@@ -154,6 +163,9 @@ describe('Item 14 Gate B operation admission (PostgreSQL 16 e2e, runtime roles)'
       ENCRYPTION_KEY: '0'.repeat(64),
       SETUP_TOKEN: 'extensions-gate-b-e2e-setup-token',
       MC_DATA_PATH: os.tmpdir(),
+      MC_DATA_BIND_SOURCE: os.tmpdir(),
+      SERVER_EXTENSIONS_STATE_DIR: os.tmpdir(),
+      EXTENSIONS_INSPECTOR_IMAGE: HELPER_IMAGE,
       MIN_FREE_DISK_MB: '1',
     });
     const ownership = { canAdmit: () => true, ownerEpoch: 1 };
@@ -172,11 +184,101 @@ describe('Item 14 Gate B operation admission (PostgreSQL 16 e2e, runtime roles)'
       start: jest.fn().mockResolvedValue(undefined),
       remove: jest.fn().mockResolvedValue(undefined),
     };
+    const probeState: ProbeHelperState = { refusal: null, receipt: null };
+    const helperCommands: string[] = [];
+    const helperContainers = new Map<
+      string,
+      {
+        readonly image: string;
+        readonly labels: Record<string, string>;
+        readonly mounts: Array<{ source: string; destination: string; rw: boolean }>;
+        readonly logs: string;
+        readonly exitCode: number;
+      }
+    >();
+    let helperCounter = 0;
+    const parseBind = (bind: string): { source: string; destination: string; rw: boolean } => {
+      const first = bind.indexOf(':');
+      const last = bind.lastIndexOf(':');
+      return {
+        source: bind.slice(0, first),
+        destination: bind.slice(first + 1, last),
+        rw: bind.slice(last + 1) === 'rw',
+      };
+    };
+    const envMap = (env: string[] | undefined): Record<string, string> => {
+      const map: Record<string, string> = {};
+      for (const entry of env ?? []) {
+        const index = entry.indexOf('=');
+        if (index > 0) map[entry.slice(0, index)] = entry.slice(index + 1);
+      }
+      return map;
+    };
+    const helperObject = (id: string) => {
+      const helper = helperContainers.get(id);
+      if (helper === undefined) return null;
+      return {
+        start: jest.fn(async () => undefined),
+        wait: jest.fn(async () => ({ StatusCode: helper.exitCode })),
+        logs: jest.fn(async () => Buffer.from(helper.logs, 'utf8')),
+        remove: jest.fn(async () => {
+          helperContainers.delete(id);
+        }),
+        inspect: jest.fn(async () => ({
+          Id: id,
+          Config: { Image: helper.image, Labels: helper.labels },
+          Mounts: helper.mounts.map((mount) => ({
+            Type: 'bind',
+            Source: mount.source,
+            Destination: mount.destination,
+            RW: mount.rw,
+          })),
+          State: {
+            Status: 'exited',
+            Running: false,
+            StartedAt: '2026-01-01T00:00:00.000000000Z',
+            Pid: 0,
+            ExitCode: helper.exitCode,
+          },
+        })),
+      };
+    };
     const dockerode = {
       ping: jest.fn().mockResolvedValue(true),
       info: jest.fn().mockResolvedValue({ MemTotal: 16 * 1024 ** 3, NCPU: 4 }),
       listContainers: jest.fn().mockResolvedValue([]),
-      getContainer: jest.fn().mockReturnValue(containerDouble),
+      createContainer: jest.fn(async (spec: Record<string, unknown>) => {
+        helperCounter += 1;
+        const id = `probe-helper-${helperCounter}`;
+        const cmd = (spec.Cmd ?? []) as string[];
+        const env = envMap(spec.Env as string[] | undefined);
+        const hostConfig = (spec.HostConfig ?? {}) as { Binds?: string[] };
+        helperCommands.push(cmd.join(' '));
+        const refused = probeState.refusal !== null;
+        const receipt = JSON.stringify({
+          version: 1,
+          status: 'OK',
+          policy: env.FS_STORAGE_PROBE_POLICY,
+          serverId: env.FS_STORAGE_PROBE_SERVER_ID,
+          hostFreeBytes: 2 * 1024 * 1024 * 1024,
+          hostFreeInodes: 4096,
+          projectUsedBytes: 1024,
+          projectUsedInodes: 4,
+          loaderEntries: 1,
+          ...probeState.receipt,
+        });
+        helperContainers.set(id, {
+          image: String(spec.Image ?? ''),
+          labels: { ...((spec.Labels ?? {}) as Record<string, string>) },
+          mounts: (hostConfig.Binds ?? []).map(parseBind),
+          logs: refused
+            ? `${JSON.stringify({ version: 1, status: 'REFUSED', reason: probeState.refusal })}\n`
+            : `${receipt}\n`,
+          exitCode: refused ? 1 : 0,
+        });
+        return { id };
+      }),
+      getContainer: jest.fn((id: string) => helperObject(id) ?? containerDouble),
     };
     const moduleRef = await Test.createTestingModule({
       imports: [
@@ -246,7 +348,9 @@ describe('Item 14 Gate B operation admission (PostgreSQL 16 e2e, runtime roles)'
     return {
       app,
       snapshot,
+      probeState,
       resetSpies,
+      helperCommands: () => [...helperCommands],
       expectDbAndDockerSilent: () => {
         for (const spy of [...dbSpies, ...dockerSpies]) expect(spy).not.toHaveBeenCalled();
       },
@@ -968,6 +1072,46 @@ describe('Item 14 Gate B operation admission (PostgreSQL 16 e2e, runtime roles)'
         }
       }
     }
+  });
+
+  it('refuses admission with 422/503 when the storage probe fails the floor/quota or cannot measure', async () => {
+    const revision = await currentRevision();
+    const auditCount = async (): Promise<number> => {
+      const rows = await ownerSql<{ count: number }[]>`
+        SELECT count(*)::int AS count FROM audit_log WHERE action LIKE 'server.extension.%'
+      `;
+      return Number(rows[0]?.count ?? 0);
+    };
+    const auditsBefore = await auditCount();
+    writesOnApp.app.get(ExtensionsReadBudget).reset();
+    writesOnApp.probeState.receipt = { projectUsedBytes: 512 * 1024 * 1024 };
+    const quota = await postOperation(writesOnApp.app, {
+      idempotencyKey: uuid(),
+      ifMatch: `"${revision}"`,
+    });
+    expect(quota.status).toBe(422);
+    expect(quota.body).toMatchObject({ statusCode: 422, error: 'InsufficientResources' });
+    expect(quota.body.requestId).toEqual(expect.any(String));
+    expect(writesOnApp.helperCommands()).toEqual(['storage-probe']);
+    writesOnApp.probeState.receipt = null;
+
+    writesOnApp.app.get(ExtensionsReadBudget).reset();
+    writesOnApp.probeState.refusal = 'COUNTERS_UNSUPPORTED';
+    const unmeasurable = await postOperation(writesOnApp.app, {
+      idempotencyKey: uuid(),
+      ifMatch: `"${revision}"`,
+    });
+    expect(unmeasurable.status).toBe(503);
+    expect(unmeasurable.body).toMatchObject({ statusCode: 503, error: 'ExtensionUnavailable' });
+    expect(writesOnApp.helperCommands()).toEqual(['storage-probe', 'storage-probe']);
+    writesOnApp.probeState.refusal = null;
+
+    // Both refusals are pre-admission: no operation row and no new audit row.
+    const count = await ownerSql<{ count: number }[]>`
+      SELECT count(*)::int AS count FROM server_extension_operations
+    `;
+    expect(count[0]?.count).toBe(0);
+    expect(await auditCount()).toBe(auditsBefore);
   });
 
   it('returns 409 busy for active-target, active-actor/worker-slot and non-stopped target', async () => {

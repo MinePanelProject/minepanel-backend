@@ -9,11 +9,7 @@ import {
   resolveExtensionsBootSnapshot,
 } from './extensions.config';
 import { ExtensionDomainError } from './extensions.errors';
-import {
-  EXTENSIONS_HOST_MIN_FREE_BYTES,
-  EXTENSIONS_HOST_MIN_FREE_INODES,
-  evaluateExtensionResourceBudget,
-} from './extensions.resources';
+import { evaluateExtensionResourceBudget } from './extensions.resources';
 import { type ExtensionAuthorizedCaller, ExtensionsService } from './extensions.service';
 import type { ExtensionCatalogRelease } from './extensions-control';
 import type {
@@ -46,6 +42,7 @@ import {
   parseExtensionPrestartBindSource,
 } from './extensions-prestart';
 import { ExtensionsPrestartService } from './extensions-prestart.service';
+import { ExtensionsStorageProbeService } from './extensions-storage-probe.service';
 import {
   EXTENSION_ACTIONS,
   type ExtensionAction,
@@ -186,6 +183,7 @@ export class ExtensionsEffectService {
     private readonly custody: ExtensionsCustodyService,
     private readonly inspector: ExtensionsInspectorService,
     private readonly prestart: ExtensionsPrestartService,
+    private readonly storageProbe: ExtensionsStorageProbeService,
     @Optional()
     @Inject(EXTENSIONS_BOOT_SNAPSHOT)
     boot?: ExtensionsBootSnapshot,
@@ -294,7 +292,12 @@ export class ExtensionsEffectService {
       return fail('recheck', 'BACKUP_REQUIRED', settled);
     }
 
-    const budget = await this.checkQuotaBudget(lease, nextItems, nextRelease.bytes);
+    const budget = await this.checkQuotaBudget(
+      lease,
+      nextItems,
+      nextRelease.bytes,
+      context.provider,
+    );
     if (budget !== null) {
       const settled = await this.failPreEffectLease(lease, budget);
       return fail('quota', budget, settled);
@@ -672,21 +675,25 @@ export class ExtensionsEffectService {
   }
 
   /**
-   * Effect-time resource budget (design §4). Enforces only the DB-countable
-   * host ceilings: enrolled servers, slots, active JARs, the 32 MiB JAR cap
-   * and the host worker lane. Nothing here measures the host filesystem:
-   * there is no statfs/inode probe, so `projectUsed*` and `hostFree*` are
-   * passed at the floor and the project quota and host disk/inode floors are
-   * NOT enforced at admission or effect time. Artifact-expanded, entry, ZIP
-   * and descriptor caps are enforced at inspection/intake, and the loader
-   * entry ceiling is enforced by the prestart helper scan of the live loader
-   * directory (`prestart` refusal `LIVE_ENTRY_CAP` / 256 entries), not by
-   * this budget, so `loaderEntries` is left unmeasured here.
+   * Effect-time resource budget (design §4). The DB-countable ceilings
+   * (enrolled servers, slots, active JARs, the 32 MiB JAR cap and the host
+   * worker lane) are checked together with measured storage counters: the
+   * bounded read-only `storage-probe` helper reports the host free bytes and
+   * free inodes of the extension state filesystem and the used bytes/inodes of
+   * the per-server project (private store plus loader tree), and the shared
+   * floor rule applies the host floor and the 512 MiB / 4,096 inode project
+   * quota with the 16 MiB / 64 inode evidence reserve. Counters are never
+   * passed at the floor: a probe that cannot measure refuses
+   * `PROBE_UNAVAILABLE` pre-effect (never an "assume ok"). Artifact-expanded,
+   * entry, ZIP and descriptor caps are enforced at inspection/intake; the
+   * measured top-level loader entries are checked against the ≤256 ceiling
+   * here and the live tree is scanned again by the prestart verifier.
    */
   private async checkQuotaBudget(
     lease: ExtensionWorkerLease,
     nextItems: readonly ExtensionSlotSnapshot[],
     jarBytes: number,
+    provider: 'paper' | 'fabric',
   ): Promise<ExtensionOperationReason | null> {
     let counters: EffectCounterRow | undefined;
     try {
@@ -705,21 +712,30 @@ export class ExtensionsEffectService {
     } catch {
       return 'CATALOG_UNAVAILABLE';
     }
+    const probe = await this.storageProbe.check({
+      serverId: lease.serverId,
+      operationId: lease.operationId,
+      provider,
+    });
+    if (!probe.ok) {
+      if (probe.reason === 'INSUFFICIENT_RESOURCES') return 'INSUFFICIENT_RESOURCES';
+      return 'PROBE_UNAVAILABLE';
+    }
     const enabled = nextItems.filter((item) => item.state === 'enabled').length;
     const decision = evaluateExtensionResourceBudget({
       enrolledServers: Number(counters?.enrolledServers ?? 0),
       slots: nextItems.length,
       activeJars: enabled,
-      loaderEntries: 0,
+      loaderEntries: probe.loaderEntries,
       jarBytes,
       expandedBytes: 0,
       largestEntryBytes: 0,
       zipEntries: 0,
       descriptorBytes: 0,
-      projectUsedBytes: 0,
-      projectUsedInodes: 0,
-      hostFreeBytes: EXTENSIONS_HOST_MIN_FREE_BYTES,
-      hostFreeInodes: EXTENSIONS_HOST_MIN_FREE_INODES,
+      projectUsedBytes: probe.counters.projectUsedBytes,
+      projectUsedInodes: probe.counters.projectUsedInodes,
+      hostFreeBytes: probe.counters.hostFreeBytes,
+      hostFreeInodes: probe.counters.hostFreeInodes,
       activeWorkers: Number(counters?.activeWorkers ?? 0),
       admittedOperationsToday: 0,
     });

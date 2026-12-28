@@ -104,6 +104,7 @@ export const EXTENSION_DISPATCH_REFUSALS = [
   'TARGET_BUSY',
   'WORKER_LANE',
   'INSUFFICIENT_RESOURCES',
+  'PROBE_UNAVAILABLE',
 ] as const;
 export type ExtensionDispatchRefusal = (typeof EXTENSION_DISPATCH_REFUSALS)[number];
 
@@ -122,6 +123,7 @@ const SETTLEABLE_REFUSAL_REASONS = {
   TARGET_BUSY: 'TARGET_BUSY',
   WORKER_LANE: 'WORKER_LANE',
   INSUFFICIENT_RESOURCES: 'INSUFFICIENT_RESOURCES',
+  PROBE_UNAVAILABLE: 'PROBE_UNAVAILABLE',
 } as const satisfies Partial<Record<ExtensionDispatchRefusal, ExtensionOperationReason>>;
 
 /**

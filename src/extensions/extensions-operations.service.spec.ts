@@ -70,12 +70,14 @@ interface ServiceDoubles {
   readonly refreshVerify: jest.Mock;
   readonly auditRecord: jest.Mock;
   readonly eventEmit: jest.Mock;
+  readonly storageProbeCheck: jest.Mock;
 }
 
 const buildService = (
   writesEnabled: boolean,
   replayRows: unknown[] = [],
   d8Double?: { verifyTransitionBackup: jest.Mock },
+  probeCheck?: jest.Mock,
 ): ServiceDoubles => {
   const authorize = jest.fn();
   const resolveContext = jest.fn();
@@ -87,6 +89,18 @@ const buildService = (
   const auditRecord = jest.fn();
   const eventEmit = jest.fn();
   const assertTargetIdleInTx = jest.fn();
+  const storageProbeCheck =
+    probeCheck ??
+    jest.fn().mockResolvedValue({
+      ok: true,
+      counters: {
+        hostFreeBytes: 2 * 1024 * 1024 * 1024,
+        hostFreeInodes: 4_096,
+        projectUsedBytes: 1_024,
+        projectUsedInodes: 4,
+      },
+      loaderEntries: 0,
+    });
   const extensionsDouble = {
     authorizeAdminCaller: authorize,
     resolveMutationContext: resolveContext,
@@ -108,6 +122,9 @@ const buildService = (
   const admissionDouble = { assertTargetIdleInTx };
   // SAFETY: the test double implements RconAdmissionService.assertTargetIdleInTx.
   const admission = admissionDouble as never;
+  const probeDouble = { check: storageProbeCheck };
+  // SAFETY: the test double implements ExtensionsStorageProbeService.check.
+  const probe = probeDouble as never;
   const service = new ExtensionsOperationsService(
     db,
     new ConfigService({}),
@@ -119,6 +136,7 @@ const buildService = (
     boot(writesEnabled),
     undefined,
     d8Double as never,
+    probe,
   );
   return {
     service,
@@ -129,6 +147,7 @@ const buildService = (
     refreshVerify,
     auditRecord,
     eventEmit,
+    storageProbeCheck,
   };
 };
 
@@ -446,6 +465,105 @@ describe('Gate B operation admission ordering', () => {
     expect(extensionWorkerSlotKey('install-1')).toMatch(/^[0-9a-f]{64}$/u);
     expect(extensionWorkerSlotKey('install-1')).toBe(extensionWorkerSlotKey('install-1'));
     expect(extensionWorkerSlotKey('install-1')).not.toBe(extensionWorkerSlotKey('install-2'));
+  });
+
+  it('refuses admission before any write when the storage probe fails the floor/quota or cannot measure', async () => {
+    const serverId = uuid();
+    const packageId = uuid();
+    const releaseId = uuid();
+    const profile = {
+      provider: 'paper' as const,
+      minecraftVersion: '1.21.1',
+      loaderVersion: 'paper-133',
+      jvmVersion: 'jdk-25.0.4+7',
+      image:
+        'itzg/minecraft-server:2026.8.2@sha256:efa878ddb49cf5251b2e5f2ad71b08fd2f7236c1f7907433f6697258b31d2ce4',
+      platform: 'linux/arm64',
+    };
+    const inventoryRevision = sha('current');
+    const context = {
+      provider: 'paper' as const,
+      profile,
+      enrollmentId: uuid(),
+      bindingGeneration: 'gen-1',
+      setRevision: sha('set'),
+      inventoryRevision,
+      catalogSha256: sha('catalog'),
+      catalogReleases: [
+        {
+          releaseId,
+          packageId,
+          serverIds: [serverId],
+          loaderIds: ['fixture-plugin'],
+          profile,
+          version: '1.0.0',
+          bytes: 1024,
+          sha256: sha('release-bytes'),
+          requires: [],
+          conflicts: [],
+          provenance: 'operator-vetted',
+          license: 'MIT',
+        },
+      ],
+      items: [],
+      hostRecord: {},
+      targetContainerId: 'a'.repeat(64),
+      installationId: 'install-1',
+    };
+    const admitInput = {
+      serverId,
+      userId: uuid(),
+      request: {
+        idempotencyKey: uuid(),
+        inventoryRevision,
+        action: 'install' as const,
+        packageId,
+        releaseId,
+        confirm: true as const,
+      },
+      refreshToken: 'refresh',
+      requestId: 'unit-request-id',
+    };
+    const refusing = async (reason: string) => {
+      const doubles = buildService(
+        true,
+        [],
+        undefined,
+        jest.fn().mockResolvedValue({ ok: false, reason }),
+      );
+      doubles.authorize.mockResolvedValue({
+        provider: 'PAPER',
+        version: '1.21.1',
+        status: 'STOPPED',
+        containerId: 'a'.repeat(64),
+      });
+      doubles.resolveContext.mockResolvedValue(context);
+      return doubles;
+    };
+
+    const quota = await refusing('INSUFFICIENT_RESOURCES');
+    await expect(quota.service.admit(admitInput)).rejects.toMatchObject({
+      statusCode: 422,
+      code: 'InsufficientResources',
+    });
+    expect(quota.transaction).not.toHaveBeenCalled();
+    expect(quota.storageProbeCheck).toHaveBeenCalledWith(
+      expect.objectContaining({ serverId, provider: 'paper' }),
+    );
+
+    const unmeasurable = await refusing('PROBE_UNAVAILABLE');
+    await expect(unmeasurable.service.admit(admitInput)).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'ExtensionUnavailable',
+    });
+    expect(unmeasurable.transaction).not.toHaveBeenCalled();
+
+    const writesOff = await refusing('WRITES_DISABLED');
+    await expect(writesOff.service.admit(admitInput)).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'ExtensionUnavailable',
+    });
+    expect(writesOff.transaction).not.toHaveBeenCalled();
   });
 
   it('gates update/remove/rollback admission on the verified backup receipt and fails closed', async () => {

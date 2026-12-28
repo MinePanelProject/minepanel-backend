@@ -185,6 +185,17 @@ interface BuildOptions {
   readonly inspectError?: Error;
   readonly boundary?: ExtensionEffectBoundaryResult;
   readonly scan?: () => Promise<{ entries: number; rootDevice: string; rootInode: string }>;
+  readonly storageProbe?: {
+    readonly ok: boolean;
+    readonly reason?: string;
+    readonly counters?: {
+      readonly hostFreeBytes: number;
+      readonly hostFreeInodes: number;
+      readonly projectUsedBytes: number;
+      readonly projectUsedInodes: number;
+    };
+    readonly loaderEntries?: number;
+  };
 }
 
 const chunkText = (chunk: unknown): string => {
@@ -370,6 +381,19 @@ const buildEffect = (options: BuildOptions = {}) => {
   const custodyService = { run: custodyRun, runPublish };
   const inspectorService = { inspectSealedSlot };
   const prestart = { scanEffectTree };
+  const storageProbeCheck = jest.fn().mockResolvedValue(
+    options.storageProbe ?? {
+      ok: true,
+      counters: {
+        hostFreeBytes: 2 * 1024 * 1024 * 1024,
+        hostFreeInodes: 4_096,
+        projectUsedBytes: 1_024,
+        projectUsedInodes: 4,
+      },
+      loaderEntries: 1,
+    },
+  );
+  const storageProbe = { check: storageProbeCheck };
   const configService = new ConfigService({
     MC_DATA_BIND_SOURCE: '/srv/mc-data',
     SERVER_EXTENSIONS_STATE_DIR: STATE_ROOT,
@@ -386,6 +410,8 @@ const buildEffect = (options: BuildOptions = {}) => {
   const inspectorDouble = inspectorService as never;
   // SAFETY: the double implements the post-effect scan boundary.
   const prestartDouble = prestart as never;
+  // SAFETY: the double implements the single storage-probe check the effect calls.
+  const storageProbeDouble = storageProbe as never;
   const service = new ExtensionsEffectService(
     dbDouble,
     configService,
@@ -394,6 +420,7 @@ const buildEffect = (options: BuildOptions = {}) => {
     custodyDouble,
     inspectorDouble,
     prestartDouble,
+    storageProbeDouble,
     boot(options.writesEnabled ?? true),
   );
   return {
@@ -414,6 +441,7 @@ const buildEffect = (options: BuildOptions = {}) => {
     runPublish,
     inspectSealedSlot,
     scanEffectTree,
+    storageProbeCheck,
   };
 };
 
@@ -724,6 +752,68 @@ describe('Gate B effect dispatch (unit)', () => {
     expect(result).toMatchObject({ ok: false, refusal: 'INSUFFICIENT_RESOURCES' });
     expect(harness.failPreEffect).toHaveBeenCalledWith(lease(), 'INSUFFICIENT_RESOURCES');
     expect(harness.custodyRun).not.toHaveBeenCalled();
+    expect(harness.runPublish).not.toHaveBeenCalled();
+    expect(harness.scanEffectTree).not.toHaveBeenCalled();
+  });
+
+  it('refuses pre-effect when the measured storage probe fails the host floor or project quota', async () => {
+    const floor = buildEffect({
+      storageProbe: { ok: false, reason: 'INSUFFICIENT_RESOURCES' },
+    });
+    const floorResult = await floor.service.executeOperation(OPERATION_ID);
+    expect(floorResult).toMatchObject({
+      ok: false,
+      stage: 'quota',
+      refusal: 'INSUFFICIENT_RESOURCES',
+    });
+    expect(floor.failPreEffect).toHaveBeenCalledWith(lease(), 'INSUFFICIENT_RESOURCES');
+    expect(floor.custodyRun).not.toHaveBeenCalled();
+    expect(floor.inspectSealedSlot).not.toHaveBeenCalled();
+    expect(floor.runPublish).not.toHaveBeenCalled();
+
+    const measured = buildEffect({
+      storageProbe: {
+        ok: true,
+        counters: {
+          hostFreeBytes: 2 * 1024 * 1024 * 1024,
+          hostFreeInodes: 4_096,
+          projectUsedBytes: 512 * 1024 * 1024 - 1_024,
+          projectUsedInodes: 8,
+        },
+        loaderEntries: 1,
+      },
+    });
+    const measuredResult = await measured.service.executeOperation(OPERATION_ID);
+    // The probe is healthy but its measured project bytes plus the 16 MiB
+    // evidence reserve exceed the 512 MiB per-server quota: the counters reach
+    // the shared budget instead of being passed at the floor.
+    expect(measuredResult).toMatchObject({
+      ok: false,
+      stage: 'quota',
+      refusal: 'INSUFFICIENT_RESOURCES',
+    });
+    expect(measured.custodyRun).not.toHaveBeenCalled();
+    expect(measured.storageProbeCheck).toHaveBeenCalledWith({
+      serverId: SERVER_ID,
+      operationId: OPERATION_ID,
+      provider: 'paper',
+    });
+  });
+
+  it('refuses pre-effect with PROBE_UNAVAILABLE when the storage probe cannot measure', async () => {
+    const harness = buildEffect({
+      storageProbe: { ok: false, reason: 'PROBE_UNAVAILABLE' },
+    });
+    const result = await harness.service.executeOperation(OPERATION_ID);
+    expect(result).toMatchObject({
+      ok: false,
+      stage: 'quota',
+      refusal: 'PROBE_UNAVAILABLE',
+      state: 'FAILED',
+    });
+    expect(harness.failPreEffect).toHaveBeenCalledWith(lease(), 'PROBE_UNAVAILABLE');
+    expect(harness.custodyRun).not.toHaveBeenCalled();
+    expect(harness.inspectSealedSlot).not.toHaveBeenCalled();
     expect(harness.runPublish).not.toHaveBeenCalled();
     expect(harness.scanEffectTree).not.toHaveBeenCalled();
   });

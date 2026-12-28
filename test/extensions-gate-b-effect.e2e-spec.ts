@@ -112,6 +112,10 @@ interface HelperResponderState {
   inspectRefusal: string | null;
   /** Override for the post-effect prestart scan outcome. */
   scanRefusal: string | null;
+  /** Override for the bounded storage-probe helper receipt (design §4). */
+  probeReceipt: Record<string, unknown> | null;
+  /** Override for the storage-probe helper refusal code. */
+  probeRefusal: string | null;
   /** Content-addressed store leaves already present (packageId:sha256). */
   readonly intaken: Set<string>;
   counter: number;
@@ -226,6 +230,29 @@ const makeDockerode = (state: HelperResponderState) => {
     env: Record<string, string>,
   ): { exitCode: number; logs: string; waitError?: Error } => {
     helperRuns(cmd, env);
+    if (cmd?.[0] === 'storage-probe') {
+      if (state.probeRefusal !== null) {
+        return {
+          exitCode: 1,
+          logs: jsonLine({ version: 1, status: 'REFUSED', reason: state.probeRefusal }),
+        };
+      }
+      return {
+        exitCode: 0,
+        logs: jsonLine({
+          version: 1,
+          status: 'OK',
+          policy: env.FS_STORAGE_PROBE_POLICY,
+          serverId: env.FS_STORAGE_PROBE_SERVER_ID,
+          hostFreeBytes: 2 * 1024 * 1024 * 1024,
+          hostFreeInodes: 4096,
+          projectUsedBytes: 1024,
+          projectUsedInodes: 4,
+          loaderEntries: 1,
+          ...state.probeReceipt,
+        }),
+      };
+    }
     if (cmd?.[0] === 'inspect') {
       if (state.inspectRefusal !== null) {
         return {
@@ -594,6 +621,8 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       publishMode: 'ok',
       inspectRefusal: null,
       scanRefusal: null,
+      probeReceipt: null,
+      probeRefusal: null,
       intaken: new Set<string>(),
       counter: 0,
     };
@@ -1054,6 +1083,8 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     writesOnApp.dockerState.publishMode = 'ok';
     writesOnApp.dockerState.inspectRefusal = null;
     writesOnApp.dockerState.scanRefusal = null;
+    writesOnApp.dockerState.probeReceipt = null;
+    writesOnApp.dockerState.probeRefusal = null;
     writesOnApp.dbSpy.mockClear();
     dockerStateSeed(writesOnApp, SERVER_CONTAINER_ID);
   });
@@ -1146,10 +1177,13 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       'RUNNING->SUCCEEDED',
     ]);
 
-    // Helper order and trusted publish request: intake (STAGED) -> networkless
+    // Helper order and trusted publish request: admission storage probe ->
+    // effect storage probe (design §4 floors) -> intake (STAGED) -> networkless
     // inspector gate on the sealed slot -> journal (PUBLISH_INTENT) -> publish
     // (install disabled) -> prestart scan.
     expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'storage-probe',
+      'storage-probe',
       'custody intake',
       'inspect',
       'custody journal',
@@ -1260,6 +1294,8 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       FS_CUSTODY_PREVIOUS_DEVICE: '0',
     });
     expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'storage-probe',
+      'storage-probe',
       'custody journal',
       'inspect',
       'custody journal',
@@ -1289,7 +1325,11 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
         refusal: 'AUTHORITY_LOST',
         state: 'FAILED',
       });
-      expect(writesOnApp.dockerState.helperSpecs).toHaveLength(0);
+      // The admission-time storage probe is the only helper container; the
+      // refused effect started no custody, inspector or publish helper.
+      expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+        'storage-probe',
+      ]);
       const [settled] = await operationRow(operationId);
       expect(settled).toMatchObject({ state: 'FAILED', reason: 'AUTHORITY_LOST' });
       expect(await slotRow(fixture.p2.packageId)).toHaveLength(0);
@@ -1383,7 +1423,11 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       refusal: 'INSUFFICIENT_RESOURCES',
       state: 'FAILED',
     });
-    expect(writesOnApp.dockerState.helperSpecs).toHaveLength(0);
+    // Only the admission-time storage probe ran; the effect refused at the
+    // budget before any custody, inspector or publish helper.
+    expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'storage-probe',
+    ]);
     const [row] = await operationRow(operationId);
     expect(row).toMatchObject({ state: 'FAILED', reason: 'INSUFFICIENT_RESOURCES' });
     expect(await slotRow(fixture.p5.packageId)).toHaveLength(0);
@@ -1394,6 +1438,69 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       WHERE server_id = ${fixture.serverId}
         AND package_id::text LIKE '00000000-0000-4000-8000-%'
     `;
+  });
+
+  it('refuses pre-effect when the storage probe fails the floor/quota or cannot measure', async () => {
+    await pruneTerminalOperations();
+    // 1) Measured project quota failure at the effect budget: admission passed
+    // with a healthy probe, then the measured counters plus the 16 MiB reserve
+    // exceed the 512 MiB per-server quota.
+    const quotaId = await admit({
+      action: 'install',
+      packageId: fixture.p5.packageId,
+      releaseId: fixture.p5.releaseId,
+      confirm: true,
+    });
+    writesOnApp.dockerState.helperSpecs.length = 0;
+    writesOnApp.dockerState.probeReceipt = { projectUsedBytes: 512 * 1024 * 1024 };
+    const quota = await writesOnApp.effect.executeOperation(quotaId);
+    expect(quota).toMatchObject({
+      ok: false,
+      refusal: 'INSUFFICIENT_RESOURCES',
+      state: 'FAILED',
+    });
+    expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'storage-probe',
+    ]);
+    expect(await slotRow(fixture.p5.packageId)).toHaveLength(0);
+    const [quotaRow] = await operationRow(quotaId);
+    expect(quotaRow).toMatchObject({ state: 'FAILED', reason: 'INSUFFICIENT_RESOURCES' });
+    expect((await auditTransitions(quotaId)).at(-1)).toMatchObject({
+      to_state: 'FAILED',
+      reason: 'INSUFFICIENT_RESOURCES',
+    });
+    writesOnApp.dockerState.probeReceipt = null;
+
+    // 2) A filesystem that cannot report its counters fails closed with the
+    // distinct PROBE_UNAVAILABLE reason, again before any custody or publish.
+    await pruneTerminalOperations();
+    const probeId = await admit({
+      action: 'install',
+      packageId: fixture.p5.packageId,
+      releaseId: fixture.p5.releaseId,
+      confirm: true,
+    });
+    writesOnApp.dockerState.helperSpecs.length = 0;
+    writesOnApp.dockerState.probeRefusal = 'COUNTERS_UNSUPPORTED';
+    const unmeasurable = await writesOnApp.effect.executeOperation(probeId);
+    expect(unmeasurable).toMatchObject({
+      ok: false,
+      refusal: 'PROBE_UNAVAILABLE',
+      state: 'FAILED',
+    });
+    expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'storage-probe',
+    ]);
+    expect(helperSpecs(writesOnApp, 'publish')).toHaveLength(0);
+    expect(inspectSpecs(writesOnApp)).toHaveLength(0);
+    const [probeRow] = await operationRow(probeId);
+    expect(probeRow).toMatchObject({ state: 'FAILED', reason: 'PROBE_UNAVAILABLE' });
+    expect((await auditTransitions(probeId)).at(-1)).toMatchObject({
+      to_state: 'FAILED',
+      reason: 'PROBE_UNAVAILABLE',
+    });
+    expect(await slotRow(fixture.p5.packageId)).toHaveLength(0);
+    writesOnApp.dockerState.probeRefusal = null;
   });
 
   it('installs A, updates to B and rolls back to A reusing the verified store leaf', async () => {
@@ -1471,11 +1578,15 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     // first dispatch recheck, the sealed-leaf verify + staged journal, the
     // inspector gate, the intent journal, the pre-publication D-8 recheck, the
     // publish/rollback and the post-effect prestart scan.
+    // The storage probe runs once at admission (after the D-8 proof) and once
+    // at the effect budget, before any custody or publish helper.
     expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
       'verify-pair',
       'custody verify',
+      'storage-probe',
       'verify-pair',
       'custody verify',
+      'storage-probe',
       'custody verify',
       'custody journal',
       'inspect',
@@ -1531,6 +1642,8 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     // leaf and the effect completes without a rewrite or a second seal.
     expect(intakeCalls()).toBe(1);
     expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'storage-probe',
+      'storage-probe',
       'custody intake',
       'inspect',
       'custody journal',
@@ -1563,6 +1676,8 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       expect(row).toMatchObject({ state: 'FAILED', reason: 'ARTIFACT_REJECTED' });
       // No publish container, no live-tree change and no inventory projection.
       expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+        'storage-probe',
+        'storage-probe',
         'custody intake',
         'inspect',
       ]);
@@ -1636,6 +1751,8 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     expect(row).toMatchObject({ state: 'FAILED', reason: 'CATALOG_STALE' });
     expect(await slotRow(fixture.p9.packageId)).toHaveLength(0);
     expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'storage-probe',
+      'storage-probe',
       'custody intake',
       'inspect',
       'custody journal',
@@ -1687,6 +1804,8 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     expect(row).toMatchObject({ state: 'FAILED', reason: 'AUTHORITY_LOST' });
     expect(await slotRow(fixture.p10.packageId)).toHaveLength(0);
     expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'storage-probe',
+      'storage-probe',
       'custody intake',
       'inspect',
       'custody journal',
@@ -1735,6 +1854,8 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     expect(row).toMatchObject({ state: 'FAILED', reason: 'AUTHORITY_LOST' });
     expect(await slotRow(fixture.p10.packageId)).toHaveLength(0);
     expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'storage-probe',
+      'storage-probe',
       'custody intake',
       'inspect',
       'custody journal',

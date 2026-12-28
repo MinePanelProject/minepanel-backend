@@ -59,6 +59,16 @@ async fn main() {
     if mode.as_deref() == Some("verify-pair") {
         std::process::exit(run_verify_pair(args.collect()));
     }
+    if mode.as_deref() == Some("storage-probe") {
+        std::process::exit(minepanel_fs_helper::storage_probe::run_cli(
+            &args.collect::<Vec<String>>(),
+            &|name| std::env::var(name).ok(),
+            // SAFETY: geteuid/getegid are always safe and read only the caller's ids.
+            unsafe { libc::geteuid() },
+            // SAFETY: see above; no pointer or global state is touched.
+            unsafe { libc::getegid() },
+        ));
+    }
     if mode.as_deref() == Some("files")
         || std::env::var("FS_HELPER_MODE").ok().as_deref() == Some("files")
     {

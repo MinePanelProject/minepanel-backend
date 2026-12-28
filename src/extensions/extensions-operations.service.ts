@@ -69,6 +69,7 @@ import {
   hashExtensionOperationIntent,
 } from './extensions-operation-state';
 import { type ExtensionOperationRequest } from './extensions-operations.input';
+import { ExtensionsStorageProbeService } from './extensions-storage-probe.service';
 import {
   type ExtensionTransitionInput,
   type ExtensionTransitionRejection,
@@ -209,6 +210,9 @@ export class ExtensionsOperationsService implements OnModuleInit {
     private readonly drain?: ExtensionsDrainState,
     @Optional()
     private readonly d8?: ExtensionsD8Service,
+    @Optional()
+    @Inject(ExtensionsStorageProbeService)
+    private readonly storageProbe?: ExtensionsStorageProbeService,
   ) {
     this.boot = boot ?? resolveExtensionsBootSnapshot(configService);
   }
@@ -359,6 +363,23 @@ export class ExtensionsOperationsService implements OnModuleInit {
         : context.catalogReleases.find((release) => release.releaseId === selectedReleaseId);
     const jarBytes = selectedRelease?.bytes ?? 0;
     const workerSlotKey = extensionWorkerSlotKey(context.installationId);
+
+    // Design §4 storage gate: one bounded, read-only measurement before any
+    // admission write. A measured host floor or project quota failure refuses
+    // `422 InsufficientResources`; an unmeasurable filesystem (unsupported
+    // counters, missing helper/mount or invalid receipt) refuses
+    // `503 ExtensionUnavailable`. Nothing has been persisted yet, so both are
+    // proved pre-admission refusals with zero admission or filesystem effect.
+    if (this.storageProbe === undefined) throw extensionUnavailable();
+    const storage = await this.storageProbe.check({
+      serverId,
+      operationId,
+      provider: context.provider,
+    });
+    if (!storage.ok) {
+      if (storage.reason === 'INSUFFICIENT_RESOURCES') throw insufficientResources();
+      throw extensionUnavailable();
+    }
 
     const requestId = input.requestId ?? currentRequestId();
     try {

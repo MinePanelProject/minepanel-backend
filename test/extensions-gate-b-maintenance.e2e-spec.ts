@@ -281,6 +281,8 @@ interface HelperState {
   helperSpecs: Array<{ Cmd?: string[]; Env?: string[] }>;
   publishMode?: 'ok' | 'timeout';
   counter: number;
+  /** Override for the bounded storage-probe helper receipt (design §4). */
+  probeReceipt?: Record<string, unknown>;
 }
 
 const parseBind = (bind: string): { source: string; destination: string; rw: boolean } => {
@@ -372,6 +374,23 @@ const makeDockerode = (state: HelperState) => {
     cmd: string[] | undefined,
     env: Record<string, string>,
   ): { exitCode: number; logs: string; waitError?: Error } => {
+    if (cmd?.[0] === 'storage-probe') {
+      return {
+        exitCode: 0,
+        logs: jsonLine({
+          version: 1,
+          status: 'OK',
+          policy: env.FS_STORAGE_PROBE_POLICY,
+          serverId: env.FS_STORAGE_PROBE_SERVER_ID,
+          hostFreeBytes: 2 * 1024 * 1024 * 1024,
+          hostFreeInodes: 4096,
+          projectUsedBytes: 1024,
+          projectUsedInodes: 4,
+          loaderEntries: 1,
+          ...state.probeReceipt,
+        }),
+      };
+    }
     if (cmd?.[0] === 'inspect') {
       const idList = (value: string | undefined): string[] =>
         (value ?? '').split(',').filter((id) => id.length > 0);

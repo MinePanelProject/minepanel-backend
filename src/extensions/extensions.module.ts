@@ -19,6 +19,7 @@ import { ExtensionsOperationsController } from './extensions-operations.controll
 import { ExtensionsOperationsService } from './extensions-operations.service';
 import { ExtensionsPrestartService } from './extensions-prestart.service';
 import { ExtensionsReadBudget } from './extensions-read-budget';
+import { ExtensionsStorageProbeService } from './extensions-storage-probe.service';
 import { ExtensionsWorkerService } from './extensions-worker.service';
 
 @Module({})
@@ -48,6 +49,7 @@ export class ExtensionsModule {
         ExtensionsCustodyService,
         ExtensionsD8Service,
         ExtensionsPrestartService,
+        ExtensionsStorageProbeService,
         RefreshSessionVerifier,
       ],
       exports: [
@@ -61,6 +63,7 @@ export class ExtensionsModule {
         ExtensionsCustodyService,
         ExtensionsD8Service,
         ExtensionsPrestartService,
+        ExtensionsStorageProbeService,
       ],
     };
   }
