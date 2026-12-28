@@ -1,7 +1,7 @@
 {
   "adapter_version": 1,
   "repo": "minepanel-backend",
-  "mem_probe_image": "postgres:16-alpine",
+  "mem_probe_image": "postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93",
   "boundary_paths": [
     "scripts/gates.sh",
     "scripts/gates-e2e.sh",
@@ -12,6 +12,7 @@
     "src/admin/**",
     "src/audit/**",
     "src/common/guards/**",
+    "src/common/decorators/**",
     "src/config/**",
     "src/console/**",
     "src/setup/**",
@@ -37,6 +38,7 @@
     "src/common/crypto.util.ts",
     "Dockerfile",
     ".env.example",
+    "setup.sh",
     "docker-compose*.yml",
     "docker-compose*.yaml",
     "Caddyfile*",
@@ -50,6 +52,7 @@
     "test/global-teardown.cjs",
     "test/environments/**",
     "test/support/**",
+    "test/fixtures/**",
     "test/test-database.ts"
   ],
   "prepush_security_paths": [
@@ -145,7 +148,7 @@
         "node",
         "docker",
         "mem_cgroup",
-        "docker_image:postgres:16-alpine"
+        "docker_image:postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93"
       ],
       "setup": [
         [
@@ -194,7 +197,7 @@
         "node",
         "docker",
         "mem_cgroup",
-        "docker_image:postgres:16-alpine"
+        "docker_image:postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93"
       ],
       "setup": [
         [
@@ -235,5 +238,10 @@
       ],
       "json_report": true
     }
-  }
+  },
+  "witness_exec_paths": [
+    "scripts/gates.sh",
+    "pipeline.adapter.json",
+    "scripts/gates-e2e.sh"
+  ]
 }

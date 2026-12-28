@@ -13,7 +13,7 @@ concurrency:
 jobs:
   selftest:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Check out reviewed head SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -22,12 +22,14 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
 
-      - name: Verify checkout SHA
+      - name: Verify checkout SHA and record raw pins
         run: |
           set -euo pipefail
           actual="$(git rev-parse HEAD)"
           echo "reviewed_sha=${{ github.event.pull_request.head.sha }} actual_sha=$actual"
           test "$actual" = "${{ github.event.pull_request.head.sha }}"
+          sha256sum scripts/gates.sh pipeline.adapter.json scripts/gates-e2e.sh | tee gates-pins.txt
+          test "$(find . -maxdepth 1 -name 'gates-selftest*.json' | wc -l)" -eq 0
 
       - name: Run gate harness selftest
         run: |
@@ -35,24 +37,133 @@ jobs:
           bash scripts/gates.sh --mode selftest --json > gates-selftest.json
           test "$(find . -maxdepth 1 -name 'gates-selftest*.json' | wc -l)" -eq 1
           python3 - <<'PY'
-          import json
-          with open("gates-selftest.json", encoding="utf-8") as fh:
-              doc = json.load(fh)
-          print("selftest outcome:", doc.get("outcome"), doc.get("passed"), "/", doc.get("total"))
-          assert doc.get("outcome") == "passed", doc.get("outcome")
-          assert doc.get("failed") == 0, doc.get("failed")
-          assert doc.get("total") == 34, doc.get("total")
-          rows = doc.get("rows") or []
-          assert [r.get("id") for r in rows] == list(range(1, 35)), "unexpected selftest matrix"
+          import json, pathlib
+
+          doc = json.loads(pathlib.Path("gates-selftest.json").read_text(encoding="utf-8"))
+          EXPECTED = [
+              [1, "1 good child", "process", 0, "passed", null],
+              [2, "2 failing child", "process", 1, "failed", null],
+              [3, "3 zero assertions", "process", 1, "failed", null],
+              [4, "4 empty glob adapter", "process", 70, "harness_error", "empty_glob_from_adapter"],
+              [5, "5 empty glob deleted", "process", 1, "failed", "writer_deleted_spec"],
+              [6, "6 child exit 80", "process", 1, "failed", null],
+              [7, "7 signal", "process", 1, "signal_or_host", null],
+              [8, "8 wrong expect", "process", 80, "refused", "expect_mismatch"],
+              [9, "9 dirty tree", "process", 81, "refused", "worktree_dirty"],
+              [10, "10 non-ancestor", "process", 82, "refused", "base_not_ancestor"],
+              [11, "11 harness dirty", "process", 83, "refused", "oracle_dirty"],
+              [12, "12 oracle absent", "process", 83, "refused", "oracle_absent_at_base"],
+              [13, "13 missing flags", "process", 84, "refused", "missing_flag"],
+              [14, "14 duplicate target", "process", 85, "refused", "evidence_exists"],
+              [15, "15 invalid pattern", "process", 84, "refused", "invalid_pattern"],
+              [16, "16 setup error", "process", 1, "not_run", "green_witness_invalid"],
+              [17, "17 unmatched msg", "process", 1, "not_run", "green_witness_invalid"],
+              [18, "18 pass at red", "process", 1, "not_run", "red_witness_invalid"],
+              [19, "19 oracle blob differs", "process", 1, "not_run", null],
+              [20, "19 diff identifies mismatch", "assertion", 0, null, null],
+              [21, "20 green marker failure", "process", 1, "failed", null],
+              [22, "21 tier underclassified", "process", 86, "refused", "tier_underclassified"],
+              [23, "21b tier forged stripped", "process", 86, "refused", "tier_underclassified"],
+              [24, "22 --red in gate mode", "process", 84, "refused", "unexpected_flag"],
+              [25, "23 red not ancestor", "process", 82, "refused", "red_not_ancestor_of_expect"],
+              [26, "24 invalid path", "process", 84, "refused", "invalid_path"],
+              [27, "25 red at HEAD=expect", "process", 80, "refused", "expect_mismatch"],
+              [28, "25b stray positional", "process", 84, "refused", "unexpected_positional"],
+              [29, "25b no child", "assertion", 0, null, null],
+              [30, "25c duplicate flag", "process", 84, "refused", "duplicate_flag"],
+              [31, "25d invalid inc", "process", 84, "refused", "invalid_path"],
+              [32, "25e non-normalized file", "process", 84, "refused", "invalid_path"],
+              [33, "25f gate no counters", "process", 1, "failed", null],
+              [34, "25g gate bool counts", "process", 1, "failed", null],
+              [35, "25h gate non-object report", "process", 70, "harness_error", "invalid_json_report"],
+              [36, "25i witness bad suite name", "process", 1, "not_run", "invalid_report:suite_name"],
+              [37, "25j witness missing failureMessages", "process", 1, "not_run", "invalid_report:failure_messages"],
+              [38, "25k witness failureMessages wrong type", "process", 1, "not_run", "invalid_report:failure_messages"],
+              [39, "25l witness red rc 2", "process", 1, "not_run", "red_witness_invalid"],
+              [40, "25m witness missing report", "process", 1, "not_run", "no_json_report"],
+              [41, "25n red pair record", "process", 0, "passed", null],
+              [42, "25n green pair record", "process", 0, "passed", null],
+              [43, "25n pair valid passes", "process", 0, "passed", null],
+              [44, "25o pair duplicates side", "process", 1, "not_run", null],
+              [45, "25p pair rejects failed harness_rc", "process", 1, "not_run", null],
+              [46, "25q pair rejects sentinel oracle", "process", 1, "not_run", null],
+              [47, "25r pair rejects sha shape", "process", 1, "not_run", null],
+              [48, "25s pair with red expect passes", "process", 0, "passed", null],
+              [49, "P1 preflight entry passes", "process", 0, "passed", null],
+              [50, "P1 preflight no child", "assertion", 0, null, null],
+              [51, "P1 preflight blob is dispatch-base", "assertion", 0, null, null],
+              [52, "P2 preflight forged refuses 86", "process", 86, "refused", "tier_underclassified"],
+              [53, "P2 preflight no child", "assertion", 0, null, null],
+              [54, "P3 missing red harness 70", "process", 70, "harness_error", "missing_red_harness"],
+              [55, "P3 no child", "assertion", 0, null, null],
+              [56, "S1 side gate recipe exercised", "process", 0, "passed", null],
+              [57, "S1 side recipe marker", "assertion", 0, null, null],
+              [58, "S2 green recipe record", "process", 0, "passed", null],
+              [59, "S2 green recipe cannot certify", "process", 1, "not_run", null],
+              [60, "S2 diff names recipe", "assertion", 0, null, null],
+              [61, "S3 red-only recipe red side", "process", 0, "passed", null],
+              [62, "S3 red-only recipe green side", "process", 0, "passed", null],
+              [63, "S3 red recipe pair passes", "process", 0, "passed", null],
+              [64, "S3 red recipe on red side", "assertion", 0, null, null],
+              [65, "S3 red recipe on green side", "assertion", 0, null, null],
+              [66, "S3 provenance is red adapter", "assertion", 0, null, null],
+              [67, "BD decorators boundary", "process", 86, "refused", "tier_underclassified"],
+              [68, "BF fixtures boundary", "process", 86, "refused", "tier_underclassified"],
+              [69, "BS setup boundary", "process", 86, "refused", "tier_underclassified"],
+              [70, "BU non-ascii boundary", "process", 86, "refused", "tier_underclassified"],
+              [71, "BX delete boundary", "process", 86, "refused", "tier_underclassified"],
+              [72, "BR rename boundary", "process", 86, "refused", "tier_underclassified"],
+              [73, "BO ordinary spec ok", "process", 0, "passed", null],
+              [74, "BA adapter boundary asserted", "process", 70, "harness_error", "adapter_invalid:witness_side_paths_not_boundary:untracked/path.ts"],
+              [75, "SY symlink witness refused", "process", 84, "refused", "invalid_path"],
+              [76, "IDX broken index status 70", "process", 70, "harness_error", "git_status_failed"],
+              [77, "EV1 evidence dir inside checkout", "process", 70, "harness_error", "evidence_root_in_checkout"],
+              [78, "EV1 no child", "assertion", 0, null, null],
+              [79, "EV2 evidence symlink into checkout", "process", 70, "harness_error", "evidence_root_in_checkout"],
+              [80, "EV3 main worktree evidence refused", "process", 70, "harness_error", "evidence_root_in_checkout"],
+              [81, "EV4 sibling evidence untouched", "process", 85, "refused", "evidence_exists"],
+              [82, "EV4 prior log intact", "assertion", 0, null, null],
+              [83, "EV5 simultaneous winner", "process", 0, "passed", null],
+              [84, "EV5 simultaneous loser", "process", 85, "refused", "evidence_exists"],
+              [85, "EV5 single child", "assertion", 0, null, null],
+              [86, "EV6 structural io failure", "process", 70, "harness_error", "evidence_io_failed"],
+              [87, "ENV ambient DB URLs stripped", "process", 0, "passed", null],
+              [88, "ENV sentinel values", "assertion", 0, null, null],
+              [89, "26 requires missing mem_cgroup", "process", 70, "harness_error", "missing_capability:mem_cgroup"],
+              [90, "26b setup did not run", "assertion", 0, null, null],
+              [91, "27 setup failure", "process", 70, "harness_error", "setup_failed"],
+              [92, "27b body did not run", "assertion", 0, null, null],
+              [93, "28 teardown failure", "process", 70, "harness_error", "teardown_failed"],
+              [94, "28b result retained", "assertion", 0, null, null],
+              [95, "29 mem_cgroup probe unverified", "process", 70, "harness_error", "missing_capability:mem_cgroup"],
+              [96, "29b probe reported", "assertion", 0, null, null],
+          ]
+          assert set(doc.keys()) == {"mode", "outcome", "passed", "failed", "total", "exit_invariant", "rows"}, sorted(doc.keys())
+          assert doc["mode"] == "selftest", doc["mode"]
+          rows = doc.get("rows")
+          assert isinstance(rows, list) and len(rows) == len(EXPECTED), (len(rows), len(EXPECTED))
+          matrix = [[r.get("id"), r.get("check"), r.get("kind"), r.get("exit"), r.get("outcome"), r.get("reason")] for r in rows]
+          assert matrix == EXPECTED, [x for x in matrix if x not in EXPECTED][:5]
           assert all(r.get("ok") is True for r in rows), "failed selftest row"
-          inv = doc.get("exit_invariant") or {}
-          assert inv.get("ok") is True and inv.get("violations") == [], inv
+          proc = [r for r in rows if r.get("kind") == "process"]
+          allowed = {"passed", "failed", "refused", "not_run", "signal_or_host", "harness_error"}
+          violations = [
+              r.get("check") for r in proc
+              if r.get("outcome") not in allowed or ((r.get("outcome") == "passed") != (r.get("exit") == 0))
+          ]
+          recomputed = {"checked": len(proc), "violations": violations, "ok": not violations}
+          assert recomputed == doc.get("exit_invariant"), (recomputed, doc.get("exit_invariant"))
+          assert doc["outcome"] == "passed", doc["outcome"]
+          assert doc["failed"] == 0 and doc["total"] == len(EXPECTED) and doc["passed"] == len(EXPECTED), doc
+          print("selftest matrix verified", doc["total"], "rows", len(proc), "process rows")
           PY
 
-      - name: Upload selftest report
+      - name: Upload selftest report and pins
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gates-selftest-${{ github.event.pull_request.head.sha }}
-          path: gates-selftest.json
+          path: |
+            gates-selftest.json
+            gates-pins.txt
           if-no-files-found: error
