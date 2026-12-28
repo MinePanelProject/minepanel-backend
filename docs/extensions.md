@@ -861,9 +861,9 @@ review). The increments delivered so far:
     inspector refusal (missing/unstable slot, helper/container/identity/receipt failure)
     settles `FAILED` `INSPECTOR_UNAVAILABLE`. No publish helper is called, no inventory
     projection is written and audit/events carry only the bounded code (no path, digest or
-    byte count). The publish boundary itself refuses (`APPROVAL_REQUIRED`) unless the caller
+    byte count. The publish boundary itself refuses (`APPROVAL_REQUIRED`) unless the caller
     hands it an inspection proof bound to the same operation, server, sealed digest and byte
-    length (`isEffectInspectionBound`).
+    length (`isEffectInspectionBound`; widened to the attempt-scoped proof in increment 4).
   - **Predecessor D-8 receipt survives enable/disable.** `completeEffect`'s projection upsert
     keeps `predecessor_receipt` when the predecessor identity (release, backup ID, receipt
     SHA-256) is unchanged and the new operation carries no receipt of its own, so update
@@ -941,6 +941,54 @@ review). The increments delivered so far:
   second full pass, idempotent repeats and tampered/missing store-leaf refusals with zero
   publish. Details, fixture list and honest limits: "Real-Docker helper fixtures (Gate C
   increment 3)" above; recorded evidence in the Gate C report.
+
+- **Gate C increment 4 (flag-off: activation blockers P1-04, P1-05, P1-02):**
+  - **Stopped-container identity proof and start-edge gate (P1-04).** Every custody helper
+    dispatch (`publish` and `intake`/`journal`/`verify`) creates the exact container first,
+    proves its identity while it is still `created`, and only then runs the live gate and
+    calls `startContainer`: pinned image, labels, binds, the exact helper env contract (no
+    unexpected `FS_` variable) and container id must match, otherwise the helper refuses
+    `PRE_START_IDENTITY_MISMATCH` and the never-started container is removed. The gate runs
+    after the proof and immediately before start: for publish it requires the admitting
+    authorization to still be inside the **monotonic** 250 ms window (`performance.now()`, not
+    just the wall clock; a slow create refuses `CATALOG_STALE`), then re-reads the live lease,
+    DB-fresh ADMIN/target authority, session/refresh row, access expiry and catalog
+    (`verifyLiveBoundary`) and re-runs the full publish boundary; a revocation while create is
+    outstanding refuses `AUTHORITY_LOST`. No SQL lock is held across the Docker I/O.
+  - **Access expiry carried and enforced (P1-05).** Admission persists only the trusted token
+    expiry coordinate (`server_extension_operations.access_expires_at`, migration
+    `0042_concerned_wilson_fisk.sql`, journal row 43; never the credential) and caps the
+    permitted dispatch deadline to the earliest of the lease, the access expiry and the live
+    refresh-token expiry. Dispatch refuses `AUTHORITY_LOST` when the access expiry has passed
+    even if the refresh row is still live; the copy inserted at pre-start is updated after
+    the refresh-row recheck.
+  - **Bounded preparative staging residue (P1-05).** All stage-side mutating custody dispatches
+    (`intake`, `verify`, `STAGED` journal) are now behind the same live lease/authority/session/
+    access/catalog gate before helper start, so an expired or revoked session produces zero
+    helper start, zero loader mutation and zero projection. If authority is lost while a helper
+    is already running, the only permitted residue is private state-root data (a sealed
+    content-addressed store leaf and/or the helper-owned journal entry plus empty
+    `.minepanel-tmp/<opId>` directories); the live loader tree, the inventory projection and
+    audit/events are never touched outside the gated publish step.
+  - **Attempt-scoped inspection proof and DB-derived publish plan (P1-02).** The inspection
+    proof now binds operation, attempts, incarnation, server, package, release, policy,
+    catalog SHA-256, slot digest and byte length, profile and inspection receipt SHA-256
+    (`isEffectInspectionBound`); `runPublish` no longer accepts action, desired orientation,
+    release/digest/size, previous leaf or live path/device/inode from the caller. It rebuilds
+    the full plan from the locked `RUNNING` operation row, slot/set/enrollment rows, custody
+    record and boot-pinned catalog, compares the derived inventory revision and refuses every
+    mismatch with zero publish. The Rust helper publish path now requires the matching durable
+    `PUBLISH_INTENT` journal record (missing journal or a pre-intent phase refuses
+    `JournalIntentRequired`, mapped to `JOURNAL_REFUSED`).
+  - **Coverage.** Unit mismatch matrix + happy path in `extensions-custody.spec.ts`, attempt/
+    incarnation/proof binding in `extensions-worker.spec.ts`, monotonic window and gate wiring
+    in `extensions-effect.spec.ts`, env-proof fixtures in prestart/D-8/storage-probe specs;
+    PG16 e2e in `extensions-gate-b-effect.e2e-spec.ts` (daemon records every create/start:
+    slow create and revocation during create → no start, container removed, no live-tree/slot/
+    projection; pre-start env tamper → `PRE_START_IDENTITY_MISMATCH`; expired access with live
+    refresh row → pre-effect `AUTHORITY_LOST` with zero helper calls; deadline/refresh cap
+    asserted; happy path publishes once), journal-count fixtures bumped to 43, Rust
+    `publish_requires_a_matching_durable_publish_intent_journal`. Flags stay `false`.
 
 - **Real worker effect dispatch, projection, effect-start freshness and quotas (increment 8,
   flag-off):** `fs-helper` extends the `custody` mode with one bounded `publish` verb driven

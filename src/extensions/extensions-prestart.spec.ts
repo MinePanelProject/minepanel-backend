@@ -255,7 +255,8 @@ const buildHarness = (
   };
   const baseCreate = docker.createRestoreContainer;
   docker.createRestoreContainer = jest.fn(async (spec: { env?: Record<string, string> }) => {
-    capturedHelperEnv = { ...(spec.env ?? {}) };
+    const env = spec.env;
+    if (env !== undefined) capturedHelperEnv = env;
     return baseCreate(spec);
   });
   const fence: FenceDouble = {

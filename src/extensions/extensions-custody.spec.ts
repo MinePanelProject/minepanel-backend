@@ -321,7 +321,8 @@ const makeDocker = (): DockerDouble => {
     binds: readonly string[];
   } | null = null;
   let createdCount = 0;
-  let base: { readonly start: number; readonly wait: number } = { start: 0, wait: 0 };
+  let baseStart = 0;
+  let baseWait = 0;
   const docker: DockerDouble = {
     createRestoreContainer: jest.fn(
       async (spec: {
@@ -335,10 +336,8 @@ const makeDocker = (): DockerDouble => {
           binds: [...spec.binds],
         };
         createdCount += 1;
-        base = {
-          start: docker.startContainer.mock.calls.length,
-          wait: docker.waitRestoreContainer.mock.calls.length,
-        };
+        baseStart = docker.startContainer.mock.calls.length;
+        baseWait = docker.waitRestoreContainer.mock.calls.length;
         return 'container-id';
       },
     ),
@@ -347,7 +346,7 @@ const makeDocker = (): DockerDouble => {
     inspectRestoreContainer: jest.fn(async () => {
       const starts = docker.startContainer.mock.calls.length;
       const waits = docker.waitRestoreContainer.mock.calls.length;
-      const status = starts === base.start ? 'created' : waits > base.wait ? 'exited' : 'running';
+      const status = starts === baseStart ? 'created' : waits > baseWait ? 'exited' : 'running';
       return {
         id: 'container-id',
         image: HELPER_IMAGE,
