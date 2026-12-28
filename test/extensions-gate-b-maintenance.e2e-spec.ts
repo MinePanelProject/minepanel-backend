@@ -599,13 +599,14 @@ describe('Item 14 Gate B extensions maintenance and durable drain (PostgreSQL 16
         id, server_id, enrollment_id, actor_id, idempotency_key, action, package_id,
         release_id, state, reason, refresh_row_id, intent_hash, catalog_revision,
         target_container_id, worker_slot_key, attempts, incarnation, deadline_at,
-        created_at, finished_at
+        access_expires_at, created_at, finished_at
       ) VALUES (
         ${operationId}, ${partBServerId}, ${partBEnrollmentId}, ${partBAdminId},
         ${uuid()}, ${input.action}, ${pkg.packageId}, ${pkg.releaseId}, ${input.state},
         NULL, ${partBAdminTokenRowId}, ${sha(`intent-${operationId}`)}, ${partBCatalogSha},
         ${partBContainerId}, ${extensionWorkerSlotKey(INSTALLATION_ID)},
         ${input.attempts ?? 0}, ${input.incarnation ?? null}, ${deadline}::timestamptz,
+        clock_timestamp() + interval '15 minutes',
         coalesce(${input.finishedAt ?? null}::timestamptz - interval '1 second', clock_timestamp()),
         ${input.finishedAt ?? null}::timestamptz
       )
