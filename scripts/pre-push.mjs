@@ -32,6 +32,7 @@ const HOOK_IMPLEMENTATION_FILES = [
   'scripts/pre-push.mjs',
   'scripts/install-git-hooks.mjs',
   'scripts/stop-smoke-child.mjs',
+  'pipeline.adapter.json',
 ];
 
 const DOCS_ROOT_FILES = [
@@ -45,32 +46,9 @@ const DOCS_ROOT_FILES = [
   'LICENSE',
 ];
 
-const SECURITY_PREFIXES = [
-  'src/auth/',
-  'src/common/guards/',
-  'src/config/',
-  'src/setup/',
-  'src/users/',
-  'drizzle/',
-  '.github/workflows/',
-];
-const SECURITY_FILES = [
-  'src/main.ts',
-  'src/app.module.ts',
-  'src/db/schema.ts',
-  'src/db/roles.ts',
-  'src/db/migrate.ts',
-  'src/common/cors-origin.ts',
-  'src/common/cors-options.ts',
-  'src/common/crypto.util.ts',
-  'Dockerfile',
-  '.env.example',
-  'docker-compose.yml',
-  'docker-compose.backups.yml',
-  'docker-compose.restore.yml',
-  'Caddyfile',
-  'Caddyfile.logging',
-];
+// Security paths are single-sourced from pipeline.adapter.json
+// (`prepush_security_paths`): a second hand-maintained list here would be drift.
+// `boundary_paths` is the critical-review list consumed by the gate harness.
 
 const PINNED_MINECRAFT_IMAGE =
   'itzg/minecraft-server:2026.8.2@sha256:efa878ddb49cf5251b2e5f2ad71b08fd2f7236c1f7907433f6697258b31d2ce4';
@@ -161,9 +139,58 @@ const isSourceOrTestPath = (relativePath) =>
 export const isKnownPath = (relativePath) =>
   isDocsPath(relativePath) || isRustPath(relativePath) || isCiClassPath(relativePath) || isBackendClassPath(relativePath);
 
+// Adapter path rules have exactly two shapes, matching the historical hook predicate:
+// literal equality, or recursive prefix `dir/**` -> startsWith('dir/').
+const compilePathRule = (rule) => {
+  if (typeof rule !== 'string' || rule.length === 0 || rule.startsWith('/')) {
+    throw new PrePushError(`invalid adapter path rule: ${JSON.stringify(rule)}`);
+  }
+  if (rule.endsWith('/**')) {
+    const prefix = rule.slice(0, -2);
+    if (prefix.length === 0 || /[*?]/u.test(prefix)) {
+      throw new PrePushError(`invalid adapter prefix rule: ${JSON.stringify(rule)}`);
+    }
+    return (relativePath) => relativePath.startsWith(prefix);
+  }
+  if (/[*?]/u.test(rule)) {
+    throw new PrePushError(`unsupported adapter path rule shape: ${JSON.stringify(rule)}`);
+  }
+  return (relativePath) => relativePath === rule;
+};
+
+export const matchesPathRule = (rule, relativePath) => compilePathRule(rule)(relativePath);
+
+const loadAdapterPaths = (key) => {
+  const adapterPath = fileURLToPath(new URL('../pipeline.adapter.json', import.meta.url));
+  let raw;
+  try {
+    raw = fs.readFileSync(adapterPath, 'utf8');
+  } catch (error) {
+    throw new PrePushError(
+      `${adapterPath}: unreadable adapter (checkout predates the pipeline adapter?): ${error.message}`,
+    );
+  }
+  let adapter;
+  try {
+    adapter = JSON.parse(raw);
+  } catch (error) {
+    throw new PrePushError(
+      `${adapterPath}: unreadable adapter (checkout predates the pipeline adapter?): ${error.message}`,
+    );
+  }
+  const entries = adapter[key];
+  if (!Array.isArray(entries) || entries.some((entry) => typeof entry !== 'string')) {
+    throw new PrePushError(`${adapterPath}: ${key} must be an array of strings`);
+  }
+  return entries;
+};
+
+let securityMatchers = null;
+const prepushSecurityMatchers = () =>
+  (securityMatchers ??= loadAdapterPaths('prepush_security_paths').map(compilePathRule));
+
 export const isSecurityPath = (relativePath) =>
-  SECURITY_PREFIXES.some((prefix) => relativePath.startsWith(prefix)) ||
-  SECURITY_FILES.includes(relativePath);
+  prepushSecurityMatchers().some((matcher) => matcher(relativePath));
 
 export const isDbPath = (relativePath) =>
   relativePath.startsWith('drizzle/') ||

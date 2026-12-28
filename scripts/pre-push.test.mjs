@@ -12,6 +12,8 @@ import {
   collectToolFingerprint,
   computeCacheKey,
   isDocsPath,
+  isSecurityPath,
+  matchesPathRule,
   parsePrePushInput,
   redactText,
   resetExecutableCache,
@@ -165,6 +167,7 @@ test('stub anti-slop rule', () => {
 `,
   );
   write(dir, 'scripts/pre-push.mjs', fs.readFileSync(path.join(sourceRoot, 'scripts/pre-push.mjs'), 'utf8'));
+  write(dir, 'pipeline.adapter.json', fs.readFileSync(path.join(sourceRoot, 'pipeline.adapter.json'), 'utf8'));
   write(dir, 'scripts/install-git-hooks.mjs', fs.readFileSync(path.join(sourceRoot, 'scripts/install-git-hooks.mjs'), 'utf8'));
   if (includeHookInBase) {
     write(dir, '.githooks/pre-push', fs.readFileSync(path.join(sourceRoot, '.githooks/pre-push'), 'utf8'), 0o755);
@@ -269,6 +272,102 @@ test('docs path classifier matches the workflow documentation class', () => {
   for (const entry of docsExamples) assert.equal(isDocsPath(entry), true, `${entry} should be docs`);
   for (const entry of ['src/main.ts', 'package.json', 'Caddyfile.logging', '.githooks/pre-push', 'scripts/pre-push.mjs']) {
     assert.equal(isDocsPath(entry), false, `${entry} should not be docs`);
+  }
+});
+
+test('security classifier reads prepush_security_paths and ignores boundary-only paths', () => {
+  const adapter = JSON.parse(fs.readFileSync(path.join(sourceRoot, 'pipeline.adapter.json'), 'utf8'));
+  const prepush = adapter.prepush_security_paths;
+  assert.equal(prepush.length, 22);
+  for (const entry of prepush) {
+    const sample = entry.includes('**') ? entry.replace('**', 'sample.ts') : entry;
+    assert.equal(isSecurityPath(sample), true, `${entry} (${sample}) should be security`);
+  }
+  const boundaryOnly = [
+    'package.json',
+    'bun.lock',
+    'tsconfig.json',
+    'tsconfig.build.json',
+    'jest.config.json',
+    'fs-helper/Cargo.toml',
+    'src/extensions/demo.ts',
+    '.githooks/pre-push',
+    'scripts/gates.sh',
+    'pipeline.adapter.json',
+    'scripts/pre-push.mjs',
+    'docker-compose.override.yml',
+    'Caddyfile.dev',
+    'src/db/other.ts',
+  ];
+  for (const entry of boundaryOnly) {
+    assert.equal(isSecurityPath(entry), false, `${entry} should not be security per prepush list`);
+  }
+});
+
+test('path rules keep historical startsWith/equality semantics including multiline and unicode, and prepush is covered by boundary', () => {
+  const adapter = JSON.parse(fs.readFileSync(path.join(sourceRoot, 'pipeline.adapter.json'), 'utf8'));
+  const rules = adapter.prepush_security_paths;
+  const oldMatches = (candidate) => {
+    for (const rule of rules) {
+      if (rule.endsWith('/**')) {
+        if (candidate.startsWith(rule.slice(0, -2))) return true;
+      } else if (candidate === rule) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const samples = [
+    'src/auth/a.ts',
+    'src/auth/nested/x.ts',
+    'src/auth/line\nbreak.ts',
+    'src/users/ü/日本.ts',
+    'src/auth',
+    'src/authx/a.ts',
+    'src/db/schema.ts',
+    'src/db/schema.ts.bak',
+    'src/db/other.ts',
+    'drizzle/0001/x.sql',
+    'Caddyfile',
+    'Caddyfile.logging',
+    'package.json',
+    'prepare/src/auth/x.ts',
+  ];
+  for (const candidate of samples) {
+    assert.equal(isSecurityPath(candidate), oldMatches(candidate), JSON.stringify(candidate));
+  }
+  assert.throws(() => matchesPathRule('src/*.ts', 'src/a.ts'), PrePushError);
+  assert.throws(() => matchesPathRule('/src/auth/**', 'src/auth/a.ts'), PrePushError);
+  const globToRegExp = (glob) => {
+    let pattern = '';
+    for (let i = 0; i < glob.length; i += 1) {
+      const ch = glob[i];
+      if (ch === '*') {
+        if (glob[i + 1] === '*') {
+          i += 1;
+          pattern += glob[i + 1] === '/' ? ((i += 1), '(?:.*/)?') : '.*';
+        } else {
+          pattern += '[^/]*';
+        }
+      } else if (ch === '?') {
+        pattern += '[^/]';
+      } else {
+        pattern += ch.replace(/[.+^${}()|[\]\\]/gu, '\\$&');
+      }
+    }
+    return new RegExp(`^${pattern}$`, 'u');
+  };
+  for (const entry of adapter.prepush_security_paths) {
+    const covered = adapter.boundary_paths.some((boundary) => {
+      if (entry.endsWith('/**')) {
+        return (
+          boundary === entry ||
+          (boundary.endsWith('/**') && entry.slice(0, -2).startsWith(boundary.slice(0, -2)))
+        );
+      }
+      return globToRegExp(boundary).test(entry);
+    });
+    assert.equal(covered, true, `${entry} must be covered by boundary_paths`);
   }
 });
 
