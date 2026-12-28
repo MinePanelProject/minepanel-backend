@@ -594,7 +594,15 @@ export class ExtensionsPrestartService {
         this.logger.warn(`prestart helper inspect failed: ${errorName(error)}`);
         return this.refuse('HELPER_UNAVAILABLE');
       }
-      if (!verifyExtensionCustodyInspect(inspect, { image, labels, binds })) {
+      if (
+        !verifyExtensionCustodyInspect(inspect, {
+          image,
+          labels,
+          binds,
+          env: extensionPrestartEnv(request),
+          status: 'exited',
+        })
+      ) {
         this.logger.warn('prestart helper identity proof failed');
         return this.refuse('HELPER_UNAVAILABLE');
       }

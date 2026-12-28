@@ -23,11 +23,13 @@ import {
   dispatchRefusalForTransition,
   dispatchRefusalReason,
   type ExtensionDispatchRefusal,
+  type ExtensionEffectInspectionProof,
 } from './extensions-dispatch';
 import {
   type ExtensionInspectorReceipt,
   type ExtensionInspectorRefusal,
   type ExtensionInspectorTarget,
+  extensionInspectorReceiptSha256,
   extensionInspectorSlotPath,
   SERVER_EXTENSIONS_STATE_DIR_ENV,
 } from './extensions-inspector';
@@ -50,7 +52,11 @@ import {
   type ExtensionTransitionInput,
   evaluateExtensionTransition,
 } from './extensions-transitions';
-import { ExtensionsWorkerService, type ExtensionWorkerLease } from './extensions-worker.service';
+import {
+  type ExtensionLiveBoundaryExpectation,
+  ExtensionsWorkerService,
+  type ExtensionWorkerLease,
+} from './extensions-worker.service';
 
 interface MutableEffectTransitionInput {
   readonly action: ExtensionTransitionInput['action'];
@@ -136,6 +142,14 @@ const PROVED_NO_CHANGE_EFFECT_REFUSALS = [
   'LIVE_TREE_REFUSED',
   'INSUFFICIENT_RESOURCES',
   'CUSTODY_IO_FAILED',
+  'HOST_DRAIN',
+  'LEASE_EXPIRED',
+  'TARGET_CHANGED',
+  'TARGET_BUSY',
+  'WORKER_LANE',
+  'PROBE_UNAVAILABLE',
+  'BACKUP_REQUIRED',
+  'PRE_START_IDENTITY_MISMATCH',
 ] as const;
 
 /** Custody refusals whose outcome cannot be proved (helper ran or may have). */
@@ -316,6 +330,11 @@ export class ExtensionsEffectService {
       operationId,
       action,
       releaseId: nextSlot.releaseId,
+      lease: stagedLease,
+      expected: {
+        catalogSha256: context.catalogSha256,
+        inventoryRevision: context.inventoryRevision,
+      },
     });
     if (!stageCustody.ok) {
       const reason = custodyFailureReason(stageCustody.refusal);
@@ -354,6 +373,10 @@ export class ExtensionsEffectService {
       verb: 'journal',
       phase: 'PUBLISH_INTENT',
       releaseId: nextSlot.releaseId,
+      gate: this.liveGate(intentLease, {
+        catalogSha256: context.catalogSha256,
+        inventoryRevision: context.inventoryRevision,
+      }),
     });
     if (!intentJournal.ok) {
       const reason = custodyFailureReason(intentJournal.refusal);
@@ -427,17 +450,21 @@ export class ExtensionsEffectService {
     //    freshness window immediately before it creates the helper container.
     const publish = await this.custody.runPublish({
       operationId,
-      action,
-      targetEnabled: nextSlot.state === 'enabled',
-      releaseId: nextRelease.releaseId,
-      sha256: nextRelease.sha256,
-      bytes: nextRelease.bytes,
-      previous,
-      liveRoot: this.loaderDirHost(lease.serverId, context.provider),
-      liveDevice: context.hostRecord.loaderBind.device,
-      liveInode: context.hostRecord.loaderBind.inode,
       authorization: boundary.authorization,
-      inspection: inspectionProof(inspected.receipt),
+      inspection: inspectionProof({
+        receipt: inspected.receipt,
+        packageId: nextSlot.packageId,
+        releaseId: nextRelease.releaseId,
+        catalogSha256: context.catalogSha256,
+        attempts: boundary.authorization.attempts,
+        incarnation: boundary.authorization.incarnation,
+      }),
+      inspectionReceipt: inspected.receipt,
+      reauthorize: () =>
+        this.worker.verifyLiveBoundary(runningLease, {
+          catalogSha256: effectStart.evidence.catalogSha256,
+          inventoryRevision: effectStart.evidence.inventoryRevision,
+        }),
     });
     if (!publish.ok) {
       if (isUncertainEffectRefusal(publish.refusal)) {
@@ -528,11 +555,14 @@ export class ExtensionsEffectService {
     readonly operationId: string;
     readonly action: ExtensionAction;
     readonly releaseId: string;
+    readonly lease: ExtensionWorkerLease;
+    readonly expected: ExtensionLiveBoundaryExpectation;
   }): Promise<ExtensionCustodyResult> {
     const base = {
       operationId: input.operationId,
       phase: 'STAGED' as const,
       releaseId: input.releaseId,
+      gate: this.liveGate(input.lease, input.expected),
     };
     if (input.action === 'install' || input.action === 'update') {
       return this.custody.run({ ...base, verb: 'intake' });
@@ -543,6 +573,22 @@ export class ExtensionsEffectService {
       return this.custody.run({ ...base, verb: 'journal' });
     }
     return this.custody.run({ ...base, verb: 'journal' });
+  }
+
+  /**
+   * Live lease/authority/session/access/catalog gate re-checked immediately
+   * before each mutating custody helper is started.
+   */
+  private liveGate(
+    lease: ExtensionWorkerLease,
+    expected: ExtensionLiveBoundaryExpectation,
+  ): () => Promise<
+    { readonly ok: true } | { readonly ok: false; readonly refusal: ExtensionDispatchRefusal }
+  > {
+    return async () => {
+      const result = await this.worker.verifyLiveBoundary(lease, expected);
+      return result.ok ? { ok: true } : { ok: false, refusal: result.refusal };
+    };
   }
 
   /**
@@ -842,11 +888,26 @@ const inspectorGateReason = (
 };
 
 /** Bounded inspection proof handed to the publish boundary (no descriptor). */
-const inspectionProof = (receipt: ExtensionInspectorReceipt) => ({
-  operationId: receipt.operationId,
-  serverId: receipt.serverId,
-  slotSha256: receipt.slotSha256,
-  slotBytes: receipt.slotBytes,
+const inspectionProof = (input: {
+  readonly receipt: ExtensionInspectorReceipt;
+  readonly packageId: string;
+  readonly releaseId: string;
+  readonly catalogSha256: string;
+  readonly attempts: number;
+  readonly incarnation: string;
+}): ExtensionEffectInspectionProof => ({
+  operationId: input.receipt.operationId,
+  serverId: input.receipt.serverId,
+  attempts: input.attempts,
+  incarnation: input.incarnation,
+  packageId: input.packageId,
+  releaseId: input.releaseId,
+  policy: input.receipt.policy,
+  catalogSha256: input.catalogSha256,
+  slotSha256: input.receipt.slotSha256,
+  slotBytes: input.receipt.slotBytes,
+  profile: input.receipt.profile,
+  receiptSha256: extensionInspectorReceiptSha256(input.receipt),
 });
 
 /** Maps a custody refusal to the bounded operation reason recorded pre-effect. */
@@ -856,6 +917,13 @@ const custodyFailureReason = (refusal: ExtensionCustodyRefusal): ExtensionOperat
   if (refusal === 'AUTHORITY_LOST') return 'AUTHORITY_LOST';
   if (refusal === 'APPROVAL_REQUIRED') return 'APPROVAL_REQUIRED';
   if (refusal === 'CATALOG_STALE') return 'CATALOG_STALE';
+  if (refusal === 'HOST_DRAIN') return 'HOST_DRAIN';
+  if (refusal === 'LEASE_EXPIRED') return 'LEASE_EXPIRED';
+  if (refusal === 'TARGET_CHANGED') return 'TARGET_CHANGED';
+  if (refusal === 'TARGET_BUSY') return 'TARGET_BUSY';
+  if (refusal === 'WORKER_LANE') return 'WORKER_LANE';
+  if (refusal === 'PROBE_UNAVAILABLE') return 'PROBE_UNAVAILABLE';
+  if (refusal === 'BACKUP_REQUIRED') return 'BACKUP_REQUIRED';
   if (
     refusal === 'CATALOG_UNAVAILABLE' ||
     refusal === 'DB_UNAVAILABLE' ||

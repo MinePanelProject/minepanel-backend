@@ -1,0 +1,1 @@
+ALTER TABLE "server_extension_operations" ADD COLUMN "access_expires_at" timestamp with time zone;

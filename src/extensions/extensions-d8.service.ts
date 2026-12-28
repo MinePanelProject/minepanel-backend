@@ -911,7 +911,15 @@ export class ExtensionsD8Service {
         this.logger.warn(`checkpoint verify helper inspect failed: ${errorName(error)}`);
         return { ok: false, refusal: 'UNAVAILABLE' };
       }
-      if (!verifyExtensionCustodyInspect(inspect, { image, labels, binds })) {
+      if (
+        !verifyExtensionCustodyInspect(inspect, {
+          image,
+          labels,
+          binds,
+          env: extensionCustodyEnv(request),
+          status: 'exited',
+        })
+      ) {
         this.logger.warn('checkpoint verify helper identity proof failed');
         return { ok: false, refusal: 'UNAVAILABLE' };
       }

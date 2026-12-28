@@ -2,8 +2,10 @@
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { ServiceUnavailableException } from '@nestjs/common';
 import type { ExtensionsBootSnapshot } from './extensions.config';
+import { extensionInventoryRevision } from './extensions.service';
 import { ExtensionsControlStore } from './extensions-control';
 import {
   EXTENSIONS_CUSTODY_MEMORY_BYTES,
@@ -17,6 +19,8 @@ import {
   extensionCustodyContainerName,
   extensionCustodyEnv,
   extensionCustodyLabels,
+  extensionCustodyPublishBinds,
+  extensionCustodyPublishEnv,
   isKnownExtensionCustodyHelperReason,
   isValidExtensionCustodyRequest,
   mapExtensionCustodyHelperRefusal,
@@ -29,6 +33,11 @@ import {
 } from './extensions-custody';
 import { ExtensionsCustodyService } from './extensions-custody.service';
 import type { ExtensionEffectAuthorization } from './extensions-dispatch';
+import {
+  EXTENSIONS_INSPECTOR_POLICY,
+  type ExtensionInspectorReceipt,
+  extensionInspectorReceiptSha256,
+} from './extensions-inspector';
 import { createSealedJournal, parseExtensionJournal } from './extensions-intake';
 
 const SERVER_ID = '11111111-1111-4111-8111-111111111111';
@@ -86,6 +95,7 @@ const makeConfig = (overrides: Readonly<Record<string, string | undefined>> = {}
     EXTENSIONS_INSPECTOR_IMAGE: HELPER_IMAGE,
     SERVER_EXTENSIONS_STATE_DIR: STATE_ROOT,
     SERVER_EXTENSIONS_INBOX_DIR: INBOX_ROOT,
+    MC_DATA_BIND_SOURCE: '/srv/mc-data',
     FS_DEPLOYMENT_ID: 'installation-1',
   } as const;
   const get = (key: string): string | undefined => {
@@ -165,14 +175,40 @@ const makeRequest = (
 });
 
 const REFRESH_ROW_ID = '99999999-9999-4999-8999-999999999999';
+const CATALOG_SHA = 'c'.repeat(64);
+const SET_REVISION = 'rev-1';
+const PUBLISH_INVENTORY_REVISION = extensionInventoryRevision(
+  ENROLLMENT_ID,
+  'gen-1',
+  SET_REVISION,
+  CATALOG_SHA,
+);
 
 const publishRow = (overrides: Record<string, unknown> = {}) => ({
   ...operationRow(),
   state: 'RUNNING',
+  action: 'enable',
+  releaseId: null,
   actorId: 'actor-1',
   refreshRowId: REFRESH_ROW_ID,
   attempts: 2,
   incarnation: 'a'.repeat(64),
+  catalogRevision: CATALOG_SHA,
+  deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+  accessLive: true,
+  deadlineWithinAccess: true,
+  ...overrides,
+});
+
+const slotRow = (overrides: Record<string, unknown> = {}) => ({
+  slotReleaseId: RELEASE_ID,
+  slotState: 'disabled',
+  predecessorReleaseId: null,
+  predecessorEnabled: null,
+  enrollmentId: ENROLLMENT_ID,
+  bindingGeneration: 'gen-1',
+  recoveryHold: false,
+  setRevision: SET_REVISION,
   ...overrides,
 });
 
@@ -184,79 +220,150 @@ const publishProof = (
   actorId: 'actor-1',
   attempts: 2,
   incarnation: 'a'.repeat(64),
-  catalogSha256: 'c'.repeat(64),
-  inventoryRevision: 'e'.repeat(64),
+  catalogSha256: CATALOG_SHA,
+  inventoryRevision: PUBLISH_INVENTORY_REVISION,
   refreshRowId: REFRESH_ROW_ID,
   checkedAtMs: Date.now(),
+  checkedAtMonotonicMs: performance.now(),
+  ...overrides,
+});
+
+const inspectorReceipt = (
+  overrides: Partial<ExtensionInspectorReceipt> = {},
+): ExtensionInspectorReceipt => ({
+  version: 1,
+  status: 'OK',
+  policy: EXTENSIONS_INSPECTOR_POLICY,
+  serverId: SERVER_ID,
+  operationId: OPERATION_ID,
+  slotSha256: SHA,
+  slotBytes: BYTES,
+  profile: 'paper',
+  descriptor: {
+    kind: 'paper_plugin_yml',
+    profile: 'paper',
+    loaderIds: ['ExamplePlugin'],
+    version: '1.0.0',
+    requires: [],
+    conflicts: [],
+    entryClass: 'com.example.Main',
+  },
+  zipEntries: 3,
+  expandedBytes: 4096,
+  descriptorBytes: 128,
+  ...overrides,
+});
+
+const inspectionProof = (
+  overrides: Partial<{
+    operationId: string;
+    serverId: string;
+    attempts: number;
+    incarnation: string;
+    packageId: string;
+    releaseId: string;
+    policy: string;
+    catalogSha256: string;
+    slotSha256: string;
+    slotBytes: number;
+    profile: 'paper' | 'fabric';
+    receiptSha256: string;
+  }> = {},
+) => ({
+  operationId: OPERATION_ID,
+  serverId: SERVER_ID,
+  attempts: 2,
+  incarnation: 'a'.repeat(64),
+  packageId: PACKAGE_ID,
+  releaseId: RELEASE_ID,
+  policy: EXTENSIONS_INSPECTOR_POLICY,
+  catalogSha256: CATALOG_SHA,
+  slotSha256: SHA,
+  slotBytes: BYTES,
+  profile: 'paper' as const,
+  receiptSha256: extensionInspectorReceiptSha256(inspectorReceipt()),
   ...overrides,
 });
 
 const publishInput = (
   overrides: {
     readonly authorization?: ExtensionEffectAuthorization;
-    readonly inspection?: {
-      readonly operationId: string;
-      readonly serverId: string;
-      readonly slotSha256: string;
-      readonly slotBytes: number;
-    };
+    readonly inspection?: ReturnType<typeof inspectionProof>;
+    readonly inspectionReceipt?: ExtensionInspectorReceipt;
+    readonly reauthorize?: jest.Mock;
   } = {},
 ) => ({
   operationId: OPERATION_ID,
-  action: 'enable' as const,
-  targetEnabled: true,
-  releaseId: RELEASE_ID,
-  sha256: SHA,
-  bytes: BYTES,
-  previous: null,
-  liveRoot: '/srv/minepanel/extensions-v1/loader',
-  liveDevice: '1',
-  liveInode: '3',
   authorization: publishProof(),
-  inspection: { operationId: OPERATION_ID, serverId: SERVER_ID, slotSha256: SHA, slotBytes: BYTES },
+  inspection: inspectionProof(),
+  inspectionReceipt: inspectorReceipt(),
+  reauthorize:
+    overrides.reauthorize ??
+    jest.fn().mockResolvedValue({ ok: true, authorization: publishProof() }),
   ...overrides,
 });
 
-const makeDocker = (request?: ExtensionCustodyRequest): DockerDouble => {
+const mountsFor = (binds: readonly string[]) =>
+  binds.map((bind) => {
+    const first = bind.indexOf(':');
+    const last = bind.lastIndexOf(':');
+    return {
+      source: bind.slice(0, first),
+      destination: bind.slice(first + 1, last),
+      rw: bind.slice(last + 1) === 'rw',
+    };
+  });
+
+const makeDocker = (): DockerDouble => {
+  let created: {
+    labels: Record<string, string>;
+    env: Record<string, string>;
+    binds: readonly string[];
+  } | null = null;
+  let createdCount = 0;
+  let base: { readonly start: number; readonly wait: number } = { start: 0, wait: 0 };
   const docker: DockerDouble = {
-    createRestoreContainer: jest.fn().mockResolvedValue('container-id'),
-    startContainer: jest.fn().mockResolvedValue(undefined),
-    waitRestoreContainer: jest.fn().mockResolvedValue({ exitCode: 0 }),
-    inspectRestoreContainer: jest.fn().mockResolvedValue({
-      id: 'container-id',
-      image: HELPER_IMAGE,
-      labels: {},
-      mounts: [],
-      running: false,
-      status: 'exited',
-      startedAt: '2026-01-01T00:00:00.000000000Z',
-      pid: 0,
-      exitCode: 0,
+    createRestoreContainer: jest.fn(
+      async (spec: {
+        labels: Record<string, string>;
+        env: Record<string, string>;
+        binds: readonly string[];
+      }) => {
+        created = {
+          labels: { ...spec.labels },
+          env: { ...spec.env },
+          binds: [...spec.binds],
+        };
+        createdCount += 1;
+        base = {
+          start: docker.startContainer.mock.calls.length,
+          wait: docker.waitRestoreContainer.mock.calls.length,
+        };
+        return 'container-id';
+      },
+    ),
+    startContainer: jest.fn(async () => undefined),
+    waitRestoreContainer: jest.fn(async () => ({ exitCode: 0 })),
+    inspectRestoreContainer: jest.fn(async () => {
+      const starts = docker.startContainer.mock.calls.length;
+      const waits = docker.waitRestoreContainer.mock.calls.length;
+      const status = starts === base.start ? 'created' : waits > base.wait ? 'exited' : 'running';
+      return {
+        id: 'container-id',
+        image: HELPER_IMAGE,
+        labels: { ...(created?.labels ?? {}) },
+        env: { ...(created?.env ?? {}) },
+        mounts: mountsFor(created?.binds ?? []),
+        running: status === 'running',
+        status,
+        startedAt: '2026-01-01T00:00:00.000000000Z',
+        pid: 0,
+        exitCode: 0,
+      };
     }),
     readRestoreContainerLogs: jest.fn().mockResolvedValue(''),
     removeContainer: jest.fn().mockResolvedValue(undefined),
   };
-  if (request !== undefined) {
-    docker.inspectRestoreContainer.mockResolvedValue({
-      id: 'container-id',
-      image: HELPER_IMAGE,
-      labels: { ...extensionCustodyLabels(request) },
-      mounts: extensionCustodyBinds(request).map((bind) => {
-        const first = bind.indexOf(':');
-        const last = bind.lastIndexOf(':');
-        return {
-          source: bind.slice(0, first),
-          destination: bind.slice(first + 1, last),
-          rw: bind.slice(last + 1) === 'rw',
-        };
-      }),
-      running: false,
-      status: 'exited',
-      startedAt: '2026-01-01T00:00:00.000000000Z',
-      pid: 0,
-      exitCode: 0,
-    });
-  }
   return docker;
 };
 
@@ -310,6 +417,25 @@ const receiptLine = (request: ExtensionCustodyRequest): string => {
     phase: request.phase,
   })}\n`;
 };
+
+const publishReceiptLine = (): string =>
+  `${JSON.stringify({
+    version: 1,
+    status: 'OK',
+    verb: 'publish',
+    policy: EXTENSIONS_CUSTODY_POLICY,
+    serverId: SERVER_ID,
+    enrollmentId: ENROLLMENT_ID,
+    operationId: OPERATION_ID,
+    packageId: PACKAGE_ID,
+    sha256: SHA,
+    bytes: BYTES,
+    inode: '21',
+    device: '22',
+    entries: 1,
+    journal: 'written',
+    phase: 'SUCCEEDED',
+  })}\n`;
 
 const serviceFor = (input: {
   readonly boot: ExtensionsBootSnapshot;
@@ -432,14 +558,16 @@ describe('extensions custody policy contract', () => {
     ]);
   });
 
-  it('proves helper container identity from image, labels and exact mounts', () => {
+  it('proves helper container identity from image, labels, env, status and exact mounts', () => {
     const request = makeRequest();
     const labels = extensionCustodyLabels(request);
     const binds = extensionCustodyBinds(request);
+    const env = { FS_CUSTODY_POLICY: EXTENSIONS_CUSTODY_POLICY };
     const base = {
       id: 'container-id',
       image: HELPER_IMAGE,
       labels: { ...labels },
+      env,
       mounts: [
         {
           source: `${INBOX_ROOT}/${RELEASE_ID}.jar`,
@@ -454,24 +582,28 @@ describe('extensions custody policy contract', () => {
       pid: 0,
       exitCode: 0,
     };
-    expect(verifyExtensionCustodyInspect(base, { image: HELPER_IMAGE, labels, binds })).toBe(true);
-    expect(
-      verifyExtensionCustodyInspect(
-        { ...base, running: true },
-        { image: HELPER_IMAGE, labels, binds },
-      ),
-    ).toBe(false);
-    expect(
-      verifyExtensionCustodyInspect(
-        { ...base, image: INSTRUMENTED_IMAGE },
-        { image: HELPER_IMAGE, labels, binds },
-      ),
-    ).toBe(false);
+    const expected = { image: HELPER_IMAGE, labels, binds, env, status: 'exited' as const };
+    expect(verifyExtensionCustodyInspect(base, expected)).toBe(true);
+    // Wrong lifecycle status (e.g. a running container at the pre-start proof).
+    expect(verifyExtensionCustodyInspect({ ...base, status: 'created' }, expected)).toBe(false);
+    expect(verifyExtensionCustodyInspect({ ...base, running: true }, expected)).toBe(false);
+    expect(verifyExtensionCustodyInspect({ ...base, image: INSTRUMENTED_IMAGE }, expected)).toBe(
+      false,
+    );
     expect(
       verifyExtensionCustodyInspect(
         { ...base, labels: { ...labels, 'minepanel.ops': 'extensions:other' } },
-        { image: HELPER_IMAGE, labels, binds },
+        expected,
       ),
+    ).toBe(false);
+    expect(
+      verifyExtensionCustodyInspect(
+        { ...base, env: { ...env, FS_CUSTODY_POLICY: 'other' } },
+        expected,
+      ),
+    ).toBe(false);
+    expect(
+      verifyExtensionCustodyInspect({ ...base, env: { ...env, FS_EXTRA: 'x' } }, expected),
     ).toBe(false);
     expect(
       verifyExtensionCustodyInspect(
@@ -479,7 +611,7 @@ describe('extensions custody policy contract', () => {
           ...base,
           mounts: [...base.mounts, { source: '/etc', destination: '/extra', rw: false }],
         },
-        { image: HELPER_IMAGE, labels, binds },
+        expected,
       ),
     ).toBe(false);
     expect(
@@ -495,7 +627,7 @@ describe('extensions custody policy contract', () => {
             base.mounts[1],
           ],
         },
-        { image: HELPER_IMAGE, labels, binds },
+        expected,
       ),
     ).toBe(false);
     expect(
@@ -507,7 +639,7 @@ describe('extensions custody policy contract', () => {
             base.mounts[1],
           ],
         },
-        { image: HELPER_IMAGE, labels, binds },
+        expected,
       ),
     ).toBe(false);
   });
@@ -854,7 +986,7 @@ describe('extensions custody service boundary', () => {
     };
     const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
     const expectedRequest = makeRequest();
-    const docker = makeDocker(expectedRequest);
+    const docker = makeDocker();
     docker.readRestoreContainerLogs.mockResolvedValue(receiptLine(expectedRequest));
     const audit: AuditDouble = { record: jest.fn().mockResolvedValue(undefined) };
     const service = serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
@@ -937,7 +1069,7 @@ describe('extensions custody service boundary', () => {
     };
     const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
     const expectedRequest = makeRequest({ verb: 'verify', inboxRoot: null });
-    const docker = makeDocker(expectedRequest);
+    const docker = makeDocker();
     docker.readRestoreContainerLogs.mockResolvedValue(receiptLine(expectedRequest));
     const audit: AuditDouble = { record: jest.fn().mockResolvedValue(undefined) };
     const service = serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
@@ -962,7 +1094,7 @@ describe('extensions custody service boundary', () => {
     };
     const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
     const expectedRequest = makeRequest();
-    const docker = makeDocker(expectedRequest);
+    const docker = makeDocker();
     docker.waitRestoreContainer.mockResolvedValueOnce({ exitCode: 1 });
     docker.readRestoreContainerLogs.mockResolvedValueOnce(
       '{"version":1,"status":"REFUSED","reason":"STORE_EXISTS"}\n',
@@ -1014,7 +1146,7 @@ describe('extensions custody service boundary', () => {
     });
     expect(await service.run({ operationId: OPERATION_ID, verb: 'intake' })).toEqual({
       ok: false,
-      refusal: 'CONTAINER_IDENTITY_MISMATCH',
+      refusal: 'PRE_START_IDENTITY_MISMATCH',
     });
 
     docker.readRestoreContainerLogs.mockResolvedValueOnce('no receipt line\n');
@@ -1039,7 +1171,7 @@ describe('extensions custody service boundary', () => {
     };
     const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
     const expectedRequest = makeRequest();
-    const docker = makeDocker(expectedRequest);
+    const docker = makeDocker();
     docker.readRestoreContainerLogs.mockResolvedValue(receiptLine(expectedRequest));
     const audit: AuditDouble = { record: jest.fn().mockResolvedValue(undefined) };
     const service = serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
@@ -1070,61 +1202,211 @@ describe('extensions custody service boundary', () => {
     expect(audit.record).toHaveBeenCalledTimes(1);
 
     // The publish boundary is pinned the same way.
-    db.execute.mockResolvedValue([publishRow()]);
+    db.execute.mockResolvedValueOnce([publishRow()]).mockResolvedValueOnce([slotRow()]);
     const publish = await service.runPublish(publishInput());
     expect(publish).toEqual({ ok: false, refusal: 'CATALOG_STALE' });
     expect(docker.createRestoreContainer).not.toHaveBeenCalled();
     expect(audit.record).toHaveBeenCalledTimes(1);
   });
 
-  it('refuses the publish boundary without a fresh authorization, live session, attempt or inspection proof', async () => {
-    const db: DbDouble = { execute: jest.fn(), transaction: jest.fn() };
+  it('rebuilds the publish plan and refuses every boundary mismatch with zero publish or start', async () => {
+    const attempt = async (
+      inputOverrides: Parameters<typeof publishInput>[0] = {},
+      rows: unknown[][] = [[publishRow()], [slotRow()]],
+      reauthorize?: jest.Mock,
+    ) => {
+      const db: DbDouble = { execute: jest.fn(), transaction: jest.fn() };
+      for (const entry of rows) db.execute.mockResolvedValueOnce(entry);
+      const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
+      const docker = makeDocker();
+      const audit: AuditDouble = { record: jest.fn().mockResolvedValue(undefined) };
+      const service = serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
+      const overrides =
+        reauthorize === undefined ? inputOverrides : { ...inputOverrides, reauthorize };
+      const result = await service.runPublish(publishInput(overrides));
+      return { result, docker, audit, db, service };
+    };
+    const expectNoPublish = (outcome: Awaited<ReturnType<typeof attempt>>, refusal: string) => {
+      expect(outcome.result).toEqual({ ok: false, refusal });
+      expect(outcome.docker.createRestoreContainer).not.toHaveBeenCalled();
+      expect(outcome.docker.startContainer).not.toHaveBeenCalled();
+      expect(outcome.audit.record).not.toHaveBeenCalled();
+    };
+
+    // Attempt and incarnation mismatch (the proof is attempt-scoped).
+    expectNoPublish(
+      await attempt({ authorization: publishProof({ attempts: 3 }) }),
+      'OPERATION_STALE',
+    );
+    expectNoPublish(
+      await attempt({ authorization: publishProof({ incarnation: 'b'.repeat(64) }) }),
+      'OPERATION_STALE',
+    );
+    // Action mismatch: the locked row says disable while the slot is disabled
+    // (enable-only state), so the rebuilt plan refuses.
+    expectNoPublish(
+      await attempt({}, [[publishRow({ action: 'disable' })], [slotRow()]]),
+      'INVALID_REQUEST',
+    );
+    // Package/slot mismatch: the locked row package is not the approved slot.
+    expectNoPublish(
+      await attempt({}, [
+        [publishRow({ packageId: '77777777-7777-4777-8777-777777777777' })],
+        [slotRow()],
+      ]),
+      'APPROVAL_REQUIRED',
+    );
+    // Desired state mismatch: enable on an already-enabled slot refuses.
+    expectNoPublish(
+      await attempt({}, [[publishRow()], [slotRow({ slotState: 'enabled' })]]),
+      'INVALID_REQUEST',
+    );
+    // Catalog / policy mismatch.
+    expectNoPublish(
+      await attempt({ authorization: publishProof({ catalogSha256: 'd'.repeat(64) }) }),
+      'CATALOG_STALE',
+    );
+    expectNoPublish(
+      await attempt({ inspection: inspectionProof({ policy: 'other-policy' }) }),
+      'APPROVAL_REQUIRED',
+    );
+    // Inventory revision mismatch (rebuilt from enrollment/set/catalog).
+    expectNoPublish(
+      await attempt({ authorization: publishProof({ inventoryRevision: 'e'.repeat(64) }) }),
+      'TARGET_CHANGED',
+    );
+    // Inspection digest, bytes and receipt identity mismatch.
+    expectNoPublish(
+      await attempt({ inspection: inspectionProof({ slotSha256: 'd'.repeat(64) }) }),
+      'APPROVAL_REQUIRED',
+    );
+    expectNoPublish(
+      await attempt({ inspection: inspectionProof({ slotBytes: BYTES + 1 }) }),
+      'APPROVAL_REQUIRED',
+    );
+    expectNoPublish(
+      await attempt({ inspection: inspectionProof({ receiptSha256: 'f'.repeat(64) }) }),
+      'APPROVAL_REQUIRED',
+    );
+    // Delayed dispatch: authorization older than the 250 ms monotonic window.
+    expectNoPublish(
+      await attempt(
+        {
+          authorization: publishProof({
+            checkedAtMs: Date.now() - 1000,
+            checkedAtMonotonicMs: performance.now() - 1000,
+          }),
+        },
+        [[publishRow()], [slotRow()], [{ live: 1 }]],
+      ),
+      'CATALOG_STALE',
+    );
+    // Revoked session between dispatch and effect refuses AUTHORITY_LOST.
+    expectNoPublish(await attempt({}, [[publishRow()], [slotRow()], []]), 'AUTHORITY_LOST');
+  });
+
+  it('publishes only after the stopped pre-start identity proof and start-edge gate pass', async () => {
+    // Happy path: pre-create boundary, stopped identity proof, fresh
+    // re-authorization gate, start, post-exit identity proof, receipt.
+    const db: DbDouble = {
+      execute: jest
+        .fn()
+        .mockResolvedValueOnce([publishRow()])
+        .mockResolvedValueOnce([slotRow()])
+        .mockResolvedValueOnce([{ live: 1 }])
+        .mockResolvedValueOnce([{ live: 1 }]),
+      transaction: jest.fn(),
+    };
     const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
     const docker = makeDocker();
+    docker.readRestoreContainerLogs.mockResolvedValue(publishReceiptLine());
     const audit: AuditDouble = { record: jest.fn().mockResolvedValue(undefined) };
-    const service = serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
-
-    // Delayed dispatch: authorization older than 250 ms refuses CATALOG_STALE.
-    db.execute.mockResolvedValueOnce([publishRow()]).mockResolvedValueOnce([{ live: 1 }]);
-    expect(
-      await service.runPublish(
-        publishInput({ authorization: publishProof({ checkedAtMs: Date.now() - 1000 }) }),
-      ),
-    ).toEqual({ ok: false, refusal: 'CATALOG_STALE' });
-    expect(docker.createRestoreContainer).not.toHaveBeenCalled();
-
-    // Revoked session between dispatch and effect refuses AUTHORITY_LOST.
-    db.execute.mockResolvedValueOnce([publishRow()]).mockResolvedValueOnce([]);
-    expect(await service.runPublish(publishInput())).toEqual({
-      ok: false,
-      refusal: 'AUTHORITY_LOST',
+    const reauthorize = jest.fn().mockResolvedValue({
+      ok: true,
+      authorization: publishProof(),
     });
-    expect(docker.createRestoreContainer).not.toHaveBeenCalled();
+    const service = serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
+    const result = await service.runPublish(publishInput({ reauthorize }));
+    expect(result.ok).toBe(true);
+    if (result.ok && result.receipt.kind === 'publish') {
+      expect(result.receipt.phase).toBe('SUCCEEDED');
+      expect(result.receipt.entries).toBe(1);
+    }
+    expect(reauthorize).toHaveBeenCalledTimes(1);
+    expect(docker.createRestoreContainer).toHaveBeenCalledTimes(1);
+    expect(docker.startContainer).toHaveBeenCalledTimes(1);
+    // Two identity inspections: stopped 'created' proof, then post-exit proof.
+    expect(docker.inspectRestoreContainer).toHaveBeenCalledTimes(2);
+    expect(docker.removeContainer).toHaveBeenCalledWith('container-id', true);
+    expect(audit.record).toHaveBeenCalledTimes(1);
 
-    // Attempt/incarnation mismatch refuses OPERATION_STALE before any read.
-    db.execute.mockResolvedValueOnce([publishRow()]);
-    expect(
-      await service.runPublish(
-        publishInput({ authorization: publishProof({ incarnation: 'b'.repeat(64) }) }),
-      ),
-    ).toEqual({ ok: false, refusal: 'OPERATION_STALE' });
+    // Start-edge gate refusal after create: the stopped container is removed
+    // and never started (delayed create / revocation while create is open).
+    const gatedDb: DbDouble = {
+      execute: jest
+        .fn()
+        .mockResolvedValueOnce([publishRow()])
+        .mockResolvedValueOnce([slotRow()])
+        .mockResolvedValueOnce([{ live: 1 }]),
+      transaction: jest.fn(),
+    };
+    const gatedDocker = makeDocker();
+    const gatedAudit: AuditDouble = { record: jest.fn().mockResolvedValue(undefined) };
+    const gatedService = serviceFor({
+      boot: bootOn,
+      config: makeConfig(),
+      docker: gatedDocker,
+      db: gatedDb,
+      fence,
+      audit: gatedAudit,
+    });
+    const refused = await gatedService.runPublish(
+      publishInput({
+        reauthorize: jest.fn().mockResolvedValue({ ok: false, refusal: 'AUTHORITY_LOST' }),
+      }),
+    );
+    expect(refused).toEqual({ ok: false, refusal: 'AUTHORITY_LOST' });
+    expect(gatedDocker.createRestoreContainer).toHaveBeenCalledTimes(1);
+    expect(gatedDocker.startContainer).not.toHaveBeenCalled();
+    expect(gatedDocker.removeContainer).toHaveBeenCalledWith('container-id', true);
 
-    // An inspection proof for other bytes cannot publish.
-    db.execute.mockResolvedValueOnce([publishRow()]);
-    expect(
-      await service.runPublish(
-        publishInput({
-          inspection: {
-            operationId: OPERATION_ID,
-            serverId: SERVER_ID,
-            slotSha256: 'd'.repeat(64),
-            slotBytes: BYTES,
-          },
-        }),
-      ),
-    ).toEqual({ ok: false, refusal: 'APPROVAL_REQUIRED' });
-    expect(docker.createRestoreContainer).not.toHaveBeenCalled();
-    expect(audit.record).not.toHaveBeenCalled();
+    // Pre-start identity mismatch: a wrong env/label/mount/status on the
+    // stopped container refuses before the gate and never starts it.
+    const tamperDb: DbDouble = {
+      execute: jest
+        .fn()
+        .mockResolvedValueOnce([publishRow()])
+        .mockResolvedValueOnce([slotRow()])
+        .mockResolvedValueOnce([{ live: 1 }]),
+      transaction: jest.fn(),
+    };
+    const tamperDocker = makeDocker();
+    tamperDocker.inspectRestoreContainer.mockResolvedValueOnce({
+      id: 'container-id',
+      image: HELPER_IMAGE,
+      labels: {},
+      env: {},
+      mounts: [],
+      running: false,
+      status: 'created',
+      startedAt: '',
+      pid: 0,
+      exitCode: 0,
+    });
+    const tamperService = serviceFor({
+      boot: bootOn,
+      config: makeConfig(),
+      docker: tamperDocker,
+      db: tamperDb,
+      fence,
+      audit: { record: jest.fn().mockResolvedValue(undefined) },
+    });
+    expect(await tamperService.runPublish(publishInput())).toEqual({
+      ok: false,
+      refusal: 'PRE_START_IDENTITY_MISMATCH',
+    });
+    expect(tamperDocker.startContainer).not.toHaveBeenCalled();
+    expect(tamperDocker.removeContainer).toHaveBeenCalledWith('container-id', true);
   });
 
   it('accepts a verified repeat-intake receipt from the helper (no rewrite)', async () => {
@@ -1134,7 +1416,7 @@ describe('extensions custody service boundary', () => {
     };
     const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
     const expectedRequest = makeRequest();
-    const docker = makeDocker(expectedRequest);
+    const docker = makeDocker();
     docker.readRestoreContainerLogs.mockResolvedValue(
       receiptLine(expectedRequest)
         .replace('"store":"created"', '"store":"verified"')

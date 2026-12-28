@@ -200,6 +200,7 @@ const inspectIdentity = (target: ExtensionInspectorTarget) => ({
   id: 'container-id',
   image: INSPECTOR_IMAGE,
   labels: { ...extensionInspectorLabels(target) },
+  env: {},
   mounts: [
     {
       source: target.slotPath,

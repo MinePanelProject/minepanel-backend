@@ -84,6 +84,8 @@ interface MockContainer {
   status: string;
   image: string;
   labels: Record<string, string>;
+  env: Record<string, string>;
+  cmd: string[] | undefined;
   mounts: Array<{ source: string; destination: string; rw: boolean }>;
   exitCode: number;
   logs: string;
@@ -116,6 +118,12 @@ interface HelperResponderState {
   probeReceipt: Record<string, unknown> | null;
   /** Override for the storage-probe helper refusal code. */
   probeRefusal: string | null;
+  /** Hook awaited while a publish helper container create is outstanding. */
+  publishCreateHook: (() => Promise<void>) | null;
+  /** Tamper the publish helper env returned by inspect (identity proof). */
+  publishTamperEnv: boolean;
+  /** Every container start call, in order (create alone is not a start). */
+  readonly startCalls: Array<{ readonly id: string; readonly cmd: string[] | undefined }>;
   /** Content-addressed store leaves already present (packageId:sha256). */
   readonly intaken: Set<string>;
   counter: number;
@@ -160,6 +168,7 @@ const helperRuns = jest.fn();
 const makeDockerode = (state: HelperResponderState) => {
   const containerObject = (entry: MockContainer) => ({
     start: jest.fn(async () => {
+      state.startCalls.push({ id: entry.id, cmd: entry.cmd });
       entry.running = true;
       entry.status = 'running';
     }),
@@ -171,15 +180,29 @@ const makeDockerode = (state: HelperResponderState) => {
       state.containers.delete(entry.id);
     }),
     wait: jest.fn(async () => {
-      if (entry.waitError !== undefined) throw entry.waitError;
+      if (entry.waitError !== undefined) {
+        entry.running = false;
+        entry.status = 'exited';
+        throw entry.waitError;
+      }
+      entry.running = false;
+      entry.status = 'exited';
       return { StatusCode: entry.exitCode };
     }),
     logs: jest.fn(async () => Buffer.from(entry.logs, 'utf8')),
     inspect: jest.fn(async () => {
       if (entry.helper) {
+        const env =
+          state.publishTamperEnv && entry.cmd?.[0] === 'custody' && entry.cmd[1] === 'publish'
+            ? { ...entry.env, FS_CUSTODY_SHA256: 'f'.repeat(64) }
+            : entry.env;
         return {
           Id: entry.id,
-          Config: { Image: entry.image, Labels: entry.labels },
+          Config: {
+            Image: entry.image,
+            Labels: entry.labels,
+            Env: Object.entries(env).map(([key, value]) => `${key}=${value}`),
+          },
           Mounts: entry.mounts.map((mount) => ({
             Type: 'bind',
             Source: mount.source,
@@ -187,8 +210,8 @@ const makeDockerode = (state: HelperResponderState) => {
             RW: mount.rw,
           })),
           State: {
-            Status: 'exited',
-            Running: false,
+            Status: entry.status,
+            Running: entry.running,
             StartedAt: '2026-01-01T00:00:00.000000000Z',
             Pid: 0,
             ExitCode: entry.exitCode,
@@ -441,6 +464,9 @@ const makeDockerode = (state: HelperResponderState) => {
       const hostConfig = (spec.HostConfig ?? {}) as { Binds?: string[] };
       const cmd = spec.Cmd as string[] | undefined;
       const env = envMap(spec.Env as string[] | undefined);
+      if (cmd?.[0] === 'custody' && cmd[1] === 'publish' && state.publishCreateHook !== null) {
+        await state.publishCreateHook();
+      }
       const outcome = helperOutcome(cmd, env);
       const entry: MockContainer = {
         id,
@@ -449,6 +475,8 @@ const makeDockerode = (state: HelperResponderState) => {
         status: 'created',
         image: String(spec.Image ?? ''),
         labels: { ...((spec.Labels ?? {}) as Record<string, string>) },
+        env,
+        cmd,
         mounts: (hostConfig.Binds ?? []).map(parseBind),
         exitCode: outcome.exitCode,
         logs: outcome.logs,
@@ -588,6 +616,12 @@ interface Fixture {
     readonly releaseId: string;
     readonly nextReleaseId: string;
   };
+  /** Delayed create + revocation at the start edge fixture. */
+  readonly p14: { readonly packageId: string; readonly releaseId: string };
+  /** Expired access credential at dispatch fixture. */
+  readonly p15: { readonly packageId: string; readonly releaseId: string };
+  /** Pre-start identity mismatch fixture. */
+  readonly p16: { readonly packageId: string; readonly releaseId: string };
   readonly catalogSha: string;
 }
 
@@ -623,6 +657,9 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       scanRefusal: null,
       probeReceipt: null,
       probeRefusal: null,
+      publishCreateHook: null,
+      publishTamperEnv: false,
+      startCalls: [],
       intaken: new Set<string>(),
       counter: 0,
     };
@@ -865,7 +902,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     const journal = await ownerSql<{ count: number }[]>`
       SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations
     `;
-    expect(journal[0]?.count).toBe(42);
+    expect(journal[0]?.count).toBe(43);
 
     const serverId = uuid();
     const adminId = uuid();
@@ -883,6 +920,9 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     const p11 = { packageId: uuid(), releaseId: uuid(), nextReleaseId: uuid() };
     const p12 = { packageId: uuid(), releaseId: uuid(), nextReleaseId: uuid() };
     const p13 = { packageId: uuid(), releaseId: uuid(), nextReleaseId: uuid() };
+    const p14 = { packageId: uuid(), releaseId: uuid() };
+    const p15 = { packageId: uuid(), releaseId: uuid() };
+    const p16 = { packageId: uuid(), releaseId: uuid() };
     const basePort = 34000 + Math.floor(Math.random() * 500);
     await ownerSql`
       INSERT INTO users (id, email, username, password_hash, role, status, must_change_password)
@@ -921,6 +961,9 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
         releaseFor(p12.packageId, p12.nextReleaseId, [serverId], 'plugin-p12b', '2.0.0'),
         releaseFor(p13.packageId, p13.releaseId, [serverId], 'plugin-p13', '1.0.0'),
         releaseFor(p13.packageId, p13.nextReleaseId, [serverId], 'plugin-p13b', '2.0.0'),
+        releaseFor(p14.packageId, p14.releaseId, [serverId], 'plugin-p14', '1.0.0'),
+        releaseFor(p15.packageId, p15.releaseId, [serverId], 'plugin-p15', '1.0.0'),
+        releaseFor(p16.packageId, p16.releaseId, [serverId], 'plugin-p16', '1.0.0'),
       ],
     };
     const catalogJson = JSON.stringify(catalog);
@@ -969,6 +1012,9 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       { packageId: p12.packageId, releaseId: p12.nextReleaseId },
       { packageId: p13.packageId, releaseId: p13.releaseId },
       { packageId: p13.packageId, releaseId: p13.nextReleaseId },
+      p14,
+      p15,
+      p16,
     ];
     for (const entry of leaves) {
       await materializeLeaf(stateRoot, serverId, entry.packageId, entry.releaseId);
@@ -1010,6 +1056,9 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       p11,
       p12,
       p13,
+      p14,
+      p15,
+      p16,
       catalogSha: sha(catalogJson),
     };
     const writesOnSnapshot: ExtensionsBootSnapshot = {
@@ -1035,6 +1084,8 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       mounts: [],
       exitCode: 0,
       logs: '',
+      env: {},
+      cmd: undefined,
       restartPolicyName: 'no',
       startedAt: '2026-01-01T00:00:00.000000000Z',
       finishedAt: '2026-01-01T00:01:00.000000000Z',
@@ -1080,11 +1131,14 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
 
   beforeEach(() => {
     writesOnApp.dockerState.helperSpecs.length = 0;
+    writesOnApp.dockerState.startCalls.length = 0;
     writesOnApp.dockerState.publishMode = 'ok';
     writesOnApp.dockerState.inspectRefusal = null;
     writesOnApp.dockerState.scanRefusal = null;
     writesOnApp.dockerState.probeReceipt = null;
     writesOnApp.dockerState.probeRefusal = null;
+    writesOnApp.dockerState.publishCreateHook = null;
+    writesOnApp.dockerState.publishTamperEnv = false;
     writesOnApp.dbSpy.mockClear();
     dockerStateSeed(writesOnApp, SERVER_CONTAINER_ID);
   });
@@ -2140,6 +2194,160 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       fixture.serverId,
       fixture.p13.packageId,
       fixture.p13.releaseId,
+    );
+  });
+
+  it('refuses at the Docker start edge when create is slow or the session is revoked during create', async () => {
+    const runCase = async (mode: 'slow' | 'revoke') => {
+      await pruneTerminalOperations();
+      writesOnApp.dockerState.helperSpecs.length = 0;
+      writesOnApp.dockerState.startCalls.length = 0;
+      const operationId = await admit({
+        action: 'install',
+        packageId: fixture.p14.packageId,
+        releaseId: fixture.p14.releaseId,
+        confirm: true,
+      });
+      const [admitted] = await operationRow(operationId);
+      const refreshRowId = admitted?.refresh_row_id ?? '';
+      writesOnApp.dockerState.publishCreateHook = async () => {
+        if (mode === 'slow') {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 320);
+          });
+        }
+        await ownerSql`
+          UPDATE refresh_tokens SET expires_at = now() - interval '1 minute'
+          WHERE id = ${refreshRowId}
+        `;
+      };
+      let result: Awaited<ReturnType<ExtensionsEffectService['executeOperation']>>;
+      try {
+        result = await writesOnApp.effect.executeOperation(operationId);
+      } finally {
+        writesOnApp.dockerState.publishCreateHook = null;
+        await ownerSql`
+          UPDATE refresh_tokens SET expires_at = now() + interval '7 days'
+          WHERE id = ${refreshRowId}
+        `;
+      }
+      // Slow create refuses on the elapsed monotonic window; a revocation made
+      // while create was outstanding refuses on the fresh start-edge gate.
+      expect(result).toMatchObject({
+        ok: false,
+        operationId,
+        stage: 'effect',
+        refusal: mode === 'slow' ? 'CATALOG_STALE' : 'AUTHORITY_LOST',
+        state: 'FAILED',
+      });
+      const [row] = await operationRow(operationId);
+      expect(row).toMatchObject({
+        state: 'FAILED',
+        reason: mode === 'slow' ? 'CATALOG_STALE' : 'AUTHORITY_LOST',
+      });
+      // The stopped publish helper was created (and proved), then removed
+      // without ever being started; no live-tree change and no projection.
+      expect(helperSpecs(writesOnApp, 'publish')).toHaveLength(1);
+      expect(
+        writesOnApp.dockerState.startCalls.filter((call) => call.cmd?.[1] === 'publish'),
+      ).toHaveLength(0);
+      expect(
+        [...writesOnApp.dockerState.containers.values()].filter(
+          (entry) => entry.cmd?.[1] === 'publish',
+        ),
+      ).toHaveLength(0);
+      expect(await slotRow(fixture.p14.packageId)).toHaveLength(0);
+      expect(writesOnApp.dockerState.helperSpecs.some((spec) => spec.Cmd?.[0] === 'prestart')).toBe(
+        false,
+      );
+    };
+    await runCase('slow');
+    await runCase('revoke');
+  });
+
+  it('refuses before start when the prepared stopped helper identity proof fails', async () => {
+    await pruneTerminalOperations();
+    writesOnApp.dockerState.helperSpecs.length = 0;
+    writesOnApp.dockerState.startCalls.length = 0;
+    const operationId = await admit({
+      action: 'install',
+      packageId: fixture.p16.packageId,
+      releaseId: fixture.p16.releaseId,
+      confirm: true,
+    });
+    writesOnApp.dockerState.publishTamperEnv = true;
+    const result = await writesOnApp.effect.executeOperation(operationId);
+    expect(result).toMatchObject({
+      ok: false,
+      operationId,
+      stage: 'effect',
+      refusal: 'PRE_START_IDENTITY_MISMATCH',
+      state: 'FAILED',
+    });
+    const [row] = await operationRow(operationId);
+    expect(row).toMatchObject({ state: 'FAILED', reason: 'HOST_CUSTODY' });
+    expect(
+      writesOnApp.dockerState.startCalls.filter((call) => call.cmd?.[1] === 'publish'),
+    ).toHaveLength(0);
+    expect(await slotRow(fixture.p16.packageId)).toHaveLength(0);
+    expect(writesOnApp.dockerState.helperSpecs.some((spec) => spec.Cmd?.[0] === 'prestart')).toBe(
+      false,
+    );
+  });
+
+  it('caps the dispatch deadline with the access expiry and refuses an expired access credential with a live refresh row', async () => {
+    await pruneTerminalOperations();
+    writesOnApp.dockerState.helperSpecs.length = 0;
+    writesOnApp.dockerState.startCalls.length = 0;
+    const operationId = await admit({
+      action: 'install',
+      packageId: fixture.p15.packageId,
+      releaseId: fixture.p15.releaseId,
+      confirm: true,
+    });
+    // The trusted access expiry is persisted (never the credential) and the
+    // operation deadline is capped within the access and refresh expiries.
+    const [admitted] = await ownerSql<
+      {
+        access_expires_at: string | null;
+        deadline_capped: boolean;
+        refresh_capped: boolean;
+      }[]
+    >`
+      SELECT
+        access_expires_at::text AS access_expires_at,
+        (deadline_at IS NOT NULL AND access_expires_at IS NOT NULL
+          AND deadline_at <= access_expires_at) AS deadline_capped,
+        (deadline_at <= (SELECT expires_at FROM refresh_tokens WHERE id = refresh_row_id))
+          AS refresh_capped
+      FROM server_extension_operations WHERE id = ${operationId}
+    `;
+    expect(admitted?.access_expires_at).not.toBeNull();
+    expect(admitted).toMatchObject({ deadline_capped: true, refresh_capped: true });
+
+    // Expire only the access credential (refresh row stays live): dispatch is
+    // a typed pre-effect refusal with zero helper start, loader mutation or
+    // projection.
+    await ownerSql`
+      UPDATE server_extension_operations
+      SET access_expires_at = now() - interval '1 minute'
+      WHERE id = ${operationId}
+    `;
+    const result = await writesOnApp.effect.executeOperation(operationId);
+    expect(result).toMatchObject({
+      ok: false,
+      operationId,
+      stage: 'recheck',
+      refusal: 'AUTHORITY_LOST',
+      state: 'FAILED',
+    });
+    const [row] = await operationRow(operationId);
+    expect(row).toMatchObject({ state: 'FAILED', reason: 'AUTHORITY_LOST' });
+    expect(writesOnApp.dockerState.helperSpecs).toHaveLength(0);
+    expect(writesOnApp.dockerState.startCalls).toHaveLength(0);
+    expect(await slotRow(fixture.p15.packageId)).toHaveLength(0);
+    expect(writesOnApp.dockerState.helperSpecs.some((spec) => spec.Cmd?.[0] === 'prestart')).toBe(
+      false,
     );
   });
 });

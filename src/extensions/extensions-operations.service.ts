@@ -87,6 +87,8 @@ export interface ExtensionsOperationAdmitInput {
   readonly userId: string;
   readonly request: ExtensionOperationRequest;
   readonly refreshToken: string | undefined;
+  /** Verified access-token expiry (epoch ms) from the JwtAuthGuard; never the token. */
+  readonly accessTokenExpiresAtMs: number | undefined;
   readonly requestId: string | null;
 }
 
@@ -270,10 +272,10 @@ export class ExtensionsOperationsService implements OnModuleInit {
   private async verifyRefreshSession(
     refreshToken: string | undefined,
     userId: string,
-  ): Promise<{ readonly refreshRowId: string }> {
+  ): Promise<{ readonly refreshRowId: string; readonly refreshExp: number }> {
     try {
       const verified = await this.refreshVerifier.verify(refreshToken, userId);
-      return { refreshRowId: verified.refreshRowId };
+      return { refreshRowId: verified.refreshRowId, refreshExp: verified.refreshExp };
     } catch (error) {
       if (error instanceof ConsoleSessionInvalidError) throw extensionUnauthorized();
       if (error instanceof ConsoleStreamStateUnavailableError) throw extensionUnavailable();
@@ -295,6 +297,14 @@ export class ExtensionsOperationsService implements OnModuleInit {
     };
     const intentHash = hashExtensionOperationIntent(intentInput);
     if (intentHash === null) throw extensionValidation();
+    if (
+      input.accessTokenExpiresAtMs === undefined ||
+      !Number.isSafeInteger(input.accessTokenExpiresAtMs) ||
+      input.accessTokenExpiresAtMs <= Date.now()
+    ) {
+      throw extensionUnauthorized();
+    }
+    const accessExpiresAtMs = input.accessTokenExpiresAtMs;
 
     const caller = await this.extensions.authorizeAdminCaller(serverId, userId);
     const refreshSession = await this.verifyRefreshSession(input.refreshToken, userId);
@@ -552,17 +562,24 @@ export class ExtensionsOperationsService implements OnModuleInit {
           INSERT INTO server_extension_operations (
             id, server_id, enrollment_id, actor_id, idempotency_key, action,
             package_id, release_id, backup_id, state, reason, request_id,
-            refresh_row_id, intent_hash, catalog_revision, d8_receipt, d8_receipt_sha256,
+            refresh_row_id, access_expires_at, intent_hash, catalog_revision,
+            d8_receipt, d8_receipt_sha256,
             target_container_id, worker_slot_key, deadline_at, created_at, updated_at
           ) VALUES (
             ${operationId}, ${serverId}, ${context.enrollmentId}, ${userId},
             ${request.idempotencyKey}, ${request.action}, ${request.packageId},
             ${request.releaseId ?? null}, ${request.backupId ?? null}, 'ADMITTED',
-            NULL, ${requestId}, ${refreshSession.refreshRowId}, ${intentHash}, ${context.catalogSha256},
+            NULL, ${requestId}, ${refreshSession.refreshRowId},
+            to_timestamp(${accessExpiresAtMs} / 1000.0), ${intentHash},
+            ${context.catalogSha256},
             ${d8Verification?.ok ? JSON.stringify(d8Verification.receipt) : null}::text::jsonb,
             ${d8Verification?.ok ? d8Verification.receiptSha256 : null},
             ${context.targetContainerId}, ${workerSlotKey},
-            clock_timestamp() + (${EXTENSIONS_WORKER_LEASE_MS} * interval '1 millisecond'),
+            LEAST(
+              clock_timestamp() + (${EXTENSIONS_WORKER_LEASE_MS} * interval '1 millisecond'),
+              to_timestamp(${accessExpiresAtMs} / 1000.0),
+              to_timestamp(${refreshSession.refreshExp} / 1000.0)
+            ),
             clock_timestamp(), clock_timestamp()
           )
         `);

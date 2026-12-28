@@ -277,6 +277,7 @@ export type RestoreContainerInspect = {
   id: string;
   image: string;
   labels: Record<string, string>;
+  env: Record<string, string>;
   mounts: Array<{ source: string; destination: string; rw: boolean }>;
   running: boolean;
   status: string;
@@ -1571,7 +1572,7 @@ export class DockerService {
       // object; this method reads only the named optional fields below.
       const info = (await this.docker.getContainer(containerId).inspect()) as {
         Id: string;
-        Config?: { Image?: string; Labels?: Record<string, string> };
+        Config?: { Image?: string; Labels?: Record<string, string>; Env?: string[] };
         HostConfig?: {
           Binds?: string[];
         };
@@ -1584,10 +1585,16 @@ export class DockerService {
           ExitCode?: number;
         };
       };
+      const envEntries: Record<string, string> = {};
+      for (const entry of info.Config?.Env ?? []) {
+        const separator = entry.indexOf('=');
+        if (separator > 0) envEntries[entry.slice(0, separator)] = entry.slice(separator + 1);
+      }
       return {
         id: info.Id,
         image: info.Config?.Image ?? '',
         labels: info.Config?.Labels ?? {},
+        env: envEntries,
         mounts: (info.Mounts ?? [])
           .filter(
             (mount): mount is { Source: string; Destination: string; RW?: boolean } =>

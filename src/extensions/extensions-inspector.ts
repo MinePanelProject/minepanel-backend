@@ -1,4 +1,5 @@
 /* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type */
+import crypto from 'node:crypto';
 import path from 'node:path';
 import type { RestoreContainerInspect } from 'src/docker/docker.service';
 import { isSupportedExtensionProfile } from './extensions.profiles';
@@ -91,6 +92,30 @@ export type ExtensionInspectorResult =
       readonly refusal: ExtensionInspectorRefusal;
       readonly artifactReason?: ExtensionArtifactRejection;
     };
+
+export const extensionInspectorReceiptSha256 = (receipt: ExtensionInspectorReceipt): string => {
+  const canonical = JSON.stringify([
+    receipt.version,
+    receipt.status,
+    receipt.policy,
+    receipt.serverId,
+    receipt.operationId,
+    receipt.slotSha256,
+    receipt.slotBytes,
+    receipt.profile,
+    receipt.descriptor.kind,
+    receipt.descriptor.profile,
+    receipt.descriptor.loaderIds,
+    receipt.descriptor.version,
+    receipt.descriptor.requires,
+    receipt.descriptor.conflicts,
+    receipt.descriptor.entryClass,
+    receipt.zipEntries,
+    receipt.expandedBytes,
+    receipt.descriptorBytes,
+  ]);
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+};
 
 export const parseExtensionInspectorImage = (raw: string | undefined): string | null => {
   if (raw === undefined) return null;

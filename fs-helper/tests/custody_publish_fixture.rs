@@ -832,3 +832,46 @@ fn publish_retry_after_failed_publish_reuses_the_verified_store_leaf() {
     assert!(!fixture.live_leaf_path().exists());
     fixture.assert_clean_live_tree();
 }
+
+#[test]
+fn publish_requires_a_matching_durable_publish_intent_journal() {
+    // No journal at all: refused before any live-root inspection or mutation.
+    let missing = Fixture::new();
+    missing.write_inbox(RELEASE_ID, NEW_PAYLOAD);
+    let intake = missing.custody_request_for(
+        OPERATION_ID,
+        RELEASE_ID,
+        "intake",
+        &sha256_hex(NEW_PAYLOAD),
+        NEW_PAYLOAD.len() as u64,
+        "STAGED",
+    );
+    run(&intake).expect("intake");
+    let enable = missing.publish_request("enable", true, NEW_PAYLOAD, None);
+    assert_eq!(
+        run(&enable).expect_err("missing journal intent"),
+        CustodyRefusal::JournalIntentRequired
+    );
+    assert!(!missing.live_leaf_path().exists());
+    missing.assert_clean_live_tree();
+
+    // STAGED journal (pre-intent phase): also refused before any mutation.
+    let staged = Fixture::new();
+    staged.write_inbox(RELEASE_ID, NEW_PAYLOAD);
+    let intake = staged.custody_request_for(
+        OPERATION_ID,
+        RELEASE_ID,
+        "intake",
+        &sha256_hex(NEW_PAYLOAD),
+        NEW_PAYLOAD.len() as u64,
+        "STAGED",
+    );
+    run(&intake).expect("intake");
+    let enable = staged.publish_request("enable", true, NEW_PAYLOAD, None);
+    assert_eq!(
+        run(&enable).expect_err("pre-intent journal"),
+        CustodyRefusal::JournalIntentRequired
+    );
+    assert!(!staged.live_leaf_path().exists());
+    staged.assert_clean_live_tree();
+}

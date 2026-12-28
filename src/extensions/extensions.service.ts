@@ -339,15 +339,7 @@ export class ExtensionsService implements OnModuleInit {
     setRevision: string | null,
     catalogSha256: string,
   ): string {
-    return cryptoHash(
-      [
-        'minepanel.extension-inventory.v1',
-        enrollmentId,
-        bindingGeneration,
-        setRevision ?? '',
-        catalogSha256,
-      ].join('\n'),
-    );
+    return extensionInventoryRevision(enrollmentId, bindingGeneration, setRevision, catalogSha256);
   }
 
   async getInventory(userId: string, serverId: string): Promise<ExtensionsReadResult> {
@@ -714,3 +706,20 @@ export class ExtensionsService implements OnModuleInit {
 
 const cryptoHash = (value: string): string =>
   crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+
+/** Canonical inventory revision bound to enrollment, binding, set revision and catalog. */
+export const extensionInventoryRevision = (
+  enrollmentId: string,
+  bindingGeneration: string,
+  setRevision: string | null,
+  catalogSha256: string,
+): string =>
+  cryptoHash(
+    [
+      'minepanel.extension-inventory.v1',
+      enrollmentId,
+      bindingGeneration,
+      setRevision ?? '',
+      catalogSha256,
+    ].join('\n'),
+  );

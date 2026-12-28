@@ -90,6 +90,7 @@ const probeIdentity = (
   id: 'probe-container',
   image: PROBE_IMAGE,
   labels: { ...extensionStorageProbeLabels(target) },
+  env: {},
   mounts: [
     {
       source: target.stateRoot,

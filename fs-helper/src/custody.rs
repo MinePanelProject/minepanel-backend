@@ -162,6 +162,7 @@ pub enum CustodyRefusal {
     JournalSeal,
     JournalIdentityMismatch,
     JournalPhaseRegression,
+    JournalIntentRequired,
     JournalWrite,
     LiveRootUnavailable,
     LiveRootUnsafe,
@@ -207,6 +208,7 @@ impl CustodyRefusal {
             Self::JournalSeal => "JOURNAL_SEAL",
             Self::JournalIdentityMismatch => "JOURNAL_IDENTITY_MISMATCH",
             Self::JournalPhaseRegression => "JOURNAL_PHASE_REGRESSION",
+            Self::JournalIntentRequired => "JOURNAL_INTENT_REQUIRED",
             Self::JournalWrite => "JOURNAL_WRITE",
             Self::LiveRootUnavailable => "LIVE_ROOT_UNAVAILABLE",
             Self::LiveRootUnsafe => "LIVE_ROOT_UNSAFE",
@@ -1909,13 +1911,18 @@ fn publish(request: &CustodyRequest, deadline: Instant) -> Result<CustodyOutcome
         CustodyRefusal::StateRootUnavailable,
         CustodyRefusal::StateRootUnsafe,
     )?;
-    if let Some(current) = read_existing_journal(&state_root, request)? {
-        let running_index = phase_index("RUNNING").ok_or(CustodyRefusal::JournalSchema)?;
-        if is_terminal_phase(&current.phase)
-            || phase_index(&current.phase).ok_or(CustodyRefusal::JournalSchema)? >= running_index
-        {
-            return Err(CustodyRefusal::JournalPhaseRegression);
-        }
+    let current = match read_existing_journal(&state_root, request)? {
+        Some(current) => current,
+        None => return Err(CustodyRefusal::JournalIntentRequired),
+    };
+    let running_index = phase_index("RUNNING").ok_or(CustodyRefusal::JournalSchema)?;
+    if is_terminal_phase(&current.phase)
+        || phase_index(&current.phase).ok_or(CustodyRefusal::JournalSchema)? >= running_index
+    {
+        return Err(CustodyRefusal::JournalPhaseRegression);
+    }
+    if current.phase != "PUBLISH_INTENT" {
+        return Err(CustodyRefusal::JournalIntentRequired);
     }
     let live_root = open_live_root(request)?;
     let names = list_live_names(&live_root)?;

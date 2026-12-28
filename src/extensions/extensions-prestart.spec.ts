@@ -198,6 +198,7 @@ const buildHarness = (
       }
     }),
   };
+  let capturedHelperEnv: Record<string, string> = {};
   const docker: DockerDouble = {
     createRestoreContainer: jest.fn(async () => {
       calls.push('docker:create');
@@ -217,6 +218,7 @@ const buildHarness = (
         id: 'prestart-helper',
         image: HELPER_IMAGE,
         labels: { ...extensionPrestartLabels(SERVER_ID) },
+        env: { ...capturedHelperEnv },
         mounts: [{ source: HELPER_LOADER_DIR, destination: '/loader', rw: false }],
         running: false,
         status: 'exited',
@@ -251,6 +253,11 @@ const buildHarness = (
     }),
     ...options.docker,
   };
+  const baseCreate = docker.createRestoreContainer;
+  docker.createRestoreContainer = jest.fn(async (spec: { env?: Record<string, string> }) => {
+    capturedHelperEnv = { ...(spec.env ?? {}) };
+    return baseCreate(spec);
+  });
   const fence: FenceDouble = {
     custody: jest.fn(async () => {
       calls.push('fence:custody');

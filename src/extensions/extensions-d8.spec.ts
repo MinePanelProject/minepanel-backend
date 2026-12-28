@@ -187,6 +187,7 @@ const buildDocker = (options: DockerOptions = {}) => {
       id,
       image: options.badInspectorImage === true ? `${HELPER_IMAGE}-other` : spec.image,
       labels: { ...spec.labels },
+      env: { ...spec.env },
       mounts: mountsFor(spec.binds),
       running: false,
       status: 'exited',

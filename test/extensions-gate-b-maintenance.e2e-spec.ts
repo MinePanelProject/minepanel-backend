@@ -270,6 +270,7 @@ interface MockContainer {
   status: string;
   image: string;
   labels: Record<string, string>;
+  env: Record<string, string>;
   mounts: Array<{ source: string; destination: string; rw: boolean }>;
   exitCode: number;
   logs: string;
@@ -321,6 +322,8 @@ const makeDockerode = (state: HelperState) => {
       state.containers.delete(entry.id);
     }),
     wait: jest.fn(async () => {
+      entry.running = false;
+      entry.status = 'exited';
       if (entry.waitError !== undefined) throw entry.waitError;
       return { StatusCode: entry.exitCode };
     }),
@@ -329,7 +332,11 @@ const makeDockerode = (state: HelperState) => {
       if (entry.helper) {
         return {
           Id: entry.id,
-          Config: { Image: entry.image, Labels: entry.labels },
+          Config: {
+            Image: entry.image,
+            Labels: entry.labels,
+            Env: Object.entries(entry.env).map(([key, value]) => `${key}=${value}`),
+          },
           Mounts: entry.mounts.map((mount) => ({
             Type: 'bind',
             Source: mount.source,
@@ -337,8 +344,8 @@ const makeDockerode = (state: HelperState) => {
             RW: mount.rw,
           })),
           State: {
-            Status: 'exited',
-            Running: false,
+            Status: entry.status,
+            Running: entry.running,
             StartedAt: '2026-01-01T00:00:00.000000000Z',
             Pid: 0,
             ExitCode: entry.exitCode,
@@ -522,6 +529,7 @@ const makeDockerode = (state: HelperState) => {
         status: 'created',
         image: String(spec.Image ?? ''),
         labels: { ...((spec.Labels ?? {}) as Record<string, string>) },
+        env: envMap(spec.Env as string[] | undefined),
         mounts: (hostConfig.Binds ?? []).map(parseBind),
         exitCode: outcome.exitCode,
         logs: outcome.logs,

@@ -1,5 +1,6 @@
 /* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type, anti-slop/no-known-value-widening, anti-slop/require-safety-comment-for-type-assertion */
 
+import { performance } from 'node:perf_hooks';
 import { ConfigService } from '@nestjs/config';
 import { RconTargetBusyError } from '../servers/rcon-admission.service';
 import { type ExtensionsBootSnapshot } from './extensions.config';
@@ -51,6 +52,8 @@ const operationRow = (overrides: Record<string, unknown> = {}) => ({
   attempts: 0,
   incarnation: null,
   live: false,
+  accessLive: true,
+  deadlineWithinAccess: true,
   deadlineAt: null,
   requestId: null,
   catalogRevision: null,
@@ -408,25 +411,42 @@ describe('Gate B dispatch refusal matrix (pure)', () => {
     expect(isDispatchEvidenceFresh(1000, 999)).toBe(false);
     expect(isDispatchEvidenceFresh(Number.NaN, 1000)).toBe(false);
     expect(isDispatchEvidenceFresh(1000, Number.NaN)).toBe(false);
-    // The publish boundary accepts an inspection proof only for the exact
-    // operation, server, sealed slot digest and byte length.
+    // The publish boundary accepts an attempt-scoped inspection proof only for
+    // the exact operation/attempt/incarnation, server, package/slot, release,
+    // policy, catalog context, digest, length, profile and receipt identity.
     const proof = {
       operationId: '00000000-0000-4000-8000-000000000001',
       serverId: '00000000-0000-4000-8000-000000000002',
+      attempts: 2,
+      incarnation: 'a'.repeat(64),
+      packageId: '00000000-0000-4000-8000-000000000003',
+      releaseId: '00000000-0000-4000-8000-000000000004',
+      policy: 'extensions-inspect-v1',
+      catalogSha256: 'c'.repeat(64),
       slotSha256: 'a'.repeat(64),
       slotBytes: 2048,
+      profile: 'paper' as 'paper' | 'fabric',
+      receiptSha256: 'e'.repeat(64),
     };
-    const expected = {
-      operationId: proof.operationId,
-      serverId: proof.serverId,
-      sha256: proof.slotSha256,
-      bytes: proof.slotBytes,
-    };
+    const expected = { ...proof };
     expect(isEffectInspectionBound(proof, expected)).toBe(true);
-    expect(isEffectInspectionBound({ ...proof, slotBytes: 2049 }, expected)).toBe(false);
-    expect(isEffectInspectionBound({ ...proof, slotSha256: 'b'.repeat(64) }, expected)).toBe(false);
-    expect(isEffectInspectionBound({ ...proof, operationId: 'other' }, expected)).toBe(false);
-    expect(isEffectInspectionBound({ ...proof, serverId: 'other' }, expected)).toBe(false);
+    const mismatches: Array<Partial<typeof proof>> = [
+      { operationId: 'other' },
+      { serverId: 'other' },
+      { attempts: 3 },
+      { incarnation: 'b'.repeat(64) },
+      { packageId: '00000000-0000-4000-8000-000000000099' },
+      { releaseId: '00000000-0000-4000-8000-000000000099' },
+      { policy: 'other-policy' },
+      { catalogSha256: 'd'.repeat(64) },
+      { slotSha256: 'b'.repeat(64) },
+      { slotBytes: 2049 },
+      { profile: 'fabric' as const },
+      { receiptSha256: 'f'.repeat(64) },
+    ];
+    for (const mismatch of mismatches) {
+      expect(isEffectInspectionBound({ ...proof, ...mismatch }, expected)).toBe(false);
+    }
     expect(EXTENSION_OPERATION_REASONS).toContain('ARTIFACT_REJECTED');
     expect(EXTENSION_OPERATION_REASONS).toContain('INSPECTOR_UNAVAILABLE');
   });
@@ -500,6 +520,7 @@ describe('Gate B drain and worker service refusals (unit)', () => {
           catalogSha256: 'c'.repeat(64),
           inventoryRevision: 'd'.repeat(64),
           checkedAtMs: Date.now(),
+          checkedAtMonotonicMs: performance.now(),
           attempts: lease().attempts,
           incarnation: lease().incarnation,
           receiptSha256: null,
@@ -750,6 +771,7 @@ describe('Gate B drain and worker service refusals (unit)', () => {
       catalogSha256: 'c'.repeat(64),
       inventoryRevision: 'd'.repeat(64),
       checkedAtMs: Date.now(),
+      checkedAtMonotonicMs: performance.now(),
       attempts: runningLease.attempts,
       incarnation: runningLease.incarnation,
       receiptSha256: null,
@@ -791,7 +813,20 @@ describe('Gate B drain and worker service refusals (unit)', () => {
     expect(
       await worker.service.verifyEffectBoundary(
         runningLease,
-        { ...dispatch, checkedAtMs: Date.now() - 251 },
+        {
+          ...dispatch,
+          checkedAtMs: Date.now() - 251,
+          checkedAtMonotonicMs: performance.now() - 251,
+        },
+        expected,
+      ),
+    ).toEqual({ ok: false, refusal: 'CATALOG_STALE' });
+    // A monotonic clock step beyond the window refuses even if the wall clock
+    // is fresh; the monotonic clock is authoritative for the window.
+    expect(
+      await worker.service.verifyEffectBoundary(
+        runningLease,
+        { ...dispatch, checkedAtMonotonicMs: performance.now() - 251 },
         expected,
       ),
     ).toEqual({ ok: false, refusal: 'CATALOG_STALE' });
@@ -815,6 +850,7 @@ describe('Gate B drain and worker service refusals (unit)', () => {
       catalogSha256: 'c'.repeat(64),
       inventoryRevision: 'd'.repeat(64),
       checkedAtMs: Date.now(),
+      checkedAtMonotonicMs: performance.now(),
       attempts: baseLease.attempts,
       incarnation: baseLease.incarnation,
       receiptSha256: null,
@@ -824,6 +860,7 @@ describe('Gate B drain and worker service refusals (unit)', () => {
       await worker.service.advance(baseLease, 'RUNNING', {
         ...evidence,
         checkedAtMs: Date.now() - 251,
+        checkedAtMonotonicMs: performance.now() - 251,
       }),
     ).toEqual({ ok: false, refusal: 'CATALOG_STALE' });
     // Evidence for another attempt/incarnation/operation is stale ownership.

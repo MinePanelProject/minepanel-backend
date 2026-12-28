@@ -1637,6 +1637,7 @@ export const serverExtensionOperations = pgTable(
     reason: text('reason'),
     requestId: text('request_id'),
     refreshRowId: text('refresh_row_id'),
+    accessExpiresAt: timestamp('access_expires_at', { withTimezone: true }),
     intentHash: text('intent_hash').notNull(),
     catalogRevision: text('catalog_revision'),
     d8Receipt: jsonb('d8_receipt'),

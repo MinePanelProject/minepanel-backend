@@ -1,5 +1,6 @@
 /* eslint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/require-safety-comment-for-type-assertion */
 import crypto from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { sql } from 'drizzle-orm';
@@ -54,6 +55,7 @@ import {
   evaluateExtensionOperationLease,
   evaluateWorkerTransition,
   isDispatchEvidenceFresh,
+  isEffectAuthorizationFresh,
 } from './extensions-dispatch';
 import { ExtensionsDrainState } from './extensions-drain';
 import { ExtensionsFenceService } from './extensions-fence.service';
@@ -171,6 +173,8 @@ export interface ExtensionDispatchEvidence {
   readonly catalogSha256: string;
   readonly inventoryRevision: string;
   readonly checkedAtMs: number;
+  /** Monotonic read start (`performance.now()`), authoritative for the 250 ms window. */
+  readonly checkedAtMonotonicMs: number;
   readonly attempts: number;
   readonly incarnation: string;
   readonly receiptSha256: string | null;
@@ -182,6 +186,12 @@ export type ExtensionDispatchAuthorization = ExtensionDispatchEvidence;
 export type ExtensionEffectBoundaryResult =
   | { readonly ok: true; readonly authorization: ExtensionEffectAuthorization }
   | { readonly ok: false; readonly refusal: ExtensionDispatchRefusal };
+
+/** Expected catalog/inventory coordinates for a live boundary check. */
+export interface ExtensionLiveBoundaryExpectation {
+  readonly catalogSha256: string;
+  readonly inventoryRevision: string;
+}
 
 export type ExtensionDispatchRecheck =
   | {
@@ -219,6 +229,8 @@ interface OperationRow {
   readonly attempts: number;
   readonly incarnation: string | null;
   readonly live: boolean;
+  readonly accessLive: boolean;
+  readonly deadlineWithinAccess: boolean;
   readonly deadlineAt: Date | string | null;
   readonly requestId: string | null;
   readonly refreshRowId: string | null;
@@ -280,6 +292,10 @@ export class ExtensionsWorkerService {
              action, package_id::text AS "packageId", release_id::text AS "releaseId",
              backup_id::text AS "backupId", state, attempts, incarnation,
              (deadline_at IS NOT NULL AND deadline_at > clock_timestamp()) AS "live",
+             (access_expires_at IS NOT NULL AND access_expires_at > clock_timestamp())
+               AS "accessLive",
+             (deadline_at IS NOT NULL AND access_expires_at IS NOT NULL
+               AND deadline_at <= access_expires_at) AS "deadlineWithinAccess",
              deadline_at AS "deadlineAt", request_id AS "requestId",
              refresh_row_id AS "refreshRowId",
              d8_receipt_sha256 AS "d8ReceiptSha256",
@@ -848,6 +864,9 @@ export class ExtensionsWorkerService {
     if (!isExtensionPreEffectState(row.state) && row.state !== 'RUNNING') {
       return { ok: false, refusal: 'OPERATION_STALE' };
     }
+    if (!row.accessLive || !row.deadlineWithinAccess) {
+      return { ok: false, refusal: 'AUTHORITY_LOST' };
+    }
 
     const custody = await this.fence.custody(row.serverId);
     const custodyRefusal = dispatchRefusalForCustody(custody);
@@ -878,6 +897,7 @@ export class ExtensionsWorkerService {
         WHERE id = ${row.refreshRowId}
           AND user_id = ${row.actorId}
           AND expires_at > now()
+          AND expires_at >= ${toIso(row.deadlineAt)}::timestamptz
         LIMIT 1
       `);
       refreshLive = refreshRows[0];
@@ -1028,13 +1048,20 @@ export class ExtensionsWorkerService {
     // 250 ms freshness window starts when this final read begins and is
     // enforced right here and again at the effect-capable `RUNNING` transition.
     const checkedAtMs = Date.now();
+    const checkedAtMonotonicMs = performance.now();
     let finalContext: ExtensionMutationContext;
     try {
       finalContext = await this.extensions.resolveMutationContext(row.serverId, caller);
     } catch (error) {
       return { ok: false, refusal: this.contextRefusal(error) };
     }
-    if (!isDispatchEvidenceFresh(checkedAtMs, Date.now())) {
+    if (
+      !isEffectAuthorizationFresh(
+        { checkedAtMs, checkedAtMonotonicMs },
+        Date.now(),
+        performance.now(),
+      )
+    ) {
       return { ok: false, refusal: 'CATALOG_STALE' };
     }
     if (finalContext.catalogSha256 !== row.catalogRevision) {
@@ -1058,7 +1085,13 @@ export class ExtensionsWorkerService {
         verifiedReceiptSha256,
       );
       if (persisted !== null) return { ok: false, refusal: persisted };
-      if (!isDispatchEvidenceFresh(checkedAtMs, Date.now())) {
+      if (
+        !isEffectAuthorizationFresh(
+          { checkedAtMs, checkedAtMonotonicMs },
+          Date.now(),
+          performance.now(),
+        )
+      ) {
         return { ok: false, refusal: 'CATALOG_STALE' };
       }
     }
@@ -1072,6 +1105,7 @@ export class ExtensionsWorkerService {
         catalogSha256: finalContext.catalogSha256,
         inventoryRevision: finalContext.inventoryRevision,
         checkedAtMs,
+        checkedAtMonotonicMs,
         attempts: row.attempts,
         incarnation: lease.incarnation,
         receiptSha256: verifiedReceiptSha256,
@@ -1081,27 +1115,28 @@ export class ExtensionsWorkerService {
 
   /**
    * Effect-boundary authorization gate (design §3 dispatch, final gate before
-   * the Docker effect). Called after the `RUNNING` transition and immediately
-   * before the helper publish container would be created. It refuses closed
-   * when:
+   * the Docker effect). Called after the `RUNNING` transition and again by the
+   * publish boundary immediately before Docker start. It refuses closed when:
    *
    * - the dispatch authorization record handed to `advance(RUNNING)` is older
    *   than the 250 ms freshness window (delayed dispatch);
    * - the live refresh-session row the admission was verified against is gone
-   *   or expired (revoked session between dispatch and effect);
+   *   or expired, or the tracked access expiry passed / the lease deadline is
+   *   not capped within it (revoked session or expired access credential);
    * - the DB-fresh ADMIN/visibility authority, target, enrollment, custody
    *   record or catalog approval no longer match this operation attempt.
    *
    * It then performs fresh session/policy/approval reads itself and returns a
-   * new `ExtensionEffectAuthorization` whose `checkedAtMs` starts at the
-   * earliest of those reads; the publish boundary re-verifies that timestamp
-   * immediately before it creates the helper container. No SQL transaction or
-   * lock is held across this method and no Docker/FS I/O happens here.
+   * new `ExtensionEffectAuthorization` whose `checkedAtMs`/monotonic start
+   * begin at the earliest of those reads; the publish boundary re-verifies
+   * that proof immediately before it creates or starts the helper container.
+   * No SQL transaction or lock is held across this method and no Docker/FS I/O
+   * happens here.
    */
   async verifyEffectBoundary(
     lease: ExtensionWorkerLease,
     dispatch: ExtensionDispatchEvidence,
-    expected: { readonly catalogSha256: string; readonly inventoryRevision: string },
+    expected: ExtensionLiveBoundaryExpectation,
   ): Promise<ExtensionEffectBoundaryResult> {
     if (!this.boot.writesEnabled) return { ok: false, refusal: 'WRITES_DISABLED' };
     if (!isCanonicalExtensionUuid(lease.operationId)) {
@@ -1119,9 +1154,39 @@ export class ExtensionsWorkerService {
     }
     // Delayed dispatch: the authorization record itself is too old to start a
     // Docker effect any more; refuse before any DB/helper work.
-    if (!isDispatchEvidenceFresh(dispatch.checkedAtMs, Date.now())) {
+    if (!isEffectAuthorizationFresh(dispatch, Date.now(), performance.now())) {
       return { ok: false, refusal: 'CATALOG_STALE' };
     }
+    return this.resolveLiveAuthorization(lease, expected, true);
+  }
+
+  /**
+   * Live lease/authority/session/access/catalog gate for a mutating pre-effect
+   * helper dispatch (private store/journal staging or inspector) and for the
+   * effect-capable start. Same fresh reads as the effect boundary, without the
+   * `RUNNING`-only restriction or the dispatch-record freshness pre-check the
+   * caller already enforced through the dispatch recheck.
+   */
+  async verifyLiveBoundary(
+    lease: ExtensionWorkerLease,
+    expected: ExtensionLiveBoundaryExpectation,
+  ): Promise<ExtensionEffectBoundaryResult> {
+    if (!this.boot.writesEnabled) return { ok: false, refusal: 'WRITES_DISABLED' };
+    if (!isCanonicalExtensionUuid(lease.operationId)) {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+    if (this.drain.isDrained()) return { ok: false, refusal: 'HOST_DRAIN' };
+    if (!isExtensionPreEffectState(lease.state) && lease.state !== 'RUNNING') {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+    return this.resolveLiveAuthorization(lease, expected, false);
+  }
+
+  private async resolveLiveAuthorization(
+    lease: ExtensionWorkerLease,
+    expected: ExtensionLiveBoundaryExpectation,
+    requireRunning: boolean,
+  ): Promise<ExtensionEffectBoundaryResult> {
     let row: OperationRow | undefined;
     try {
       const rows = await this.db.execute<OperationRowRecord>(
@@ -1134,16 +1199,25 @@ export class ExtensionsWorkerService {
     }
     if (row === undefined) return { ok: false, refusal: 'OPERATION_STALE' };
     if (
-      row.state !== 'RUNNING' ||
+      row.state !== lease.state ||
       row.attempts !== lease.attempts ||
       row.incarnation !== lease.incarnation ||
       row.serverId !== lease.serverId
     ) {
       return { ok: false, refusal: 'OPERATION_STALE' };
     }
+    if (requireRunning && row.state !== 'RUNNING') {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+    if (!isExtensionPreEffectState(row.state) && row.state !== 'RUNNING') {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
     if (!row.live) return { ok: false, refusal: 'LEASE_EXPIRED' };
+    if (!row.accessLive || !row.deadlineWithinAccess) {
+      return { ok: false, refusal: 'AUTHORITY_LOST' };
+    }
     if (row.refreshRowId === null) return { ok: false, refusal: 'AUTHORITY_LOST' };
-    if (row.catalogRevision === null || dispatch.catalogSha256 !== row.catalogRevision) {
+    if (row.catalogRevision === null || expected.catalogSha256 !== row.catalogRevision) {
       return { ok: false, refusal: 'CATALOG_STALE' };
     }
 
@@ -1162,19 +1236,21 @@ export class ExtensionsWorkerService {
     }
 
     // Freshness window for the Docker boundary starts at the earliest of the
-    // fresh session/policy/approval reads below.
+    // fresh session/policy/approval reads below (wall and monotonic clocks).
     const checkedAtMs = Date.now();
+    const checkedAtMonotonicMs = performance.now();
     let refreshLive: { live: number } | undefined;
     let serverRow: { status: string; containerId: string | null } | undefined;
     let enrollmentRow: { enrollmentId: string; recoveryHold: boolean } | undefined;
     try {
       // Fresh live refresh-row check: a session revoked between dispatch and
-      // effect cannot proceed.
+      // effect (or a lease deadline beyond the refresh expiry) cannot proceed.
       const refreshRows = await this.db.execute<{ live: number }>(sql`
         SELECT 1 AS live FROM refresh_tokens
         WHERE id = ${row.refreshRowId}
           AND user_id = ${row.actorId}
           AND expires_at > now()
+          AND expires_at >= ${toIso(row.deadlineAt)}::timestamptz
         LIMIT 1
       `);
       refreshLive = refreshRows[0];
@@ -1241,7 +1317,13 @@ export class ExtensionsWorkerService {
     if (extensionWorkerSlotKey(context.installationId) !== row.workerSlotKey) {
       return { ok: false, refusal: 'HOST_CUSTODY' };
     }
-    if (!isDispatchEvidenceFresh(checkedAtMs, Date.now())) {
+    if (
+      !isEffectAuthorizationFresh(
+        { checkedAtMs, checkedAtMonotonicMs },
+        Date.now(),
+        performance.now(),
+      )
+    ) {
       return { ok: false, refusal: 'CATALOG_STALE' };
     }
     return {
@@ -1256,6 +1338,7 @@ export class ExtensionsWorkerService {
         inventoryRevision: context.inventoryRevision,
         refreshRowId: row.refreshRowId,
         checkedAtMs,
+        checkedAtMonotonicMs,
       },
     };
   }

@@ -8,8 +8,10 @@ import { ExtensionsEffectService } from './extensions-effect.service';
 import {
   EXTENSIONS_INSPECTOR_POLICY,
   type ExtensionInspectorApprovalExpectation,
+  type ExtensionInspectorReceipt,
   type ExtensionInspectorResult,
   type ExtensionInspectorTarget,
+  extensionInspectorReceiptSha256,
 } from './extensions-inspector';
 import type { ExtensionSlotSnapshot } from './extensions-transitions';
 import type {
@@ -93,6 +95,7 @@ const evidence = (state: ExtensionWorkerLease['state']) => ({
     catalogSha256: sha('catalog'),
     inventoryRevision: sha('revision'),
     checkedAtMs: 1_000,
+    checkedAtMonotonicMs: 1_000,
     attempts: 1,
     incarnation: 'inc-1',
     receiptSha256: null,
@@ -126,6 +129,7 @@ const effectAuthorization = (
   inventoryRevision: sha('revision'),
   refreshRowId: REFRESH_ROW_ID,
   checkedAtMs: 1_000,
+  checkedAtMonotonicMs: 1_000,
   ...overrides,
 });
 
@@ -363,6 +367,7 @@ const buildEffect = (options: BuildOptions = {}) => {
     },
   );
   const verifyEffectBoundary = jest.fn().mockResolvedValue(options.boundary ?? boundaryOk());
+  const verifyLiveBoundary = jest.fn().mockResolvedValue(options.boundary ?? boundaryOk());
   const scanEffectTree = jest.fn(
     options.scan ?? (async () => ({ entries: 0, rootDevice: '7', rootInode: '9' })),
   );
@@ -376,6 +381,7 @@ const buildEffect = (options: BuildOptions = {}) => {
     fenceAmbiguous,
     completeEffect,
     verifyEffectBoundary,
+    verifyLiveBoundary,
   };
   const extensions = { authorizeAdminCaller, resolveMutationContext };
   const custodyService = { run: custodyRun, runPublish };
@@ -435,6 +441,7 @@ const buildEffect = (options: BuildOptions = {}) => {
     fenceAmbiguous,
     completeEffect,
     verifyEffectBoundary,
+    verifyLiveBoundary,
     authorizeAdminCaller,
     resolveMutationContext,
     custodyRun,
@@ -507,8 +514,39 @@ const okVerifyCustody = (): ExtensionCustodyResult => ({
 const inspectionProof = (releaseId: string) => ({
   operationId: OPERATION_ID,
   serverId: SERVER_ID,
+  attempts: 1,
+  incarnation: 'inc-1',
+  packageId: PACKAGE_ID,
+  releaseId,
+  policy: EXTENSIONS_INSPECTOR_POLICY,
+  catalogSha256: sha('catalog'),
   slotSha256: sha(`release-${releaseId}`),
   slotBytes: 4096,
+  profile: 'paper' as const,
+  receiptSha256: extensionInspectorReceiptSha256(inspectorReceipt(releaseId)),
+});
+
+const inspectorReceipt = (releaseId: string): ExtensionInspectorReceipt => ({
+  version: 1,
+  status: 'OK',
+  policy: EXTENSIONS_INSPECTOR_POLICY,
+  serverId: SERVER_ID,
+  operationId: OPERATION_ID,
+  slotSha256: sha(`release-${releaseId}`),
+  slotBytes: 4096,
+  profile: 'paper',
+  descriptor: {
+    kind: 'paper_plugin_yml',
+    profile: 'paper',
+    loaderIds: ['loader-1.0.0'],
+    version: '1.0.0',
+    requires: [],
+    conflicts: [],
+    entryClass: 'com.example.Main',
+  },
+  zipEntries: 3,
+  expandedBytes: 4096,
+  descriptorBytes: 128,
 });
 
 const publishOk = (targetEnabled: boolean): ExtensionCustodyResult => ({
@@ -590,18 +628,26 @@ describe('Gate B effect dispatch (unit)', () => {
     expect(runningCall?.[0]).toMatchObject({ state: 'PUBLISH_INTENT' });
     expect(runningCall?.[1]).toBe('RUNNING');
     expect(runningCall?.[2]).toEqual(evidence('PUBLISH_INTENT').evidence);
-    expect(harness.custodyRun).toHaveBeenNthCalledWith(1, {
-      operationId: OPERATION_ID,
-      verb: 'intake',
-      phase: 'STAGED',
-      releaseId: RELEASE_ID,
-    });
-    expect(harness.custodyRun).toHaveBeenNthCalledWith(2, {
-      operationId: OPERATION_ID,
-      verb: 'journal',
-      phase: 'PUBLISH_INTENT',
-      releaseId: RELEASE_ID,
-    });
+    expect(harness.custodyRun).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        operationId: OPERATION_ID,
+        verb: 'intake',
+        phase: 'STAGED',
+        releaseId: RELEASE_ID,
+        gate: expect.any(Function),
+      }),
+    );
+    expect(harness.custodyRun).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        operationId: OPERATION_ID,
+        verb: 'journal',
+        phase: 'PUBLISH_INTENT',
+        releaseId: RELEASE_ID,
+        gate: expect.any(Function),
+      }),
+    );
     expect(harness.inspectSealedSlot).toHaveBeenCalledTimes(1);
     expect(harness.inspectSealedSlot).toHaveBeenCalledWith({
       target: {
@@ -622,17 +668,10 @@ describe('Gate B effect dispatch (unit)', () => {
     });
     expect(harness.runPublish).toHaveBeenCalledWith({
       operationId: OPERATION_ID,
-      action: 'install',
-      targetEnabled: false,
-      releaseId: RELEASE_ID,
-      sha256: sha(`release-${RELEASE_ID}`),
-      bytes: 4096,
-      previous: null,
-      liveRoot: `/srv/mc-data/${SERVER_ID}/plugins`,
-      liveDevice: '7',
-      liveInode: '9',
       authorization: effectAuthorization(),
       inspection: inspectionProof(RELEASE_ID),
+      inspectionReceipt: inspectorReceipt(RELEASE_ID),
+      reauthorize: expect.any(Function),
     });
     expect(harness.scanEffectTree).toHaveBeenCalledWith({
       serverId: SERVER_ID,
@@ -673,25 +712,22 @@ describe('Gate B effect dispatch (unit)', () => {
     });
     const result = await matching.service.executeOperation(OPERATION_ID);
     expect(result).toMatchObject({ ok: true, state: 'SUCCEEDED', entries: 1 });
-    expect(matching.custodyRun).toHaveBeenNthCalledWith(1, {
-      operationId: OPERATION_ID,
-      verb: 'journal',
-      phase: 'STAGED',
-      releaseId: RELEASE_ID,
-    });
+    expect(matching.custodyRun).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        operationId: OPERATION_ID,
+        verb: 'journal',
+        phase: 'STAGED',
+        releaseId: RELEASE_ID,
+        gate: expect.any(Function),
+      }),
+    );
     expect(matching.runPublish).toHaveBeenCalledWith({
       operationId: OPERATION_ID,
-      action: 'enable',
-      targetEnabled: true,
-      releaseId: RELEASE_ID,
-      sha256: sha(`release-${RELEASE_ID}`),
-      bytes: 4096,
-      previous: null,
-      liveRoot: `/srv/mc-data/${SERVER_ID}/plugins`,
-      liveDevice: '7',
-      liveInode: '9',
       authorization: effectAuthorization(),
       inspection: inspectionProof(RELEASE_ID),
+      inspectionReceipt: inspectorReceipt(RELEASE_ID),
+      reauthorize: expect.any(Function),
     });
     expect(matching.completeEffect.mock.calls[0]?.[1]).toMatchObject({
       slot: { state: 'enabled' },
@@ -715,23 +751,10 @@ describe('Gate B effect dispatch (unit)', () => {
     expect(disableResult).toMatchObject({ ok: true, state: 'SUCCEEDED', entries: 0 });
     expect(disable.runPublish).toHaveBeenCalledWith({
       operationId: OPERATION_ID,
-      action: 'disable',
-      targetEnabled: false,
-      releaseId: RELEASE_ID,
-      sha256: sha(`release-${RELEASE_ID}`),
-      bytes: 4096,
-      previous: {
-        leaf: `mp-${PACKAGE_ID}.jar`,
-        inode: '0',
-        device: '0',
-        bytes: 4096,
-        sha256: sha(`release-${RELEASE_ID}`),
-      },
-      liveRoot: `/srv/mc-data/${SERVER_ID}/plugins`,
-      liveDevice: '7',
-      liveInode: '9',
       authorization: effectAuthorization(),
       inspection: inspectionProof(RELEASE_ID),
+      inspectionReceipt: inspectorReceipt(RELEASE_ID),
+      reauthorize: expect.any(Function),
     });
   });
 
@@ -953,15 +976,8 @@ describe('Gate B effect dispatch (unit)', () => {
     expect(result).toMatchObject({ ok: true, state: 'SUCCEEDED' });
     expect(harness.runPublish).toHaveBeenCalledWith(
       expect.objectContaining({
-        action: 'update',
-        targetEnabled: true,
-        previous: {
-          leaf: `mp-${PACKAGE_ID}.jar`,
-          inode: '0',
-          device: '0',
-          bytes: 4096,
-          sha256: sha(`release-${PREVIOUS_RELEASE_ID}`),
-        },
+        inspection: inspectionProof(RELEASE_ID),
+        inspectionReceipt: inspectorReceipt(RELEASE_ID),
       }),
     );
     expect(harness.completeEffect.mock.calls[0]?.[1]).toMatchObject({
@@ -1011,35 +1027,47 @@ describe('Gate B effect dispatch (unit)', () => {
     expect(result).toMatchObject({ ok: true, state: 'SUCCEEDED' });
     // Rollback stages the stored checkpoint leaf by verification alone (no
     // inbox intake), journals the staged phase, then journals the intent.
-    expect(harness.custodyRun).toHaveBeenNthCalledWith(1, {
-      operationId: OPERATION_ID,
-      verb: 'verify',
-      phase: 'STAGED',
-      releaseId: PREVIOUS_RELEASE_ID,
-    });
-    expect(harness.custodyRun).toHaveBeenNthCalledWith(2, {
-      operationId: OPERATION_ID,
-      verb: 'journal',
-      phase: 'STAGED',
-      releaseId: PREVIOUS_RELEASE_ID,
-    });
-    expect(harness.custodyRun).toHaveBeenNthCalledWith(3, {
-      operationId: OPERATION_ID,
-      verb: 'journal',
-      phase: 'PUBLISH_INTENT',
-      releaseId: PREVIOUS_RELEASE_ID,
-    });
+    expect(harness.custodyRun).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        operationId: OPERATION_ID,
+        verb: 'verify',
+        phase: 'STAGED',
+        releaseId: PREVIOUS_RELEASE_ID,
+        gate: expect.any(Function),
+      }),
+    );
+    expect(harness.custodyRun).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        operationId: OPERATION_ID,
+        verb: 'journal',
+        phase: 'STAGED',
+        releaseId: PREVIOUS_RELEASE_ID,
+        gate: expect.any(Function),
+      }),
+    );
+    expect(harness.custodyRun).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({
+        operationId: OPERATION_ID,
+        verb: 'journal',
+        phase: 'PUBLISH_INTENT',
+        releaseId: PREVIOUS_RELEASE_ID,
+        gate: expect.any(Function),
+      }),
+    );
     expect(harness.inspectSealedSlot).toHaveBeenCalledTimes(1);
-    const previousMatcher: unknown = expect.objectContaining({
-      sha256: sha(`release-${RELEASE_ID}`),
-    });
     expect(harness.runPublish).toHaveBeenCalledWith(
       expect.objectContaining({
-        action: 'rollback',
-        targetEnabled: false,
-        releaseId: PREVIOUS_RELEASE_ID,
-        sha256: sha(`release-${PREVIOUS_RELEASE_ID}`),
-        previous: previousMatcher,
+        inspection: expect.objectContaining({
+          releaseId: PREVIOUS_RELEASE_ID,
+          slotSha256: sha(`release-${PREVIOUS_RELEASE_ID}`),
+        }),
+        inspectionReceipt: expect.objectContaining({
+          slotSha256: sha(`release-${PREVIOUS_RELEASE_ID}`),
+          descriptor: expect.objectContaining({ version: '0.9.0' }),
+        }),
       }),
     );
     const projectionCall = harness.completeEffect.mock.calls[0]?.[1];

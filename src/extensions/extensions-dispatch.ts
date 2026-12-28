@@ -34,6 +34,8 @@ export interface ExtensionEffectAuthorization {
   readonly inventoryRevision: string;
   readonly refreshRowId: string;
   readonly checkedAtMs: number;
+  /** Monotonic read start (`performance.now()`), authoritative for the 250 ms window. */
+  readonly checkedAtMonotonicMs: number;
 }
 
 export interface ExtensionEffectAuthorizationExpectation {
@@ -58,29 +60,60 @@ export const isEffectAuthorizationBound = (
   authorization.refreshRowId === expected.refreshRowId;
 
 /**
- * Verifies the networkless inspector receipt handed to the publish boundary: it
- * must be bound to the same operation, server, sealed slot digest and byte
- * length the publish request will mount, so no path can publish bytes that
- * never passed the inspector.
+ * Attempt-scoped inspection proof handed to the publish boundary. It binds
+ * the operation attempt/incarnation, server, package/slot, release, inspection
+ * policy, boot-pinned catalog context, sealed digest, byte length, profile and
+ * the SHA-256 identity of the parsed inspection receipt. The publish boundary
+ * re-derives every coordinate from the locked operation row, persisted release
+ * and custody record and refuses any mismatch.
  */
+export interface ExtensionEffectInspectionProof {
+  readonly operationId: string;
+  readonly serverId: string;
+  readonly attempts: number;
+  readonly incarnation: string;
+  readonly packageId: string;
+  readonly releaseId: string;
+  readonly policy: string;
+  readonly catalogSha256: string;
+  readonly slotSha256: string;
+  readonly slotBytes: number;
+  readonly profile: 'paper' | 'fabric';
+  readonly receiptSha256: string;
+}
+
+export interface ExtensionEffectInspectionExpectation {
+  readonly operationId: string;
+  readonly serverId: string;
+  readonly attempts: number;
+  readonly incarnation: string;
+  readonly packageId: string;
+  readonly releaseId: string;
+  readonly policy: string;
+  readonly catalogSha256: string;
+  readonly slotSha256: string;
+  readonly slotBytes: number;
+  readonly profile: 'paper' | 'fabric';
+  readonly receiptSha256: string;
+}
+
+/** Binds an inspection proof to one exact attempt-scoped publish plan. */
 export const isEffectInspectionBound = (
-  inspection: {
-    readonly operationId: string;
-    readonly serverId: string;
-    readonly slotSha256: string;
-    readonly slotBytes: number;
-  },
-  expected: {
-    readonly operationId: string;
-    readonly serverId: string;
-    readonly sha256: string;
-    readonly bytes: number;
-  },
+  inspection: ExtensionEffectInspectionProof,
+  expected: ExtensionEffectInspectionExpectation,
 ): boolean =>
   inspection.operationId === expected.operationId &&
   inspection.serverId === expected.serverId &&
-  inspection.slotSha256 === expected.sha256 &&
-  inspection.slotBytes === expected.bytes;
+  inspection.attempts === expected.attempts &&
+  inspection.incarnation === expected.incarnation &&
+  inspection.packageId === expected.packageId &&
+  inspection.releaseId === expected.releaseId &&
+  inspection.policy === expected.policy &&
+  inspection.catalogSha256 === expected.catalogSha256 &&
+  inspection.slotSha256 === expected.slotSha256 &&
+  inspection.slotBytes === expected.slotBytes &&
+  inspection.profile === expected.profile &&
+  inspection.receiptSha256 === expected.receiptSha256;
 
 /**
  * Typed pre-effect refusals for the dispatch boundary (design §5). The names
@@ -254,3 +287,21 @@ export const isDispatchEvidenceFresh = (checkedAtMs: number, startAtMs: number):
   Number.isFinite(startAtMs) &&
   startAtMs >= checkedAtMs &&
   startAtMs - checkedAtMs <= EXTENSIONS_DISPATCH_FRESHNESS_MS;
+
+/**
+ * Monotonic freshness for an effect authorization/evidence record. The wall
+ * clock start is validated for ordering only; the 250 ms window is measured on
+ * the monotonic clock so a clock step cannot stretch the accepted window.
+ */
+export const isEffectAuthorizationFresh = (
+  evidence: { readonly checkedAtMs: number; readonly checkedAtMonotonicMs: number },
+  nowMs: number,
+  nowMonotonicMs: number,
+): boolean =>
+  Number.isFinite(evidence.checkedAtMs) &&
+  Number.isFinite(evidence.checkedAtMonotonicMs) &&
+  Number.isFinite(nowMs) &&
+  Number.isFinite(nowMonotonicMs) &&
+  nowMs >= evidence.checkedAtMs &&
+  nowMonotonicMs >= evidence.checkedAtMonotonicMs &&
+  nowMonotonicMs - evidence.checkedAtMonotonicMs <= EXTENSIONS_DISPATCH_FRESHNESS_MS;

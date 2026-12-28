@@ -83,9 +83,10 @@ const buildService = (
   const resolveContext = jest.fn();
   const execute = jest.fn().mockResolvedValue(replayRows);
   const transaction = jest.fn();
-  const refreshVerify = jest
-    .fn()
-    .mockResolvedValue({ refreshRowId: '11111111-1111-4111-8111-111111111111', refreshExp: 0 });
+  const refreshVerify = jest.fn().mockResolvedValue({
+    refreshRowId: '11111111-1111-4111-8111-111111111111',
+    refreshExp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+  });
   const auditRecord = jest.fn();
   const eventEmit = jest.fn();
   const assertTargetIdleInTx = jest.fn();
@@ -325,6 +326,7 @@ describe('Gate B operation admission ordering', () => {
       userId: input.userId,
       request: input.request,
       refreshToken: 'refresh',
+      accessTokenExpiresAtMs: Date.now() + 600_000,
       requestId: 'unit-request-id',
     });
     expect(result.statusCode).toBe(200);
@@ -352,6 +354,7 @@ describe('Gate B operation admission ordering', () => {
         userId: input.userId,
         request: input.request,
         refreshToken: 'refresh',
+        accessTokenExpiresAtMs: Date.now() + 600_000,
         requestId: 'unit-request-id',
       }),
     ).rejects.toMatchObject({ statusCode: 409, code: 'ExtensionIdempotencyConflict' });
@@ -371,6 +374,7 @@ describe('Gate B operation admission ordering', () => {
         userId: input.userId,
         request: input.request,
         refreshToken: 'refresh',
+        accessTokenExpiresAtMs: Date.now() + 600_000,
         requestId: 'unit-request-id',
       }),
     ).rejects.toMatchObject({ statusCode: 404, code: 'NOT_FOUND' });
@@ -395,6 +399,7 @@ describe('Gate B operation admission ordering', () => {
         userId: input.userId,
         request: input.request,
         refreshToken: undefined,
+        accessTokenExpiresAtMs: Date.now() + 600_000,
         requestId: 'unit-request-id',
       }),
     ).rejects.toMatchObject({ statusCode: 401, code: 'UNAUTHORIZED' });
@@ -431,6 +436,7 @@ describe('Gate B operation admission ordering', () => {
         userId: input.userId,
         request: input.request,
         refreshToken: 'refresh',
+        accessTokenExpiresAtMs: Date.now() + 600_000,
         requestId: 'unit-request-id',
       }),
     ).rejects.toMatchObject({ statusCode: 412, code: 'ExtensionRevisionStale' });
@@ -443,6 +449,7 @@ describe('Gate B operation admission ordering', () => {
         userId: input.userId,
         request: input.request,
         refreshToken: 'refresh',
+        accessTokenExpiresAtMs: Date.now() + 600_000,
         requestId: 'unit-request-id',
       }),
     ).rejects.toMatchObject({ statusCode: 409, code: 'ExtensionProfileUnsupported' });
@@ -458,6 +465,7 @@ describe('Gate B operation admission ordering', () => {
         userId: input.userId,
         request: input.request,
         refreshToken: 'refresh',
+        accessTokenExpiresAtMs: Date.now() + 600_000,
         requestId: 'unit-request-id',
       }),
     ).rejects.toMatchObject({ statusCode: 404, code: 'NOT_FOUND' });
@@ -522,6 +530,7 @@ describe('Gate B operation admission ordering', () => {
         confirm: true as const,
       },
       refreshToken: 'refresh',
+      accessTokenExpiresAtMs: Date.now() + 600_000,
       requestId: 'unit-request-id',
     };
     const refusing = async (reason: string) => {
@@ -665,6 +674,7 @@ describe('Gate B operation admission ordering', () => {
             confirm: true,
           },
           refreshToken: 'refresh',
+          accessTokenExpiresAtMs: Date.now() + 600_000,
           requestId: 'unit-request-id',
         }),
       ).rejects.toMatchObject({ statusCode: 409, code: 'ExtensionBackupRequired' });
@@ -745,6 +755,7 @@ describe('Gate B operation admission ordering', () => {
         confirm: true,
       },
       refreshToken: 'refresh',
+      accessTokenExpiresAtMs: Date.now() + 600_000,
       requestId: 'unit-request-id',
     });
     expect(result.statusCode).toBe(202);

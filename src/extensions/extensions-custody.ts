@@ -82,7 +82,15 @@ export type ExtensionCustodyRefusal =
   | 'LIVE_TREE_REFUSED'
   | 'INSUFFICIENT_RESOURCES'
   | 'EFFECT_UNCERTAIN'
-  | 'CUSTODY_IO_FAILED';
+  | 'CUSTODY_IO_FAILED'
+  | 'HOST_DRAIN'
+  | 'LEASE_EXPIRED'
+  | 'TARGET_CHANGED'
+  | 'TARGET_BUSY'
+  | 'WORKER_LANE'
+  | 'PROBE_UNAVAILABLE'
+  | 'BACKUP_REQUIRED'
+  | 'PRE_START_IDENTITY_MISMATCH';
 
 export interface ExtensionCustodyFingerprint {
   readonly leaf: string;
@@ -431,18 +439,32 @@ const mountParts = (
   return { source, destination, mode };
 };
 
+/**
+ * Pre-start / post-exit helper container identity proof: pinned image digest,
+ * exact labels, exact read-write/read-only mounts and the exact helper env
+ * contract (no unexpected `FS_` variable), in the required lifecycle status.
+ */
 export const verifyExtensionCustodyInspect = (
   inspect: RestoreContainerInspect,
   input: {
     readonly image: string;
     readonly labels: Readonly<Record<string, string>>;
     readonly binds: readonly string[];
+    readonly env: Readonly<Record<string, string>>;
+    readonly status: 'created' | 'exited';
   },
 ): boolean => {
   if (inspect.running) return false;
+  if (inspect.status !== input.status) return false;
   if (inspect.image !== input.image) return false;
   for (const [key, value] of Object.entries(input.labels)) {
     if (inspect.labels[key] !== value) return false;
+  }
+  for (const [key, value] of Object.entries(input.env)) {
+    if (inspect.env[key] !== value) return false;
+  }
+  for (const key of Object.keys(inspect.env)) {
+    if (key.startsWith('FS_') && !Object.hasOwn(input.env, key)) return false;
   }
   if (inspect.mounts.length !== input.binds.length) return false;
   for (const bind of input.binds) {
@@ -806,6 +828,7 @@ export const EXTENSION_CUSTODY_HELPER_REASONS = [
   'JOURNAL_SEAL',
   'JOURNAL_IDENTITY_MISMATCH',
   'JOURNAL_PHASE_REGRESSION',
+  'JOURNAL_INTENT_REQUIRED',
   'JOURNAL_WRITE',
   'LIVE_ROOT_UNAVAILABLE',
   'LIVE_ROOT_UNSAFE',
@@ -872,6 +895,7 @@ export const mapExtensionCustodyHelperRefusal = (reason: string): ExtensionCusto
     reason === 'JOURNAL_SEAL' ||
     reason === 'JOURNAL_IDENTITY_MISMATCH' ||
     reason === 'JOURNAL_PHASE_REGRESSION' ||
+    reason === 'JOURNAL_INTENT_REQUIRED' ||
     reason === 'JOURNAL_WRITE'
   ) {
     return 'JOURNAL_REFUSED';

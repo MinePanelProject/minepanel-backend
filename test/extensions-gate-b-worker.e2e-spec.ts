@@ -45,6 +45,7 @@ import {
   EXTENSIONS_CUSTODY_POLICY,
   type ExtensionCustodyRequest,
   extensionCustodyBinds,
+  extensionCustodyEnv,
   extensionCustodyLabels,
 } from '../src/extensions/extensions-custody';
 import { ExtensionsCustodyService } from '../src/extensions/extensions-custody.service';
@@ -614,7 +615,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
     const journal = await ownerSql<{ count: number }[]>`
       SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations
     `;
-    expect(journal[0]?.count).toBe(42);
+    expect(journal[0]?.count).toBe(43);
     await expect(
       appSql`TRUNCATE server_extension_operations`.then(
         () => false,
@@ -910,6 +911,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
     const specsById = new Map<string, RestoreContainerSpec>();
     const specs: RestoreContainerSpec[] = [];
     let counter = 0;
+    const exitedIds = new Set<string>();
     const createSpy = jest
       .spyOn(docker, 'createRestoreContainer')
       .mockImplementation(async (spec: RestoreContainerSpec) => {
@@ -923,6 +925,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
     const waitSpy = jest
       .spyOn(docker, 'waitRestoreContainer')
       .mockImplementation(async (id: string) => {
+        exitedIds.add(id);
         const spec = specsById.get(id);
         const refusal =
           spec?.cmd[0] === 'verify-pair'
@@ -941,6 +944,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
           id,
           image: spec.image,
           labels: { ...spec.labels },
+          env: { ...spec.env },
           mounts: spec.binds.map((bind) => {
             const first = bind.indexOf(':');
             const last = bind.lastIndexOf(':');
@@ -951,7 +955,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
             };
           }),
           running: false,
-          status: 'exited',
+          status: exitedIds.has(id) ? 'exited' : 'created',
           startedAt: '2026-01-01T00:00:00.000000000Z',
           pid: 0,
           exitCode: 0,
@@ -1774,25 +1778,32 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       .mockResolvedValue('custody-container-id');
     const startSpy = jest.spyOn(docker, 'startContainer').mockResolvedValue(undefined);
     const waitSpy = jest.spyOn(docker, 'waitRestoreContainer').mockResolvedValue({ exitCode: 0 });
-    const inspectSpy = jest.spyOn(docker, 'inspectRestoreContainer').mockResolvedValue({
-      id: 'custody-container-id',
-      image: CUSTODY_HELPER_IMAGE,
-      labels: { ...extensionCustodyLabels(expectedRequest) },
-      mounts: extensionCustodyBinds(expectedRequest).map((bind) => {
-        const first = bind.indexOf(':');
-        const last = bind.lastIndexOf(':');
+    let lookups = 0;
+    const inspectSpy = jest
+      .spyOn(docker, 'inspectRestoreContainer')
+      .mockImplementation(async () => {
+        lookups += 1;
         return {
-          source: bind.slice(0, first),
-          destination: bind.slice(first + 1, last),
-          rw: bind.slice(last + 1) === 'rw',
+          id: 'custody-container-id',
+          image: CUSTODY_HELPER_IMAGE,
+          labels: { ...extensionCustodyLabels(expectedRequest) },
+          env: { ...extensionCustodyEnv(expectedRequest) },
+          mounts: extensionCustodyBinds(expectedRequest).map((bind) => {
+            const first = bind.indexOf(':');
+            const last = bind.lastIndexOf(':');
+            return {
+              source: bind.slice(0, first),
+              destination: bind.slice(first + 1, last),
+              rw: bind.slice(last + 1) === 'rw',
+            };
+          }),
+          running: false,
+          status: lookups === 1 ? 'created' : 'exited',
+          startedAt: '2026-01-01T00:00:00.000000000Z',
+          pid: 0,
+          exitCode: 0,
         };
-      }),
-      running: false,
-      status: 'exited',
-      startedAt: '2026-01-01T00:00:00.000000000Z',
-      pid: 0,
-      exitCode: 0,
-    });
+      });
     const receipt = {
       version: 1,
       status: 'OK',

@@ -19,6 +19,8 @@ import { ExtensionsReadBudget, normalizeExtensionSourceKey } from './extensions-
 type UserPayload = { id: string; username: string; role: string };
 type CookieRequest = Request & {
   cookies?: Record<string, string | undefined>;
+  /** Verified access-token exp epoch-ms set by JwtAuthGuard. */
+  accessTokenExpiresAtMs?: number;
 };
 
 const UUID_PATTERN = '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
@@ -100,6 +102,7 @@ export class ExtensionsOperationsController {
       userId: user.id,
       request,
       refreshToken,
+      accessTokenExpiresAtMs: cookieRequest.accessTokenExpiresAtMs,
       requestId: currentRequestId(),
     });
     writeResult(res, result);
