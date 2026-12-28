@@ -469,13 +469,39 @@ quota are measured, not passed at the floor:
   source; the PG16 e2e mocks the Docker daemon and the helper container boundary (the probe
   receipt comes from the test responder).
 
+**Real-Docker helper fixtures (Gate C increment 3).** `scripts/extensions-gate-c-docker-proof.mjs`
+(`bun run extensions:gate-c-proof --out <file>`) runs the real `fs-helper` image built from
+`fs-helper/Dockerfile` on a disposable host root and drives the wired pipeline flag-off through the
+real `DockerService.createRestoreContainer` one-shot boundary (user `1000:1000`, `NetworkMode=none`,
+`CapDrop=[ALL]`, `no-new-privileges`, read-only rootfs, 16 MiB `/tmp` tmpfs, 128 MiB / 0.5 vCPU /
+32 PIDs) using the repository's own env/label/bind builders, receipt parsers and identity
+verifiers; the inspector fixture calls the real `ExtensionsInspectorService.inspectSealedSlot`.
+Fixtures: (1) custody intake on the single-file inbox bind with hardlink, symlink and
+directory-at-leaf hostile variants refused `INBOX_UNSAFE`; (2) the networkless inspector on real
+JAR bytes (valid plugin, missing descriptor, nested archive entry, 8,193-entry cap, 256 MiB
+inflate budget) refused `ARTIFACT_REJECTED` with the exact reason; (3) install → enable → update →
+prestart live-tree scan → D-8 verify-pair on a real checkpoint pair produced by the helper backup
+producer → rollback from the sealed checkpoint with the inbox source removed; (4) a second full
+pass plus idempotent repeats and a same-length tampered and a missing store leaf refused
+(`STORE_HASH_MISMATCH`, `STORE_MISSING`) with zero publish. The harness asserts the live tree ends
+with exactly the one `0400` managed leaf and no `.minepanel-tmp` residue and removes every
+container and temporary root. Honest limits: the effect/worker services still run against a mocked
+Docker boundary in PG16 e2e (the harness covers the helper containers, the real inspector service
+and the receipt/refusal mappings); the host has cgroup v2 without the memory controller, so the
+daemon discards `--memory 128m` (recorded as `memoryLimitSupported: false`, effective `Memory: 0`)
+while CPU/PID/network/capability/mount limits stay effective; a bind mount *above* the trusted
+`/inbox` root is accepted by intake (the leaf is a direct child of the root fd, so the parent
+`NO_XDEV` refusal is only reachable in-process and is proven by
+`fs-helper/tests/custody_bind_mount.rs`); no HTTP/route or production flag is touched.
+
 ## Verification
 
 Gate A acceptance evidence is recorded in
 `workspaces/hephaestus/minepanel-item14-extensions-a-GateA-20261227.md` (base/HEAD, commands,
 results, residual risks). Gate B increment 1/2 evidence is recorded in
 `workspaces/hephaestus/minepanel-item14-extensions-b-GateB-20261227.md`, and Gate C
-increment evidence (increment 1 activation blockers and increment 2 measured storage floors)
+increment evidence (increment 1 activation blockers, increment 2 measured storage floors and
+increment 3 real-Docker helper fixtures)
 in `workspaces/hephaestus/minepanel-item14-extensions-c-GateC-20261228.md`. Unit suites under
 `src/extensions/` cover flags/control-dir parsing, strict JSON/catalog/host-record parsing,
 anchored custody (mode/hardlink/symlink/mismatch), ingress off/on behavior (including the
@@ -906,6 +932,16 @@ review). The increments delivered so far:
     (needs root/loop-mount quota setup), and any real Docker/Pi helper-container run — the
     PG16 e2e mocks the Docker daemon and the helper container boundary.
 
+- **Gate C increment 3 (flag-off: real-Docker helper fixtures):**
+  `scripts/extensions-gate-c-docker-proof.mjs` (`bun run extensions:gate-c-proof --out <file>`)
+  runs the real `fs-helper` image from `fs-helper/Dockerfile` through the real
+  `DockerService.createRestoreContainer` one-shot boundary and the real
+  `ExtensionsInspectorService` class, covering intake bind topologies, the networkless
+  inspector on real JAR bytes, install/enable/update/prestart/D-8 verify-pair/rollback, a
+  second full pass, idempotent repeats and tampered/missing store-leaf refusals with zero
+  publish. Details, fixture list and honest limits: "Real-Docker helper fixtures (Gate C
+  increment 3)" above; recorded evidence in the Gate C report.
+
 - **Real worker effect dispatch, projection, effect-start freshness and quotas (increment 8,
   flag-off):** `fs-helper` extends the `custody` mode with one bounded `publish` verb driven
   only by the typed trusted-request payload (server/enrollment/op/package/release, expected
@@ -939,13 +975,14 @@ review). The increments delivered so far:
   `extensions-effect.spec.ts`, PG16 `extensions-gate-b-effect.e2e-spec.ts` (real
   bootstrap/runtime roles; only the Docker daemon/helper container boundary is mocked).
 
-Not installed yet after Gate B + Gate C increments 1–2 (remaining, not claimed): the
-real-Docker/Pi helper container fixtures for the wired pipeline (custody intake/publish,
-inspector, real prestart scan, D-8 verify-pair and the storage probe), a real kernel-enforced
-ext4 project-quota / `EDQUOT` drill (needs root/loop-mount quota setup), and the independent
-gate review. Gate C increments 1 and 2 (above) are implemented flag-off with unit and PG16 e2e
-coverage; the storage probe now measures the design §4 host disk/inode floor and the project
-quota at admission and at the effect boundary, but its own real helper-container and
+Not installed yet after Gate B + Gate C increments 1–3 (remaining, not claimed): a real Docker run of
+the `storage-probe` helper container, a real kernel-enforced ext4 project-quota / `EDQUOT` drill
+(needs root/loop-mount quota setup), and the independent gate review. The effect and worker
+services still run against a mocked Docker daemon/helper-container boundary in PG16 e2e; Gate C
+increment 3 (below) covers the real helper containers, the real inspector service and the typed
+receipt/refusal mappings on the host. Gate C increments 1–2 (above) are implemented flag-off with
+unit and PG16 e2e coverage; the storage probe now measures the design §4 host disk/inode floor and
+the project quota at admission and at the effect boundary, but its own real helper-container and
 quota-volume evidence is still open. The durable operator drain, the
 `extensions-maintenance` command/de-enrollment/tombstone flow (increment 9), the gated
 long-lived `extensions-worker` process with its loop/bounds/single-instance/shutdown and
