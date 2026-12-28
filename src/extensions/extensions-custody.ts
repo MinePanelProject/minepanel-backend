@@ -61,6 +61,7 @@ export type ExtensionCustodyRefusal =
   | 'OPERATION_NOT_FOUND'
   | 'OPERATION_STALE'
   | 'HOST_CUSTODY'
+  | 'AUTHORITY_LOST'
   | 'APPROVAL_REQUIRED'
   | 'CATALOG_STALE'
   | 'CATALOG_UNAVAILABLE'

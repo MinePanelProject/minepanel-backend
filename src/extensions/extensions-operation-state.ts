@@ -51,7 +51,9 @@ export const EXTENSIONS_WORKER_LEASE_MS = 90_000;
  * Bounded post-202 reason codes recorded on terminal rows (column CHECK
  * `^[A-Z][A-Z0-9_]{0,63}$`). Design §5 requires CATALOG_STALE,
  * CATALOG_UNAVAILABLE, APPROVAL_REQUIRED, HOST_CUSTODY and BACKUP_REQUIRED;
- * the rest cover the remaining proved pre-effect refusals and watchdog expiry.
+ * the rest cover the remaining proved pre-effect refusals (including the
+ * networkless inspector gate `ARTIFACT_REJECTED` / `INSPECTOR_UNAVAILABLE`)
+ * and watchdog expiry.
  */
 export const EXTENSION_OPERATION_REASONS = [
   'CATALOG_STALE',
@@ -66,6 +68,8 @@ export const EXTENSION_OPERATION_REASONS = [
   'HOST_DRAIN',
   'AUTHORITY_LOST',
   'LEASE_EXPIRED',
+  'ARTIFACT_REJECTED',
+  'INSPECTOR_UNAVAILABLE',
   'EFFECT_REFUSED',
   'EFFECT_UNCERTAIN',
   'UNKNOWN',

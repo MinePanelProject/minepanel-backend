@@ -19,6 +19,7 @@ import { ExtensionsD8Service } from './extensions-d8.service';
 import { ExtensionsDrainState } from './extensions-drain';
 import { ExtensionsEffectService } from './extensions-effect.service';
 import { ExtensionsFenceService } from './extensions-fence.service';
+import { ExtensionsInspectorService } from './extensions-inspector.service';
 import {
   type ExtensionsMaintenanceCommand,
   type ExtensionsMaintenanceContainerProbe,
@@ -135,6 +136,7 @@ export const buildExtensionsMaintenanceModule = (boot: ExtensionsBootSnapshot): 
     ExtensionsDrainState,
     ExtensionsCustodyService,
     ExtensionsD8Service,
+    ExtensionsInspectorService,
     ExtensionsPrestartService,
     ExtensionsWorkerService,
     ExtensionsEffectService,

@@ -54,6 +54,12 @@ import {
   SERVER_EXTENSIONS_INBOX_DIR_ENV,
   verifyExtensionCustodyInspect,
 } from './extensions-custody';
+import {
+  type ExtensionEffectAuthorization,
+  isDispatchEvidenceFresh,
+  isEffectAuthorizationBound,
+  isEffectInspectionBound,
+} from './extensions-dispatch';
 import { ExtensionsFenceService } from './extensions-fence.service';
 import {
   EXTENSIONS_INSPECTOR_IMAGE_ENV,
@@ -87,6 +93,22 @@ export interface ExtensionsCustodyPublishRunInput {
   readonly liveRoot: string;
   readonly liveDevice: string;
   readonly liveInode: string;
+  /**
+   * Effect-boundary authorization proof (session/policy/approval reads made by
+   * `ExtensionsWorkerService.verifyEffectBoundary`); re-verified here at the
+   * last gate before the helper container is created.
+   */
+  readonly authorization: ExtensionEffectAuthorization;
+  /**
+   * Networkless inspector receipt that approved these exact sealed bytes; the
+   * publish boundary refuses without a matching proof.
+   */
+  readonly inspection: {
+    readonly operationId: string;
+    readonly serverId: string;
+    readonly slotSha256: string;
+    readonly slotBytes: number;
+  };
 }
 
 export type ExtensionCustodyPublishResult =
@@ -109,6 +131,14 @@ interface CustodyOperationRow extends Record<string, unknown> {
   readonly packageId: string | null;
   readonly releaseId: string | null;
   readonly targetContainerId: string | null;
+}
+
+/** Publish rows additionally carry the attempt/session identity to bind. */
+interface CustodyPublishRow extends CustodyOperationRow {
+  readonly actorId: string | null;
+  readonly refreshRowId: string | null;
+  readonly attempts: number;
+  readonly incarnation: string | null;
 }
 
 interface CustodyAuditInput {
@@ -407,9 +437,9 @@ export class ExtensionsCustodyService {
       return { ok: false, refusal: 'INVALID_REQUEST' };
     }
 
-    let row: CustodyOperationRow | undefined;
+    let row: CustodyPublishRow | undefined;
     try {
-      const rows = await this.db.execute<CustodyOperationRow>(sql`
+      const rows = await this.db.execute<CustodyPublishRow>(sql`
         SELECT
           id::text AS id,
           server_id AS "serverId",
@@ -417,7 +447,11 @@ export class ExtensionsCustodyService {
           state,
           package_id::text AS "packageId",
           release_id::text AS "releaseId",
-          target_container_id AS "targetContainerId"
+          target_container_id AS "targetContainerId",
+          actor_id AS "actorId",
+          refresh_row_id AS "refreshRowId",
+          attempts,
+          incarnation
         FROM server_extension_operations
         WHERE id = ${input.operationId}
         LIMIT 1
@@ -517,6 +551,20 @@ export class ExtensionsCustodyService {
     if (image === null || this.dockerService === undefined || this.dockerService === null) {
       return { ok: false, refusal: 'HELPER_UNAVAILABLE' };
     }
+    // Last gate before the Docker effect: the inspection proof, the effect
+    // authorization binding, the live refresh-session row and the 250 ms
+    // freshness window are all re-verified here, immediately before the
+    // helper container would be created.
+    const boundary = await this.verifyPublishBoundary(row, {
+      authorization: input.authorization,
+      inspection: input.inspection,
+      expectedSha256: release.sha256,
+      expectedBytes: release.bytes,
+      pinnedCatalogSha256: pinned.snapshot.sha256,
+      operationId: input.operationId,
+      serverId: row.serverId,
+    });
+    if (boundary !== null) return { ok: false, refusal: boundary };
     const result = await this.invokeHelper({ kind: 'publish', request }, image);
     if (!result.ok) {
       if (result.refusal !== 'INVALID_REQUEST') {
@@ -539,6 +587,95 @@ export class ExtensionsCustodyService {
       phase: 'SUCCEEDED',
     });
     return { ok: true, receipt: result.receipt };
+  }
+
+  /**
+   * Final pre-Docker gateway for the publish effect. Every condition here
+   * must hold immediately before the helper container is created:
+   *
+   * - the networkless inspection receipt is bound to this operation, server,
+   *   sealed slot digest and byte length, and its catalog snapshot is the
+   *   boot-pinned one that approved the release;
+   * - the effect authorization proof is bound to this exact operation
+   *   attempt (attempts/incarnation/actor/session row);
+   * - the live refresh-session row the admission was verified against is
+   *   still present, belongs to the actor and is unexpired (a revoked session
+   *   between dispatch and effect refuses here);
+   * - the 250 ms freshness window from the earliest fresh authorization read
+   *   has not elapsed.
+   *
+   * Returns a typed refusal or null; no Docker call happens on refusal.
+   */
+  private async verifyPublishBoundary(
+    row: CustodyPublishRow,
+    input: {
+      readonly authorization: ExtensionEffectAuthorization;
+      readonly inspection: {
+        readonly operationId: string;
+        readonly serverId: string;
+        readonly slotSha256: string;
+        readonly slotBytes: number;
+      };
+      readonly expectedSha256: string;
+      readonly expectedBytes: number;
+      readonly pinnedCatalogSha256: string;
+      readonly operationId: string;
+      readonly serverId: string;
+    },
+  ): Promise<ExtensionCustodyRefusal | null> {
+    const authorization = input.authorization;
+    if (
+      row.actorId === null ||
+      row.refreshRowId === null ||
+      row.incarnation === null ||
+      !Number.isSafeInteger(row.attempts)
+    ) {
+      return 'AUTHORITY_LOST';
+    }
+    if (
+      !isEffectAuthorizationBound(authorization, {
+        operationId: row.id,
+        serverId: row.serverId,
+        actorId: row.actorId,
+        attempts: row.attempts,
+        incarnation: row.incarnation,
+        refreshRowId: row.refreshRowId,
+      })
+    ) {
+      return 'OPERATION_STALE';
+    }
+    if (authorization.catalogSha256 !== input.pinnedCatalogSha256) {
+      return 'CATALOG_STALE';
+    }
+    if (
+      !isEffectInspectionBound(input.inspection, {
+        operationId: input.operationId,
+        serverId: input.serverId,
+        sha256: input.expectedSha256,
+        bytes: input.expectedBytes,
+      })
+    ) {
+      return 'APPROVAL_REQUIRED';
+    }
+    // Fresh session-row validity at the last gate: a revoked or expired
+    // refresh session cannot proceed to the Docker effect.
+    try {
+      const rows = await this.db.execute<{ live: number }>(sql`
+        SELECT 1 AS live FROM refresh_tokens
+        WHERE id = ${row.refreshRowId}
+          AND user_id = ${row.actorId}
+          AND expires_at > now()
+        LIMIT 1
+      `);
+      if (rows[0] === undefined) return 'AUTHORITY_LOST';
+    } catch (error) {
+      this.logger.warn(`publish boundary session read failed: ${errorName(error)}`);
+      return 'DB_UNAVAILABLE';
+    }
+    if (!isDispatchEvidenceFresh(authorization.checkedAtMs, Date.now())) {
+      return 'CATALOG_STALE';
+    }
+    return null;
   }
 
   private async invokeHelper(

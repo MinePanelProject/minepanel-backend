@@ -28,6 +28,7 @@ import {
   verifyExtensionCustodyInspect,
 } from './extensions-custody';
 import { ExtensionsCustodyService } from './extensions-custody.service';
+import type { ExtensionEffectAuthorization } from './extensions-dispatch';
 import { createSealedJournal, parseExtensionJournal } from './extensions-intake';
 
 const SERVER_ID = '11111111-1111-4111-8111-111111111111';
@@ -160,6 +161,59 @@ const makeRequest = (
   actual: null,
   inboxRoot: INBOX_ROOT,
   stateRoot: STATE_ROOT,
+  ...overrides,
+});
+
+const REFRESH_ROW_ID = '99999999-9999-4999-8999-999999999999';
+
+const publishRow = (overrides: Record<string, unknown> = {}) => ({
+  ...operationRow(),
+  state: 'RUNNING',
+  actorId: 'actor-1',
+  refreshRowId: REFRESH_ROW_ID,
+  attempts: 2,
+  incarnation: 'a'.repeat(64),
+  ...overrides,
+});
+
+const publishProof = (
+  overrides: Partial<ExtensionEffectAuthorization> = {},
+): ExtensionEffectAuthorization => ({
+  operationId: OPERATION_ID,
+  serverId: SERVER_ID,
+  actorId: 'actor-1',
+  attempts: 2,
+  incarnation: 'a'.repeat(64),
+  catalogSha256: 'c'.repeat(64),
+  inventoryRevision: 'e'.repeat(64),
+  refreshRowId: REFRESH_ROW_ID,
+  checkedAtMs: Date.now(),
+  ...overrides,
+});
+
+const publishInput = (
+  overrides: {
+    readonly authorization?: ExtensionEffectAuthorization;
+    readonly inspection?: {
+      readonly operationId: string;
+      readonly serverId: string;
+      readonly slotSha256: string;
+      readonly slotBytes: number;
+    };
+  } = {},
+) => ({
+  operationId: OPERATION_ID,
+  action: 'enable' as const,
+  targetEnabled: true,
+  releaseId: RELEASE_ID,
+  sha256: SHA,
+  bytes: BYTES,
+  previous: null,
+  liveRoot: '/srv/minepanel/extensions-v1/loader',
+  liveDevice: '1',
+  liveInode: '3',
+  authorization: publishProof(),
+  inspection: { operationId: OPERATION_ID, serverId: SERVER_ID, slotSha256: SHA, slotBytes: BYTES },
   ...overrides,
 });
 
@@ -1016,22 +1070,61 @@ describe('extensions custody service boundary', () => {
     expect(audit.record).toHaveBeenCalledTimes(1);
 
     // The publish boundary is pinned the same way.
-    db.execute.mockResolvedValue([{ ...operationRow(), state: 'RUNNING' }]);
-    const publish = await service.runPublish({
-      operationId: OPERATION_ID,
-      action: 'enable',
-      targetEnabled: true,
-      releaseId: RELEASE_ID,
-      sha256: SHA,
-      bytes: BYTES,
-      previous: null,
-      liveRoot: '/srv/minepanel/extensions-v1/loader',
-      liveDevice: '1',
-      liveInode: '3',
-    });
+    db.execute.mockResolvedValue([publishRow()]);
+    const publish = await service.runPublish(publishInput());
     expect(publish).toEqual({ ok: false, refusal: 'CATALOG_STALE' });
     expect(docker.createRestoreContainer).not.toHaveBeenCalled();
     expect(audit.record).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses the publish boundary without a fresh authorization, live session, attempt or inspection proof', async () => {
+    const db: DbDouble = { execute: jest.fn(), transaction: jest.fn() };
+    const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
+    const docker = makeDocker();
+    const audit: AuditDouble = { record: jest.fn().mockResolvedValue(undefined) };
+    const service = serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
+
+    // Delayed dispatch: authorization older than 250 ms refuses CATALOG_STALE.
+    db.execute.mockResolvedValueOnce([publishRow()]).mockResolvedValueOnce([{ live: 1 }]);
+    expect(
+      await service.runPublish(
+        publishInput({ authorization: publishProof({ checkedAtMs: Date.now() - 1000 }) }),
+      ),
+    ).toEqual({ ok: false, refusal: 'CATALOG_STALE' });
+    expect(docker.createRestoreContainer).not.toHaveBeenCalled();
+
+    // Revoked session between dispatch and effect refuses AUTHORITY_LOST.
+    db.execute.mockResolvedValueOnce([publishRow()]).mockResolvedValueOnce([]);
+    expect(await service.runPublish(publishInput())).toEqual({
+      ok: false,
+      refusal: 'AUTHORITY_LOST',
+    });
+    expect(docker.createRestoreContainer).not.toHaveBeenCalled();
+
+    // Attempt/incarnation mismatch refuses OPERATION_STALE before any read.
+    db.execute.mockResolvedValueOnce([publishRow()]);
+    expect(
+      await service.runPublish(
+        publishInput({ authorization: publishProof({ incarnation: 'b'.repeat(64) }) }),
+      ),
+    ).toEqual({ ok: false, refusal: 'OPERATION_STALE' });
+
+    // An inspection proof for other bytes cannot publish.
+    db.execute.mockResolvedValueOnce([publishRow()]);
+    expect(
+      await service.runPublish(
+        publishInput({
+          inspection: {
+            operationId: OPERATION_ID,
+            serverId: SERVER_ID,
+            slotSha256: 'd'.repeat(64),
+            slotBytes: BYTES,
+          },
+        }),
+      ),
+    ).toEqual({ ok: false, refusal: 'APPROVAL_REQUIRED' });
+    expect(docker.createRestoreContainer).not.toHaveBeenCalled();
+    expect(audit.record).not.toHaveBeenCalled();
   });
 
   it('accepts a verified repeat-intake receipt from the helper (no rewrite)', async () => {

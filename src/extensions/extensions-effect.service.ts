@@ -16,13 +16,26 @@ import {
 } from './extensions.resources';
 import { type ExtensionAuthorizedCaller, ExtensionsService } from './extensions.service';
 import type { ExtensionCatalogRelease } from './extensions-control';
-import type { ExtensionCustodyFingerprint, ExtensionCustodyRefusal } from './extensions-custody';
+import type {
+  ExtensionCustodyFingerprint,
+  ExtensionCustodyRefusal,
+  ExtensionCustodyResult,
+} from './extensions-custody';
+import { parseExtensionCustodyRoot } from './extensions-custody';
 import { ExtensionsCustodyService } from './extensions-custody.service';
 import {
   dispatchRefusalForTransition,
   dispatchRefusalReason,
   type ExtensionDispatchRefusal,
 } from './extensions-dispatch';
+import {
+  type ExtensionInspectorReceipt,
+  type ExtensionInspectorRefusal,
+  type ExtensionInspectorTarget,
+  extensionInspectorSlotPath,
+  SERVER_EXTENSIONS_STATE_DIR_ENV,
+} from './extensions-inspector';
+import { ExtensionsInspectorService } from './extensions-inspector.service';
 import type {
   ExtensionOperationReason,
   ExtensionOperationState,
@@ -64,8 +77,10 @@ export type ExtensionEffectStage =
   | 'recheck'
   | 'quota'
   | 'stage'
+  | 'inspect'
   | 'intent'
   | 'effect_start'
+  | 'boundary'
   | 'effect'
   | 'verify'
   | 'settle';
@@ -108,6 +123,7 @@ const PROVED_NO_CHANGE_EFFECT_REFUSALS = [
   'OPERATION_NOT_FOUND',
   'OPERATION_STALE',
   'HOST_CUSTODY',
+  'AUTHORITY_LOST',
   'APPROVAL_REQUIRED',
   'CATALOG_STALE',
   'CATALOG_UNAVAILABLE',
@@ -168,6 +184,7 @@ export class ExtensionsEffectService {
     private readonly worker: ExtensionsWorkerService,
     private readonly extensions: ExtensionsService,
     private readonly custody: ExtensionsCustodyService,
+    private readonly inspector: ExtensionsInspectorService,
     private readonly prestart: ExtensionsPrestartService,
     @Optional()
     @Inject(EXTENSIONS_BOOT_SNAPSHOT)
@@ -283,24 +300,44 @@ export class ExtensionsEffectService {
       return fail('quota', budget, settled);
     }
 
-    // 3) STAGED + host custody staging (intake the new bytes, or journal the
-    //    existing sealed slot for enable/disable/remove).
+    // 3) STAGED + host custody staging. Install/update intake the approved
+    //    inbox bytes into the sealed store; rollback verifies the already
+    //    sealed checkpoint leaf (no inbox source needed) and journals the
+    //    staged phase; enable/disable/remove only journal the existing slot.
     const staged = await this.worker.advance(lease, 'STAGED');
     if (!staged.ok) {
       return fail('stage', staged.refusal, await this.readState(operationId));
     }
     const stagedLease = staged.nextLease;
-    const needsIntake = action === 'install' || action === 'update' || action === 'rollback';
-    const stageCustody = await this.custody.run({
+    const stageCustody = await this.stageHostCustody({
       operationId,
-      verb: needsIntake ? 'intake' : 'journal',
-      phase: 'STAGED',
+      action,
       releaseId: nextSlot.releaseId,
     });
     if (!stageCustody.ok) {
       const reason = custodyFailureReason(stageCustody.refusal);
       const settled = await this.failPreEffectLease(stagedLease, reason);
       return fail('stage', stageCustody.refusal, settled);
+    }
+
+    // 3b) Mandatory networkless inspector gate on the verified sealed bytes.
+    //     Every path that publishes (install, update, rollback of a stored
+    //     leaf, enable, and the quarantine-only disable/remove) must pass
+    //     here between custody intake and any durable intent/publication; a
+    //     refusal settles FAILED pre-effect with zero helper publish,
+    //     live-tree change or inventory projection.
+    const inspected = await this.runInspectorGate({
+      operationId,
+      serverId: lease.serverId,
+      packageId: nextSlot.packageId,
+      release: nextRelease,
+    });
+    if (!inspected.ok) {
+      const settled =
+        inspected.reason === null
+          ? await this.readState(operationId)
+          : await this.failPreEffectLease(stagedLease, inspected.reason);
+      return fail('inspect', inspected.refusal, settled);
     }
 
     // 4) Durable PUBLISH_INTENT (audited intent before any effect) + journal.
@@ -357,7 +394,34 @@ export class ExtensionsEffectService {
     }
     const runningLease = running.nextLease;
 
+    // 5b) Effect-boundary authorization gate (design §3 dispatch, the last
+    //     gate before the Docker effect): after the RUNNING transition, in a
+    //     fresh non-transactional pass, the dispatch authorization record
+    //     must still be within the 250 ms window, the live refresh-session
+    //     row must still be valid and the DB-fresh authority/target/approval
+    //     must match. A delayed dispatch or a revoked session refuses here
+    //     with a typed reason and zero publish helper call.
+    const boundary = await this.worker.verifyEffectBoundary(runningLease, effectStart.evidence, {
+      catalogSha256: effectStart.evidence.catalogSha256,
+      inventoryRevision: effectStart.evidence.inventoryRevision,
+    });
+    if (!boundary.ok) {
+      const reason = dispatchRefusalReason(boundary.refusal);
+      if (reason === null) {
+        return fail('boundary', boundary.refusal, await this.readState(operationId));
+      }
+      const settled = await this.worker.refuseEffect(runningLease, reason);
+      return fail(
+        'boundary',
+        boundary.refusal,
+        settled.ok ? 'FAILED' : await this.readState(operationId),
+      );
+    }
+
     // 6) Effect: helper custody publish/rollback (single rename/exchange).
+    //    The publish boundary re-verifies the inspection proof, the
+    //    authorization binding, the live refresh-session row and the 250 ms
+    //    freshness window immediately before it creates the helper container.
     const publish = await this.custody.runPublish({
       operationId,
       action,
@@ -369,6 +433,8 @@ export class ExtensionsEffectService {
       liveRoot: this.loaderDirHost(lease.serverId, context.provider),
       liveDevice: context.hostRecord.loaderBind.device,
       liveInode: context.hostRecord.loaderBind.inode,
+      authorization: boundary.authorization,
+      inspection: inspectionProof(inspected.receipt),
     });
     if (!publish.ok) {
       if (isUncertainEffectRefusal(publish.refusal)) {
@@ -446,6 +512,100 @@ export class ExtensionsEffectService {
       state: 'SUCCEEDED',
       revision: completed.revision,
       entries: scan.entries,
+    };
+  }
+
+  /**
+   * Stage-phase host custody step. Install/update intake the approved inbox
+   * bytes into the sealed off-tree store; rollback verifies the sealed
+   * checkpoint leaf and journals the staged phase without touching the inbox;
+   * enable/disable/remove only journal the existing slot.
+   */
+  private async stageHostCustody(input: {
+    readonly operationId: string;
+    readonly action: ExtensionAction;
+    readonly releaseId: string;
+  }): Promise<ExtensionCustodyResult> {
+    const base = {
+      operationId: input.operationId,
+      phase: 'STAGED' as const,
+      releaseId: input.releaseId,
+    };
+    if (input.action === 'install' || input.action === 'update') {
+      return this.custody.run({ ...base, verb: 'intake' });
+    }
+    if (input.action === 'rollback') {
+      const verified = await this.custody.run({ ...base, verb: 'verify' });
+      if (!verified.ok) return verified;
+      return this.custody.run({ ...base, verb: 'journal' });
+    }
+    return this.custody.run({ ...base, verb: 'journal' });
+  }
+
+  /**
+   * Mandatory networkless inspector gate (design §2 "Intake and parser").
+   * Runs the existing `ExtensionsInspectorService` on the exact sealed store
+   * leaf of the approved release (rehashed by the runner, bounded receipt
+   * bound to operation/server/slot digest/length and the catalog descriptor
+   * expectation). No artifact descriptor is ever returned or audited here.
+   */
+  private async runInspectorGate(input: {
+    readonly operationId: string;
+    readonly serverId: string;
+    readonly packageId: string;
+    readonly release: ExtensionCatalogRelease;
+  }): Promise<
+    | { readonly ok: true; readonly receipt: ExtensionInspectorReceipt }
+    | {
+        readonly ok: false;
+        readonly refusal: ExtensionInspectorRefusal;
+        readonly reason: ExtensionOperationReason | null;
+      }
+  > {
+    const stateRoot = parseExtensionCustodyRoot(
+      this.configService.get<string>(SERVER_EXTENSIONS_STATE_DIR_ENV),
+    );
+    const slotPath =
+      stateRoot === null
+        ? null
+        : extensionInspectorSlotPath({
+            stateRoot,
+            serverId: input.serverId,
+            packageId: input.packageId,
+            sha256: input.release.sha256,
+          });
+    if (slotPath === null) {
+      return { ok: false, refusal: 'SLOT_UNAVAILABLE', reason: 'INSPECTOR_UNAVAILABLE' };
+    }
+    const target: ExtensionInspectorTarget = {
+      serverId: input.serverId,
+      operationId: input.operationId,
+      packageId: input.packageId,
+      profile: input.release.profile,
+      slotPath,
+      slotBytes: input.release.bytes,
+      slotSha256: input.release.sha256,
+    };
+    let result: Awaited<ReturnType<ExtensionsInspectorService['inspectSealedSlot']>>;
+    try {
+      result = await this.inspector.inspectSealedSlot({
+        target,
+        expectation: {
+          version: input.release.version,
+          loaderIds: input.release.loaderIds,
+          requires: input.release.requires,
+          conflicts: input.release.conflicts,
+        },
+      });
+    } catch {
+      this.logger.warn('artifact inspector gate failed unexpectedly');
+      return { ok: false, refusal: 'INSPECTOR_UNAVAILABLE', reason: 'INSPECTOR_UNAVAILABLE' };
+    }
+    if (result.ok) return { ok: true, receipt: result.receipt };
+    return {
+      ok: false,
+      refusal: result.refusal,
+      reason: inspectorGateReason(result.refusal),
     };
   }
 
@@ -650,10 +810,34 @@ const expectedEnabledItems = (
   return expected;
 };
 
+/**
+ * Maps an inspector-gate refusal to the bounded terminal operation reason. An
+ * artifact rejection is its own code; every other fail-closed inspector
+ * refusal (missing/unstable sealed slot, helper/container/identity/receipt
+ * failure) is `INSPECTOR_UNAVAILABLE`, and `WRITES_DISABLED` cannot settle.
+ */
+const inspectorGateReason = (
+  refusal: ExtensionInspectorRefusal,
+): ExtensionOperationReason | null => {
+  if (refusal === 'WRITES_DISABLED') return null;
+  if (refusal === 'ARTIFACT_REJECTED') return 'ARTIFACT_REJECTED';
+  if (refusal === 'INVALID_REQUEST') return 'TARGET_CHANGED';
+  return 'INSPECTOR_UNAVAILABLE';
+};
+
+/** Bounded inspection proof handed to the publish boundary (no descriptor). */
+const inspectionProof = (receipt: ExtensionInspectorReceipt) => ({
+  operationId: receipt.operationId,
+  serverId: receipt.serverId,
+  slotSha256: receipt.slotSha256,
+  slotBytes: receipt.slotBytes,
+});
+
 /** Maps a custody refusal to the bounded operation reason recorded pre-effect. */
 const custodyFailureReason = (refusal: ExtensionCustodyRefusal): ExtensionOperationReason => {
   if (refusal === 'INSUFFICIENT_RESOURCES') return 'INSUFFICIENT_RESOURCES';
   if (refusal === 'HOST_CUSTODY') return 'HOST_CUSTODY';
+  if (refusal === 'AUTHORITY_LOST') return 'AUTHORITY_LOST';
   if (refusal === 'APPROVAL_REQUIRED') return 'APPROVAL_REQUIRED';
   if (refusal === 'CATALOG_STALE') return 'CATALOG_STALE';
   if (

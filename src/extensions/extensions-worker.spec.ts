@@ -17,6 +17,7 @@ import {
   evaluateExtensionOperationLease,
   evaluateWorkerTransition,
   isDispatchEvidenceFresh,
+  isEffectInspectionBound,
 } from './extensions-dispatch';
 import { ExtensionsDrainState } from './extensions-drain';
 import {
@@ -407,6 +408,27 @@ describe('Gate B dispatch refusal matrix (pure)', () => {
     expect(isDispatchEvidenceFresh(1000, 999)).toBe(false);
     expect(isDispatchEvidenceFresh(Number.NaN, 1000)).toBe(false);
     expect(isDispatchEvidenceFresh(1000, Number.NaN)).toBe(false);
+    // The publish boundary accepts an inspection proof only for the exact
+    // operation, server, sealed slot digest and byte length.
+    const proof = {
+      operationId: '00000000-0000-4000-8000-000000000001',
+      serverId: '00000000-0000-4000-8000-000000000002',
+      slotSha256: 'a'.repeat(64),
+      slotBytes: 2048,
+    };
+    const expected = {
+      operationId: proof.operationId,
+      serverId: proof.serverId,
+      sha256: proof.slotSha256,
+      bytes: proof.slotBytes,
+    };
+    expect(isEffectInspectionBound(proof, expected)).toBe(true);
+    expect(isEffectInspectionBound({ ...proof, slotBytes: 2049 }, expected)).toBe(false);
+    expect(isEffectInspectionBound({ ...proof, slotSha256: 'b'.repeat(64) }, expected)).toBe(false);
+    expect(isEffectInspectionBound({ ...proof, operationId: 'other' }, expected)).toBe(false);
+    expect(isEffectInspectionBound({ ...proof, serverId: 'other' }, expected)).toBe(false);
+    expect(EXTENSION_OPERATION_REASONS).toContain('ARTIFACT_REJECTED');
+    expect(EXTENSION_OPERATION_REASONS).toContain('INSPECTOR_UNAVAILABLE');
   });
 });
 
@@ -468,6 +490,24 @@ describe('Gate B drain and worker service refusals (unit)', () => {
     });
     expect(drained.execute).not.toHaveBeenCalled();
     expect(drained.transaction).not.toHaveBeenCalled();
+    expect(
+      await drained.service.verifyEffectBoundary(
+        lease({ state: 'RUNNING' }),
+        {
+          operationId: lease().operationId,
+          serverId: lease().serverId,
+          state: 'PUBLISH_INTENT',
+          catalogSha256: 'c'.repeat(64),
+          inventoryRevision: 'd'.repeat(64),
+          checkedAtMs: Date.now(),
+          attempts: lease().attempts,
+          incarnation: lease().incarnation,
+          receiptSha256: null,
+        },
+        { catalogSha256: 'c'.repeat(64), inventoryRevision: 'd'.repeat(64) },
+      ),
+    ).toEqual({ ok: false, refusal: 'HOST_DRAIN' });
+    expect(drained.execute).not.toHaveBeenCalled();
     // Settlement is allowed while drained (existing work settles): the refusal
     // maps to HOST_DRAIN and the settlement transaction runs.
     expect(await drained.service.settlePreEffectRefusal(lease())).toEqual({
@@ -699,6 +739,64 @@ describe('Gate B drain and worker service refusals (unit)', () => {
     expect(advancing.auditRecord).toHaveBeenCalledTimes(1);
     expect(advancing.eventEmit).toHaveBeenCalledTimes(1);
     expect(advancing.execute).toHaveBeenCalledTimes(12);
+  });
+
+  it('refuses the effect-boundary gate before any SQL on flags, lease or stale dispatch evidence', async () => {
+    const runningLease = lease({ state: 'RUNNING' });
+    const dispatch = {
+      operationId: runningLease.operationId,
+      serverId: runningLease.serverId,
+      state: 'PUBLISH_INTENT' as const,
+      catalogSha256: 'c'.repeat(64),
+      inventoryRevision: 'd'.repeat(64),
+      checkedAtMs: Date.now(),
+      attempts: runningLease.attempts,
+      incarnation: runningLease.incarnation,
+      receiptSha256: null,
+    };
+    const expected = { catalogSha256: 'c'.repeat(64), inventoryRevision: 'd'.repeat(64) };
+
+    const writesOff = buildWorker({ writesEnabled: false });
+    expect(await writesOff.service.verifyEffectBoundary(runningLease, dispatch, expected)).toEqual({
+      ok: false,
+      refusal: 'WRITES_DISABLED',
+    });
+    expect(writesOff.execute).not.toHaveBeenCalled();
+
+    const worker = buildWorker({ writesEnabled: true });
+    // Not the post-RUNNING lease: the boundary gate only guards the effect.
+    expect(
+      await worker.service.verifyEffectBoundary(
+        lease({ state: 'PUBLISH_INTENT' }),
+        dispatch,
+        expected,
+      ),
+    ).toEqual({ ok: false, refusal: 'OPERATION_STALE' });
+    // A dispatch record for another attempt cannot authorize the boundary.
+    expect(
+      await worker.service.verifyEffectBoundary(
+        runningLease,
+        { ...dispatch, attempts: 2 },
+        expected,
+      ),
+    ).toEqual({ ok: false, refusal: 'OPERATION_STALE' });
+    expect(
+      await worker.service.verifyEffectBoundary(
+        runningLease,
+        { ...dispatch, incarnation: 'b'.repeat(64) },
+        expected,
+      ),
+    ).toEqual({ ok: false, refusal: 'OPERATION_STALE' });
+    // Delayed dispatch: evidence older than the 250 ms window refuses closed.
+    expect(
+      await worker.service.verifyEffectBoundary(
+        runningLease,
+        { ...dispatch, checkedAtMs: Date.now() - 251 },
+        expected,
+      ),
+    ).toEqual({ ok: false, refusal: 'CATALOG_STALE' });
+    expect(worker.execute).not.toHaveBeenCalled();
+    expect(worker.transaction).not.toHaveBeenCalled();
   });
 
   it('refuses the effect-capable RUNNING transition without fresh dispatch authorization', async () => {

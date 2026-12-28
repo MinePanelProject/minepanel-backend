@@ -215,6 +215,18 @@ const hostRecordOf = (input: {
   loaderBind: { device: LOADER_DEVICE, inode: LOADER_INODE },
 });
 
+const LEAF_BYTES = 2048;
+
+/** Deterministic 2 KiB fixture artifact bytes for one release. */
+const leafContent = (releaseId: string): Buffer => {
+  const marker = Buffer.from(`\n${releaseId}\n`, 'utf8');
+  return Buffer.concat([Buffer.alloc(LEAF_BYTES - marker.length, 0x2a), marker]);
+};
+
+/** Real SHA-256 of the sealed fixture leaf (the inspector rehashes it). */
+const leafDigest = (releaseId: string): string =>
+  crypto.createHash('sha256').update(leafContent(releaseId)).digest('hex');
+
 const releaseFor = (
   packageId: string,
   releaseId: string,
@@ -228,13 +240,28 @@ const releaseFor = (
   loaderIds: [loaderId],
   profile: PROFILE,
   version,
-  bytes: 2048,
-  sha256: sha(`${releaseId}-bytes`),
+  bytes: LEAF_BYTES,
+  sha256: leafDigest(releaseId),
   requires: [],
   conflicts: [],
   provenance: 'operator-vetted',
   license: 'MIT',
 });
+
+/** Writes the sealed off-tree store leaf for one release (0400, one link). */
+const materializeLeaf = async (
+  stateRoot: string,
+  serverId: string,
+  packageId: string,
+  releaseId: string,
+): Promise<void> => {
+  const dir = path.join(stateRoot, serverId, 'packages', packageId);
+  await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+  const target = path.join(dir, `${leafDigest(releaseId)}.jar`);
+  await fsp.rm(target, { force: true });
+  await fsp.writeFile(target, leafContent(releaseId), { mode: 0o400 });
+  await fsp.chmod(target, 0o400);
+};
 
 interface MockContainer {
   id: string;
@@ -345,6 +372,32 @@ const makeDockerode = (state: HelperState) => {
     cmd: string[] | undefined,
     env: Record<string, string>,
   ): { exitCode: number; logs: string; waitError?: Error } => {
+    if (cmd?.[0] === 'inspect') {
+      const idList = (value: string | undefined): string[] =>
+        (value ?? '').split(',').filter((id) => id.length > 0);
+      return {
+        exitCode: 0,
+        logs: jsonLine({
+          version: 1,
+          status: 'OK',
+          policy: env.FS_INSPECT_POLICY,
+          serverId: env.FS_INSPECT_SERVER_ID,
+          operationId: env.FS_INSPECT_OPERATION_ID,
+          slotSha256: env.FS_INSPECT_SHA256,
+          slotBytes: Number(env.FS_INSPECT_BYTES),
+          profile: env.FS_INSPECT_PROFILE,
+          kind: env.FS_INSPECT_PROFILE === 'fabric' ? 'fabric_mod_json' : 'paper_plugin_yml',
+          loaderIds: idList(env.FS_INSPECT_LOADER_IDS),
+          artifactVersion: env.FS_INSPECT_VERSION,
+          requires: idList(env.FS_INSPECT_REQUIRES),
+          conflicts: idList(env.FS_INSPECT_CONFLICTS),
+          entryClass: 'com.example.Main',
+          zipEntries: 3,
+          expandedBytes: 4096,
+          descriptorBytes: 128,
+        }),
+      };
+    }
     if (cmd?.[0] === 'custody' && cmd[1] === 'intake') {
       return {
         exitCode: 0,
@@ -1484,6 +1537,11 @@ describe('Item 14 Gate B extensions maintenance and durable drain (PostgreSQL 16
       );
       await fsp.chmod(path.join(partBControlDir, 'enrollments', `${partBServerId}.json`), 0o440);
       chownRoot(partBControlDir);
+      // The inspector gate rehashes the sealed store leaf from the host state
+      // root, so every approved part-B release has a real 0400 fixture leaf.
+      for (const entry of partBPackages) {
+        await materializeLeaf(stateRoot, partBServerId, entry.packageId, entry.releaseId);
+      }
       partBAdminTokenRowId = uuid();
       await partB.ownerSql`
         INSERT INTO refresh_tokens (id, token_id_hash, user_id, expires_at)

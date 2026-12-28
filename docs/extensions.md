@@ -770,6 +770,48 @@ bounded seams delivered so far:
   - Docs corrected: admission/effect time do not enforce a host or project filesystem floor
     (see the ceilings paragraph above).
 
+- **Gate C increment 1 (flag-off activation-blocker fixes):**
+  - **Networkless inspector in the real effect pipeline.** `ExtensionsEffectService` now runs
+    the existing `ExtensionsInspectorService.inspectSealedSlot` as a mandatory gate on the
+    approved release's sealed store leaf (`<state>/<serverId>/packages/<packageId>/<sha256>.jar`,
+    bound `:ro` at `/inspect/artifact.jar`, expectation from the boot-pinned catalog release)
+    after the stage custody step and **before** any durable `PUBLISH_INTENT`, helper publish or
+    live-tree mutation. Every action path (install, update, rollback of a stored leaf, enable,
+    disable, remove) passes it, so retries, resumed `ADMITTED` attempts and the durable
+    operator drain cannot publish without a passing receipt. A policy refusal settles the
+    operation `FAILED` pre-effect with reason `ARTIFACT_REJECTED`; any other fail-closed
+    inspector refusal (missing/unstable slot, helper/container/identity/receipt failure)
+    settles `FAILED` `INSPECTOR_UNAVAILABLE`. No publish helper is called, no inventory
+    projection is written and audit/events carry only the bounded code (no path, digest or
+    byte count). The publish boundary itself refuses (`APPROVAL_REQUIRED`) unless the caller
+    hands it an inspection proof bound to the same operation, server, sealed digest and byte
+    length (`isEffectInspectionBound`).
+  - **Predecessor D-8 receipt survives enable/disable.** `completeEffect`'s projection upsert
+    keeps `predecessor_receipt` when the predecessor identity (release, backup ID, receipt
+    SHA-256) is unchanged and the new operation carries no receipt of its own, so update
+    A→B followed by enable/disable of B no longer drops the receipt JSON that rollback
+    admission and `ExtensionsD8Service.verifyTransitionBackup` require. Rollback still clears
+    the predecessor columns; update/remove replace them with their own receipt.
+  - **Rollback from the verified sealed checkpoint.** The stage step for `rollback` now runs
+    `custody verify` on the already sealed store leaf plus a `STAGED` journal write instead of
+    `custody intake`; the inbox source is never mounted or opened for a rollback, so removing
+    the original inbox artifact does not block it. A missing or tampered sealed leaf still
+    refuses fail-closed at the inspector gate (and in production also at the helper verify).
+  - **Effect-boundary authorization freshness and session re-check.**
+    `ExtensionsWorkerService.verifyEffectBoundary` runs after the `RUNNING` transition and
+    before the publish call: it refuses `CATALOG_STALE` when the dispatch authorization record
+    is older than the 250 ms window (delayed dispatch), refuses `AUTHORITY_LOST` when the live
+    `refresh_tokens` row of the admission is gone or expired (session revoked between dispatch
+    and effect), re-reads DB-fresh ADMIN/visibility authority, target, enrollment, custody
+    record and catalog approval, and returns a new authorization proof whose `checkedAtMs`
+    starts at the earliest of those fresh reads. `ExtensionsCustodyService.runPublish` then
+    re-verifies, immediately before it creates the helper container, the authorization
+    binding to that exact operation attempt, the live refresh-session row and the 250 ms
+    freshness window (`verifyPublishBoundary`); a refusal there is a proved no-change
+    `FAILED` with the typed reason and zero Docker/FS effect. Operation reasons
+    `ARTIFACT_REJECTED` and `INSPECTOR_UNAVAILABLE` were added to the bounded reason set
+    (no migration: the column CHECK is a code regex).
+
 - **Real worker effect dispatch, projection, effect-start freshness and quotas (increment 8,
   flag-off):** `fs-helper` extends the `custody` mode with one bounded `publish` verb driven
   only by the typed trusted-request payload (server/enrollment/op/package/release, expected
@@ -807,7 +849,10 @@ Not installed yet in Gate B (remaining blockers): the real-Docker/Pi helper cont
 fixtures (custody publish, inspector, real prestart scan and D-8 verify-pair), the host /
 project filesystem probes for the design §4 disk and inode floors (no `statfs`/inode probe in
 the tree, so those ceilings are not enforced yet), and the focused re-review of the increment
-12 intake/publish fixes. The durable operator drain,
+12 intake/publish fixes. Gate C increment 1 (above) is implemented flag-off with unit and
+PG16 e2e coverage; the remaining Gate C items (host disk/inode and project quota probes,
+real Docker/Pi fixtures of the wired pipeline, operator/route doc sync and the independent
+gate review) are still open and not claimed. The durable operator drain,
 the `extensions-maintenance` command/de-enrollment/tombstone flow (increment 9), the
 gated long-lived `extensions-worker` process with its loop/bounds/single-instance/shutdown
 and error/timeout/leak sentinel coverage (increment 10), the PG17 e2e evidence plus real

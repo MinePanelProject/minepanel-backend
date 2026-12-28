@@ -50,6 +50,7 @@ import {
   dispatchRefusalForTransition,
   dispatchRefusalReason,
   type ExtensionDispatchRefusal,
+  type ExtensionEffectAuthorization,
   evaluateExtensionOperationLease,
   evaluateWorkerTransition,
   isDispatchEvidenceFresh,
@@ -176,6 +177,11 @@ export interface ExtensionDispatchEvidence {
 }
 
 export type ExtensionDispatchAuthorization = ExtensionDispatchEvidence;
+
+/** Pre-Docker effect-boundary decision (authorization freshness + session). */
+export type ExtensionEffectBoundaryResult =
+  | { readonly ok: true; readonly authorization: ExtensionEffectAuthorization }
+  | { readonly ok: false; readonly refusal: ExtensionDispatchRefusal };
 
 export type ExtensionDispatchRecheck =
   | {
@@ -650,7 +656,14 @@ export class ExtensionsWorkerService {
             predecessor_enabled = EXCLUDED.predecessor_enabled,
             predecessor_backup_id = EXCLUDED.predecessor_backup_id,
             predecessor_receipt_sha256 = EXCLUDED.predecessor_receipt_sha256,
-            predecessor_receipt = EXCLUDED.predecessor_receipt,
+            predecessor_receipt = CASE
+              WHEN EXCLUDED.predecessor_receipt IS NOT NULL THEN EXCLUDED.predecessor_receipt
+              WHEN server_extensions.predecessor_release_id IS NOT DISTINCT FROM EXCLUDED.predecessor_release_id
+                AND server_extensions.predecessor_backup_id IS NOT DISTINCT FROM EXCLUDED.predecessor_backup_id
+                AND server_extensions.predecessor_receipt_sha256 IS NOT DISTINCT FROM EXCLUDED.predecessor_receipt_sha256
+              THEN server_extensions.predecessor_receipt
+              ELSE EXCLUDED.predecessor_receipt
+            END,
             protected_until_boot = EXCLUDED.protected_until_boot,
             last_operation_id = EXCLUDED.last_operation_id,
             updated_at = clock_timestamp()
@@ -1062,6 +1075,187 @@ export class ExtensionsWorkerService {
         attempts: row.attempts,
         incarnation: lease.incarnation,
         receiptSha256: verifiedReceiptSha256,
+      },
+    };
+  }
+
+  /**
+   * Effect-boundary authorization gate (design §3 dispatch, final gate before
+   * the Docker effect). Called after the `RUNNING` transition and immediately
+   * before the helper publish container would be created. It refuses closed
+   * when:
+   *
+   * - the dispatch authorization record handed to `advance(RUNNING)` is older
+   *   than the 250 ms freshness window (delayed dispatch);
+   * - the live refresh-session row the admission was verified against is gone
+   *   or expired (revoked session between dispatch and effect);
+   * - the DB-fresh ADMIN/visibility authority, target, enrollment, custody
+   *   record or catalog approval no longer match this operation attempt.
+   *
+   * It then performs fresh session/policy/approval reads itself and returns a
+   * new `ExtensionEffectAuthorization` whose `checkedAtMs` starts at the
+   * earliest of those reads; the publish boundary re-verifies that timestamp
+   * immediately before it creates the helper container. No SQL transaction or
+   * lock is held across this method and no Docker/FS I/O happens here.
+   */
+  async verifyEffectBoundary(
+    lease: ExtensionWorkerLease,
+    dispatch: ExtensionDispatchEvidence,
+    expected: { readonly catalogSha256: string; readonly inventoryRevision: string },
+  ): Promise<ExtensionEffectBoundaryResult> {
+    if (!this.boot.writesEnabled) return { ok: false, refusal: 'WRITES_DISABLED' };
+    if (!isCanonicalExtensionUuid(lease.operationId)) {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+    if (this.drain.isDrained()) return { ok: false, refusal: 'HOST_DRAIN' };
+    if (lease.state !== 'RUNNING') return { ok: false, refusal: 'OPERATION_STALE' };
+    if (
+      dispatch.operationId !== lease.operationId ||
+      dispatch.serverId !== lease.serverId ||
+      dispatch.attempts !== lease.attempts ||
+      dispatch.incarnation !== lease.incarnation
+    ) {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+    // Delayed dispatch: the authorization record itself is too old to start a
+    // Docker effect any more; refuse before any DB/helper work.
+    if (!isDispatchEvidenceFresh(dispatch.checkedAtMs, Date.now())) {
+      return { ok: false, refusal: 'CATALOG_STALE' };
+    }
+    let row: OperationRow | undefined;
+    try {
+      const rows = await this.db.execute<OperationRowRecord>(
+        this.operationSelect(lease.operationId, false),
+      );
+      row = rows[0];
+    } catch {
+      this.logger.warn('Extension effect boundary could not read operation state');
+      return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
+    }
+    if (row === undefined) return { ok: false, refusal: 'OPERATION_STALE' };
+    if (
+      row.state !== 'RUNNING' ||
+      row.attempts !== lease.attempts ||
+      row.incarnation !== lease.incarnation ||
+      row.serverId !== lease.serverId
+    ) {
+      return { ok: false, refusal: 'OPERATION_STALE' };
+    }
+    if (!row.live) return { ok: false, refusal: 'LEASE_EXPIRED' };
+    if (row.refreshRowId === null) return { ok: false, refusal: 'AUTHORITY_LOST' };
+    if (row.catalogRevision === null || dispatch.catalogSha256 !== row.catalogRevision) {
+      return { ok: false, refusal: 'CATALOG_STALE' };
+    }
+
+    const custody = await this.fence.custody(row.serverId);
+    const custodyRefusal = dispatchRefusalForCustody(custody);
+    if (custodyRefusal !== null) return { ok: false, refusal: custodyRefusal };
+    if (custody.kind !== 'enrolled') return { ok: false, refusal: 'HOST_CUSTODY' };
+    const record = custody.record;
+    if (
+      record.serverId !== row.serverId ||
+      record.enrollmentId !== row.enrollmentId ||
+      record.containerId !== row.targetContainerId ||
+      extensionWorkerSlotKey(record.installationId) !== row.workerSlotKey
+    ) {
+      return { ok: false, refusal: 'HOST_CUSTODY' };
+    }
+
+    // Freshness window for the Docker boundary starts at the earliest of the
+    // fresh session/policy/approval reads below.
+    const checkedAtMs = Date.now();
+    let refreshLive: { live: number } | undefined;
+    let serverRow: { status: string; containerId: string | null } | undefined;
+    let enrollmentRow: { enrollmentId: string; recoveryHold: boolean } | undefined;
+    try {
+      // Fresh live refresh-row check: a session revoked between dispatch and
+      // effect cannot proceed.
+      const refreshRows = await this.db.execute<{ live: number }>(sql`
+        SELECT 1 AS live FROM refresh_tokens
+        WHERE id = ${row.refreshRowId}
+          AND user_id = ${row.actorId}
+          AND expires_at > now()
+        LIMIT 1
+      `);
+      refreshLive = refreshRows[0];
+      const serverRows = await this.db.execute<{ status: string; containerId: string | null }>(sql`
+        SELECT status, container_id AS "containerId" FROM servers WHERE id = ${row.serverId}
+      `);
+      serverRow = serverRows[0];
+      const enrollmentRows = await this.db.execute<{
+        enrollmentId: string;
+        recoveryHold: boolean;
+      }>(sql`
+        SELECT enrollment_id::text AS "enrollmentId", recovery_hold AS "recoveryHold"
+        FROM server_extension_enrollments WHERE server_id = ${row.serverId}
+      `);
+      enrollmentRow = enrollmentRows[0];
+    } catch {
+      this.logger.warn('Extension effect boundary could not read session/target state');
+      return { ok: false, refusal: 'CATALOG_UNAVAILABLE' };
+    }
+    if (refreshLive === undefined) return { ok: false, refusal: 'AUTHORITY_LOST' };
+    if (serverRow === undefined || serverRow.containerId !== row.targetContainerId) {
+      return { ok: false, refusal: 'TARGET_CHANGED' };
+    }
+    if (serverRow.status !== 'STOPPED') return { ok: false, refusal: 'TARGET_BUSY' };
+    if (
+      enrollmentRow === undefined ||
+      enrollmentRow.enrollmentId !== row.enrollmentId ||
+      enrollmentRow.recoveryHold
+    ) {
+      return { ok: false, refusal: 'HOST_CUSTODY' };
+    }
+
+    let caller: ExtensionAuthorizedCaller;
+    try {
+      caller = await this.extensions.authorizeAdminCaller(row.serverId, row.actorId);
+    } catch (error) {
+      return { ok: false, refusal: this.authorityRefusal(error) };
+    }
+    if (caller.status !== 'STOPPED') return { ok: false, refusal: 'TARGET_BUSY' };
+    if (caller.containerId !== row.targetContainerId) {
+      return { ok: false, refusal: 'TARGET_CHANGED' };
+    }
+    let context: ExtensionMutationContext;
+    try {
+      context = await this.extensions.resolveMutationContext(row.serverId, caller);
+    } catch (error) {
+      return { ok: false, refusal: this.contextRefusal(error) };
+    }
+    if (context.catalogSha256 !== row.catalogRevision) {
+      return { ok: false, refusal: 'CATALOG_STALE' };
+    }
+    if (context.catalogSha256 !== expected.catalogSha256) {
+      return { ok: false, refusal: 'CATALOG_STALE' };
+    }
+    if (context.inventoryRevision !== expected.inventoryRevision) {
+      return { ok: false, refusal: 'TARGET_CHANGED' };
+    }
+    if (context.targetContainerId !== row.targetContainerId) {
+      return { ok: false, refusal: 'TARGET_CHANGED' };
+    }
+    if (context.enrollmentId !== row.enrollmentId) {
+      return { ok: false, refusal: 'HOST_CUSTODY' };
+    }
+    if (extensionWorkerSlotKey(context.installationId) !== row.workerSlotKey) {
+      return { ok: false, refusal: 'HOST_CUSTODY' };
+    }
+    if (!isDispatchEvidenceFresh(checkedAtMs, Date.now())) {
+      return { ok: false, refusal: 'CATALOG_STALE' };
+    }
+    return {
+      ok: true,
+      authorization: {
+        operationId: row.id,
+        serverId: row.serverId,
+        actorId: row.actorId,
+        attempts: row.attempts,
+        incarnation: lease.incarnation,
+        catalogSha256: context.catalogSha256,
+        inventoryRevision: context.inventoryRevision,
+        refreshRowId: row.refreshRowId,
+        checkedAtMs,
       },
     };
   }

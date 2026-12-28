@@ -27,6 +27,7 @@ import {
   resolveExtensionsBootSnapshot,
 } from '../src/extensions/extensions.config';
 import { extensionsCorsDelegate, extensionsIngress } from '../src/extensions/extensions.ingress';
+import { ExtensionsCustodyService } from '../src/extensions/extensions-custody.service';
 import { ExtensionsEffectService } from '../src/extensions/extensions-effect.service';
 import { ExtensionsReadBudget } from '../src/extensions/extensions-read-budget';
 import { ExtensionsWorkerService } from '../src/extensions/extensions-worker.service';
@@ -107,6 +108,8 @@ interface HelperResponderState {
   }>;
   /** Override for the custody publish helper outcome. */
   publishMode: 'ok' | 'timeout' | { readonly refusal: string };
+  /** Override for the networkless inspector helper outcome (policy refusal). */
+  inspectRefusal: string | null;
   /** Override for the post-effect prestart scan outcome. */
   scanRefusal: string | null;
   /** Content-addressed store leaves already present (packageId:sha256). */
@@ -135,6 +138,18 @@ const envMap = (env: string[] | undefined): Record<string, string> => {
 };
 
 const jsonLine = (value: Record<string, unknown>): string => `${JSON.stringify(value)}\n`;
+
+const LEAF_BYTES = 2048;
+
+/** Deterministic 2 KiB fixture artifact bytes for one release. */
+const leafContent = (releaseId: string): Buffer => {
+  const marker = Buffer.from(`\n${releaseId}\n`, 'utf8');
+  return Buffer.concat([Buffer.alloc(LEAF_BYTES - marker.length, 0x2a), marker]);
+};
+
+/** Real SHA-256 of the sealed fixture leaf (the inspector rehashes it). */
+const leafDigest = (releaseId: string): string =>
+  crypto.createHash('sha256').update(leafContent(releaseId)).digest('hex');
 
 const helperRuns = jest.fn();
 
@@ -211,6 +226,38 @@ const makeDockerode = (state: HelperResponderState) => {
     env: Record<string, string>,
   ): { exitCode: number; logs: string; waitError?: Error } => {
     helperRuns(cmd, env);
+    if (cmd?.[0] === 'inspect') {
+      if (state.inspectRefusal !== null) {
+        return {
+          exitCode: 1,
+          logs: jsonLine({ version: 1, status: 'REFUSED', reason: state.inspectRefusal }),
+        };
+      }
+      const idList = (value: string | undefined): string[] =>
+        (value ?? '').split(',').filter((id) => id.length > 0);
+      return {
+        exitCode: 0,
+        logs: jsonLine({
+          version: 1,
+          status: 'OK',
+          policy: env.FS_INSPECT_POLICY,
+          serverId: env.FS_INSPECT_SERVER_ID,
+          operationId: env.FS_INSPECT_OPERATION_ID,
+          slotSha256: env.FS_INSPECT_SHA256,
+          slotBytes: Number(env.FS_INSPECT_BYTES),
+          profile: env.FS_INSPECT_PROFILE,
+          kind: env.FS_INSPECT_PROFILE === 'fabric' ? 'fabric_mod_json' : 'paper_plugin_yml',
+          loaderIds: idList(env.FS_INSPECT_LOADER_IDS),
+          artifactVersion: env.FS_INSPECT_VERSION,
+          requires: idList(env.FS_INSPECT_REQUIRES),
+          conflicts: idList(env.FS_INSPECT_CONFLICTS),
+          entryClass: 'com.example.Main',
+          zipEntries: 3,
+          expandedBytes: 4096,
+          descriptorBytes: 128,
+        }),
+      };
+    }
     if (cmd?.[0] === 'custody' && cmd[1] === 'intake') {
       // Content-addressed store: the first intake seals the leaf, a repeat
       // intake of the same digest verifies it without rewriting it.
@@ -426,13 +473,30 @@ const releaseFor = (
   loaderIds: [loaderId],
   profile: PROFILE,
   version,
-  bytes: 2048,
-  sha256: sha(`${releaseId}-bytes`),
+  bytes: LEAF_BYTES,
+  sha256: leafDigest(releaseId),
   requires: [],
   conflicts: [],
   provenance: 'operator-vetted',
   license: 'MIT',
 });
+
+/** Writes the sealed off-tree store leaf for one release (0400, one link). */
+const materializeLeaf = async (
+  stateRoot: string,
+  serverId: string,
+  packageId: string,
+  releaseId: string,
+): Promise<string> => {
+  const digest = leafDigest(releaseId);
+  const dir = path.join(stateRoot, serverId, 'packages', packageId);
+  await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+  const target = path.join(dir, `${digest}.jar`);
+  await fsp.rm(target, { force: true });
+  await fsp.writeFile(target, leafContent(releaseId), { mode: 0o400 });
+  await fsp.chmod(target, 0o400);
+  return target;
+};
 
 const writeControlFile = async (root: string, relative: string, value: unknown): Promise<void> => {
   const target = path.join(root, relative);
@@ -447,6 +511,7 @@ interface BuiltApp {
   readonly dockerState: HelperResponderState;
   readonly effect: ExtensionsEffectService;
   readonly worker: ExtensionsWorkerService;
+  readonly custody: ExtensionsCustodyService;
   readonly snapshot: ExtensionsBootSnapshot;
   readonly dbSpy: jest.SpyInstance;
 }
@@ -458,6 +523,7 @@ interface Fixture {
   readonly adminCookie: string;
   readonly controlRoot: string;
   readonly stateRoot: string;
+  readonly inboxRoot: string;
   readonly bindSource: string;
   readonly p1: { readonly packageId: string; readonly releaseId: string };
   readonly p2: { readonly packageId: string; readonly releaseId: string };
@@ -471,6 +537,30 @@ interface Fixture {
     readonly nextReleaseId: string;
   };
   readonly p7: { readonly packageId: string; readonly releaseId: string };
+  /** Rejected-artifact install fixture. */
+  readonly p8: { readonly packageId: string; readonly releaseId: string };
+  /** Delayed dispatch effect-boundary fixture. */
+  readonly p9: { readonly packageId: string; readonly releaseId: string };
+  /** Revoked-session effect-boundary fixture. */
+  readonly p10: { readonly packageId: string; readonly releaseId: string };
+  /** Update -> enable/disable -> rollback predecessor-receipt fixture. */
+  readonly p11: {
+    readonly packageId: string;
+    readonly releaseId: string;
+    readonly nextReleaseId: string;
+  };
+  /** Rollback after inbox removal (sealed checkpoint only) fixture. */
+  readonly p12: {
+    readonly packageId: string;
+    readonly releaseId: string;
+    readonly nextReleaseId: string;
+  };
+  /** Tampered/missing sealed checkpoint rollback fixture. */
+  readonly p13: {
+    readonly packageId: string;
+    readonly releaseId: string;
+    readonly nextReleaseId: string;
+  };
   readonly catalogSha: string;
 }
 
@@ -502,6 +592,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       containers: new Map(),
       helperSpecs: [],
       publishMode: 'ok',
+      inspectRefusal: null,
       scanRefusal: null,
       intaken: new Set<string>(),
       counter: 0,
@@ -512,7 +603,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       SERVER_EXTENSIONS_WRITES_ENABLED: snapshot.writesEnabled ? 'true' : 'false',
       SERVER_EXTENSIONS_CONTROL_DIR: snapshot.controlDir ?? '',
       SERVER_EXTENSIONS_STATE_DIR: fixture.stateRoot,
-      SERVER_EXTENSIONS_INBOX_DIR: fixture.stateRoot.replace(/state$/u, 'inbox'),
+      SERVER_EXTENSIONS_INBOX_DIR: fixture.inboxRoot,
       FS_BACKUP_PATH_HOST: path.join(fixture.stateRoot, '..', 'backups'),
       EXTENSIONS_INSPECTOR_IMAGE: HELPER_IMAGE,
       FS_DEPLOYMENT_ID: INSTALLATION_ID,
@@ -574,9 +665,10 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     await app.init();
     const effect = app.get(ExtensionsEffectService);
     const worker = app.get(ExtensionsWorkerService);
+    const custody = app.get(ExtensionsCustodyService);
     const db = app.get<DrizzleDB>(DRIZZLE);
     const dbSpy = jest.spyOn(db, 'execute');
-    return { app, dockerState, effect, worker, snapshot, dbSpy };
+    return { app, dockerState, effect, worker, custody, snapshot, dbSpy };
   };
 
   const basePath = (): string => `/api/servers/${fixture.serverId}/extensions`;
@@ -634,6 +726,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
         predecessor_release_id: string | null;
         predecessor_backup_id: string | null;
         predecessor_receipt_sha256: string | null;
+        predecessor_receipt: string | null;
         protected_until_boot: boolean;
       }[]
     >`
@@ -641,7 +734,8 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
              live_leaf, last_operation_id::text AS last_operation_id,
              predecessor_release_id::text AS predecessor_release_id,
              predecessor_backup_id::text AS predecessor_backup_id,
-             predecessor_receipt_sha256, protected_until_boot
+             predecessor_receipt_sha256, predecessor_receipt::text AS predecessor_receipt,
+             protected_until_boot
       FROM server_extensions WHERE server_id = ${fixture.serverId} AND package_id = ${packageId}
     `;
 
@@ -660,6 +754,15 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       UPDATE server_extension_operations
       SET state = 'RESOLVED', finished_at = now(), updated_at = now()
       WHERE id = ${operationId} AND state = 'AMBIGUOUS'
+    `;
+  };
+
+  // The pilot admission ceiling counts newly admitted operations per rolling
+  // day; prune prior terminal rows before the extra Gate C fixtures so the
+  // shared server stays under the 24/day budget.
+  const pruneTerminalOperations = async (): Promise<void> => {
+    await ownerSql`
+      DELETE FROM server_extension_operations WHERE state IN ('SUCCEEDED','FAILED','RESOLVED')
     `;
   };
 
@@ -698,6 +801,9 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
 
   const helperSpecs = (app: BuiltApp, verb: string) =>
     app.dockerState.helperSpecs.filter((spec) => spec.Cmd?.[1] === verb);
+
+  const inspectSpecs = (app: BuiltApp) =>
+    app.dockerState.helperSpecs.filter((spec) => spec.Cmd?.[0] === 'inspect');
 
   beforeAll(async () => {
     process.env.JWT_SECRET ??= 'e2e-jwt-secret-must-be-at-least-some-characters-long';
@@ -742,6 +848,12 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     const p5 = { packageId: uuid(), releaseId: uuid() };
     const p6 = { packageId: uuid(), releaseId: uuid(), nextReleaseId: uuid() };
     const p7 = { packageId: uuid(), releaseId: uuid() };
+    const p8 = { packageId: uuid(), releaseId: uuid() };
+    const p9 = { packageId: uuid(), releaseId: uuid() };
+    const p10 = { packageId: uuid(), releaseId: uuid() };
+    const p11 = { packageId: uuid(), releaseId: uuid(), nextReleaseId: uuid() };
+    const p12 = { packageId: uuid(), releaseId: uuid(), nextReleaseId: uuid() };
+    const p13 = { packageId: uuid(), releaseId: uuid(), nextReleaseId: uuid() };
     const basePort = 34000 + Math.floor(Math.random() * 500);
     await ownerSql`
       INSERT INTO users (id, email, username, password_hash, role, status, must_change_password)
@@ -771,6 +883,15 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
         releaseFor(p6.packageId, p6.releaseId, [serverId], 'plugin-p6', '1.0.0'),
         releaseFor(p6.packageId, p6.nextReleaseId, [serverId], 'plugin-p6b', '2.0.0'),
         releaseFor(p7.packageId, p7.releaseId, [serverId], 'plugin-p7', '1.0.0'),
+        releaseFor(p8.packageId, p8.releaseId, [serverId], 'plugin-p8', '1.0.0'),
+        releaseFor(p9.packageId, p9.releaseId, [serverId], 'plugin-p9', '1.0.0'),
+        releaseFor(p10.packageId, p10.releaseId, [serverId], 'plugin-p10', '1.0.0'),
+        releaseFor(p11.packageId, p11.releaseId, [serverId], 'plugin-p11', '1.0.0'),
+        releaseFor(p11.packageId, p11.nextReleaseId, [serverId], 'plugin-p11b', '2.0.0'),
+        releaseFor(p12.packageId, p12.releaseId, [serverId], 'plugin-p12', '1.0.0'),
+        releaseFor(p12.packageId, p12.nextReleaseId, [serverId], 'plugin-p12b', '2.0.0'),
+        releaseFor(p13.packageId, p13.releaseId, [serverId], 'plugin-p13', '1.0.0'),
+        releaseFor(p13.packageId, p13.nextReleaseId, [serverId], 'plugin-p13b', '2.0.0'),
       ],
     };
     const catalogJson = JSON.stringify(catalog);
@@ -799,6 +920,31 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     );
     chownRoot(controlRoot);
 
+    // The inspector gate rehashes the sealed store leaf from the host state
+    // root, so every approved release has a real 2 KiB 0400 fixture leaf.
+    const leaves: Array<{ readonly packageId: string; readonly releaseId: string }> = [
+      p1,
+      p2,
+      p3,
+      p4,
+      p5,
+      { packageId: p6.packageId, releaseId: p6.releaseId },
+      { packageId: p6.packageId, releaseId: p6.nextReleaseId },
+      p7,
+      p8,
+      p9,
+      p10,
+      { packageId: p11.packageId, releaseId: p11.releaseId },
+      { packageId: p11.packageId, releaseId: p11.nextReleaseId },
+      { packageId: p12.packageId, releaseId: p12.releaseId },
+      { packageId: p12.packageId, releaseId: p12.nextReleaseId },
+      { packageId: p13.packageId, releaseId: p13.releaseId },
+      { packageId: p13.packageId, releaseId: p13.nextReleaseId },
+    ];
+    for (const entry of leaves) {
+      await materializeLeaf(stateRoot, serverId, entry.packageId, entry.releaseId);
+    }
+
     const jwt = new JwtService({ secret: 'extensions-gate-b-effect-e2e-secret-at-least-32' });
     const refreshJti = crypto.randomBytes(32).toString('base64url');
     const refreshToken = jwt.sign(
@@ -820,6 +966,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       adminCookie: `access_token=${access}; refresh_token=${refreshToken}`,
       controlRoot,
       stateRoot,
+      inboxRoot: path.join(fixtureParent, 'inbox'),
       bindSource,
       p1,
       p2,
@@ -828,6 +975,12 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       p5,
       p6,
       p7,
+      p8,
+      p9,
+      p10,
+      p11,
+      p12,
+      p13,
       catalogSha: sha(catalogJson),
     };
     const writesOnSnapshot: ExtensionsBootSnapshot = {
@@ -899,6 +1052,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
   beforeEach(() => {
     writesOnApp.dockerState.helperSpecs.length = 0;
     writesOnApp.dockerState.publishMode = 'ok';
+    writesOnApp.dockerState.inspectRefusal = null;
     writesOnApp.dockerState.scanRefusal = null;
     writesOnApp.dbSpy.mockClear();
     dockerStateSeed(writesOnApp, SERVER_CONTAINER_ID);
@@ -953,7 +1107,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     const [slot] = await slotRow(fixture.p1.packageId);
     expect(slot).toMatchObject({
       release_id: fixture.p1.releaseId,
-      digest: sha(`${fixture.p1.releaseId}-bytes`),
+      digest: leafDigest(fixture.p1.releaseId),
       size_bytes: '2048',
       state: 'disabled',
       live_leaf: `mp-${fixture.p1.packageId}.jar`,
@@ -992,14 +1146,29 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       'RUNNING->SUCCEEDED',
     ]);
 
-    // Helper order and trusted publish request: intake (STAGED) -> journal
-    // (PUBLISH_INTENT) -> publish (install disabled) -> prestart scan.
+    // Helper order and trusted publish request: intake (STAGED) -> networkless
+    // inspector gate on the sealed slot -> journal (PUBLISH_INTENT) -> publish
+    // (install disabled) -> prestart scan.
     expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
       'custody intake',
+      'inspect',
       'custody journal',
       'custody publish',
       'prestart',
     ]);
+    const inspectSpec = inspectSpecs(writesOnApp)[0];
+    expect(inspectSpec?.Cmd).toEqual(['inspect']);
+    expect(inspectSpec?.Binds).toEqual([
+      `${fixture.stateRoot}/${fixture.serverId}/packages/${fixture.p1.packageId}/${leafDigest(fixture.p1.releaseId)}.jar:/inspect/artifact.jar:ro`,
+    ]);
+    expect(envMap(inspectSpec?.Env)).toMatchObject({
+      FS_INSPECT_SHA256: leafDigest(fixture.p1.releaseId),
+      FS_INSPECT_BYTES: String(LEAF_BYTES),
+      FS_INSPECT_OPERATION_ID: operationId,
+      FS_INSPECT_VERSION: '1.0.0',
+      FS_INSPECT_LOADER_IDS: 'plugin-p1',
+      FS_INSPECT_PROFILE: 'paper',
+    });
     const publishSpec = helperSpecs(writesOnApp, 'publish')[0];
     const publishEnv = envMap(publishSpec?.Env);
     expect(publishEnv).toMatchObject({
@@ -1010,7 +1179,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       FS_CUSTODY_LIVE_DEVICE: LOADER_DEVICE,
       FS_CUSTODY_LIVE_INODE: LOADER_INODE,
       FS_CUSTODY_PHASE: 'SUCCEEDED',
-      FS_CUSTODY_SHA256: sha(`${fixture.p1.releaseId}-bytes`),
+      FS_CUSTODY_SHA256: leafDigest(fixture.p1.releaseId),
       FS_CUSTODY_BYTES: '2048',
     });
     expect(publishEnv.FS_CUSTODY_PREVIOUS_LEAF).toBeUndefined();
@@ -1065,7 +1234,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     expect(enableEnv).toMatchObject({
       FS_CUSTODY_ACTION: 'enable',
       FS_CUSTODY_TARGET_ENABLED: 'true',
-      FS_CUSTODY_SHA256: sha(`${fixture.p1.releaseId}-bytes`),
+      FS_CUSTODY_SHA256: leafDigest(fixture.p1.releaseId),
     });
     expect(enableEnv.FS_CUSTODY_PREVIOUS_LEAF).toBeUndefined();
     const enableScan = writesOnApp.dockerState.helperSpecs.at(-1);
@@ -1085,13 +1254,14 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       FS_CUSTODY_ACTION: 'disable',
       FS_CUSTODY_TARGET_ENABLED: 'false',
       FS_CUSTODY_PREVIOUS_LEAF: `mp-${fixture.p1.packageId}.jar`,
-      FS_CUSTODY_PREVIOUS_SHA256: sha(`${fixture.p1.releaseId}-bytes`),
+      FS_CUSTODY_PREVIOUS_SHA256: leafDigest(fixture.p1.releaseId),
       FS_CUSTODY_PREVIOUS_BYTES: '2048',
       FS_CUSTODY_PREVIOUS_INODE: '0',
       FS_CUSTODY_PREVIOUS_DEVICE: '0',
     });
     expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
       'custody journal',
+      'inspect',
       'custody journal',
       'custody publish',
       'prestart',
@@ -1241,7 +1411,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       state: 'disabled',
       predecessor_release_id: null,
     });
-    const digestA = sha(`${fixture.p6.releaseId}-bytes`);
+    const digestA = leafDigest(fixture.p6.releaseId);
 
     // 2) update to B with real D-8 evidence (stopped run + SUCCEEDED backup).
     const backupId = await seedD8Backup(SERVER_CONTAINER_ID, {
@@ -1262,14 +1432,14 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     const [updatedSlot] = await slotRow(fixture.p6.packageId);
     expect(updatedSlot).toMatchObject({
       release_id: fixture.p6.nextReleaseId,
-      digest: sha(`${fixture.p6.nextReleaseId}-bytes`),
+      digest: leafDigest(fixture.p6.nextReleaseId),
       state: 'disabled',
       predecessor_release_id: fixture.p6.releaseId,
       predecessor_backup_id: backupId,
     });
     expect(updatedSlot?.predecessor_receipt_sha256).toMatch(/^[0-9a-f]{64}$/u);
 
-    // 3) rollback to A: the re-intake of A's digest is a verified repeat.
+    // 3) rollback to A from the verified sealed checkpoint leaf (no inbox).
     writesOnApp.dockerState.helperSpecs.length = 0;
     const rollbackId = await admit({
       action: 'rollback',
@@ -1289,20 +1459,26 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
       predecessor_backup_id: null,
       predecessor_receipt_sha256: null,
     });
-    const rollbackIntake = helperSpecs(writesOnApp, 'intake')[0];
-    expect(envMap(rollbackIntake?.Env)).toMatchObject({
+    // The rollback never touched the inbox: it verified the sealed store leaf.
+    expect(helperSpecs(writesOnApp, 'intake')).toHaveLength(0);
+    const stageVerify = helperSpecs(writesOnApp, 'verify')[2];
+    expect(envMap(stageVerify?.Env)).toMatchObject({
       FS_CUSTODY_SHA256: digestA,
       FS_CUSTODY_RELEASE_ID: fixture.p6.releaseId,
+      FS_CUSTODY_PHASE: 'STAGED',
     });
     // Rollback order: D-8 pair/checkpoint verification at admission and at the
-    // dispatch rechecks, the intake (verified repeat), the intent journal, the
+    // first dispatch recheck, the sealed-leaf verify + staged journal, the
+    // inspector gate, the intent journal, the pre-publication D-8 recheck, the
     // publish/rollback and the post-effect prestart scan.
     expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
       'verify-pair',
       'custody verify',
       'verify-pair',
       'custody verify',
-      'custody intake',
+      'custody verify',
+      'custody journal',
+      'inspect',
       'custody journal',
       'verify-pair',
       'custody verify',
@@ -1329,7 +1505,7 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     const [failedRow] = await operationRow(firstId);
     expect(failedRow).toMatchObject({ state: 'FAILED', reason: 'HOST_CUSTODY' });
     expect(await slotRow(fixture.p7.packageId)).toHaveLength(0);
-    const digest = sha(`${fixture.p7.releaseId}-bytes`);
+    const digest = leafDigest(fixture.p7.releaseId);
     const intakeCalls = () =>
       helperSpecs(writesOnApp, 'intake').filter(
         (spec) => envMap(spec.Env).FS_CUSTODY_SHA256 === digest,
@@ -1356,9 +1532,493 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
     expect(intakeCalls()).toBe(1);
     expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
       'custody intake',
+      'inspect',
       'custody journal',
       'custody publish',
       'prestart',
     ]);
+  });
+
+  it('refuses hostile artifacts at the mandatory inspector gate with no publish, projection or audit leak', async () => {
+    await pruneTerminalOperations();
+    const digest = leafDigest(fixture.p8.releaseId);
+    for (const refusal of ['ZIP_ENTRY_CAP', 'DESCRIPTOR_MISSING', 'ZIP_INFLATE_BUDGET']) {
+      writesOnApp.dockerState.helperSpecs.length = 0;
+      writesOnApp.dockerState.inspectRefusal = refusal;
+      const operationId = await admit({
+        action: 'install',
+        packageId: fixture.p8.packageId,
+        releaseId: fixture.p8.releaseId,
+        confirm: true,
+      });
+      const result = await writesOnApp.effect.executeOperation(operationId);
+      expect(result).toEqual({
+        ok: false,
+        operationId,
+        stage: 'inspect',
+        refusal: 'ARTIFACT_REJECTED',
+        state: 'FAILED',
+      });
+      const [row] = await operationRow(operationId);
+      expect(row).toMatchObject({ state: 'FAILED', reason: 'ARTIFACT_REJECTED' });
+      // No publish container, no live-tree change and no inventory projection.
+      expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+        'custody intake',
+        'inspect',
+      ]);
+      expect(helperSpecs(writesOnApp, 'publish')).toHaveLength(0);
+      expect(await slotRow(fixture.p8.packageId)).toHaveLength(0);
+      const audit = await auditTransitions(operationId);
+      expect(audit.map((entry) => `${entry.from_state}->${entry.to_state}`)).toEqual([
+        'ADMITTED->STAGED',
+        'STAGED->FAILED',
+      ]);
+      expect(audit.at(-1)).toMatchObject({ outcome: 'FAILURE', reason: 'ARTIFACT_REJECTED' });
+      const events = await eventTransitions(operationId);
+      expect(events.map((entry) => `${entry.from_state ?? 'NONE'}->${entry.to_state}`)).toEqual([
+        'NONE->ADMITTED',
+        'ADMITTED->STAGED',
+        'STAGED->FAILED',
+      ]);
+      // Audit metadata and event payloads carry no path, digest or byte count.
+      const auditText = await ownerSql<{ text: string }[]>`
+        SELECT metadata::text AS text FROM audit_log WHERE target_id = ${operationId}
+      `;
+      const eventText = await ownerSql<{ text: string }[]>`
+        SELECT payload::text AS text FROM system_events WHERE target_id = ${operationId}
+      `;
+      expect(auditText.length).toBeGreaterThan(0);
+      expect(eventText.length).toBeGreaterThan(0);
+      for (const entry of [...auditText, ...eventText]) {
+        expect(entry.text).not.toContain(digest);
+        expect(entry.text).not.toContain('/packages/');
+        expect(entry.text).not.toContain(String(LEAF_BYTES));
+      }
+      await pruneTerminalOperations();
+    }
+    writesOnApp.dockerState.inspectRefusal = null;
+  });
+
+  it('refuses a delayed dispatch at the effect boundary with zero Docker effect', async () => {
+    await pruneTerminalOperations();
+    const operationId = await admit({
+      action: 'install',
+      packageId: fixture.p9.packageId,
+      releaseId: fixture.p9.releaseId,
+      confirm: true,
+    });
+    const originalAdvance = writesOnApp.worker.advance.bind(writesOnApp.worker);
+    const advanceSpy = jest
+      .spyOn(writesOnApp.worker, 'advance')
+      .mockImplementation(async (leaseArg, to, proofArg) => {
+        const outcome = await originalAdvance(leaseArg, to, proofArg);
+        if (outcome.ok && to === 'RUNNING') {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 300);
+          });
+        }
+        return outcome;
+      });
+    let result: Awaited<ReturnType<ExtensionsEffectService['executeOperation']>>;
+    try {
+      result = await writesOnApp.effect.executeOperation(operationId);
+    } finally {
+      advanceSpy.mockRestore();
+    }
+    expect(result).toEqual({
+      ok: false,
+      operationId,
+      stage: 'boundary',
+      refusal: 'CATALOG_STALE',
+      state: 'FAILED',
+    });
+    const [row] = await operationRow(operationId);
+    expect(row).toMatchObject({ state: 'FAILED', reason: 'CATALOG_STALE' });
+    expect(await slotRow(fixture.p9.packageId)).toHaveLength(0);
+    expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'custody intake',
+      'inspect',
+      'custody journal',
+    ]);
+    expect(helperSpecs(writesOnApp, 'publish')).toHaveLength(0);
+  });
+
+  it('refuses at the effect boundary when the session is revoked between dispatch and effect', async () => {
+    await pruneTerminalOperations();
+    const operationId = await admit({
+      action: 'install',
+      packageId: fixture.p10.packageId,
+      releaseId: fixture.p10.releaseId,
+      confirm: true,
+    });
+    const [admitted] = await operationRow(operationId);
+    const refreshRowId = admitted?.refresh_row_id ?? '';
+    const originalAdvance = writesOnApp.worker.advance.bind(writesOnApp.worker);
+    const advanceSpy = jest
+      .spyOn(writesOnApp.worker, 'advance')
+      .mockImplementation(async (leaseArg, to, proofArg) => {
+        const outcome = await originalAdvance(leaseArg, to, proofArg);
+        if (outcome.ok && to === 'RUNNING') {
+          await ownerSql`
+            UPDATE refresh_tokens SET expires_at = now() - interval '1 minute'
+            WHERE id = ${refreshRowId}
+          `;
+        }
+        return outcome;
+      });
+    let result: Awaited<ReturnType<ExtensionsEffectService['executeOperation']>>;
+    try {
+      result = await writesOnApp.effect.executeOperation(operationId);
+    } finally {
+      advanceSpy.mockRestore();
+      await ownerSql`
+        UPDATE refresh_tokens SET expires_at = now() + interval '7 days'
+        WHERE id = ${refreshRowId}
+      `;
+    }
+    expect(result).toEqual({
+      ok: false,
+      operationId,
+      stage: 'boundary',
+      refusal: 'AUTHORITY_LOST',
+      state: 'FAILED',
+    });
+    const [row] = await operationRow(operationId);
+    expect(row).toMatchObject({ state: 'FAILED', reason: 'AUTHORITY_LOST' });
+    expect(await slotRow(fixture.p10.packageId)).toHaveLength(0);
+    expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'custody intake',
+      'inspect',
+      'custody journal',
+    ]);
+    expect(helperSpecs(writesOnApp, 'publish')).toHaveLength(0);
+  });
+
+  it('refuses inside the publish boundary when the session is revoked just before the Docker effect', async () => {
+    await pruneTerminalOperations();
+    const operationId = await admit({
+      action: 'install',
+      packageId: fixture.p10.packageId,
+      releaseId: fixture.p10.releaseId,
+      confirm: true,
+    });
+    const [admitted] = await operationRow(operationId);
+    const refreshRowId = admitted?.refresh_row_id ?? '';
+    const originalPublish = writesOnApp.custody.runPublish.bind(writesOnApp.custody);
+    const publishSpy = jest
+      .spyOn(writesOnApp.custody, 'runPublish')
+      .mockImplementation(async (input) => {
+        await ownerSql`
+          UPDATE refresh_tokens SET expires_at = now() - interval '1 minute'
+          WHERE id = ${refreshRowId}
+        `;
+        return originalPublish(input);
+      });
+    let result: Awaited<ReturnType<ExtensionsEffectService['executeOperation']>>;
+    try {
+      result = await writesOnApp.effect.executeOperation(operationId);
+    } finally {
+      publishSpy.mockRestore();
+      await ownerSql`
+        UPDATE refresh_tokens SET expires_at = now() + interval '7 days'
+        WHERE id = ${refreshRowId}
+      `;
+    }
+    expect(result).toEqual({
+      ok: false,
+      operationId,
+      stage: 'effect',
+      refusal: 'AUTHORITY_LOST',
+      state: 'FAILED',
+    });
+    const [row] = await operationRow(operationId);
+    expect(row).toMatchObject({ state: 'FAILED', reason: 'AUTHORITY_LOST' });
+    expect(await slotRow(fixture.p10.packageId)).toHaveLength(0);
+    expect(writesOnApp.dockerState.helperSpecs.map((spec) => spec.Cmd?.join(' '))).toEqual([
+      'custody intake',
+      'inspect',
+      'custody journal',
+    ]);
+    expect(helperSpecs(writesOnApp, 'publish')).toHaveLength(0);
+  });
+
+  it('preserves the predecessor D-8 receipt across enable/disable so rollback still works', async () => {
+    await pruneTerminalOperations();
+    const digestA = leafDigest(fixture.p11.releaseId);
+    const digestB = leafDigest(fixture.p11.nextReleaseId);
+    const installId = await admit({
+      action: 'install',
+      packageId: fixture.p11.packageId,
+      releaseId: fixture.p11.releaseId,
+      confirm: true,
+    });
+    expect(await writesOnApp.effect.executeOperation(installId)).toMatchObject({
+      ok: true,
+      state: 'SUCCEEDED',
+    });
+    expect((await slotRow(fixture.p11.packageId))[0]).toMatchObject({
+      release_id: fixture.p11.releaseId,
+      digest: digestA,
+      state: 'disabled',
+      predecessor_release_id: null,
+    });
+
+    const backupId = await seedD8Backup(SERVER_CONTAINER_ID, {
+      createdAtMs: 240_000,
+      startedAtMs: 120_000,
+      finishedAtMs: 60_000,
+    });
+    setRunWindow(SERVER_CONTAINER_ID, 300_000, 200_000);
+    const updateId = await admit({
+      action: 'update',
+      packageId: fixture.p11.packageId,
+      releaseId: fixture.p11.nextReleaseId,
+      backupId,
+      confirm: true,
+    });
+    expect(await writesOnApp.effect.executeOperation(updateId)).toMatchObject({
+      ok: true,
+      state: 'SUCCEEDED',
+    });
+    const [updated] = await slotRow(fixture.p11.packageId);
+    expect(updated).toMatchObject({
+      release_id: fixture.p11.nextReleaseId,
+      digest: digestB,
+      state: 'disabled',
+      predecessor_release_id: fixture.p11.releaseId,
+      predecessor_backup_id: backupId,
+      protected_until_boot: true,
+    });
+    expect(updated?.predecessor_receipt_sha256).toMatch(/^[0-9a-f]{64}$/u);
+    expect(updated?.predecessor_receipt).not.toBeNull();
+    const receiptSha = updated?.predecessor_receipt_sha256 ?? '';
+    const receiptJson = updated?.predecessor_receipt ?? '';
+
+    const enableId = await admit({
+      action: 'enable',
+      packageId: fixture.p11.packageId,
+      confirm: true,
+    });
+    expect(await writesOnApp.effect.executeOperation(enableId)).toMatchObject({
+      ok: true,
+      state: 'SUCCEEDED',
+    });
+    const [enabled] = await slotRow(fixture.p11.packageId);
+    expect(enabled).toMatchObject({
+      state: 'enabled',
+      release_id: fixture.p11.nextReleaseId,
+      predecessor_release_id: fixture.p11.releaseId,
+      predecessor_backup_id: backupId,
+      predecessor_receipt_sha256: receiptSha,
+      predecessor_receipt: receiptJson,
+      protected_until_boot: true,
+    });
+
+    const disableId = await admit({
+      action: 'disable',
+      packageId: fixture.p11.packageId,
+      confirm: true,
+    });
+    expect(await writesOnApp.effect.executeOperation(disableId)).toMatchObject({
+      ok: true,
+      state: 'SUCCEEDED',
+    });
+    const [disabled] = await slotRow(fixture.p11.packageId);
+    expect(disabled).toMatchObject({
+      state: 'disabled',
+      release_id: fixture.p11.nextReleaseId,
+      predecessor_release_id: fixture.p11.releaseId,
+      predecessor_backup_id: backupId,
+      predecessor_receipt_sha256: receiptSha,
+      predecessor_receipt: receiptJson,
+      protected_until_boot: true,
+    });
+
+    const rollbackId = await admit({
+      action: 'rollback',
+      packageId: fixture.p11.packageId,
+      releaseId: fixture.p11.releaseId,
+      backupId,
+      confirm: true,
+    });
+    expect(await writesOnApp.effect.executeOperation(rollbackId)).toMatchObject({
+      ok: true,
+      state: 'SUCCEEDED',
+      entries: 0,
+    });
+    expect((await slotRow(fixture.p11.packageId))[0]).toMatchObject({
+      release_id: fixture.p11.releaseId,
+      digest: digestA,
+      state: 'disabled',
+      predecessor_release_id: null,
+      predecessor_backup_id: null,
+      predecessor_receipt_sha256: null,
+      predecessor_receipt: null,
+    });
+  });
+
+  it('rolls back from the verified sealed checkpoint after the inbox source is removed', async () => {
+    await pruneTerminalOperations();
+    const digestA = leafDigest(fixture.p12.releaseId);
+    const inboxLeaf = path.join(fixture.inboxRoot, `${fixture.p12.releaseId}.jar`);
+    await fsp.writeFile(inboxLeaf, leafContent(fixture.p12.releaseId), { mode: 0o440 });
+    await fsp.chmod(inboxLeaf, 0o440);
+    const installId = await admit({
+      action: 'install',
+      packageId: fixture.p12.packageId,
+      releaseId: fixture.p12.releaseId,
+      confirm: true,
+    });
+    expect(await writesOnApp.effect.executeOperation(installId)).toMatchObject({
+      ok: true,
+      state: 'SUCCEEDED',
+    });
+    const backupId = await seedD8Backup(SERVER_CONTAINER_ID, {
+      createdAtMs: 240_000,
+      startedAtMs: 120_000,
+      finishedAtMs: 60_000,
+    });
+    setRunWindow(SERVER_CONTAINER_ID, 300_000, 200_000);
+    const updateId = await admit({
+      action: 'update',
+      packageId: fixture.p12.packageId,
+      releaseId: fixture.p12.nextReleaseId,
+      backupId,
+      confirm: true,
+    });
+    expect(await writesOnApp.effect.executeOperation(updateId)).toMatchObject({
+      ok: true,
+      state: 'SUCCEEDED',
+    });
+
+    // Remove the original inbox artifact and prove it is gone before rollback.
+    await fsp.rm(inboxLeaf);
+    await expect(fsp.access(inboxLeaf)).rejects.toThrow();
+
+    writesOnApp.dockerState.helperSpecs.length = 0;
+    const rollbackId = await admit({
+      action: 'rollback',
+      packageId: fixture.p12.packageId,
+      releaseId: fixture.p12.releaseId,
+      backupId,
+      confirm: true,
+    });
+    const rolledBack = await writesOnApp.effect.executeOperation(rollbackId);
+    expect(rolledBack).toMatchObject({ ok: true, state: 'SUCCEEDED', entries: 0 });
+    expect((await slotRow(fixture.p12.packageId))[0]).toMatchObject({
+      release_id: fixture.p12.releaseId,
+      digest: digestA,
+      state: 'disabled',
+      predecessor_release_id: null,
+    });
+    // The rollback never intaked from the inbox: it verified the sealed leaf
+    // and published it after passing the inspector gate.
+    expect(helperSpecs(writesOnApp, 'intake')).toHaveLength(0);
+    expect(inspectSpecs(writesOnApp)).toHaveLength(1);
+    expect(helperSpecs(writesOnApp, 'publish')).toHaveLength(1);
+    expect(envMap(helperSpecs(writesOnApp, 'publish')[0]?.Env)).toMatchObject({
+      FS_CUSTODY_ACTION: 'rollback',
+      FS_CUSTODY_SHA256: digestA,
+    });
+  });
+
+  it('refuses a rollback when the sealed checkpoint is missing or tampered', async () => {
+    await pruneTerminalOperations();
+    const digestA = leafDigest(fixture.p13.releaseId);
+    const installId = await admit({
+      action: 'install',
+      packageId: fixture.p13.packageId,
+      releaseId: fixture.p13.releaseId,
+      confirm: true,
+    });
+    expect(await writesOnApp.effect.executeOperation(installId)).toMatchObject({
+      ok: true,
+      state: 'SUCCEEDED',
+    });
+    const backupId = await seedD8Backup(SERVER_CONTAINER_ID, {
+      createdAtMs: 240_000,
+      startedAtMs: 120_000,
+      finishedAtMs: 60_000,
+    });
+    setRunWindow(SERVER_CONTAINER_ID, 300_000, 200_000);
+    const updateId = await admit({
+      action: 'update',
+      packageId: fixture.p13.packageId,
+      releaseId: fixture.p13.nextReleaseId,
+      backupId,
+      confirm: true,
+    });
+    expect(await writesOnApp.effect.executeOperation(updateId)).toMatchObject({
+      ok: true,
+      state: 'SUCCEEDED',
+    });
+    const [beforeRollback] = await slotRow(fixture.p13.packageId);
+    const leafPath = path.join(
+      fixture.stateRoot,
+      fixture.serverId,
+      'packages',
+      fixture.p13.packageId,
+      `${digestA}.jar`,
+    );
+
+    // Missing sealed checkpoint leaf: the inspector rehash fails closed.
+    await fsp.rm(leafPath);
+    writesOnApp.dockerState.helperSpecs.length = 0;
+    const missingId = await admit({
+      action: 'rollback',
+      packageId: fixture.p13.packageId,
+      releaseId: fixture.p13.releaseId,
+      backupId,
+      confirm: true,
+    });
+    const missing = await writesOnApp.effect.executeOperation(missingId);
+    expect(missing).toEqual({
+      ok: false,
+      operationId: missingId,
+      stage: 'inspect',
+      refusal: 'SLOT_UNAVAILABLE',
+      state: 'FAILED',
+    });
+    expect((await operationRow(missingId))[0]).toMatchObject({
+      state: 'FAILED',
+      reason: 'INSPECTOR_UNAVAILABLE',
+    });
+    expect(helperSpecs(writesOnApp, 'publish')).toHaveLength(0);
+    expect((await slotRow(fixture.p13.packageId))[0]).toEqual(beforeRollback);
+
+    // Tampered sealed checkpoint (same length, different bytes) also refuses.
+    const tampered = Buffer.from(leafContent(fixture.p13.releaseId));
+    tampered[0] = 0x7b;
+    await fsp.writeFile(leafPath, tampered, { mode: 0o400 });
+    await fsp.chmod(leafPath, 0o400);
+    const tamperId = await admit({
+      action: 'rollback',
+      packageId: fixture.p13.packageId,
+      releaseId: fixture.p13.releaseId,
+      backupId,
+      confirm: true,
+    });
+    const tamperResult = await writesOnApp.effect.executeOperation(tamperId);
+    expect(tamperResult).toEqual({
+      ok: false,
+      operationId: tamperId,
+      stage: 'inspect',
+      refusal: 'SLOT_HASH_MISMATCH',
+      state: 'FAILED',
+    });
+    expect((await operationRow(tamperId))[0]).toMatchObject({
+      state: 'FAILED',
+      reason: 'INSPECTOR_UNAVAILABLE',
+    });
+    expect(helperSpecs(writesOnApp, 'publish')).toHaveLength(0);
+    expect((await slotRow(fixture.p13.packageId))[0]).toEqual(beforeRollback);
+
+    // Restore the exact sealed leaf for fixture hygiene.
+    await materializeLeaf(
+      fixture.stateRoot,
+      fixture.serverId,
+      fixture.p13.packageId,
+      fixture.p13.releaseId,
+    );
   });
 });
