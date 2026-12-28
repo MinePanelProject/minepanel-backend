@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { Readable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 import { HttpException } from '@nestjs/common';
 import type { PgTable } from 'drizzle-orm/pg-core';
 import { serverFileEnrollment, serverFileOperations, servers, users } from 'src/db/schema';
@@ -31,6 +32,8 @@ import { mapError } from './files.controller';
 const configFor = (values: Record<string, string>) =>
   // SAFETY: ConfigService is a narrow get(key) lookup for this guard test.
   ({ get: (key: string) => values[key] }) as never;
+
+type PayloadResponseHandler = (response: http.IncomingMessage) => void;
 
 describe('files create B2 guards', () => {
   it('accepts only canonical lower-case txt/json names', () => {
@@ -214,59 +217,166 @@ describe('files create B2 guards', () => {
   });
 
   it('stops pulling the source while the outbound socket is paused and resumes on drain', async () => {
+    // Deterministic backpressure: the outbound socket is a writable with a zero high-water mark
+    // whose first write is held until the test releases the drain gate. A real loopback socket
+    // cannot be used here because the kernel send/receive buffers absorb the whole 4 MiB
+    // payload (MAX_FILE_BYTES) on some hosts, so the helper legitimately never sees backpressure.
+    const CHUNK_BYTES = 65536;
+    const CHUNK_COUNT = 64;
+    const PAYLOAD_BYTES = CHUNK_COUNT * CHUNK_BYTES;
+    const FIRST_WRITE_DEADLINE_MS = 2000;
+    const expectedChunks: Buffer[] = [];
+    for (let index = 0; index < CHUNK_COUNT; index += 1) {
+      expectedChunks.push(Buffer.alloc(CHUNK_BYTES, index));
+    }
+    const expectedBuffer = Buffer.concat(expectedChunks);
+    const expectedEtag = `"v1.${createHash('sha256').update(expectedBuffer).digest('hex')}"`;
+    // The sink records only chunks whose write callback completed and derives the STAGED receipt
+    // from exactly those bytes, so a dropped or substituted chunk cannot hide behind a fixed body.
+    const sinkChunks: Buffer[] = [];
+    let sinkBytes = 0;
     let pulled = 0;
-    let requestSeen: (() => void) | null = null;
-    const server = http.createServer((req, _res) => {
-      req.pause();
-      if (requestSeen) requestSeen();
-      setTimeout(() => req.resume(), 150);
-      req.on('end', () => {
-        // response written by the request handler below
+    let stalled = false;
+    let signalStalled: (() => void) | null = null;
+    const outboundStalled = new Promise<void>((resolve) => {
+      signalStalled = resolve;
+    });
+    let releaseWrite: (() => void) | null = null;
+    let respond: (() => void) | null = null;
+    const outbound = new Writable({
+      highWaterMark: 0,
+      write(chunk: Buffer, _encoding, callback: (error?: Error | null) => void) {
+        const record = (): void => {
+          sinkChunks.push(Buffer.from(chunk));
+          sinkBytes += chunk.length;
+        };
+        if (stalled) {
+          record();
+          callback();
+          return;
+        }
+        stalled = true;
+        // Arm the release callback before signalling readiness so the held write is always releasable.
+        releaseWrite = () => {
+          releaseWrite = null;
+          record();
+          callback();
+        };
+        if (signalStalled !== null) signalStalled();
+      },
+      final(callback: (error?: Error | null) => void) {
+        callback();
+        if (respond !== null) respond();
+      },
+    });
+    const receiptBody = (): string =>
+      JSON.stringify({
+        state: 'STAGED',
+        sizeBytes: sinkBytes,
+        etag: `"v1.${createHash('sha256').update(Buffer.concat(sinkChunks)).digest('hex')}"`,
       });
-    });
-    const seen = new Promise<void>((resolve) => {
-      requestSeen = resolve;
-    });
-    server.on('request', (req, res) => {
-      req.on('end', () => {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            state: 'STAGED',
-            sizeBytes: 64 * 65536,
-            etag: '"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
-          }),
-        );
-      });
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    // SAFETY: the server was just bound to a TCP loopback port, so address() is AddressInfo.
-    const port = (server.address() as AddressInfo).port;
-    const helper = new HelperApi(`http://127.0.0.1:${port}`, 'token');
+    const fakeRequestHandler = (
+      _options: http.RequestOptions,
+      onResponse: PayloadResponseHandler,
+    ) => {
+      respond = () => {
+        const response = Object.assign(Readable.from([Buffer.from(receiptBody())]), {
+          statusCode: 200,
+        });
+        // SAFETY: Readable.from produces the response stream; the helper reads statusCode, data/end/error and destroys it.
+        onResponse(response as never);
+      };
+      // SAFETY: the helper uses only the writable surface (write/end/on/once/off/destroy) of the request.
+      return outbound as never;
+    };
+    // SAFETY: the helper calls http.request(RequestOptions, responseHandler); the fake implements that call shape only.
+    const fakeRequest = fakeRequestHandler as never;
+    const requestSpy = jest.spyOn(http, 'request').mockImplementation(fakeRequest);
+    const helper = new HelperApi('http://127.0.0.1:9', 'token');
     async function* source(): AsyncGenerator<Buffer> {
-      for (let i = 0; i < 64; i += 1) {
+      for (let i = 0; i < CHUNK_COUNT; i += 1) {
         pulled += 1;
-        yield Buffer.alloc(65536, i);
+        yield Buffer.alloc(CHUNK_BYTES, i);
       }
     }
+    type PayloadSettlement =
+      | { kind: 'settled'; outcome: Awaited<ReturnType<HelperApi['payload']>> }
+      | { kind: 'rejected' };
+    let payloadSettled: Promise<PayloadSettlement> | null = null;
+    let payloadDone = false;
+    let watchdog: NodeJS.Timeout | null = null;
     try {
       const payloadPromise = helper.payload(
         'op-bp',
         'epoch-1',
         // SAFETY: async generator is an AsyncIterable accepted by the payload handler in this test.
         Readable.from(source()) as never,
-        64 * 65536,
+        PAYLOAD_BYTES,
       );
-      await seen;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(pulled).toBeLessThan(64);
-      await expect(payloadPromise).resolves.toEqual({
-        kind: 'staged',
-        etag: '"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+      const settlementPromise: Promise<PayloadSettlement> = payloadPromise.then(
+        (outcome): PayloadSettlement => {
+          payloadDone = true;
+          return { kind: 'settled', outcome };
+        },
+        (): PayloadSettlement => {
+          payloadDone = true;
+          return { kind: 'rejected' };
+        },
+      );
+      payloadSettled = settlementPromise;
+      // Bounded wait: an early payload settlement or a missing first write must fail the test
+      // instead of hanging until the Jest timeout with the spy still installed.
+      const deadline = new Promise<{ kind: 'deadline' }>((resolve) => {
+        watchdog = setTimeout(() => resolve({ kind: 'deadline' }), FIRST_WRITE_DEADLINE_MS);
       });
-      expect(pulled).toBe(64);
+      const gate = await Promise.race([
+        outboundStalled.then(() => ({ kind: 'stalled' as const })),
+        settlementPromise,
+        deadline,
+      ]);
+      if (watchdog !== null) clearTimeout(watchdog);
+      if (gate.kind !== 'stalled') {
+        throw new Error(
+          gate.kind === 'deadline'
+            ? `no outbound write arrived within ${FIRST_WRITE_DEADLINE_MS}ms`
+            : `payload exited before the first outbound write: ${JSON.stringify(gate)}`,
+        );
+      }
+      const pulledAtStall = pulled;
+      for (let turn = 0; turn < 5; turn += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(pulled).toBe(pulledAtStall);
+      expect(pulled).toBeLessThan(CHUNK_COUNT);
+      // SAFETY: the write callback was armed before outboundStalled resolved.
+      const openGate = releaseWrite as (() => void) | null;
+      if (openGate === null) throw new Error('outbound write gate was not armed');
+      openGate();
+      const settlement = await settlementPromise;
+      if (settlement.kind !== 'settled') {
+        throw new Error('payload rejected before the outbound write completed');
+      }
+      expect(pulled).toBe(CHUNK_COUNT);
+      expect(sinkChunks).toHaveLength(CHUNK_COUNT);
+      expect(sinkBytes).toBe(PAYLOAD_BYTES);
+      expect(Buffer.compare(Buffer.concat(sinkChunks), expectedBuffer)).toBe(0);
+      expect(settlement.outcome).toEqual({ kind: 'staged', etag: expectedEtag });
     } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (watchdog !== null) clearTimeout(watchdog);
+      if (!payloadDone) {
+        // SAFETY: releaseWrite is armed only by the outbound write callback, which TypeScript does not model.
+        const releaseHeldWrite = releaseWrite as (() => void) | null;
+        if (releaseHeldWrite !== null) releaseHeldWrite();
+        if (payloadSettled !== null) {
+          await Promise.race([
+            payloadSettled,
+            new Promise<void>((resolve) => {
+              setTimeout(resolve, 500).unref();
+            }),
+          ]);
+        }
+      }
+      requestSpy.mockRestore();
     }
   });
 });
