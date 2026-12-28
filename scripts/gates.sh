@@ -120,14 +120,21 @@ def validate(flags):
         if (not f or f.startswith("/") or ".." in f.split("/") or f != posixpath.normpath(f)
                 or f == "." or "\x00" in f or "\n" in f):
             raise Refusal(84, "invalid_path")
-        pat = flags["expect-failure"]
-        if "\n" in pat or "\r" in pat or not re.match(r"^\^Error: WITNESS:[A-Za-z0-9_.-]+: .+$", pat):
+        if normalize_expect_failure(flags["expect-failure"]) is None:
             raise Refusal(84, "invalid_pattern")
 
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SEG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+WITNESS_LITERAL_RE = re.compile(r"^\^Error: WITNESS:[A-Za-z0-9_.-]+: .+$")
+
+
+def normalize_expect_failure(pat):
+    """Single-line normalized witness failure literal, or None when invalid."""
+    if not isinstance(pat, str) or "\n" in pat or "\r" in pat or not WITNESS_LITERAL_RE.match(pat):
+        return None
+    return pat
 
 
 def safe_segment(s):
@@ -1154,7 +1161,7 @@ def do_witness(flags, ctx, logf, record):
     record["child_rc"] = c["child_rc"]
     record["signal"] = c["signal"]
     record["witness_path"] = flags["file"]
-    record["expect_failure"] = flags["expect-failure"]
+    record["expect_failure"] = normalize_expect_failure(flags["expect-failure"])
     if c["outcome"] == "signal_or_host":
         record["outcome"] = "signal_or_host"
         return 1
@@ -1182,7 +1189,7 @@ def do_witness(flags, ctx, logf, record):
     first = msgs[0].splitlines()[0] if msgs and msgs[0].splitlines() else ""
     record["fullName"] = full
     record["witness_first_line"] = first
-    prefix = flags["expect-failure"][1:]
+    prefix = record["expect_failure"][1:]
     side = flags["witness-side"]
     if side == "red":
         if (c["child_rc"] == 1 and status == "failed" and passed_n == 0 and failed_n == 1
@@ -1703,7 +1710,7 @@ def validate_witness_record(doc):
         elif ent[2] != doc.get("witness_blob"):
             errs.append("witness_blob:tree")
     ef = doc.get("expect_failure")
-    if not isinstance(ef, str) or not re.match(r"^\^Error: WITNESS:[A-Za-z0-9_.-]+: .+$", ef or ""):
+    if normalize_expect_failure(ef) is None:
         errs.append("expect_failure")
     ri = doc.get("runner_identity")
     if (not isinstance(ri, dict) or not valid_rel_path(ri.get("runner_path") or "")
@@ -1832,6 +1839,8 @@ def validate_receipt(doc):
             errs.append("receipt:" + k)
     if not valid_rel_path(doc.get("witness_path") or ""):
         errs.append("receipt:witness_path")
+    if normalize_expect_failure(doc.get("expect_failure")) is None:
+        errs.append("receipt:expect_failure")
     return errs
 
 
@@ -1877,6 +1886,10 @@ def paircheck(a_path, b_path, receipt_path=None):
             errs.append("red:trusted_tuple")
         if green.get("expect") != receipt["expect"]:
             errs.append("expect:trusted_tuple")
+        if red.get("expect_failure") != receipt.get("expect_failure"):
+            errs.append("expect_failure:trusted_tuple")
+        if green.get("expect_failure") != receipt.get("expect_failure"):
+            errs.append("expect_failure:trusted_tuple")
         for rk, sk in (("base_harness_blob", "dispatch_base_harness_blob"),
                        ("base_adapter_blob", "dispatch_base_adapter_blob"),
                        ("base_harness_sha256", "dispatch_base_harness_sha256"),
@@ -2498,6 +2511,8 @@ esac
     assertion("25x receipt pins red harness",
               isinstance(jR.get("red_harness_blob"), str) and len(jR.get("red_harness_blob") or "") == 40
               and len(jR.get("red_harness_sha256") or "") == 64)
+    assertion("25x receipt pins expect literal",
+              jR.get("expect_failure") == "^Error: WITNESS:f1: EXDEV: cross-device link")
     with open(rcpt, "w") as fh:
         json.dump(jR, fh)
     pc, pj, _ = run(["bash", G, "paircheck", red25, green25, "--receipt", rcpt])
@@ -2510,6 +2525,29 @@ esac
     pc, pj, _ = run(["bash", G, "paircheck", red25, green25, "--receipt", bad_rcpt])
     row("25y pair rejects receipt tier", pc, pj, 1, "not_run")
     assertion("25y names tier trusted tuple", any("tier:trusted_tuple" in e for e in (pj.get("errors") or [])))
+    jr_miss = dict(jR)
+    jr_miss.pop("expect_failure", None)
+    miss_rcpt = os.path.join(base, "receipt_no_literal.json")
+    with open(miss_rcpt, "w") as fh:
+        json.dump(jr_miss, fh)
+    pc, pj, _ = run(["bash", G, "paircheck", red25, green25, "--receipt", miss_rcpt])
+    row("25y pair rejects receipt without literal", pc, pj, 1, "not_run")
+    assertion("25y names receipt literal", any("receipt:expect_failure" in e for e in (pj.get("errors") or [])))
+    altpat = "^Error: WITNESS:f1: EXDEV: cross-device"
+    c, jrA, _ = run(wargs_pat("red", C2, None, altpat),
+                    env={"GATES_SELFTEST": "1", "GATES_RUN_ID": "lit-red", "FIXTURE_WITNESS": "red_match"})
+    row("25aa alt literal red record", c, jrA, 0, "passed")
+    redA = os.path.join(ev, "repo", "adhoc", C2, "lit-red", "witness.json")
+    c, jgA, _ = run(wargs_pat("green", C2, P1, altpat, wd=wtP1),
+                    env={"GATES_SELFTEST": "1", "GATES_RUN_ID": "lit-green", "FIXTURE_WITNESS": "green_pass"})
+    row("25aa alt literal green record", c, jgA, 0, "passed")
+    greenA = os.path.join(ev, "repo", "adhoc", P1, "lit-green", "witness.json")
+    pc, pj, _ = run(["bash", G, "paircheck", redA, greenA])
+    row("25aa alt literal pair diagnostic passes", pc, pj, 0, "passed")
+    pc, pj, _ = run(["bash", G, "paircheck", redA, greenA, "--receipt", rcpt])
+    row("25ab pair rejects receipt literal", pc, pj, 1, "not_run")
+    assertion("25ab names expect_failure trusted tuple",
+              any("expect_failure:trusted_tuple" in e for e in (pj.get("errors") or [])))
     longpat = "^Error: WITNESS:f1: " + ("x" * 260)
     c, jrL, _ = run(wargs_pat("red", C2, None, longpat),
                     env={"GATES_SELFTEST": "1", "GATES_RUN_ID": "long-red", "FIXTURE_WITNESS": "red_long"})
@@ -2869,6 +2907,8 @@ def main():
                 "witness_blob": ctx.get("witness_blob"),
                 "witness_path": flags.get("file"),
                 "witness_side": flags.get("witness-side"),
+                "expect_failure": (normalize_expect_failure(flags.get("expect-failure"))
+                                   if flags.get("mode") == "witness" else None),
             }
             print(json.dumps(with_exec(doc)))
             return 0

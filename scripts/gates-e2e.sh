@@ -12,9 +12,12 @@
 # receipts are retained until scoped absence is verified; unverifiable state is refused without
 # deleting anything. Teardown inspects the persisted ID first (a renamed container is still removed
 # by ID), verifies owner+token labels, and keeps any unverified receipt for a later retry.
-# Deadlines: readiness budget and probe timeout must be positive integers within caps; one monotonic
-# deadline covers TCP connect and SQL together; every Docker client call has a wall-clock deadline;
-# each fallback probe carries a unique name/token and is reconciled on every exit path.
+# Deadlines: readiness budget, probe timeout, Docker timeout and cleanup budget must be positive
+# integers within caps; one monotonic sub-second deadline covers TCP connect, SQL and the mandatory
+# exact-output check together, and readiness is refused if it completes after that deadline; every
+# Docker client call has a wall-clock deadline; cleanup (probe teardown, scoped removal) runs under an
+# explicit separate cleanup budget; each fallback probe carries a unique name/token and is reconciled
+# on every exit path with a mandatory successful final Docker query.
 set -uo pipefail
 PORT="${1:?port}"
 ACTION="${2:?start|stop}"
@@ -25,6 +28,7 @@ IMAGE_DIGEST="${IMAGE##*@}"
 READY_BUDGET_RAW="${GATES_PG_READY_TIMEOUT:-30}"
 PROBE_TIMEOUT_RAW="${GATES_PG_PROBE_TIMEOUT:-5}"
 DOCKER_TIMEOUT="${GATES_PG_DOCKER_TIMEOUT:-20}"
+CLEANUP_BUDGET_RAW="${GATES_PG_CLEANUP_TIMEOUT:-15}"
 URL="${TEST_DATABASE_URL:-postgresql://postgres@127.0.0.1:${PORT}/postgres}"
 case "$OWNER" in
   *[!A-Za-z0-9_.-]*) echo "PG_INVALID_OWNER owner=$OWNER"; exit 2 ;;
@@ -32,7 +36,7 @@ esac
 case "$PORT" in
   ''|*[!0-9]*) echo "PG_INVALID_PORT port=$PORT"; exit 2 ;;
 esac
-for spec in "ready:$READY_BUDGET_RAW:300" "probe:$PROBE_TIMEOUT_RAW:60" "docker:$DOCKER_TIMEOUT:120"; do
+for spec in "ready:$READY_BUDGET_RAW:300" "probe:$PROBE_TIMEOUT_RAW:60" "docker:$DOCKER_TIMEOUT:120" "cleanup:$CLEANUP_BUDGET_RAW:300"; do
   name="${spec%%:*}"; rest="${spec#*:}"; val="${rest%%:*}"; cap="${rest#*:}"
   case "$val" in
     ''|*[!0-9]*) echo "PG_INVALID_TIMEOUT field=$name value=$val"; exit 2 ;;
@@ -45,6 +49,7 @@ for spec in "ready:$READY_BUDGET_RAW:300" "probe:$PROBE_TIMEOUT_RAW:60" "docker:
     ready) READY_BUDGET="$num" ;;
     probe) PROBE_TIMEOUT="$num" ;;
     docker) DOCKER_TIMEOUT="$num" ;;
+    cleanup) CLEANUP_BUDGET="$num" ;;
   esac
 done
 if [ -n "${GATES_PG_IMAGE:-}" ]; then
@@ -57,7 +62,30 @@ NAME="gates-pg-${OWNER}"
 TOKEN="alloc-${OWNER}-$$-$(date +%s%N)-${RANDOM}${RANDOM}"
 PROBE_N=0
 
-d() { timeout --kill-after=3 "$DOCKER_TIMEOUT" docker "$@"; }
+D_LIMIT_US=""
+
+now_us() {
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    printf '%s' "${EPOCHREALTIME//[.,]/}"
+  else
+    printf '%s' "$(( $(date +%s%N) / 1000 ))"
+  fi
+}
+
+# every Docker client call is bounded; inside a cleanup budget the remaining budget caps each call
+d() {
+  local tlim_us=$((DOCKER_TIMEOUT * 1000000)) rem fmt
+  if [ -n "$D_LIMIT_US" ]; then
+    rem=$((D_LIMIT_US - $(now_us)))
+    if [ "$rem" -le 0 ]; then return 124; fi
+    [ "$rem" -lt "$tlim_us" ] && tlim_us="$rem"
+  fi
+  fmt="$(printf '%d.%06d' $((tlim_us / 1000000)) $((tlim_us % 1000000)))"
+  timeout --kill-after=3 "$fmt" docker "$@"
+}
+
+begin_cleanup() { D_LIMIT_US=$(( $(now_us) + CLEANUP_BUDGET * 1000000 )); }
+end_cleanup() { D_LIMIT_US=""; }
 
 state_write() {
   # $1 container_id (empty while pending) $2 token $3 image_id $4 launch_image_id $5 stage
@@ -128,11 +156,13 @@ reconcile_scoped() {
   return 0
 }
 
-# remove any leftover fallback probe belonging to this allocation token; require verified absence
+# remove any leftover fallback probe belonging to the given allocation token; require a successful
+# final query and verified absence (a failed or timed-out list is never treated as empty)
 reconcile_probes() {
-  local out id info fprobe fowner fid rest
-  out="$(d ps -aq --no-trunc --filter "label=gates.probe_of=$TOKEN" 2>/dev/null)" || {
-    echo "PG_PROBE_QUERY_FAILED token=$TOKEN"; return 1
+  local token="${1:-$TOKEN}"
+  local out id info fprobe fowner fid rest left
+  out="$(d ps -aq --no-trunc --filter "label=gates.probe_of=$token" 2>/dev/null)" || {
+    echo "PG_PROBE_QUERY_FAILED token=$token"; return 1
   }
   for id in $out; do
     info="$(d inspect --format '{{.Id}}|{{index .Config.Labels "gates.owner"}}|{{index .Config.Labels "gates.probe"}}' "$id" 2>&1)" || {
@@ -144,8 +174,11 @@ reconcile_probes() {
     fi
     remove_id "$fid" || return 1
   done
-  if [ -n "$(d ps -aq --filter "label=gates.probe_of=$TOKEN" 2>/dev/null)" ]; then
-    echo "PG_PROBE_LEFTOVER token=$TOKEN"; return 1
+  left="$(d ps -aq --no-trunc --filter "label=gates.probe_of=$token" 2>/dev/null)" || {
+    echo "PG_PROBE_QUERY_FAILED token=$token"; return 1
+  }
+  if [ -n "$left" ]; then
+    echo "PG_PROBE_LEFTOVER token=$token"; return 1
   fi
   return 0
 }
@@ -171,11 +204,15 @@ tcp_probe() {
 }
 
 sql_probe() {
-  # $1 = wall-clock limit; fallback probe gets a unique name + token and is reconciled afterwards.
-  local tlim="$1" rc pname
+  # $1 = wall-clock limit; both pipeline components (exact-output check included) must succeed.
+  # Fallback probe gets a unique name + token and is reconciled under the cleanup budget.
+  local tlim="$1" pname rc
+  local -a pst
   if command -v psql >/dev/null 2>&1; then
     timeout --kill-after=2 "$tlim" psql "$URL" -v ON_ERROR_STOP=1 -tAc 'SELECT 1' 2>/dev/null | grep -qx '1'
-    return $?
+    pst=("${PIPESTATUS[@]}")
+    if [ "${pst[0]:-1}" -eq 0 ] && [ "${pst[1]:-1}" -eq 0 ]; then return 0; fi
+    return 1
   fi
   PROBE_N=$((PROBE_N + 1))
   pname="gates-probe-${TOKEN}-${PROBE_N}"
@@ -183,17 +220,33 @@ sql_probe() {
     --label "gates.owner=$OWNER" --label "gates.alloc_token=$TOKEN" \
     --label "gates.probe=1" --label "gates.probe_of=$TOKEN" \
     --entrypoint psql "$IMAGE" "$URL" -v ON_ERROR_STOP=1 -tAc 'SELECT 1' 2>/dev/null | grep -qx '1'
-  rc=${PIPESTATUS[0]}
-  if ! reconcile_probes; then
+  pst=("${PIPESTATUS[@]}")
+  rc=1
+  if [ "${pst[0]:-1}" -eq 0 ] && [ "${pst[1]:-1}" -eq 0 ]; then rc=0; fi
+  begin_cleanup
+  if ! reconcile_probes "$TOKEN"; then
+    end_cleanup
     SQL_CLEANUP_FAILED=1
     echo "PG_PROBE_UNVERIFIED probe=$pname"
     return 1
   fi
+  end_cleanup
   return "$rc"
 }
 
 case "$ACTION" in
   start)
+    [ -n "$STATE" ] || { echo "PG_STATE_PATH_MISSING name=$NAME"; exit 1; }
+    # an unresolved receipt from an earlier run must never be overwritten by a same-path restart
+    if [ -f "$STATE" ]; then
+      powner="$(state_get owner || true)"
+      ptoken="$(state_get alloc_token || true)"
+      pstage="$(state_get stage || true)"
+      if [ "$powner" != "$OWNER" ]; then
+        echo "PG_STATE_OWNER_MISMATCH persisted=$powner owner=$OWNER"; exit 1
+      fi
+      echo "PG_STATE_UNRESOLVED name=$NAME token=${ptoken:-missing} stage=${pstage:-unknown}"; exit 70
+    fi
     state="$(inspect_ref "$NAME")"
     irc=$?
     if [ "$irc" -eq 2 ]; then echo "PG_INSPECT_FAILED name=$NAME"; exit 70; fi
@@ -201,7 +254,6 @@ case "$ACTION" in
       rest="${state#*|}"; fowner="${rest%%|*}"; ftoken="${rest#*|}"
       echo "PG_COLLISION name=$NAME id=${state%%|*} owner=$fowner token=$ftoken"; exit 3
     fi
-    [ -n "$STATE" ] || { echo "PG_STATE_PATH_MISSING name=$NAME"; exit 1; }
     image_id="$(d image inspect --format '{{.Id}}' "$IMAGE" 2>/dev/null)" || {
       echo "PG_IMAGE_ABSENT image=$IMAGE"; exit 2
     }
@@ -215,11 +267,20 @@ case "$ACTION" in
     id="$(d create --pull=never --label "gates.owner=$OWNER" --label "gates.alloc_token=$TOKEN" \
       --name "$NAME" --tmpfs /var/lib/postgresql/data:rw,size=128m \
       -e POSTGRES_HOST_AUTH_METHOD=trust -p "127.0.0.1:${PORT}:5432" "$IMAGE" 2>/dev/null)"
-    if [ $? -ne 0 ] || ! big_id "$id"; then
+    drc=$?
+    if [ "$drc" -ne 0 ] || ! big_id "$id"; then
+      if [ "$drc" -eq 124 ] || [ "$drc" -eq 137 ]; then
+        # ambiguous client timeout: the daemon request may still commit; keep pending receipt + token
+        echo "PG_ALLOC_UNKNOWN name=$NAME token=$TOKEN stage=pending timeout"
+        exit 70
+      fi
       # reconcile only containers carrying our token; a same-owner racer has a different token
+      begin_cleanup
       if ! reconcile_scoped "$TOKEN"; then
+        end_cleanup
         echo "PG_ALLOC_UNVERIFIED name=$NAME token=$TOKEN"; exit 70
       fi
+      end_cleanup
       state="$(inspect_ref "$NAME")"
       irc=$?
       if [ "$irc" -eq 2 ]; then echo "PG_ALLOC_UNKNOWN name=$NAME"; exit 70; fi
@@ -236,54 +297,71 @@ case "$ACTION" in
     fi
     # bind the exact full ID to the receipt BEFORE start
     if ! state_write "$id" "$TOKEN" "$image_id" "" "bound"; then
-      if reconcile_scoped "$TOKEN"; then drop_state_if "$TOKEN"; fi
+      begin_cleanup
+      if reconcile_scoped "$TOKEN"; then end_cleanup; drop_state_if "$TOKEN"; else end_cleanup; fi
       echo "PG_STATE_WRITE_FAILED name=$NAME id=$id stage=bind"; exit 1
     fi
     if ! d start "$id" >/dev/null 2>&1; then
+      begin_cleanup
       if reconcile_scoped "$TOKEN"; then
+        end_cleanup
         drop_state_if "$TOKEN"
         echo "PG_START_FAILED port=$PORT name=$NAME id=$id"; exit 1
       fi
+      end_cleanup
       echo "PG_START_UNVERIFIED port=$PORT name=$NAME id=$id"; exit 70
     fi
     launch_image="$(d inspect --format '{{.Image}}' "$id" 2>/dev/null)"
     if [ -z "$launch_image" ]; then
+      begin_cleanup
       if reconcile_scoped "$TOKEN"; then
+        end_cleanup
         drop_state_if "$TOKEN"
         echo "PG_INSPECT_FAILED name=$NAME id=$id"; exit 70
       fi
+      end_cleanup
       echo "PG_INSPECT_UNVERIFIED name=$NAME id=$id"; exit 70
     fi
     if [ "$launch_image" != "$image_id" ]; then
+      begin_cleanup
       if reconcile_scoped "$TOKEN"; then
+        end_cleanup
         drop_state_if "$TOKEN"
         echo "PG_IMAGE_MISMATCH expected=$image_id launched=$launch_image id=$id"; exit 1
       fi
+      end_cleanup
       echo "PG_IMAGE_MISMATCH_UNVERIFIED expected=$image_id launched=$launch_image id=$id"; exit 70
     fi
     if ! state_write "$id" "$TOKEN" "$image_id" "$launch_image" "ready"; then
-      if reconcile_scoped "$TOKEN"; then drop_state_if "$TOKEN"; fi
+      begin_cleanup
+      if reconcile_scoped "$TOKEN"; then end_cleanup; drop_state_if "$TOKEN"; else end_cleanup; fi
       echo "PG_STATE_WRITE_FAILED name=$NAME id=$id stage=ready"; exit 1
     fi
-    # one monotonic deadline for TCP connect + SQL across the whole readiness phase
+    # one monotonic sub-second deadline for TCP connect + SQL + exact-output check across readiness;
+    # acceptance after the advertised deadline is refused, and cleanup gets its own explicit budget
     ready=0
     probe_unverified=0
     SQL_CLEANUP_FAILED=0
-    deadline=$((SECONDS + READY_BUDGET))
+    deadline_us=$(( $(now_us) + READY_BUDGET * 1000000 ))
     while :; do
-      remaining=$((deadline - SECONDS))
-      [ "$remaining" -gt 0 ] || break
-      tlim="$PROBE_TIMEOUT"
-      [ "$remaining" -lt "$tlim" ] && tlim="$remaining"
+      rem_us=$((deadline_us - $(now_us)))
+      [ "$rem_us" -gt 0 ] || break
+      tlim_us=$((PROBE_TIMEOUT * 1000000))
+      [ "$rem_us" -lt "$tlim_us" ] && tlim_us="$rem_us"
+      tlim="$(printf '%d.%06d' $((tlim_us / 1000000)) $((tlim_us % 1000000)))"
       if tcp_probe "$tlim"; then
-        remaining=$((deadline - SECONDS))
-        [ "$remaining" -gt 0 ] || break
-        slimit="$PROBE_TIMEOUT"
-        [ "$remaining" -lt "$slimit" ] && slimit="$remaining"
+        rem_us=$((deadline_us - $(now_us)))
+        [ "$rem_us" -gt 0 ] || break
+        slimit_us=$((PROBE_TIMEOUT * 1000000))
+        [ "$rem_us" -lt "$slimit_us" ] && slimit_us="$rem_us"
+        slimit="$(printf '%d.%06d' $((slimit_us / 1000000)) $((slimit_us % 1000000)))"
         sql_probe "$slimit"
         prc=$?
         if [ "$SQL_CLEANUP_FAILED" -eq 1 ]; then probe_unverified=1; break; fi
-        if [ "$prc" -eq 0 ]; then ready=1; break; fi
+        if [ "$prc" -eq 0 ]; then
+          if [ "$(now_us)" -lt "$deadline_us" ]; then ready=1; fi
+          break
+        fi
       fi
       sleep 0.5
     done
@@ -291,15 +369,21 @@ case "$ACTION" in
       echo "PG_PROBE_UNVERIFIED port=$PORT name=$NAME id=$id token=$TOKEN"; exit 70
     fi
     if [ "$ready" -ne 1 ]; then
-      if reconcile_probes && reconcile_scoped "$TOKEN"; then
+      begin_cleanup
+      if reconcile_probes "$TOKEN" && reconcile_scoped "$TOKEN"; then
+        end_cleanup
         drop_state_if "$TOKEN"
         echo "PG_NOT_READY port=$PORT name=$NAME id=$id elapsed=$SECONDS"; exit 1
       fi
+      end_cleanup
       echo "PG_TEARDOWN_UNVERIFIED port=$PORT name=$NAME id=$id token=$TOKEN"; exit 70
     fi
-    if ! reconcile_probes; then
+    begin_cleanup
+    if ! reconcile_probes "$TOKEN"; then
+      end_cleanup
       echo "PG_PROBE_UNVERIFIED port=$PORT name=$NAME id=$id token=$TOKEN"; exit 70
     fi
+    end_cleanup
     echo "PG_READY port=$PORT name=$NAME image=$IMAGE image_id=$image_id launch_image_id=$launch_image id=$id token=$TOKEN owner=$OWNER"
     exit 0
     ;;
@@ -330,18 +414,24 @@ case "$ACTION" in
             echo "PG_TOKEN_MISMATCH id=$fid token=$ftoken persisted=$ptoken"; exit 1
           fi
           remove_id "$fid" || exit 1
-          if ! reconcile_probes || ! reconcile_scoped "$ptoken"; then
+          begin_cleanup
+          if ! reconcile_probes "$ptoken" || ! reconcile_scoped "$ptoken"; then
+            end_cleanup
             echo "PG_TEARDOWN_UNVERIFIED name=$NAME id=$fid token=$ptoken"; exit 70
           fi
+          end_cleanup
           drop_state_if "$ptoken"
           echo "PG_STOPPED name=$NAME id=$fid owner=$OWNER token=$ptoken"
           exit 0
         fi
         if [ "$irc" -eq 2 ]; then echo "PG_TEARDOWN_UNVERIFIED id=$persisted"; exit 70; fi
         # id absent: verify scoped absence before dropping the receipt, and never touch a foreign name
-        if ! reconcile_probes || ! reconcile_scoped "$ptoken"; then
+        begin_cleanup
+        if ! reconcile_probes "$ptoken" || ! reconcile_scoped "$ptoken"; then
+          end_cleanup
           echo "PG_TEARDOWN_UNVERIFIED name=$NAME id=$persisted"; exit 70
         fi
+        end_cleanup
         state="$(inspect_ref "$NAME")"
         irc=$?
         if [ "$irc" -eq 2 ]; then echo "PG_TEARDOWN_UNVERIFIED name=$NAME"; exit 70; fi
@@ -357,10 +447,14 @@ case "$ACTION" in
         echo "PG_STOPPED name=$NAME id=$persisted owner=$OWNER (already absent)"
         exit 0
       fi
-      # pending receipt (reserved, no bound ID yet): token-scoped reconciliation only
-      if ! reconcile_probes || ! reconcile_scoped "$ptoken"; then
+      # pending receipt (reserved, no bound ID yet): token-scoped reconciliation only; an ambiguous
+      # create may still commit, so absence is verified again after a short settle before dropping
+      begin_cleanup
+      if ! reconcile_probes "$ptoken" || ! reconcile_scoped "$ptoken"; then
+        end_cleanup
         echo "PG_TEARDOWN_UNVERIFIED name=$NAME stage=${pstage:-pending} token=$ptoken"; exit 70
       fi
+      end_cleanup
       state="$(inspect_ref "$NAME")"
       irc=$?
       if [ "$irc" -eq 2 ]; then echo "PG_TEARDOWN_UNVERIFIED name=$NAME"; exit 70; fi
@@ -372,6 +466,19 @@ case "$ACTION" in
         drop_state_if "$ptoken"
         echo "PG_STOPPED name=$NAME owner=$OWNER state=pending_absent collision=foreign id=${state%%|*}"
         exit 0
+      fi
+      sleep 1
+      begin_cleanup
+      if ! reconcile_probes "$ptoken" || ! reconcile_scoped "$ptoken"; then
+        end_cleanup
+        echo "PG_TEARDOWN_UNVERIFIED name=$NAME stage=${pstage:-pending} token=$ptoken"; exit 70
+      fi
+      end_cleanup
+      state="$(inspect_ref "$NAME")"
+      irc=$?
+      if [ "$irc" -eq 2 ]; then echo "PG_TEARDOWN_UNVERIFIED name=$NAME"; exit 70; fi
+      if [ "$irc" -eq 0 ]; then
+        echo "PG_SCOPED_MISMATCH name=$NAME found=${state%%|*}"; exit 70
       fi
       drop_state_if "$ptoken"
       echo "PG_STOPPED name=$NAME owner=$OWNER state=no_acquisition"
