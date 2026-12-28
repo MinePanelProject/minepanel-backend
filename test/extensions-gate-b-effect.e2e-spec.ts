@@ -2297,14 +2297,16 @@ describe('Item 14 Gate B worker effect dispatch (PostgreSQL 16 e2e, runtime role
 
   it('caps the dispatch deadline with the access expiry and refuses an expired access credential with a live refresh row', async () => {
     await pruneTerminalOperations();
-    writesOnApp.dockerState.helperSpecs.length = 0;
-    writesOnApp.dockerState.startCalls.length = 0;
     const operationId = await admit({
       action: 'install',
       packageId: fixture.p15.packageId,
       releaseId: fixture.p15.releaseId,
       confirm: true,
     });
+    // Ignore the admission-time storage probe; only the effect dispatch is
+    // under test here.
+    writesOnApp.dockerState.helperSpecs.length = 0;
+    writesOnApp.dockerState.startCalls.length = 0;
     // The trusted access expiry is persisted (never the credential) and the
     // operation deadline is capped within the access and refresh expiries.
     const [admitted] = await ownerSql<

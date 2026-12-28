@@ -866,7 +866,8 @@ describe('Database migrations (PostgreSQL e2e)', () => {
         !entry.tag.startsWith('0038_') &&
         !entry.tag.startsWith('0039_') &&
         !entry.tag.startsWith('0040_') &&
-        !entry.tag.startsWith('0041_'),
+        !entry.tag.startsWith('0041_') &&
+        !entry.tag.startsWith('0042_'),
     );
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-smtp-'));
     tempFolders.push(folder);
@@ -985,7 +986,8 @@ describe('Database migrations (PostgreSQL e2e)', () => {
         !entry.tag.startsWith('0038_') &&
         !entry.tag.startsWith('0039_') &&
         !entry.tag.startsWith('0040_') &&
-        !entry.tag.startsWith('0041_'),
+        !entry.tag.startsWith('0041_') &&
+        !entry.tag.startsWith('0042_'),
     );
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'migration-e2e-webhook-'));
     tempFolders.push(folder);

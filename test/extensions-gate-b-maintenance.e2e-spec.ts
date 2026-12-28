@@ -134,7 +134,7 @@ const createRoleDatabase = async (
   const journal = await ownerSql<{ count: number }[]>`
     SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations
   `;
-  expect(journal[0]?.count).toBe(42);
+  expect(journal[0]?.count).toBe(43);
   const ownerDb = drizzle(ownerSql, { schema }) as unknown as DrizzleDB;
   const appDb = drizzle(appSql, { schema }) as unknown as DrizzleDB;
   return {

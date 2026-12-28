@@ -485,7 +485,7 @@ describe('Item 14 Gate B prestart verifier wiring (PostgreSQL 16 e2e, runtime ro
     const journal = await ownerSql<{ count: number }[]>`
       SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations
     `;
-    expect(journal[0]?.count).toBe(42);
+    expect(journal[0]?.count).toBe(43);
     await expect(
       appSql`TRUNCATE server_extension_operations`.then(
         () => false,

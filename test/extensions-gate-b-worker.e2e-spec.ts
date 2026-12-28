@@ -1564,14 +1564,15 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       INSERT INTO server_extension_operations (
         id, server_id, enrollment_id, actor_id, idempotency_key, action, package_id,
         release_id, state, refresh_row_id, intent_hash, catalog_revision, target_container_id,
-        worker_slot_key, deadline_at, created_at, updated_at
+        worker_slot_key, deadline_at, access_expires_at, created_at, updated_at
       ) VALUES (
         ${seededId}, ${fixture.secondServerId}, ${fixture.secondEnrollmentId}, ${fixture.admin2Id},
         ${uuid()}, 'install', ${unknownPackageId}, ${unknownReleaseId}, 'ADMITTED',
         ${fixture.admin2RefreshRowId},
         ${sha('seeded-approval')}, ${fixture.catalogSha}, ${SECOND_CONTAINER_ID},
         ${extensionWorkerSlotKey(INSTALLATION_ID)},
-        clock_timestamp() + interval '90 seconds', clock_timestamp(), clock_timestamp()
+        clock_timestamp() + interval '90 seconds',
+        clock_timestamp() + interval '15 minutes', clock_timestamp(), clock_timestamp()
       )
     `;
     let lease = await claim(instance, seededId);
