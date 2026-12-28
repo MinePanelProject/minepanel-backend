@@ -455,16 +455,16 @@ approval; keep all notification flags false.
 
 **B2.2 Stage 2 read budget (provisional, in-process).** When the main flag is on, both exact GET routes share monotone 60 s fixed windows anchored at a bucket's first charged attempt: **6 attempts/min per authenticated principal** (`req.user.id`) and **12 attempts/min per client host/IP** (`req.ip` from the existing `trust proxy = 1` Caddy boundary; never the target server UUID). Both maps are bounded at 1,024 buckets, idle-pruned only after clean window expiry, and fail closed with the next provable clean-window `Retry-After` when full (no active eviction or early refill). A well-formed authenticated GET is charged after ingress and the global guard order (`JwtAuthGuard` → `RolesGuard` → `PermissionsGuard` → `ThrottlerGuard`) and before the controller calls any service DB/proof lookup, so hidden/absent/visible-forbidden targets consume budget without leaking target state. Off/invalid flags, valid/invalid preflight, bad ingress shapes and missing/invalid/guard-rejected credentials do not charge. Either budget exhausted returns fixed `429 {"statusCode":429,"error":"RATE_LIMITED","message":"Too many requests"}` with `Cache-Control: no-store`, applicable route CORS headers, exposed `Retry-After` and genuine remaining seconds; no controller service DB/proof or Docker call. Provisional tunables live in `src/player-management/player-read-budget.ts` and must be re-reviewed with Pi capacity measurement; there is no durable/daily quota, polling, caching, batching, retry or second slot map. The global Nest IP throttle (10/min/IP per handler) and B1 lane/aggregate limits remain unchanged. A B1 lane/global capacity hold returns 429 without a reliable `Retry-After`; genuine management/global IP windows carry seconds. Whitelist stays ADMIN-only in this increment; legacy `WHITELIST_MANAGEMENT` grants await Aether/operator inventory and disposition and no grants are modified. Production sealed enrollment remains empty, so eligible reads return fixed 409 `PlayerCapabilityUnsupported` with zero live proof/Docker exec; keep both flags false until all enable gates pass.
 
-### Extensions (Item 14, Gate A flag-off)
+### Extensions (Item 14, flag-off)
 
 | Variable | Default | Values | Notes |
 |---|---|---|---|
 | `SERVER_EXTENSIONS_ENABLED` | `false` | exact `true`/`false` | Boot-only. Invalid disables and logs a static warning. Installs the exact-subtree `/api/servers/:id/extensions` pre-parser ingress, the ADMIN-only read routes, Swagger paths and `/api/info` `capabilities.servers.extensions` (`version: 1, manage: true, writes: boolean`). While off, every method/alias/encoding/preflight/HEAD under that subtree is a uniform bodyless `Cache-Control: no-store` 404 before body parsing/auth/throttle/DB/Docker/network. |
 | `SERVER_EXTENSIONS_WRITES_ENABLED` | `false` | exact `true`/`false` | Boot-only; requires the master flag. `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`, so effective writes stay `false` even when requested (static warning; every mutation shape including `POST /operations` remains a bodyless 404). Gate B increment 2 ships the flag-gated admission implementation in code only; keep both flags off. |
 | `SERVER_EXTENSIONS_CONTROL_DIR` | empty | canonical absolute path | Host custody mount (design `/run/minepanel/extensions-v1` from `/var/lib/minepanel/extensions-v1/control`), read-only for the backend. Empty leaves custody unconfigured (`not_enrolled`/`unavailable`); relative, `.`/`..` or trailing-slash values warn and disable custody. The base `docker-compose.yml` passes the variable through but must not mount the custody tree until Gates B–D pass (`check-deployment-contract.mjs` currently forbids `extensions-v1` there). |
-| `SERVER_EXTENSIONS_STATE_DIR` | empty | canonical absolute path | Host root of the private off-tree extension store (`<root>/<serverId>/packages/<packageId>/<sha256>.jar` and `<root>/<serverId>/ops/<opId>/journal.json`, design §2.1). The networkless inspector binds only the exact sealed slot read-only; the custody helper uses it as `/state:rw`; empty refuses inspection (`INSPECTOR_UNAVAILABLE`/`INVALID_REQUEST`) and intake (`CUSTODY_DIRS_UNAVAILABLE`). Base compose passes it through only; no mount is added while the flags stay off. |
+| `SERVER_EXTENSIONS_STATE_DIR` | empty | canonical absolute path | Host root of the private off-tree extension store (`<root>/<serverId>/packages/<packageId>/<sha256>.jar` and `<root>/<serverId>/ops/<opId>/journal.json`, design §2.1). The networkless inspector binds only the exact sealed slot read-only; the custody helper uses the state root as `/state:rw`; the storage probe binds the state root read-only as `/state` and measures its `statvfs(3)` counters and the per-server subtree `<state>/<serverId>`; empty refuses inspection (`INSPECTOR_UNAVAILABLE`/`INVALID_REQUEST`), intake (`CUSTODY_DIRS_UNAVAILABLE`) and the storage probe (`INVALID_REQUEST` → `503 ExtensionUnavailable` at admission, `PROBE_UNAVAILABLE` pre-effect). Base compose passes it through only; no mount is added while the flags stay off. |
 | `SERVER_EXTENSIONS_INBOX_DIR` | empty | canonical absolute path | Host root of the operator-curated read-only inbox (`<root>/<releaseId>.jar`, design `/var/lib/minepanel/extensions-v1/inbox`, root:minepanel-ext-ro `0440`). The custody helper binds only the exact approved leaf read-only during intake; empty refuses intake (`CUSTODY_DIRS_UNAVAILABLE`). Base compose passes it through only; no mount is added while the flags stay off. |
-| `EXTENSIONS_INSPECTOR_IMAGE` | empty | `<repo>@sha256:<64 hex>` | Digest-pinned helper image used for the one-shot networkless inspector container (`inspect` mode of the fs-helper binary). Tags, missing digests or whitespace are refused. Empty leaves the inspector unavailable; nothing runs while the flags are off. |
+| `EXTENSIONS_INSPECTOR_IMAGE` | empty | `<repo>@sha256:<64 hex>` | Digest-pinned helper image for every one-shot networkless helper container (fs-helper modes `inspect`, `custody <verb>`, `prestart`, `verify-pair`, `storage-probe`). Tags, missing digests or whitespace are refused. Empty leaves the inspector/probe/helper unavailable; nothing runs while the flags are off. |
 
 Gate A ships migration `0037_extensions_gate_a.sql` (four tables: enrollments, sets, extensions,
 operations with least-privilege runtime grants); Gate B increment 2 ships forward-only
@@ -494,9 +494,7 @@ store copy, strict bounded v1 journal with the backend seal) plus the flag-off
 `ExtensionsCustodyService` boundary, which derives the trusted request from committed DB state
 (operation row, host custody record, boot catalog approval, configured roots), invokes one
 networkless one-shot helper container and writes one coarse audit row (no digests/paths/bytes),
-holding no SQL lock across the helper call. It is not wired to any worker/effect path; no
-real worker process, D-8 receipt, inventory
-projection or maintenance command exists yet. Gate B increment 6 wires the real prestart
+holding no SQL lock across the helper call. Gate B increment 6 wires the real prestart
 verifier into enrolled start/restart/restore-owned start (helper `prestart` stopped-tree scan
 plus final host/catalog/Docker/lease/authority recheck before Docker start, typed refusal
 reasons, create-path gate; works with both flags off; unenrolled lifecycle unchanged). Gate B
@@ -518,7 +516,20 @@ the effective write path is not installed. Gate B increment 10 adds the gated ho
 long-lived `extensions-worker` process (bounded durable-drain loop with interval/jitter, PG
 session advisory-lock single instance, SIGTERM/SIGINT after the in-flight pass settles,
 single-JSON-line output) plus the flag-off error/timeout/leak sentinel tests; it refuses
-`WRITES_DISABLED` while the write path is uninstalled. Reciprocal fences still block
+`WRITES_DISABLED` while the write path is uninstalled. Gate B increments 11–12 add the PG17
+e2e evidence, the real helper-flock coexistence drill and the independent-review fixes for the
+custody intake/publish boundary (`custody intake` final-component mount exception, idempotent
+content-addressed intake, non-resumable `STAGED`, boot-pinned catalog in the custody runner).
+Gate C increment 1 makes the activation blockers explicit in the wired pipeline: a mandatory
+networkless inspector gate before any `PUBLISH_INTENT` (refusal `ARTIFACT_REJECTED` or
+`INSPECTOR_UNAVAILABLE`), rollback from the verified sealed checkpoint without the inbox
+artifact, the predecessor D-8 receipt preserved across enable/disable, and the 250 ms
+authorization freshness plus live refresh-session re-check immediately before the publish
+helper container. Gate C increment 2 adds the measured design §4 storage floors: the
+`storage-probe` helper mode measures host `statvfs(3)` free bytes/inodes and the per-server
+project usage (private store plus loader tree) and the backend refuses `422 InsufficientResources`
+at admission / `INSUFFICIENT_RESOURCES` or `PROBE_UNAVAILABLE` pre-effect, fail-closed when the
+filesystem cannot report its counters. Reciprocal fences still block
 lifecycle/backup, restore, file and RCON work on active extension operations, plus
 restore/file/delete refusal on enrolled targets. No default enrollment, no effective write
 path (admission code stays flag-off) and no enablement: keep both flags `false` and leave

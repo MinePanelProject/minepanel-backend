@@ -196,6 +196,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       ENCRYPTION_KEY: '0'.repeat(64),
       SETUP_TOKEN: 'extensions-gate-b-worker-e2e-setup-token',
       MC_DATA_PATH: os.tmpdir(),
+      MC_DATA_BIND_SOURCE: os.tmpdir(),
       MIN_FREE_DISK_MB: '1',
     });
     const ownership = { canAdmit: () => true, ownerEpoch: 1 };
@@ -204,11 +205,91 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       start: jest.fn().mockResolvedValue(undefined),
       remove: jest.fn().mockResolvedValue(undefined),
     };
+    // Bounded storage-probe helper responder (design §4): the admission-time
+    // probe must measure, never fail closed, for the admission cases below.
+    const probeContainers = new Map<
+      string,
+      {
+        readonly image: string;
+        readonly labels: Record<string, string>;
+        readonly mounts: Array<{ source: string; destination: string; rw: boolean }>;
+        readonly logs: string;
+      }
+    >();
+    let probeCounter = 0;
+    const probeEnvMap = (env: string[] | undefined): Record<string, string> => {
+      const map: Record<string, string> = {};
+      for (const entry of env ?? []) {
+        const index = entry.indexOf('=');
+        if (index > 0) map[entry.slice(0, index)] = entry.slice(index + 1);
+      }
+      return map;
+    };
+    const probeObject = (id: string) => {
+      const helper = probeContainers.get(id);
+      if (helper === undefined) return null;
+      return {
+        start: jest.fn(async () => undefined),
+        wait: jest.fn(async () => ({ StatusCode: 0 })),
+        logs: jest.fn(async () => Buffer.from(helper.logs, 'utf8')),
+        remove: jest.fn(async () => {
+          probeContainers.delete(id);
+        }),
+        inspect: jest.fn(async () => ({
+          Id: id,
+          Config: { Image: helper.image, Labels: helper.labels },
+          Mounts: helper.mounts.map((mount) => ({
+            Type: 'bind',
+            Source: mount.source,
+            Destination: mount.destination,
+            RW: mount.rw,
+          })),
+          State: {
+            Status: 'exited',
+            Running: false,
+            StartedAt: '2026-01-01T00:00:00.000000000Z',
+            Pid: 0,
+            ExitCode: 0,
+          },
+        })),
+      };
+    };
     const dockerode = {
       ping: jest.fn().mockResolvedValue(true),
       info: jest.fn().mockResolvedValue({ MemTotal: 16 * 1024 ** 3, NCPU: 4 }),
       listContainers: jest.fn().mockResolvedValue([]),
-      getContainer: jest.fn().mockReturnValue(containerDouble),
+      createContainer: jest.fn(async (spec: Record<string, unknown>) => {
+        probeCounter += 1;
+        const id = `probe-helper-${probeCounter}`;
+        const env = probeEnvMap(spec.Env as string[] | undefined);
+        const hostConfig = (spec.HostConfig ?? {}) as { Binds?: string[] };
+        probeContainers.set(id, {
+          image: String(spec.Image ?? ''),
+          labels: { ...((spec.Labels ?? {}) as Record<string, string>) },
+          mounts: (hostConfig.Binds ?? []).map((bind) => {
+            const first = bind.indexOf(':');
+            const last = bind.lastIndexOf(':');
+            return {
+              source: bind.slice(0, first),
+              destination: bind.slice(first + 1, last),
+              rw: bind.slice(last + 1) === 'rw',
+            };
+          }),
+          logs: `${JSON.stringify({
+            version: 1,
+            status: 'OK',
+            policy: env.FS_STORAGE_PROBE_POLICY,
+            serverId: env.FS_STORAGE_PROBE_SERVER_ID,
+            hostFreeBytes: 2 * 1024 * 1024 * 1024,
+            hostFreeInodes: 4096,
+            projectUsedBytes: 1024,
+            projectUsedInodes: 4,
+            loaderEntries: 1,
+          })}\n`,
+        });
+        return { id };
+      }),
+      getContainer: jest.fn((id: string) => probeObject(id) ?? containerDouble),
     };
     const moduleRef = await Test.createTestingModule({
       imports: [
@@ -844,7 +925,11 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       .mockImplementation(async (id: string) => {
         const spec = specsById.get(id);
         const refusal =
-          spec?.cmd[0] === 'verify-pair' ? options.pairRefusal : options.custodyRefusal;
+          spec?.cmd[0] === 'verify-pair'
+            ? options.pairRefusal
+            : spec?.cmd[0] === 'storage-probe'
+              ? undefined
+              : options.custodyRefusal;
         return { exitCode: refusal !== undefined ? 1 : 0 };
       });
     const inspectRestoreSpy = jest
@@ -878,6 +963,19 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
         const spec = specsById.get(id);
         if (spec === undefined) throw new Error('unknown helper');
         const env = spec.env;
+        if (spec.cmd[0] === 'storage-probe') {
+          return JSON.stringify({
+            version: 1,
+            status: 'OK',
+            policy: env.FS_STORAGE_PROBE_POLICY,
+            serverId: env.FS_STORAGE_PROBE_SERVER_ID,
+            hostFreeBytes: 2 * 1024 * 1024 * 1024,
+            hostFreeInodes: 4096,
+            projectUsedBytes: 1024,
+            projectUsedInodes: 4,
+            loaderEntries: 1,
+          });
+        }
         if (spec.cmd[0] === 'verify-pair') {
           if (options.pairRefusal !== undefined) {
             return JSON.stringify({ version: 1, status: 'REFUSED', reason: options.pairRefusal });
@@ -1911,10 +2009,16 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
           confirm: true,
         },
       });
-      expect(d8.createRestoreContainer).toHaveBeenCalledTimes(2);
+      expect(d8.createRestoreContainer).toHaveBeenCalledTimes(3);
       const admissionSpecs = d8.specs.slice(specsBeforeAdmission);
       const pairSpec = admissionSpecs[0];
       const checkpointSpec = admissionSpecs[1];
+      // Design §4 storage probe: one bounded read-only measurement per admission.
+      expect(admissionSpecs[2]?.cmd).toEqual(['storage-probe']);
+      expect(admissionSpecs[2]?.binds).toEqual([
+        `${custodyStateRoot}:/state:ro`,
+        `${os.tmpdir()}/${fixture.serverId}/plugins:/loader:ro`,
+      ]);
       expect(pairSpec?.cmd).toEqual(['verify-pair']);
       expect(pairSpec?.binds).toEqual([
         `${backupPathHost}/v1/${fixture.serverId}/${backupId}:/pair:ro`,
@@ -2129,7 +2233,10 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
         },
       });
       expect(d8.inspectContainerRunEvidence).not.toHaveBeenCalled();
-      expect(d8.createRestoreContainer).toHaveBeenCalledTimes(2);
+      // D-8 pair verification, sealed checkpoint verify and the design §4
+      // storage probe (one bounded read-only measurement at admission).
+      expect(d8.createRestoreContainer).toHaveBeenCalledTimes(3);
+      expect(d8.specs.at(-1)?.cmd).toEqual(['storage-probe']);
       const row = await operationReceipt(operationId);
       const receipt = parseStoredReceipt(row?.receipt);
       expect(receipt).not.toBeNull();
@@ -2585,7 +2692,7 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       expect(created.status).toBe(202);
       expect(holder.exitCode).toBeNull();
       const specs = d8.specs.slice(specsBefore);
-      expect(specs.length).toBe(2);
+      expect(specs.length).toBe(3);
       const pairSpec = specs[0];
       expect(pairSpec?.binds).toEqual([
         `${backupPathHost}/v1/${fixture.serverId}/${backupId}:/pair:ro`,
@@ -2593,6 +2700,8 @@ describe('Item 14 Gate B worker and dispatch (PostgreSQL 16 e2e, runtime roles)'
       expect(pairSpec?.binds.join(',')).not.toContain('.ops');
       expect(pairSpec?.cmd).toEqual(['verify-pair']);
       expect(specs[1]?.binds.join(',')).not.toContain('.ops');
+      // The storage probe follows the D-8 pair/checkpoint verification.
+      expect(specs[2]?.cmd).toEqual(['storage-probe']);
     } finally {
       if (holder.exitCode === null) {
         holder.kill('SIGKILL');

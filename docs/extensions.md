@@ -1,17 +1,20 @@
-# Extensions (plugin/mod management, Item 14) — Gate A flag-off contract
+# Extensions (plugin/mod management, Item 14) — Gate A contract and flag-off Gate B/C increments
 
-Status: **Gate A merged, Gate B in progress (flag-off, not merged, not VERIFIED)**. Design rev 2
-adopted 2026-12-26
+Status: **flag-off only (not merged, not VERIFIED, not deployed)**. Design rev 2 adopted
+2026-12-26
 (`plans/minepanel-phase3-item14-plugin-mod-management-design-20261226.md`; Argus re-review ADOPT
 0 P0/0 P1/5 P2). `SPEC.md` remains the contract authority; this document describes the Gate A
-seam plus the Gate B flag-off increments delivered so far. Gate B is **not complete**: the
-Operations write path admission (`POST P/operations`, replay/conflict, persistence, audit/event,
-budgets and retention cleanup), the worker/effect state machine, prestart verifier, D-8 receipt
-wiring and the operator `extensions-maintenance` command with its durable out-of-process drain
-are implemented behind the flag-off boot snapshot (increments 2–10), while the real-Docker
-inspector/custody/prestart helper fixtures and the independent review remain; PG17 e2e
-evidence and real helper-lock coexistence are recorded in increment 11. All flags default `false`;
-`EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`; nothing is enabled, deployed or exposed.
+seam plus the Gate B and Gate C flag-off increments delivered so far. The write path is
+implemented behind the flag-off boot snapshot — admission (`POST P/operations`, replay/conflict,
+persistence, audit/event, budgets, retention cleanup), the worker/effect state machine,
+prestart verifier, D-8 receipt wiring, the `extensions-maintenance` command with its durable
+out-of-process drain, the long-lived `extensions-worker` process and the design §4
+storage probe — and the wired pipeline passed PG16 and PG17 e2e with the Docker daemon/helper
+container boundary mocked. What is still **not** done: real Docker/Pi helper-container fixtures
+for the inspector, custody publish, prestart scan, D-8 verify-pair and storage probe; a real
+ext4 project-quota / `EDQUOT` drill; the independent gate review; and every Gate D activation
+gate. All flags default `false`; `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`; nothing is
+enabled, deployed or exposed.
 
 ## What Gate A installs and what it does not
 
@@ -39,14 +42,15 @@ Installed and covered by tests (flag-off contract):
 - Gate A seam modules for the Paper/Fabric pinned profile readiness proof, D-8 `verify_pair`
   parent-dirfd verification entry point, resource/quota ceilings and read rate budgets.
 
-Not installed in Gate A (Gates B–D):
+Not installed in Gate A (all of the following were delivered later, flag-off, by Gate B and
+Gate C increments; see "Gate B progress" below for the exact state of each):
 
 - No `POST /api/servers/:id/extensions/operations` route or write controller, no operation
   admission/claim, no artifact intake/inspector, no worker, no store/journal projections, no
-  D-8 backup receipt persistence, no quota enforcement, no host maintenance command, no runtime
-  prestart verifier, no store/worker mutations. `SERVER_EXTENSIONS_WRITES_ENABLED=true` is parsed
-  and warned about, but the effective `writes` flag stays `false` and all mutation shapes remain
-  a bodyless 404.
+  D-8 backup receipt persistence, no storage/quota probe, no host maintenance command, no runtime
+  prestart verifier, no store/worker mutations in Gate A. `SERVER_EXTENSIONS_WRITES_ENABLED=true`
+  is parsed and warned about, and the effective `writes` flag stays `false` in shipped config
+  (`EXTENSIONS_WRITE_PATH_INSTALLED=false`), so every mutation shape remains a bodyless 404.
 - No default enrollment, no auto-import/adoption of existing JARs and no behavior change for
   positively unenrolled targets beyond bounded enrollment lookups.
 
@@ -410,16 +414,54 @@ host realtime clock; clock/boot continuity is qualified by the operator, not by 
 service.
 
 `src/extensions/extensions.resources.ts` encodes the design §4 pilot ceilings as pure seams.
-Admission enforces only the DB-known subset (`evaluateExtensionAdmissionResources`: ≤4 enrolled,
+Admission enforces the DB-known subset (`evaluateExtensionAdmissionResources`: ≤4 enrolled,
 ≤24 slots, ≤16 active JARs, ≤32 MiB selected approved JAR, 24 admitted operations/rolling
-day), and the worker effect path re-checks the same DB-countable subset plus the host worker
-lane (`evaluateExtensionResourceBudget`). The artifact-expanded/entry/ZIP/descriptor caps are
+day) and the measured storage floors (below), and the worker effect path re-checks the same
+DB-countable subset, the measured storage counters and the host worker lane
+(`evaluateExtensionResourceBudget`). The artifact-expanded/entry/ZIP/descriptor caps are
 enforced at inspection/intake, and the ≤256 loader-entry ceiling is enforced by the prestart
-helper scan of the live loader directory (`LIVE_ENTRY_CAP` refusal). The project quota
-(512 MiB / 4,096 inodes) and the host disk/inode floors (≥1 GiB free / ≥1,024 free inodes) are
-**not measured by any backend probe yet** — there is no `statfs`/inode or directory-count probe
-in the tree, so those inputs are passed at the floor and the ceilings are not enforced at
-admission or effect time. They remain an enable-gate item.
+helper scan of the live loader directory (`LIVE_ENTRY_CAP` refusal) and by the measured
+top-level loader entry count from the storage probe.
+
+**Measured storage floors (Gate C increment 2).** The host disk/inode floor and the project
+quota are measured, not passed at the floor:
+
+- `fs-helper` mode `storage-probe` (`fs-helper/src/storage_probe.rs`) is one bounded,
+  networkless, read-only one-shot container (uid:gid `1000:1000`, 128 MiB / 0.5 vCPU / 32 PIDs,
+  25 s deadline) that binds the state root `:ro` at `/state` and the profile loader tree `:ro`
+  at `/loader`. It reports `statvfs(3)` free bytes/free inodes for the filesystem holding the
+  extension state (`/state`) and walks the per-server private store
+  (`<state>/<serverId>`, a missing leaf counts as empty) plus the loader tree to count used
+  bytes, used inodes (files **and** directories, so pending/retained/displaced/orphan files all
+  count) and top-level loader entries. It never writes, never follows symlinks, never opens a
+  file, and refuses symlinks/special files, a missing loader tree, a tree over `65 536` entries
+  and any `statvfs` failure (`COUNTERS_UNSUPPORTED`, `STATFS_FAILED`, `LOADER_UNAVAILABLE`,
+  `UNSAFE_ENTRY`, `ENTRY_LIMIT`, `READ_FAILED`, `SCAN_TIMEOUT`). The counters source is
+  injectable, so the unsupported-filesystem branch (`files == 0`, zero fragment size) is
+  unit-tested without a real quota volume.
+- `ExtensionsStorageProbeService` (`extensions-storage-probe.service.ts`,
+  `extensions-storage-probe.ts`) runs that container through the existing
+  `DockerService.createRestoreContainer` seam, proves image/labels/exactly two read-only mounts
+  and binds the receipt to the exact server, then applies the shared rule
+  `evaluateExtensionStorageFloors`: project used bytes + the ≥16 MiB evidence reserve ≤ 512 MiB,
+  project used inodes + the ≥64 inode reserve ≤ 4,096, host free bytes ≥
+  `max(MIN_FREE_DISK_MB, 1 GiB)` and host free inodes ≥ 1,024. The 1 GiB design floor is the
+  minimum; the deployment's `MIN_FREE_DISK_MB` raises it when larger.
+- **Enforcement:** admission runs the probe before its transaction; a measured floor/quota
+  failure is `422 InsufficientResources` and an unmeasurable filesystem (unsupported counters,
+  missing helper image/mounts, invalid receipt) is `503 ExtensionUnavailable`, both before any
+  operation row, audit or event. The effect path runs the probe in its quota step before
+  staging/`PUBLISH_INTENT`; the refusal settles a proved pre-effect `FAILED` with reason
+  `INSUFFICIENT_RESOURCES` (measured) or the distinct `PROBE_UNAVAILABLE` (unmeasurable) and no
+  custody, inspector, publish or prestart helper runs. `PROBE_UNAVAILABLE` is also a settleable
+  dispatch refusal; there is no "assume ok" fallback and no counter is passed at the floor.
+- **Honest limits:** the used bytes/inodes are a real walk of the mounted roots and the host
+  free counters are a real `statvfs(3)`; a **kernel-enforced** ext4/XFS project quota with
+  `EDQUOT` on both bytes and inodes (design §4 "Verify inheritance, quota ID/actual counters …
+  both byte/inode `EDQUOT`") needs a root/loop-mounted quota volume and is still an
+  enable-gate item. The unit tests use an injectable counters source; the PG16 e2e mocks the
+  Docker daemon and the helper container boundary (the probe receipt comes from the test
+  responder), so no real helper container or quota volume has been exercised yet.
 
 ## Verification
 
@@ -490,11 +532,13 @@ profile/ID/version/dependency/conflict mismatches, slot hash/size/unavailable) a
 Migration/roles/account-linking suites are updated for journal row 40, the `attempts`
 column/CHECK/index and rejection of out-of-range attempts.
 
-## Gate B progress (flag-off, incomplete)
+## Gate B and Gate C progress (flag-off, not enabled)
 
-Gate B write path is **not complete**; `EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`, both
-flags remain default `false`, and the operator provisioned custody mount stays unprovisioned. The
-bounded seams delivered so far:
+The write path is implemented behind the flag-off boot snapshot and **not enabled**:
+`EXTENSIONS_WRITE_PATH_INSTALLED` remains `false`, both flags remain default `false`, and the
+operator provisioned custody mount stays unprovisioned. What is still open is listed under
+"Remaining gates" (real helper-container fixtures, real quota/`EDQUOT` drill, independent
+review). The increments delivered so far:
 
 - `src/extensions/extensions-artifact.ts`: bounded streaming ZIP validator (central/local header
   and CRC checks, encryption/ZIP64/multidisk/method refusal, traversal/absolute/backslash/NUL,
@@ -569,7 +613,7 @@ bounded seams delivered so far:
   Real Docker invocation of the inspector image (built helper image + Pi container run) is NOT
   yet exercised: the runner is unit-tested with the Docker seam mocked, and the helper
   inspection mode is covered by Rust offline fixtures (`fs-helper/tests/inspect_fixture.rs`).
-- **Host custody intake/store/journal (increment 5, flag-off, NOT wired to any effect path):**
+- **Host custody intake/store/journal (increment 5, flag-off; wired into the effect path from increment 8):**
   `fs-helper/src/custody.rs` adds one-shot mode `custody <intake|verify|journal>` (same
   `minepanel-fs-helper` binary; no network, socket, DB or game mounts; requires uid:gid
   `1000:1000`). Every path is derived from validated canonical roots (`FS_CUSTODY_INBOX_ROOT`
@@ -598,8 +642,8 @@ bounded seams delivered so far:
   plus `<state>:/state:rw`, `verify`/`journal` only the state root) and writes one coarse
   audit row (`server.extension.result`, metadata `stage/verb/outcome/phase|reason`) with no
   digest, inode, path or byte count. It holds no SQL transaction or lock across the helper call
-  (one bounded read completes first), is not wired into the worker/effect path and returns
-  `WRITES_DISABLED` with zero DB/control-dir/Docker/audit work while the flags are off.
+  (one bounded read completes first), was wired into the worker/effect path in increment 8, and
+  returns `WRITES_DISABLED` with zero DB/control-dir/Docker/audit work while the flags are off.
 
 - **Prestart verifier and lifecycle wiring (increment 6, flag-off):** `fs-helper` `prestart`
   mode (one-shot, `1000:1000`, networkless, only the exact loader subtree `:ro` at `/loader`;
@@ -809,8 +853,50 @@ bounded seams delivered so far:
     binding to that exact operation attempt, the live refresh-session row and the 250 ms
     freshness window (`verifyPublishBoundary`); a refusal there is a proved no-change
     `FAILED` with the typed reason and zero Docker/FS effect. Operation reasons
-    `ARTIFACT_REJECTED` and `INSPECTOR_UNAVAILABLE` were added to the bounded reason set
-    (no migration: the column CHECK is a code regex).
+    `ARTIFACT_REJECTED`, `INSPECTOR_UNAVAILABLE` and (increment 2) `PROBE_UNAVAILABLE` were
+    added to the bounded reason set (no migration: the column CHECK is a code regex).
+
+- **Gate C increment 2 (flag-off: measured storage floors, operator docs sync):**
+  - **Host disk/inode and project-quota probe, implemented and enforced.** `fs-helper` gains
+    the `storage-probe` one-shot mode (`fs-helper/src/storage_probe.rs`) and the backend gains
+    the typed contract (`extensions-storage-probe.ts`) plus `ExtensionsStorageProbeService`.
+    The probe measures host `statvfs(3)` free bytes/inodes on the extension state filesystem
+    and walks the per-server private store plus the profile loader tree for used bytes,
+    inodes and top-level loader entries; the shared rule `evaluateExtensionStorageFloors`
+    applies the 512 MiB / 4,096 inode project quota (with the 16 MiB / 64 inode evidence
+    reserve) and the host floor `max(MIN_FREE_DISK_MB, 1 GiB)` / 1,024 free inodes.
+  - **Admission and effect enforcement.** Admission runs the probe after authorization,
+    replay, transition validation and (for update/remove/rollback) the D-8 proof, and before
+    its transaction: a measured failure is `422 InsufficientResources`, an unmeasurable
+    filesystem is `503 ExtensionUnavailable`, and neither writes an operation row, audit or
+    event. The effect path runs the probe in its quota step and feeds the real counters into
+    `evaluateExtensionResourceBudget`; a refusal settles a proved pre-effect `FAILED` with
+    `INSUFFICIENT_RESOURCES` or the new distinct `PROBE_UNAVAILABLE` reason (added to the
+    operation reasons and to the settleable dispatch refusals) and no custody/inspector/
+    publish/prestart helper runs.
+  - **Fail closed, never "assume ok".** A filesystem that cannot report its counters
+    (`files == 0` or zero fragment size), a failed `statvfs`, a missing loader tree, an
+    over-limit walk, a symlink/special entry, a container identity mismatch, a timeout or an
+    unreadable receipt are all typed refusals; `COUNTERS_UNSUPPORTED`/`STATFS_FAILED` map to
+    their own `COUNTERS_UNSUPPORTED` probe refusal and every other unmeasurable case is
+    `PROBE_UNAVAILABLE`.
+  - **Tests.** Rust unit tests in `storage_probe.rs` cover request parsing, the injectable
+    counters source (including the unsupported-filesystem and failed-`statvfs` cases), the
+    tree walk (bytes/inodes/top-level entries, symlink and entry-cap refusals), the
+    missing-`loader`/empty-store cases, exact receipt/refusal JSON and the `run_cli`
+    exit-code matrix (`0`/`1`/`2`). Backend unit coverage lives in
+    `extensions-storage-probe.spec.ts` (contract, receipt parsing, container identity proof,
+    the floor/quota decision matrix, the runner's refusal matrix and the
+    `MIN_FREE_DISK_MB` floor) plus new cases in `extensions-effect.spec.ts` and
+    `extensions-operations.service.spec.ts`; PG16 e2e adds the admission 422/503 refusal
+    (`extensions-gate-b-operations.e2e-spec.ts`) and the pre-effect effect refusal
+    (`extensions-gate-b-effect.e2e-spec.ts`), and every existing helper-sequence assertion
+    now includes the admission and effect probe containers.
+  - **Measured versus injectable-only.** Measured: the host counters are a real `statvfs(3)`
+    and the used bytes/inodes come from a real walk of the mounted roots in the helper. Not
+    measured / enable gate: a kernel-enforced ext4 project quota with byte and inode `EDQUOT`
+    (needs root/loop-mount quota setup), and any real Docker/Pi helper-container run — the
+    PG16 e2e mocks the Docker daemon and the helper container boundary.
 
 - **Real worker effect dispatch, projection, effect-start freshness and quotas (increment 8,
   flag-off):** `fs-helper` extends the `custody` mode with one bounded `publish` verb driven
@@ -837,25 +923,25 @@ bounded seams delivered so far:
   the DB-known subset (4 enrolled / 24 slots / 16 active JARs / 32 MiB JAR / 24 admitted
   operations per rolling day) and the effect path re-checks the DB-countable subset plus the
   host worker lane; refusals are pre-effect with zero helper/Docker calls. The 256
-  loader-entry ceiling is enforced by the prestart helper scan of the live loader directory,
-  and the project quota and host disk/inode floors are **not** measured by any backend probe
-  yet (`loaderEntries`, `projectUsed*` and `hostFree*` are passed at the floor; remaining
-  enable-gate item). With the flags off the effect path performs zero DB/control/Docker/helper
-  work. Tests: Rust `custody_publish_fixture.rs` (12 cases),
+  loader-entry ceiling is enforced by the prestart helper scan of the live loader directory.
+  Increment 8 itself passed `loaderEntries`, `projectUsed*` and `hostFree*` at the floor;
+  Gate C increment 2 (below) replaced that with the measured storage probe. With the flags off
+  the effect path performs zero DB/control/Docker/helper work. Tests: Rust
+  `custody_publish_fixture.rs` (12 cases),
   `extensions-effect.spec.ts`, PG16 `extensions-gate-b-effect.e2e-spec.ts` (real
   bootstrap/runtime roles; only the Docker daemon/helper container boundary is mocked).
 
-Not installed yet in Gate B (remaining blockers): the real-Docker/Pi helper container
-fixtures (custody publish, inspector, real prestart scan and D-8 verify-pair), the host /
-project filesystem probes for the design §4 disk and inode floors (no `statfs`/inode probe in
-the tree, so those ceilings are not enforced yet), and the focused re-review of the increment
-12 intake/publish fixes. Gate C increment 1 (above) is implemented flag-off with unit and
-PG16 e2e coverage; the remaining Gate C items (host disk/inode and project quota probes,
-real Docker/Pi fixtures of the wired pipeline, operator/route doc sync and the independent
-gate review) are still open and not claimed. The durable operator drain,
-the `extensions-maintenance` command/de-enrollment/tombstone flow (increment 9), the
-gated long-lived `extensions-worker` process with its loop/bounds/single-instance/shutdown
-and error/timeout/leak sentinel coverage (increment 10), the PG17 e2e evidence plus real
+Not installed yet after Gate B + Gate C increments 1–2 (remaining, not claimed): the
+real-Docker/Pi helper container fixtures for the wired pipeline (custody intake/publish,
+inspector, real prestart scan, D-8 verify-pair and the storage probe), a real kernel-enforced
+ext4 project-quota / `EDQUOT` drill (needs root/loop-mount quota setup), and the independent
+gate review. Gate C increments 1 and 2 (above) are implemented flag-off with unit and PG16 e2e
+coverage; the storage probe now measures the design §4 host disk/inode floor and the project
+quota at admission and at the effect boundary, but its own real helper-container and
+quota-volume evidence is still open. The durable operator drain, the
+`extensions-maintenance` command/de-enrollment/tombstone flow (increment 9), the gated
+long-lived `extensions-worker` process with its loop/bounds/single-instance/shutdown and
+error/timeout/leak sentinel coverage (increment 10), the PG17 e2e evidence plus real
 helper-lock coexistence drill (increment 11) and the independent-review fixes (increment 12)
 are implemented flag-off.
 
@@ -1032,19 +1118,23 @@ enablement; never place the URL in a command line.
 ## Remaining gates (not started here)
 
 - **Gate B:** flag-off write path — remaining work: real-Docker helper fixtures (inspector,
-  custody publish, prestart scan and D-8 verify-pair) and independent Argus review.
-  Operations admission (increment 2), the service-level
+  custody publish, prestart scan, D-8 verify-pair and the storage probe) and the independent
+  Argus review. Operations admission (increment 2), the service-level
   worker/dispatch/drain/watchdog enforcement (increment 3), the prestart verifier wiring
   (increment 6), the D-8 pair receipt + verification/checkpoint/rollback transitions
   (increment 7), the real worker effect dispatch with inventory projection, effect-start
   freshness and quota ceilings (increment 8), the operator `extensions-maintenance` command
   with its durable out-of-process drain (increment 9), the gated long-lived
-  `extensions-worker` process with error/timeout/leak sentinel coverage (increment 10) and
-  the PG17 e2e evidence plus real helper-lock coexistence drill (increment 11) are
-  implemented behind the flag-off boot snapshot and do not complete Gate B.
+  `extensions-worker` process with error/timeout/leak sentinel coverage (increment 10), the
+  PG17 e2e evidence plus real helper-lock coexistence drill (increment 11) and Gate C
+  increments 1–2 (inspector gate, sealed rollback, predecessor receipt, effect-boundary
+  authorization, measured storage floors) are implemented behind the flag-off boot snapshot
+  and do not by themselves complete Gate B.
 - **Gate C:** controlled integration on disposable real Docker with exact digests, Caddy/TLS,
-  backup/restore refusal and quarantined recovery drills, EDQUOT/same-FS probes, crash/restart
-  behavior.
+  backup/restore refusal and quarantined recovery drills, EDQUOT/same-FS probes (the
+  kernel-enforced project-quota and byte/inode `EDQUOT` drill is still open; the storage probe
+  measures usage and host free counters in-helper), crash/restart behavior, and the real
+  helper-container fixtures of the wired pipeline.
 - **Gate D:** operational/activation gates, host routing and isolation proof, load/soak
   measurements and explicit owner approval. Keep both flags `false` and the custody mount
   absent until then.

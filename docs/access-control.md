@@ -220,28 +220,45 @@ feature job; `/api/info` exposes `capabilities.identity.offlinePlayerUuidLinking
 to Item 12 and Swagger lists the routes only with the master flag on. Full contract, errors,
 persistence, evidence, budgets and runbooks: [docs/offline-player-uuid-linking.md](./offline-player-uuid-linking.md).
 
-## Extensions (Item 14, Gate A flag-off)
+## Extensions (Item 14, flag-off)
 
 Item 14 plugin/mod management is behind boot-only `SERVER_EXTENSIONS_ENABLED=false` and
 `SERVER_EXTENSIONS_WRITES_ENABLED=false` (exact `true`/`false`; invalid disables with a static
-warning). Gate A installs the flag-off contract only: schema/grants, host custody reader,
-pre-parser ingress, ADMIN-only read routes and reciprocal fences. Gate B increment 2 adds the
-flag-gated `POST /api/servers/:id/extensions/operations` admission code behind the boot snapshot;
-`EXTENSIONS_WRITE_PATH_INSTALLED=false` keeps effective writes disabled in shipped config, so no
-effective write path/intake/worker/enrollment exists and every mutation shape is still a bodyless
-`no-store` `404` even if the writes flag is requested. When a test snapshot enables the write path,
-the mutation route additionally requires a live matching refresh cookie (`RefreshSessionVerifier`,
+warning). Gate A installs the flag-off contract: schema/grants, host custody reader, pre-parser
+ingress, ADMIN-only read routes and reciprocal fences. Gate B implements the flag-off write path
+behind the boot snapshot: `POST /api/servers/:id/extensions/operations` admission, the
+worker/effect state machine, networkless inspector/custody/prestart/D-8 helper boundaries, the
+operator `extensions-maintenance` command and the `extensions-worker` process; Gate C
+increment 1 wires the mandatory inspector gate, sealed-checkpoint rollback, the preserved
+predecessor receipt and the effect-boundary authorization check; Gate C increment 2 adds the
+measured design §4 storage floors. `EXTENSIONS_WRITE_PATH_INSTALLED=false` keeps effective
+writes disabled in shipped config, so no effective write path/enrollment exists and every
+mutation shape is still a bodyless `no-store` `404` even if the writes flag is requested.
+
+Authorization is **ADMIN only**, even for reads and mutations, with the existing DB-current
+ACTIVE/non-recovery authority and shared visibility ordering (`queryCallerPolicySnapshot`, no
+MOD permission): hidden/absent/`CREATING` targets share `404`, visible non-ADMIN is `403`,
+missing auth `401`. `PLUGIN_MANAGEMENT` (existing MOD permission) is inert for these routes, as
+are ownership, roles, server access rows, native privileges, lifecycle, RCON and file-manager
+grants; no later delegation is implied. When a test snapshot enables the write path, the
+mutation route additionally requires a live matching refresh cookie (`RefreshSessionVerifier`,
 invalid/expired → `401`) before DB-fresh ADMIN/visibility and canonical UUID `Idempotency-Key` /
 strong `If-Match` admission; authorization ordering remains hidden/absent `404` before non-ADMIN
 `403` and the same transaction records `server.extension.intent` + `operation.changed`.
 
-Authorization is **ADMIN only**, even for reads, with the existing DB-current ACTIVE/non-recovery
-authority and shared visibility ordering (`queryCallerPolicySnapshot`, no MOD permission):
-hidden/absent/`CREATING` targets share `404`, visible non-ADMIN is `403`, missing auth `401`.
-`PLUGIN_MANAGEMENT` (existing MOD permission) is inert for these routes, as are ownership, roles,
-server access rows, native privileges, lifecycle, RCON and file-manager grants; no later
-delegation is implied. `GET /api/servers/:id/extensions` returns only the bounded committed
-inventory and approved release projections (no digest/path/source), and
+The effect boundary re-checks that authority: the dispatch authorization record must be at most
+250 ms old at the effect start and again immediately before the publish helper container is
+created, and the admission's live `refresh_tokens` row is re-read there — a delayed dispatch
+refuses `CATALOG_STALE`, a revoked/expired session refuses `AUTHORITY_LOST`, both as proved
+pre-effect `FAILED` settlements with zero Docker/FS effect. Role, session or catalog changes
+after dispatch do not cancel an already-started effect. The design §4 storage gate is also a
+refusal before any write: a measured host floor or project-quota failure refuses admission
+`422 InsufficientResources`, and an unmeasurable filesystem (unsupported counters, missing
+helper/mounts, invalid receipt) refuses `503 ExtensionUnavailable`; nothing is persisted and no
+audit/event row is written for either refusal.
+
+`GET /api/servers/:id/extensions` returns only the bounded committed inventory and approved
+release projections (no digest/path/source), and
 `GET /api/servers/:id/extensions/operations/:operationId` is same-server and same-actor only
 (no admin browse/recovery). The `/api/servers/:id/extensions` subtree is intercepted before body
 parsers/auth/throttle/DB/Docker; while master is off it is a uniform bodyless `no-store` `404`
@@ -252,10 +269,13 @@ Reciprocal fences block conflicting work on an active extension operation (lifec
 restart, restore-owned start, manual/scheduled backup, restore, file enrollment/create/delete,
 RCON reserve/start, reconciliation, delete) and restore/file/delete refuse any enrolled target or
 host/DB mismatch; a `retired` host tombstone plus `server.extension.resolve` (`kind: 'retire'`)
-audit is required for server delete. Enrolled+active targets fail closed `503` until Gate B adds
-the prestart verifier. Positively unenrolled targets keep their existing behavior apart from
-bounded enrollment lookups. Full Gate A contract, flags, custody layout, ingress/limits, proof
-seams and remaining Gates B–D: [docs/extensions.md](./extensions.md).
+audit is required for server delete. Enrolled targets run the real prestart verifier at
+start/restart (hoisted preflight before the stop, stopped-tree scan after it, final
+host/catalog/Docker/authority recheck before Docker start) with typed refusal codes; custody
+holds, non-active records and host/DB disagreement still refuse fail-closed even with the
+extension flags off. Positively unenrolled targets keep their existing behavior apart from
+bounded enrollment lookups. Full contract, flags, custody layout, ingress/limits, proof seams
+and remaining Gates B–D: [docs/extensions.md](./extensions.md).
 
 ---
 

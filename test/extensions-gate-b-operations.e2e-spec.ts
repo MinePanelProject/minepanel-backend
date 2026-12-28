@@ -1083,6 +1083,7 @@ describe('Item 14 Gate B operation admission (PostgreSQL 16 e2e, runtime roles)'
       return Number(rows[0]?.count ?? 0);
     };
     const auditsBefore = await auditCount();
+    const helperBefore = writesOnApp.helperCommands().length;
     writesOnApp.app.get(ExtensionsReadBudget).reset();
     writesOnApp.probeState.receipt = { projectUsedBytes: 512 * 1024 * 1024 };
     const quota = await postOperation(writesOnApp.app, {
@@ -1092,7 +1093,7 @@ describe('Item 14 Gate B operation admission (PostgreSQL 16 e2e, runtime roles)'
     expect(quota.status).toBe(422);
     expect(quota.body).toMatchObject({ statusCode: 422, error: 'InsufficientResources' });
     expect(quota.body.requestId).toEqual(expect.any(String));
-    expect(writesOnApp.helperCommands()).toEqual(['storage-probe']);
+    expect(writesOnApp.helperCommands().slice(helperBefore)).toEqual(['storage-probe']);
     writesOnApp.probeState.receipt = null;
 
     writesOnApp.app.get(ExtensionsReadBudget).reset();
@@ -1103,7 +1104,10 @@ describe('Item 14 Gate B operation admission (PostgreSQL 16 e2e, runtime roles)'
     });
     expect(unmeasurable.status).toBe(503);
     expect(unmeasurable.body).toMatchObject({ statusCode: 503, error: 'ExtensionUnavailable' });
-    expect(writesOnApp.helperCommands()).toEqual(['storage-probe', 'storage-probe']);
+    expect(writesOnApp.helperCommands().slice(helperBefore)).toEqual([
+      'storage-probe',
+      'storage-probe',
+    ]);
     writesOnApp.probeState.refusal = null;
 
     // Both refusals are pre-admission: no operation row and no new audit row.
