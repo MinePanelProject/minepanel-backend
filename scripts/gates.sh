@@ -17,7 +17,7 @@ GATES_SELF="$0"
 _tmp="$(mktemp "${TMPDIR:-/tmp}/gates-py.XXXXXX")" || { echo '{"outcome":"harness_error","refusal_reason":"tmp_failed"}'; exit 70; }
 awk 'BEGIN{on=0} /^: <<.__GATES_PY__.$/{on=1;next} /^__GATES_PY__$/{on=0} on{print}' "$0" > "$_tmp" || exit 70
 : <<'__GATES_PY__'
-import os, sys, json, subprocess, fnmatch, datetime, hashlib, glob, shutil, tempfile, shlex, posixpath, atexit, re
+import os, sys, json, subprocess, fnmatch, datetime, hashlib, glob, shutil, tempfile, shlex, posixpath, atexit, re, errno
 
 GATE_MODES = ("unit", "rust", "e2e")
 FLAG_KEYS = ("mode", "target", "dispatch-base", "expect", "red", "tier", "workdir", "file",
@@ -143,6 +143,107 @@ def boundary_covers(boundaries, path):
     return False
 
 
+def valid_bare_name(s):
+    return isinstance(s, str) and re.match(r"^[A-Za-z0-9_.-]+$", s) is not None
+
+
+def witness_argv_check(conf, tc):
+    """Constrained typed argv schema for a witness recipe: frozen runner prefix, declared flags
+    only, placeholders only, declared helpers only, no shell objects or absolute operands."""
+    runner = tc["runner"]
+    bins = set(tc["bins"])
+    flags = set(tc.get("flags") or [])
+    helpers = set(tc.get("helpers") or [])
+    cfg = tc.get("config")
+
+    def check_lifecycle(argv, label):
+        if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
+            return "witness_%s_argv" % label
+        if argv[0] not in bins:
+            return "witness_%s_bin:%s" % (label, argv[0])
+        for t in argv[1:]:
+            if t in ("start", "stop") or re.match(r"^\{[a-z_]+\}$", t):
+                continue
+            if t.startswith("/") or t.startswith("-") or not valid_rel_path(t):
+                return "witness_%s_arg:%s" % (label, t)
+            if t not in helpers:
+                return "witness_%s_undeclared:%s" % (label, t)
+        return None
+
+    cmd = conf.get("command")
+    if isinstance(cmd, dict) or not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x for x in cmd):
+        return "witness_command_argv"
+    if cmd[:len(runner)] != runner:
+        return "witness_command_runner"
+    i = len(runner)
+    while i < len(cmd):
+        t = cmd[i]
+        if t in ("{file}", "{json}"):
+            i += 1
+            continue
+        if t.startswith("--"):
+            if t not in flags:
+                return "witness_command_flag:" + t
+            if t == "--config":
+                if i + 1 >= len(cmd):
+                    return "witness_command_arg:" + t
+                v = cmd[i + 1]
+                norm = v[2:] if v.startswith("./") else v
+                if cfg is None or norm != cfg:
+                    return "witness_command_config:" + v
+                i += 2
+                continue
+            if t == "--outputFile":
+                if i + 1 >= len(cmd) or cmd[i + 1] != "{json}":
+                    return "witness_command_arg:" + t
+                i += 2
+                continue
+            i += 1
+            continue
+        return "witness_command_arg:" + t
+    for key in ("setup", "teardown"):
+        for argv in conf.get(key) or []:
+            err = check_lifecycle(argv, key)
+            if err:
+                return err
+    return None
+
+
+def validate_witness_toolchain(doc):
+    tc = doc.get("witness_toolchain")
+    if not isinstance(tc, dict):
+        return "witness_toolchain"
+    if set(tc) - {"bins", "runner", "lockfiles", "config", "helpers", "flags"} or not {"bins", "runner", "lockfiles"} <= set(tc):
+        return "witness_toolchain_keys"
+    bins, runner, lockfiles = tc.get("bins"), tc.get("runner"), tc.get("lockfiles")
+    if not isinstance(bins, list) or not bins or not all(valid_bare_name(b) for b in bins):
+        return "witness_toolchain_bins"
+    if (not isinstance(runner, list) or not runner or not all(isinstance(x, str) and x for x in runner)
+            or runner[0] not in bins):
+        return "witness_toolchain_runner"
+    if not isinstance(lockfiles, list) or not lockfiles or not all(valid_rel_path(x) for x in lockfiles):
+        return "witness_toolchain_lockfiles"
+    fep = doc.get("witness_exec_paths") or []
+    if not set(lockfiles) <= set(fep):
+        return "witness_toolchain_lockfiles_not_pinned"
+    if not all(isinstance(x, str) and x for x in (tc.get("helpers") or [])):
+        return "witness_toolchain_helpers"
+    for h in tc.get("helpers") or []:
+        if not valid_rel_path(h) or h not in fep:
+            return "witness_toolchain_helpers"
+    cfg = tc.get("config")
+    if cfg is not None and (not valid_rel_path(cfg) or cfg not in lockfiles):
+        return "witness_toolchain_config"
+    for f in tc.get("flags") or []:
+        if not isinstance(f, str) or not re.match(r"^--[A-Za-z0-9][A-Za-z0-9_-]*$", f):
+            return "witness_toolchain_flags"
+    modes = doc.get("modes") if isinstance(doc.get("modes"), dict) else {}
+    wc = modes.get("witness")
+    if not isinstance(wc, dict):
+        return "witness_mode_missing"
+    return witness_argv_check(wc, tc)
+
+
 def validate_adapter(doc):
     if not isinstance(doc, dict):
         return "adapter_not_object"
@@ -154,19 +255,20 @@ def validate_adapter(doc):
             return "boundary_paths_incomplete"
     wsp = doc.get("witness_side_paths")
     if (not isinstance(wsp, list) or not wsp
-            or not all(isinstance(x, str) and x and not x.startswith("/") and ".." not in x.split("/")
-                       and not any(c in x for c in "*?[") for x in wsp)):
+            or not all(valid_rel_path(x) and not any(c in x for c in "*?[") for x in wsp)):
         return "witness_side_paths"
     for p in wsp:
         if not boundary_covers(bp, p):
             return "witness_side_paths_not_boundary:" + p
     fep = doc.get("witness_exec_paths")
-    if (not isinstance(fep, list) or not fep
-            or not all(isinstance(x, str) and x and not x.startswith("/") and ".." not in x.split("/") for x in fep)):
+    if not isinstance(fep, list) or not fep or not all(valid_rel_path(x) for x in fep):
         return "witness_exec_paths"
     for req in ("scripts/gates.sh", "pipeline.adapter.json"):
         if req not in fep:
             return "witness_exec_paths_incomplete"
+    werr = validate_witness_toolchain(doc)
+    if werr:
+        return werr
     # single immutable image: every docker_image pin and the mem probe must agree on one digest ref
     modes = doc.get("modes") if isinstance(doc.get("modes"), dict) else {}
     images = set()
@@ -309,19 +411,55 @@ def resolve_invocation(flags, argv):
     return rewrite_sha_args(argv, mapping), None
 
 
+WITNESS_CONFIG_CHAIN_KEYS = ("globalSetup", "globalTeardown", "testEnvironment", "setupFiles",
+                             "setupFilesAfterEnv", "transform", "testRunner", "resolver",
+                             "snapshotResolver")
+
+
+def config_chain_values(cdoc, base):
+    """Yield (kind, value) for every file/module reachable from a jest config: 'path' for an
+    explicit file path, 'module' for a bare module specifier (resolved + hashed by runner identity)."""
+    for key in WITNESS_CONFIG_CHAIN_KEYS:
+        v = cdoc.get(key)
+        if isinstance(v, str):
+            v = [v]
+        elif isinstance(v, dict):
+            v = list(v.values())
+        elif not isinstance(v, list):
+            continue
+        for item in v:
+            if not isinstance(item, str) or not item:
+                continue
+            if "<rootDir>" in item:
+                item = item.replace("<rootDir>/", "").replace("<rootDir>", ".")
+                item = posixpath.normpath(posixpath.join(base, item)) if base else posixpath.normpath(item)
+            if "/" in item or item.startswith(".") or item.endswith((".js", ".cjs", ".mjs", ".ts", ".json")):
+                yield "path", item
+            else:
+                yield "module", item
+
+
 def witness_recipe_check(repo, red_sha, adapter):
-    """Bind witness comparability to the actual resolved red recipe: every tracked file the recipe
-    invokes (setup/teardown/command, config chain, runner deps) must be declared and tracked at red."""
+    """Bind witness comparability to the actual resolved red recipe and declared toolchain:
+    declared exec paths and lockfiles are tracked at red; every path operand of the typed witness
+    argv, every config-chain file and every helper is a declared tracked file; unknown, absolute
+    or undeclared operands are refused before any child runs."""
+    tc = adapter.get("witness_toolchain") or {}
     declared = list(adapter.get("witness_exec_paths") or []) + list(adapter.get("witness_side_paths") or [])
+    allowed = list(declared) + list(tc.get("helpers") or [])
+    if tc.get("config"):
+        allowed.append(tc["config"])
+    runner_tokens = {t[2:] if t.startswith("./") else t for t in (tc.get("runner") or []) if "/" in t}
+    bin_tokens = set(tc.get("bins") or [])
 
     def covered(path):
-        return any(path == d or path.startswith(d + "/") for d in declared)
+        return path in runner_tokens or any(path == d or path.startswith(d + "/") for d in allowed)
 
     def tracked(path):
         rc, _, _ = git(repo, "cat-file", "-e", f"{red_sha}:{path}")
         return rc == 0
 
-    for p in adapter.get("witness_exec_paths") or []:
+    for p in list(adapter.get("witness_exec_paths") or []) + list(tc.get("lockfiles") or []):
         if not tracked(p):
             return "witness_exec_missing_at_red:" + p
     m = (adapter.get("modes") or {}).get("witness") or {}
@@ -343,52 +481,129 @@ def witness_recipe_check(repo, red_sha, adapter):
             collect(c)
     if m.get("command") is not None:
         collect(m.get("command"))
-    uses_runner = False
-    config_tok = None
-    prev = ""
     for t in tokens:
-        if prev == "--config":
-            config_tok = t
-        prev = t
-        if t.startswith("{") or t.startswith("-") or t.startswith("/"):
+        if t.startswith("{") or t.startswith("-") or t in ("start", "stop"):
             continue
         cand = t[2:] if t.startswith("./") else t
-        if not cand:
+        if not cand or cand in runner_tokens:
             continue
-        if cand.startswith("node_modules/"):
-            uses_runner = True
-            continue
+        if cand.startswith("/"):
+            return "witness_recipe_absolute:" + cand
         path_like = "/" in cand or cand.endswith((".sh", ".json", ".mjs", ".cjs", ".js", ".ts", ".py"))
         if not path_like:
+            if cand in bin_tokens:
+                continue
+            return "witness_recipe_unresolved:" + cand
+        if covered(cand):
+            if not tracked(cand):
+                return "witness_recipe_unresolved:" + cand
             continue
-        if tracked(cand) and not covered(cand):
+        if tracked(cand):
             return "witness_recipe_undeclared:" + cand
-    if config_tok:
-        cfg = config_tok[2:] if config_tok.startswith("./") else config_tok
-        if tracked(cfg):
-            if not covered(cfg):
-                return "witness_recipe_undeclared:" + cfg
-            rc, raw, _ = git_bytes(repo, "cat-file", "blob", f"{red_sha}:{cfg}")
-            try:
-                cdoc = json.loads(raw.decode("utf-8"))
-            except Exception:
-                return "witness_config_unreadable:" + cfg
-            base = posixpath.dirname(cfg)
-            for key in ("globalSetup", "globalTeardown", "testEnvironment"):
-                v = cdoc.get(key)
-                if not isinstance(v, str):
-                    continue
-                if "<rootDir>" in v:
-                    v = posixpath.normpath(v.replace("<rootDir>", base or "."))
-                if not valid_rel_path(v):
-                    return "witness_config_path:" + str(v)
-                if tracked(v) and not covered(v):
-                    return "witness_recipe_undeclared:" + v
-    if uses_runner:
-        for dep in ("package.json", "bun.lock", "tsconfig.json"):
-            if tracked(dep) and dep not in (adapter.get("witness_exec_paths") or []):
-                return "witness_runner_dep_unpinned:" + dep
+        return "witness_recipe_unresolved:" + cand
+    cfg = tc.get("config")
+    if cfg:
+        rc, raw, _ = git_bytes(repo, "cat-file", "blob", f"{red_sha}:{cfg}")
+        if rc != 0:
+            return "witness_exec_missing_at_red:" + cfg
+        try:
+            cdoc = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return "witness_config_unreadable:" + cfg
+        base = posixpath.dirname(cfg)
+        for kind, val in config_chain_values(cdoc, base):
+            if kind == "module":
+                continue
+            if not valid_rel_path(val):
+                return "witness_config_path:" + str(val)
+            if not covered(val):
+                return "witness_recipe_undeclared:" + val
+            if not tracked(val):
+                return "witness_recipe_unresolved:" + val
     return None
+
+
+def compute_runner_identity(wt, adapter):
+    """Actual installed runner/transform identity for one side: hashes the real runner file bytes
+    under the worktree, the toolchain binary version, and every configured transform module. Two
+    sides with identical lockfiles but different installed runners yield different identities."""
+    tc = adapter.get("witness_toolchain") or {}
+    wt_real = os.path.realpath(wt)
+    ident = {"runner": list(tc.get("runner") or [])}
+    for tok in tc.get("runner") or []:
+        if "/" in tok:
+            p = os.path.join(wt, tok)
+            rp = os.path.realpath(p)
+            if not rp.startswith(wt_real + os.sep):
+                raise Refusal(70, "witness_runner_outside_worktree")
+            if not os.path.isfile(rp):
+                raise Refusal(70, "witness_runner_absent:" + tok)
+            with open(rp, "rb") as fh:
+                data = fh.read()
+            ident["runner_path"] = tok
+            ident["runner_sha256"] = sha256_bytes(data)
+    if not ident.get("runner_sha256"):
+        raise Refusal(70, "witness_runner_unidentified")
+    version = None
+    d = os.path.dirname(os.path.join(wt, ident["runner_path"]))
+    while d and os.path.realpath(d) != wt_real and os.path.realpath(d).startswith(wt_real + os.sep):
+        pj = os.path.join(d, "package.json")
+        if os.path.isfile(pj):
+            try:
+                version = json.load(open(pj)).get("version")
+            except Exception:
+                version = None
+            break
+        d = os.path.dirname(d)
+    ident["runner_version"] = version
+    ident["node_version"] = None
+    if tc.get("runner") and tc["runner"][0] == "node":
+        try:
+            p = subprocess.run(["node", "--version"], capture_output=True, text=True, timeout=20)
+        except Exception:
+            raise Refusal(70, "witness_node_unavailable")
+        if p.returncode != 0:
+            raise Refusal(70, "witness_node_unavailable")
+        ident["node_version"] = p.stdout.strip()
+    transforms = {}
+    cfg = tc.get("config")
+    if cfg:
+        try:
+            cdoc = json.loads(open(os.path.join(wt, cfg)).read())
+        except Exception:
+            raise Refusal(70, "witness_config_unreadable:" + cfg)
+        tr = cdoc.get("transform")
+        if isinstance(tr, dict):
+            for pat, spec in tr.items():
+                if not isinstance(spec, str) or not spec:
+                    raise Refusal(70, "witness_transform_unresolved:" + str(spec))
+                name = spec[2:] if spec.startswith("./") else spec
+                if name.startswith("<rootDir>/"):
+                    name = name[len("<rootDir>/"):]
+                if "/" in name or name.endswith((".js", ".cjs", ".mjs", ".ts")):
+                    fp = os.path.realpath(os.path.join(wt, name))
+                    if not fp.startswith(wt_real + os.sep) or not os.path.isfile(fp):
+                        raise Refusal(70, "witness_transform_unresolved:" + spec)
+                    transforms[name] = {"path": name, "sha256": sha256_bytes(open(fp, "rb").read())}
+                    continue
+                mod_dir = os.path.realpath(os.path.join(wt, "node_modules", name))
+                pj = os.path.join(mod_dir, "package.json")
+                if not mod_dir.startswith(wt_real + os.sep) or not os.path.isfile(pj):
+                    raise Refusal(70, "witness_transform_unresolved:" + spec)
+                try:
+                    pd = json.load(open(pj))
+                except Exception:
+                    raise Refusal(70, "witness_transform_unresolved:" + spec)
+                main = pd.get("main") or "index.js"
+                cands = [os.path.join(mod_dir, main), os.path.join(mod_dir, main) + ".js",
+                         os.path.join(mod_dir, main, "index.js"), pj]
+                target = next((c for c in cands if os.path.isfile(c)), None)
+                if target is None:
+                    raise Refusal(70, "witness_transform_unresolved:" + spec)
+                transforms[name] = {"version": pd.get("version"),
+                                   "sha256": sha256_bytes(open(target, "rb").read())}
+    ident["transforms"] = transforms
+    return ident
 
 
 def preflight(flags):
@@ -435,11 +650,19 @@ def preflight(flags):
     guards = {os.path.realpath(repo), os.path.realpath(wt)}
     if os.path.basename(common) == ".git":
         guards.add(os.path.realpath(os.path.dirname(common)))
-    rc, wtl, _ = git(repo, "worktree", "list", "--porcelain")
-    if rc == 0:
-        for line in wtl.splitlines():
-            if line.startswith("worktree "):
-                guards.add(os.path.realpath(line[len("worktree "):]))
+    rc, wtl_z, _ = git_bytes(repo, "worktree", "list", "--porcelain", "-z")
+    if rc != 0:
+        raise Refusal(70, "worktree_list_failed")
+    wt_seen = 0
+    for ent in wtl_z.split(b"\0"):
+        if ent.startswith(b"worktree "):
+            wp = ent[len(b"worktree "):].decode("utf-8", "surrogateescape")
+            if not wp:
+                raise Refusal(70, "worktree_list_failed")
+            wt_seen += 1
+            guards.add(os.path.realpath(wp))
+    if wt_seen == 0:
+        raise Refusal(70, "worktree_list_failed")
     ev_root_real = os.path.realpath(ev_root)
     for g in guards:
         if ev_root_real == g or ev_root_real.startswith(g + os.sep):
@@ -480,13 +703,24 @@ def preflight(flags):
     if side_invalid:
         raise Refusal(82, "base_not_ancestor")
     witness_blob = None
+    red_harness_blob = None
+    red_harness_sha256 = None
     if mode == "witness":
         rc, red_chk, _ = git(repo, "rev-parse", "--verify", f"{red_full}^{{commit}}")
         if rc != 0 or red_chk != red_full:
             raise Refusal(82, "base_not_ancestor")
-        rc, _, _ = git(repo, "cat-file", "-e", f"{red_full}:scripts/gates.sh")
-        if rc != 0:
+        # the red harness must be a real regular-file blob whose raw bytes match its recorded id
+        rent = tree_entry(repo, red_full, "scripts/gates.sh")
+        if not rent or rent[1] != "blob" or rent[0] not in ("100644", "100755"):
             raise Refusal(70, "missing_red_harness")
+        rh_tmp, rh_blob, rh_sha = materialize_blob(repo, f"{red_full}:scripts/gates.sh")
+        if rh_tmp is None:
+            raise Refusal(70, "missing_red_harness" if rh_blob == "missing" else "red_harness_blob_mismatch")
+        try:
+            os.unlink(rh_tmp)
+        except OSError:
+            pass
+        red_harness_blob, red_harness_sha256 = rh_blob, rh_sha
         check_shas = [(side_full, True)]
         if flags.get("witness-side") == "green":
             check_shas.append((red_full, False))
@@ -558,6 +792,8 @@ def preflight(flags):
     return {"repo": repo, "repo_name": repo_name, "wt": wt, "db": db, "side": side_full,
             "expect": expect_full, "red": red_full, "head": head, "tier": flags["tier"],
             "witness_blob": witness_blob,
+            "red_harness_blob": red_harness_blob, "red_harness_sha256": red_harness_sha256,
+            "run_comps": (repo_name, inc, side_full, rid),
             "base_adapter": base_adapter, "adapter": exec_adapter,
             "base_adapter_bytes": pins["adapter"][1], "base_harness_bytes": base_harness_b,
             "base_harness_blob": pins["harness"][0], "base_harness_sha256": sha256_bytes(base_harness_b),
@@ -685,7 +921,11 @@ def check_requires(ctx, mconf):
             if not caps.get("docker"):
                 missing.append(r)
                 continue
-            p = subprocess.run(["docker", "image", "inspect", ref], capture_output=True)
+            try:
+                p = subprocess.run(["docker", "image", "inspect", ref], capture_output=True, timeout=30)
+            except Exception:
+                missing.append(r)
+                continue
             if p.returncode != 0:
                 missing.append(r)
         elif not caps.get(r, False):
@@ -707,6 +947,14 @@ def run_lifecycle(flags, ctx, logf, record, mconf, body):
     missing = check_requires(ctx, mconf)
     record["capabilities"] = {k: v for k, v in ctx["caps"].items()}
     record["mem_cgroup_probe"] = ctx["caps"].get("mem_cgroup_probe")
+    pins = [r.split(":", 1)[1] for r in (mconf.get("requires") or [])
+            if isinstance(r, str) and r.startswith("docker_image:")]
+    record["capability_probe"] = {
+        "mem_cgroup_image": (ctx.get("adapter") or {}).get("mem_probe_image"),
+        "mem_cgroup_limit_bytes": 64 * 1024 * 1024,
+        "mem_cgroup_result": ctx["caps"].get("mem_cgroup_probe"),
+        "docker_image_pins": pins,
+    }
     if missing:
         record["outcome"] = "harness_error"
         record["refusal_reason"] = "missing_capability:" + ",".join(missing)
@@ -717,8 +965,6 @@ def run_lifecycle(flags, ctx, logf, record, mconf, body):
     env["GATES_OWNER"] = ctx["rid"]
     env["GATES_RUN_ID"] = ctx["rid"]
     env["GATES_STATE_FILE"] = ctx.get("state_path", "")
-    pins = [r.split(":", 1)[1] for r in (mconf.get("requires") or [])
-            if isinstance(r, str) and r.startswith("docker_image:")]
     if pins:
         env["GATES_PG_IMAGE_PIN"] = pins[0]
     ctx["mode_env"] = env
@@ -935,7 +1181,7 @@ def do_witness(flags, ctx, logf, record):
     msgs = res.get("failureMessages")
     first = msgs[0].splitlines()[0] if msgs and msgs[0].splitlines() else ""
     record["fullName"] = full
-    record["witness_first_line"] = first[:200]
+    record["witness_first_line"] = first
     prefix = flags["expect-failure"][1:]
     side = flags["witness-side"]
     if side == "red":
@@ -1157,16 +1403,77 @@ def run_red_harness(argv, flags):
             pass
 
 
-def ensure_run_dir(ctx):
-    parent = os.path.dirname(ctx["run_dir"])
+def reserve_run_dir(ctx):
+    """Reserve the per-run evidence directory with exclusive mkdir while holding OS directory
+    handles: every component is opened or created via dir_fd with O_NOFOLLOW, so a parent replaced
+    by a symlink after validation cannot redirect a later write outside the checked root.
+    Returns (code, fds): 85 = already exists, 70 = structural failure (ctx['reserve_reason'])."""
+    comps = list(ctx["run_comps"])
+    fds = []
+
+    def close_all():
+        for f in fds:
+            try:
+                os.close(f)
+            except OSError:
+                pass
+
     try:
-        os.makedirs(parent, exist_ok=True)
-        os.mkdir(ctx["run_dir"], 0o755)
-    except FileExistsError:
-        return 85
+        root = ctx["ev_root"]
+        try:
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            parent = os.path.dirname(root)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            os.mkdir(root, 0o755)
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as e:
+            ctx["reserve_reason"] = "evidence_path_symlink" if e.errno in (errno.ELOOP, errno.ENOTDIR) else "evidence_io_failed"
+            return 70, []
+        fds.append(fd)
+        for i, comp in enumerate(comps):
+            last = i == len(comps) - 1
+            try:
+                nfd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                if last:
+                    close_all()
+                    return 85, []
+            except FileNotFoundError:
+                try:
+                    os.mkdir(comp, 0o755, dir_fd=fd)
+                except FileExistsError:
+                    if last:
+                        close_all()
+                        return 85, []
+                except OSError:
+                    close_all()
+                    ctx["reserve_reason"] = "evidence_io_failed"
+                    return 70, []
+                try:
+                    nfd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                except OSError as e:
+                    close_all()
+                    ctx["reserve_reason"] = "evidence_path_symlink" if e.errno in (errno.ELOOP, errno.ENOTDIR) else "evidence_io_failed"
+                    return 70, []
+            except OSError as e:
+                close_all()
+                ctx["reserve_reason"] = "evidence_path_symlink" if e.errno in (errno.ELOOP, errno.ENOTDIR) else "evidence_io_failed"
+                return 70, []
+            fds.append(nfd)
+            fd = nfd
+        ctx["run_fds"] = fds
+        return 0, fds
     except OSError:
-        return 70
-    return 0
+        close_all()
+        ctx["reserve_reason"] = "evidence_io_failed"
+        return 70, []
+
+
+def open_run_file(ctx, name):
+    """Exclusive, no-symlink file creation inside the held run directory handle."""
+    return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644,
+                   dir_fd=ctx["run_fds"][-1])
 
 
 def run_harness(flags, json_out, rest):
@@ -1184,13 +1491,13 @@ def run_harness(flags, json_out, rest):
         print(json.dumps(record))
         return r.code
 
-    rc_dir = ensure_run_dir(ctx)
+    rc_dir, run_fds = reserve_run_dir(ctx)
     if rc_dir == 85:
         record["outcome"], record["harness_rc"], record["refusal_reason"] = "refused", 85, "evidence_exists"
         print(json.dumps(record))
         return 85
     if rc_dir != 0:
-        record["outcome"], record["harness_rc"], record["refusal_reason"] = "harness_error", 70, "evidence_io_failed"
+        record["outcome"], record["harness_rc"], record["refusal_reason"] = "harness_error", 70, ctx.get("reserve_reason") or "evidence_io_failed"
         print(json.dumps(record))
         return 70
     run_dir = ctx["run_dir"]
@@ -1206,7 +1513,8 @@ def run_harness(flags, json_out, rest):
         record["harness_rc"] = code
         record["refusal_reason"] = reason
         try:
-            with open(os.path.join(run_dir, f"{mode}.json"), "w") as fh:
+            fd = open_run_file(ctx, f"{mode}.json")
+            with os.fdopen(fd, "w") as fh:
                 json.dump(record, fh, indent=2, sort_keys=True)
         except OSError:
             pass
@@ -1258,6 +1566,12 @@ def run_harness(flags, json_out, rest):
     if mode == "witness":
         record["witness_side"] = flags["witness-side"]
         record["witness_blob"] = ctx.get("witness_blob")
+        record["red_harness_blob"] = ctx.get("red_harness_blob")
+        record["red_harness_sha256"] = ctx.get("red_harness_sha256")
+        try:
+            record["runner_identity"] = compute_runner_identity(wt, ctx["adapter"])
+        except Refusal as r:
+            return fail_record(r.code, r.reason)
         blobs, recipe, werr = witness_evidence(repo, side, ctx["adapter"])
         if werr:
             return fail_record(70, werr)
@@ -1266,7 +1580,8 @@ def run_harness(flags, json_out, rest):
     mconf = (ctx["adapter"].get("modes") or {}).get(mode) or {}
     body = do_witness if mode == "witness" else do_gate_run
     try:
-        with open(log_path, "x") as logf:
+        logf = os.fdopen(open_run_file(ctx, f"{mode}.log"), "w")
+        with logf:
             rc = run_lifecycle(flags, ctx, logf, record, mconf, body)
     except OSError:
         return fail_record(70, "evidence_io_failed")
@@ -1274,7 +1589,8 @@ def run_harness(flags, json_out, rest):
     record["harness_rc"] = rc
     record["stage"] = "run"
     try:
-        with open(ev_path, "w") as fh:
+        fd = open_run_file(ctx, f"{mode}.json")
+        with os.fdopen(fd, "w") as fh:
             json.dump(record, fh, indent=2, sort_keys=True)
     except OSError:
         return fail_record(70, "evidence_io_failed")
@@ -1288,13 +1604,16 @@ PAIR_FIELDS = ("red", "expect", "dispatch_base", "witness_path", "witness_blob",
                "dispatch_base_harness_blob", "dispatch_base_adapter_blob",
                "dispatch_base_harness_sha256", "dispatch_base_adapter_sha256",
                "witness_side_blobs", "witness_recipe_blobs", "expect_failure",
+               "tier", "runner_identity",
                "numTotalTests", "numPendingTests", "fullName", "outcome")
 REQUIRED_RECORD_KEYS = ("mode", "outcome", "stage", "harness_rc", "child_rc", "signal",
                         "witness_side", "head", "red", "dispatch_base", "witness_blob",
                         "harness_blob", "harness_sha256", "adapter_sha256",
+                        "red_harness_blob", "red_harness_sha256",
                         "dispatch_base_harness_blob", "dispatch_base_adapter_blob",
                         "dispatch_base_harness_sha256", "dispatch_base_adapter_sha256",
                         "witness_side_blobs", "witness_recipe_blobs", "witness_path", "fullName",
+                        "runner_identity",
                         "numTotalTests", "numPendingTests", "numPassedTests", "numFailedTests",
                         "porcelain_empty", "tier", "repo_path")
 
@@ -1340,15 +1659,17 @@ def validate_witness_record(doc):
         errs.append("repo_path")
         repo = None
     for k in ("head", "red", "dispatch_base", "witness_blob", "harness_blob",
-              "dispatch_base_harness_blob", "dispatch_base_adapter_blob"):
+              "red_harness_blob", "dispatch_base_harness_blob", "dispatch_base_adapter_blob"):
         v = doc.get(k)
         if not isinstance(v, str) or not SHA_RE.match(v):
             errs.append("sha:" + k)
-    for k in ("adapter_sha256", "harness_sha256",
+    for k in ("adapter_sha256", "harness_sha256", "red_harness_sha256",
               "dispatch_base_harness_sha256", "dispatch_base_adapter_sha256"):
         v = doc.get(k)
         if not isinstance(v, str) or not HEX64_RE.match(v):
             errs.append("hex:" + k)
+    if doc.get("red_harness_blob") != doc.get("harness_blob") or doc.get("red_harness_sha256") != doc.get("harness_sha256"):
+        errs.append("red_harness_blob")
     if not is_int(doc.get("child_rc")):
         errs.append("child_rc")
     if "signal" not in doc or doc.get("signal") is not None:
@@ -1375,9 +1696,21 @@ def validate_witness_record(doc):
     wp = doc.get("witness_path")
     if not valid_rel_path(wp):
         errs.append("witness_path")
+    else:
+        ent = tree_entry(repo, doc.get("head"), wp) if (repo and SHA_RE.match(str(doc.get("head")))) else None
+        if not ent or ent[1] != "blob" or ent[0] not in ("100644", "100755"):
+            errs.append("witness_path:tree")
+        elif ent[2] != doc.get("witness_blob"):
+            errs.append("witness_blob:tree")
     ef = doc.get("expect_failure")
     if not isinstance(ef, str) or not re.match(r"^\^Error: WITNESS:[A-Za-z0-9_.-]+: .+$", ef or ""):
         errs.append("expect_failure")
+    ri = doc.get("runner_identity")
+    if (not isinstance(ri, dict) or not valid_rel_path(ri.get("runner_path") or "")
+            or not isinstance(ri.get("runner_sha256"), str) or not HEX64_RE.match(ri.get("runner_sha256") or "")
+            or not isinstance(ri.get("transforms"), dict)
+            or (ri.get("node_version") is not None and not isinstance(ri.get("node_version"), str))):
+        errs.append("runner_identity")
     ws = doc.get("witness_side_blobs")
     wr = doc.get("witness_recipe_blobs")
     if not isinstance(ws, dict) or not ws:
@@ -1414,13 +1747,15 @@ def validate_witness_record(doc):
             errs.append("green_counts")
         if doc.get("child_rc") != 0:
             errs.append("green_child")
-    # trusted expected manifest from the pinned red adapter and Git trees
+    # trusted expected manifest from the pinned red adapter, the red harness bytes and Git trees
     red_sha, db = doc.get("red"), doc.get("dispatch_base")
     if repo and SHA_RE.match(str(red_sha)) and SHA_RE.match(str(db)):
         red_adapter = repo_git_blob_bytes(repo, red_sha, "pipeline.adapter.json")
         if red_adapter is None:
             errs.append("oracle:red_adapter")
         else:
+            if sha256_bytes(red_adapter) != doc.get("adapter_sha256"):
+                errs.append("adapter_sha256:red_tree")
             try:
                 adoc = json.loads(red_adapter.decode("utf-8"))
                 aerr = validate_adapter(adoc)
@@ -1429,6 +1764,12 @@ def validate_witness_record(doc):
             if aerr:
                 errs.append("oracle:adapter_invalid")
             else:
+                tc = adoc.get("witness_toolchain") or {}
+                if isinstance(ri, dict):
+                    exp_path = next((t for t in (tc.get("runner") or []) if "/" in t), None)
+                    if (list(ri.get("runner") or []) != list(tc.get("runner") or [])
+                            or ri.get("runner_path") != exp_path):
+                        errs.append("runner_identity:recipe")
                 exp_side = set(adoc.get("witness_side_paths") or [])
                 exp_exec = set(adoc.get("witness_exec_paths") or [])
                 if isinstance(ws, dict) and set(ws.keys()) != exp_side:
@@ -1466,7 +1807,35 @@ def validate_witness_record(doc):
     return sorted(set(errs))
 
 
-def paircheck(a_path, b_path):
+def validate_receipt(doc):
+    """Chair preflight receipt bound to the approved order tuple (base, red, expect, tier, pins)."""
+    if not isinstance(doc, dict):
+        return ["receipt:not_object"]
+    errs = []
+    if doc.get("outcome") != "passed" or doc.get("stage") != "preflight":
+        errs.append("receipt:outcome")
+    if doc.get("mode") != "witness":
+        errs.append("receipt:mode")
+    if doc.get("tier") not in ("light", "standard", "critical"):
+        errs.append("receipt:tier")
+    for k in ("dispatch_base", "red", "expect", "red_harness_blob", "witness_blob"):
+        v = doc.get(k)
+        if not isinstance(v, str) or not SHA_RE.match(v):
+            errs.append("receipt:" + k)
+    for k in ("adapter_sha256", "red_harness_sha256", "base_harness_sha256", "base_adapter_sha256"):
+        v = doc.get(k)
+        if not isinstance(v, str) or not HEX64_RE.match(v):
+            errs.append("receipt:" + k)
+    for k in ("base_harness_blob", "base_adapter_blob"):
+        v = doc.get(k)
+        if not isinstance(v, str) or not SHA_RE.match(v):
+            errs.append("receipt:" + k)
+    if not valid_rel_path(doc.get("witness_path") or ""):
+        errs.append("receipt:witness_path")
+    return errs
+
+
+def paircheck(a_path, b_path, receipt_path=None):
     try:
         with open(a_path) as fh:
             a = json.load(fh)
@@ -1475,7 +1844,16 @@ def paircheck(a_path, b_path):
     except Exception:
         print(json.dumps({"outcome": "harness_error", "refusal_reason": "unreadable_record"}))
         return 70
+    receipt = None
     errs = ["a:" + e for e in validate_witness_record(a)] + ["b:" + e for e in validate_witness_record(b)]
+    if receipt_path:
+        try:
+            with open(receipt_path) as fh:
+                receipt = json.load(fh)
+        except Exception:
+            print(json.dumps({"outcome": "harness_error", "refusal_reason": "unreadable_receipt"}))
+            return 70
+        errs += validate_receipt(receipt)
     if isinstance(a, dict) and isinstance(b, dict):
         ra, rb = a.get("repo_path"), b.get("repo_path")
         ca = git(ra, "rev-parse", "--git-common-dir")[1] if isinstance(ra, str) else ""
@@ -1484,13 +1862,39 @@ def paircheck(a_path, b_path):
                 and os.path.realpath(os.path.join(ra, ca)) == os.path.realpath(os.path.join(rb, cb))):
             errs.append("repo_mismatch")
     if errs:
-        print(json.dumps({"outcome": "not_run", "errors": errs}))
+        print(json.dumps({"outcome": "not_run", "errors": sorted(set(errs))}))
         return 1
     if a.get("witness_side") == b.get("witness_side"):
         print(json.dumps({"outcome": "not_run", "errors": ["duplicate_side"]}))
         return 1
-    diff = []
     red, green = (a, b) if a.get("witness_side") == "red" else (b, a)
+    if receipt is not None:
+        if red.get("tier") != receipt["tier"] or green.get("tier") != receipt["tier"]:
+            errs.append("tier:trusted_tuple")
+        if red.get("dispatch_base") != receipt["dispatch_base"] or green.get("dispatch_base") != receipt["dispatch_base"]:
+            errs.append("dispatch_base:trusted_tuple")
+        if red.get("red") != receipt["red"]:
+            errs.append("red:trusted_tuple")
+        if green.get("expect") != receipt["expect"]:
+            errs.append("expect:trusted_tuple")
+        for rk, sk in (("base_harness_blob", "dispatch_base_harness_blob"),
+                       ("base_adapter_blob", "dispatch_base_adapter_blob"),
+                       ("base_harness_sha256", "dispatch_base_harness_sha256"),
+                       ("base_adapter_sha256", "dispatch_base_adapter_sha256")):
+            if receipt.get(rk) != red.get(sk):
+                errs.append("base_pin:trusted_tuple:" + rk)
+        if red.get("harness_blob") != receipt["red_harness_blob"]:
+            errs.append("harness_blob:trusted_tuple")
+        if red.get("adapter_sha256") != receipt["adapter_sha256"]:
+            errs.append("adapter_sha256:trusted_tuple")
+        if red.get("witness_blob") != receipt["witness_blob"]:
+            errs.append("witness_blob:trusted_tuple")
+        if red.get("witness_path") != receipt["witness_path"] or green.get("witness_path") != receipt["witness_path"]:
+            errs.append("witness_path:trusted_tuple")
+        if errs:
+            print(json.dumps({"outcome": "not_run", "errors": sorted(set(errs))}))
+            return 1
+    diff = []
     for f in PAIR_FIELDS:
         if f == "expect":
             if red.get("expect") is not None and red.get("expect") != green.get("expect"):
@@ -1578,6 +1982,8 @@ def selftest(json_out=False):
     writef("test/ok.e2e-spec.ts", "ok\n")
     writef("test/witness.spec.ts", "witness v1\n")
     writef("tsconfig.json", "{}\n")
+    writef("package.json", "{}")
+    writef(".gitignore", "node_modules/\n")
 
     child_sh = r'''#!/usr/bin/env bash
 if [ -n "${GATES_CHILD_MARKER:-}" ]; then printf 'c\n' >> "$GATES_CHILD_MARKER"; fi
@@ -1599,10 +2005,12 @@ NAME='test/witness.spec.ts'
 AP="$(pwd -P)"
 ML='Error: WITNESS:f1: EXDEV: cross-device link\n    at Object.<anonymous> (test/witness.spec.ts:10:5)'
 ML2='Error: EXDEV: cross-device link\n    at setup'
+LONG="$(printf 'x%.0s' $(seq 1 260))"
 mkf() { printf '%s' "{\"numTotalTests\":1,\"numPendingTests\":0,\"numPassedTests\":0,\"numFailedTests\":1,\"success\":false,\"testResults\":[{\"name\":\"$AP/$1\",\"status\":\"failed\",\"assertionResults\":[{\"fullName\":\"f1 witness\",\"status\":\"failed\",\"failureMessages\":[\"$2\"]}]}]}" > "$GATES_JSON_REPORT"; }
 mkp() { printf '%s' "{\"numTotalTests\":1,\"numPendingTests\":0,\"numPassedTests\":1,\"numFailedTests\":0,\"success\":true,\"testResults\":[{\"name\":\"$AP/test/witness.spec.ts\",\"status\":\"passed\",\"assertionResults\":[{\"fullName\":\"f1 witness\",\"status\":\"passed\"$1}]}]}" > "$GATES_JSON_REPORT"; }
 case "${FIXTURE_WITNESS:-red_match}" in
  red_match) mkf "$NAME" "$ML"; exit 1;;
+ red_long) mkf "$NAME" "Error: WITNESS:f1: $LONG"; exit 1;;
  setup_err) mkf "$NAME" "$ML2"; exit 1;;
  unmatched) mkf "$NAME" 'Error: WITNESS:f1: quota exceeded'; exit 1;;
  bad_name) mkf 'sub/test/witness.spec.ts' "$ML"; exit 1;;
@@ -1627,6 +2035,8 @@ esac
                            "test/witness.spec.ts", "test/ok.e2e-spec.ts", "tsconfig.json"],
         "witness_side_paths": ["test/witness.spec.ts", "test/ok.e2e-spec.ts", "tsconfig.json"],
         "witness_exec_paths": ["scripts/gates.sh", "pipeline.adapter.json", "bin/witness.sh"],
+        "witness_toolchain": {"bins": ["bash"], "runner": ["bash", "bin/witness.sh"],
+                            "lockfiles": ["bin/witness.sh"]},
         "evidence_dir": ev,
         "modes": {
             "unit": {"commands": [["bash", "bin/child.sh"], ["bash", "-c", "exit 0"]],
@@ -1669,8 +2079,16 @@ esac
     write_adapter(a2)
     writef("src/auth/a.ts", "auth changed\n")
     Da = commit("drop boundary rule")
-    writef("scripts/gates.sh", open(os.path.join(repo, "scripts", "gates.sh")).read() + "# forged: 86 branch stripped\n")
-    Df = commit("forged harness")
+    src_gates = open(os.path.join(repo, "scripts", "gates.sh")).read()
+    forged = src_gates.replace('raise Refusal(86, "tier_underclassified")',
+                               'print("CANDIDATE_TIER_DECISION_REACHED")')
+    forged = forged.replace("set -uo pipefail\n",
+                            "set -uo pipefail\n"
+                            "if [ -n \"${GATES_CANDIDATE_MARKER:-}\" ]; then printf 'cand' >> \"$GATES_CANDIDATE_MARKER\"; fi\n",
+                            1)
+    assert forged != src_gates and "CANDIDATE_TIER_DECISION_REACHED" in forged
+    writef("scripts/gates.sh", forged)
+    Df = commit("forged harness: tier decision stripped")
 
     newbranch("diverged", B)
     writef("src/y.ts", "y\n")
@@ -1758,11 +2176,52 @@ esac
     a_red = adapter_copy()
     a_red["modes"]["witness"] = {"command": ["bash", "bin/witness2.sh", "{file}"], "json_report": True}
     a_red["witness_exec_paths"] = list(adapter["witness_exec_paths"]) + ["bin/witness2.sh"]
+    a_red["witness_toolchain"] = {"bins": ["bash"], "runner": ["bash", "bin/witness2.sh"],
+                                  "lockfiles": ["bin/witness2.sh"]}
     write_adapter(a_red)
     writef("bin/witness2.sh", witness2_sh, 0o755)
     R2 = commit("red-only witness recipe")
     writef("src/x.ts", "export const x = 11\n")
     G2 = commit("red recipe green work")
+
+    newbranch("redtree", C2)
+    gitx(repo, "rm", "-q", "scripts/gates.sh")
+    writef("scripts/gates.sh/placeholder", "not a file\n")
+    RB = commit("red harness is a tree")
+
+    newbranch("toolchain", C2)
+    a_tc = adapter_copy()
+    a_tc["witness_toolchain"] = {"bins": ["bash"], "runner": ["bash", "bin/witness.sh"],
+                                 "lockfiles": ["bin/witness.sh", "package.json", "tsconfig.json", "cfg.json"],
+                                 "config": "cfg.json"}
+    a_tc["witness_exec_paths"] = list(adapter["witness_exec_paths"]) + ["package.json", "tsconfig.json", "cfg.json"]
+    writef("cfg.json", json.dumps({"transform": {"^.+\\.(t|j)s$": "ts-fake"}}))
+    write_adapter(a_tc)
+    T1 = commit("toolchain transform fixture")
+    writef("src/x.ts", "export const x = 12\n")
+    T2 = commit("toolchain transform green")
+
+    newbranch("misshelper", C2)
+    a_mh = adapter_copy()
+    a_mh["witness_exec_paths"] = list(adapter["witness_exec_paths"]) + ["bin/missing.sh"]
+    a_mh["witness_toolchain"] = {"bins": ["bash"], "runner": ["bash", "bin/witness.sh"],
+                                 "lockfiles": ["bin/witness.sh"], "helpers": ["bin/missing.sh"]}
+    a_mh["modes"]["witness"] = {"command": ["bash", "bin/witness.sh", "{file}"],
+                                "setup": [["bash", "bin/missing.sh", "start"]], "json_report": True}
+    write_adapter(a_mh)
+    MH1 = commit("missing helper")
+    writef("src/x.ts", "export const x = 13\n")
+    MH2 = commit("missing helper work")
+
+    newbranch("undhelper", C2)
+    a_uh = adapter_copy()
+    writef("bin/extra.sh", "#!/usr/bin/env bash\nexit 0\n", 0o755)
+    a_uh["modes"]["witness"] = {"command": ["bash", "bin/witness.sh", "{file}"],
+                                "setup": [["bash", "bin/extra.sh", "start"]], "json_report": True}
+    write_adapter(a_uh)
+    UH1 = commit("undeclared helper")
+    writef("src/x.ts", "export const x = 14\n")
+    UH2 = commit("undeclared helper work")
 
     gitx(repo, "checkout", "-q", "diverged")
 
@@ -1792,6 +2251,11 @@ esac
     wtRm = mkwt("Rm", RDEL2)
     wtR2 = mkwt("R2", R2)
     wtG2 = mkwt("G2", G2)
+    wtRB = mkwt("RB", RB)
+    wtT1 = mkwt("T1", T1)
+    wtT2 = mkwt("T2", T2)
+    wtMH = mkwt("MH", MH1)
+    wtUH = mkwt("UH", UH1)
     wtbad = mkwt("bad", C2)
     with open(os.path.join(repo, ".git", "worktrees", "wtbad", "index"), "wb") as fh:
         fh.write(b"garbageindex")
@@ -1833,7 +2297,14 @@ esac
         return a
 
     def wa(side, red=C, expect=C2, f="test/witness.spec.ts"):
-        return wargs(side, red, expect, f=f, wd=wt, tier="standard")
+        return wargs(side, red, expect, f=f, wd=wt, tier="critical")
+
+    def wargs_pat(side, red, expect, pat, f="test/witness.spec.ts", wd=wt, tier="critical", db=B):
+        a = ["bash", G, "--mode", "witness", "--dispatch-base", db, "--tier", tier, "--workdir", wd,
+             "--red", red, "--file", f, "--expect-failure", pat, "--witness-side", side, "--json"]
+        if expect:
+            a += ["--expect", expect]
+        return a
 
     # 1 good child
     c, j, _ = gate(env={"FIXTURE_CHILD": "pass"}); row("1 good child", c, j, 0, "passed")
@@ -1902,10 +2373,16 @@ esac
     aw = ["bash", G, "--mode", "unit", "--dispatch-base", B, "--expect", Da, "--tier", "standard",
           "--workdir", wta, "--json"]
     c, j, _ = run(aw, env={"FIXTURE_CHILD": "pass"}); row("21 tier underclassified", c, j, 86, "refused")
-    # 21b forged candidate: dispatch-base copy decides
+    # 21b forged candidate: dispatch-base copy decides; the stripped fixture really ran
+    nm21b = os.path.join(mk, "nm21b")
     awf = ["bash", os.path.join(wtf, "scripts", "gates.sh"), "--mode", "unit", "--dispatch-base", B,
            "--expect", Df, "--tier", "standard", "--workdir", wtf, "--json"]
-    c, j, _ = run(awf, env={"FIXTURE_CHILD": "pass"}); row("21b tier forged stripped", c, j, 86, "refused")
+    c, j, _ = run(awf, env={"FIXTURE_CHILD": "pass", "GATES_CANDIDATE_MARKER": nm21b})
+    row("21b tier forged stripped", c, j, 86, "refused")
+    forged_src = open(os.path.join(wtf, "scripts", "gates.sh")).read()
+    assertion("21b forged fixture stripped and marked",
+              os.path.exists(nm21b) and "CANDIDATE_TIER_DECISION_REACHED" in forged_src
+              and "def preflight(flags)" in forged_src)
     # 22 --red in gate mode
     c, j, _ = run(["bash", G, "--mode", "unit", "--dispatch-base", B, "--expect", C2, "--tier", "standard",
                    "--workdir", wt, "--red", C, "--json"])
@@ -1995,6 +2472,104 @@ esac
     pc, pj, _ = run(["bash", G, "paircheck", red25b, green25])
     row("25s pair with red expect passes", pc, pj, 0, "passed")
 
+    # ---- B0R2R-02 pair manifest bindings ----
+    bad_wb = mutate(green25, "bad_wb.json", lambda d: d.__setitem__("witness_blob", "1" * 40))
+    pc, pj, _ = run(["bash", G, "paircheck", red25, bad_wb])
+    row("25t pair rejects wrong witness blob", pc, pj, 1, "not_run")
+    assertion("25t names witness_blob", any("witness_blob:tree" in e for e in (pj.get("errors") or [])))
+    bad_wp = mutate(green25, "bad_wp.json", lambda d: d.__setitem__("witness_path", "test/absent.spec.ts"))
+    pc, pj, _ = run(["bash", G, "paircheck", red25, bad_wp])
+    row("25u pair rejects wrong witness path", pc, pj, 1, "not_run")
+    assertion("25u names witness_path", any("witness_path:tree" in e for e in (pj.get("errors") or [])))
+    bad_ad = mutate(green25, "bad_ad.json", lambda d: d.__setitem__("adapter_sha256", "0" * 64))
+    pc, pj, _ = run(["bash", G, "paircheck", red25, bad_ad])
+    row("25v pair rejects wrong adapter hash", pc, pj, 1, "not_run")
+    assertion("25v names adapter_sha256", any("adapter_sha256:red_tree" in e for e in (pj.get("errors") or [])))
+    bad_tier = mutate(green25, "bad_tier.json", lambda d: d.__setitem__("tier", "standard"))
+    pc, pj, _ = run(["bash", G, "paircheck", red25, bad_tier])
+    row("25w pair rejects tier disagreement", pc, pj, 1, "not_run")
+    assertion("25w diff names tier", "tier" in (pj.get("diff_fields") or []))
+    rcpt = os.path.join(base, "receipt.json")
+    c, jR, _ = run(["bash", G, "--mode", "preflight", "--target", "witness", "--dispatch-base", B,
+                    "--expect", P1, "--red", C2, "--tier", "critical", "--workdir", wtP1,
+                    "--file", "test/witness.spec.ts", "--expect-failure", "^Error: WITNESS:f1: EXDEV: cross-device link",
+                    "--witness-side", "green", "--json"])
+    row("25x preflight witness receipt", c, jR, 0, "passed", extra={"stage": "preflight"})
+    assertion("25x receipt pins red harness",
+              isinstance(jR.get("red_harness_blob"), str) and len(jR.get("red_harness_blob") or "") == 40
+              and len(jR.get("red_harness_sha256") or "") == 64)
+    with open(rcpt, "w") as fh:
+        json.dump(jR, fh)
+    pc, pj, _ = run(["bash", G, "paircheck", red25, green25, "--receipt", rcpt])
+    row("25x pair with receipt passes", pc, pj, 0, "passed")
+    bad_rcpt = os.path.join(base, "receipt_tier.json")
+    jrr = json.load(open(rcpt))
+    jrr["tier"] = "standard"
+    with open(bad_rcpt, "w") as fh:
+        json.dump(jrr, fh)
+    pc, pj, _ = run(["bash", G, "paircheck", red25, green25, "--receipt", bad_rcpt])
+    row("25y pair rejects receipt tier", pc, pj, 1, "not_run")
+    assertion("25y names tier trusted tuple", any("tier:trusted_tuple" in e for e in (pj.get("errors") or [])))
+    longpat = "^Error: WITNESS:f1: " + ("x" * 260)
+    c, jrL, _ = run(wargs_pat("red", C2, None, longpat),
+                    env={"GATES_SELFTEST": "1", "GATES_RUN_ID": "long-red", "FIXTURE_WITNESS": "red_long"})
+    row("25z long literal red record", c, jrL, 0, "passed")
+    assertion("25z long literal not truncated",
+              len(jrL.get("witness_first_line") or "") == len(longpat) - 1
+              and (jrL.get("witness_first_line") or "").startswith(longpat[1:]))
+    red_long = os.path.join(ev, "repo", "adhoc", C2, "long-red", "witness.json")
+    c, jgL, _ = run(wargs_pat("green", C2, P1, longpat, wd=wtP1),
+                    env={"GATES_SELFTEST": "1", "GATES_RUN_ID": "long-green", "FIXTURE_WITNESS": "green_pass"})
+    row("25z long literal green record", c, jgL, 0, "passed")
+    green_long = os.path.join(ev, "repo", "adhoc", P1, "long-green", "witness.json")
+    pc, pj, _ = run(["bash", G, "paircheck", red_long, green_long])
+    row("25z long literal pair round trip", pc, pj, 0, "passed")
+
+    # ---- B0R2R-05 toolchain identity ----
+    nm = os.path.join(mk, "nmTC1")
+    c, jT1, _ = run(wargs_pat("red", T1, None, "^Error: WITNESS:f1: EXDEV: cross-device link", wd=wtT1),
+                    env={"FIXTURE_WITNESS": "red_match", "FIXTURE_WITNESS_MARKER": nm})
+    row("T1 unresolved transform refused", c, jT1, 70, "harness_error", "witness_transform_unresolved:ts-fake")
+    assertion("T1 no witness child", not os.path.exists(nm))
+    for wtp in (wtT1, wtT2):
+        nmdir = os.path.join(wtp, "node_modules", "ts-fake")
+        os.makedirs(nmdir, exist_ok=True)
+        with open(os.path.join(nmdir, "package.json"), "w") as fh:
+            json.dump({"name": "ts-fake", "version": "1.0.0", "main": "index.js"}, fh)
+        with open(os.path.join(nmdir, "index.js"), "w") as fh:
+            fh.write("module.exports = {};\n")
+    c, jTr, _ = run(wargs_pat("red", T1, None, "^Error: WITNESS:f1: EXDEV: cross-device link", wd=wtT1),
+                    env={"GATES_SELFTEST": "1", "GATES_RUN_ID": "tc-red", "FIXTURE_WITNESS": "red_match"})
+    row("T1 transform identity red record", c, jTr, 0, "passed")
+    assertion("T1 transform recorded", "ts-fake" in ((jTr.get("runner_identity") or {}).get("transforms") or {}))
+    tc_red = os.path.join(ev, "repo", "adhoc", T1, "tc-red", "witness.json")
+    c, jTg, _ = run(wargs_pat("green", T1, T2, "^Error: WITNESS:f1: EXDEV: cross-device link", wd=wtT2),
+                    env={"GATES_SELFTEST": "1", "GATES_RUN_ID": "tc-green", "FIXTURE_WITNESS": "green_pass"})
+    row("T1 transform identity green record", c, jTg, 0, "passed")
+    tc_green = os.path.join(ev, "repo", "adhoc", T2, "tc-green", "witness.json")
+    pc, pj, _ = run(["bash", G, "paircheck", tc_red, tc_green])
+    row("T1 stable transform pair passes", pc, pj, 0, "passed")
+    with open(os.path.join(wtT2, "node_modules", "ts-fake", "index.js"), "w") as fh:
+        fh.write("module.exports = { changed: true };\n")
+    c, jTd, _ = run(wargs_pat("green", T1, T2, "^Error: WITNESS:f1: EXDEV: cross-device link", wd=wtT2),
+                    env={"GATES_SELFTEST": "1", "GATES_RUN_ID": "tc-green2", "FIXTURE_WITNESS": "green_pass"})
+    row("T1 changed transform green record", c, jTd, 0, "passed")
+    tc_green2 = os.path.join(ev, "repo", "adhoc", T2, "tc-green2", "witness.json")
+    pc, pj, _ = run(["bash", G, "paircheck", tc_red, tc_green2])
+    row("T1 differing installed transform cannot pair", pc, pj, 1, "not_run")
+    assertion("T1 diff names runner_identity", "runner_identity" in (pj.get("diff_fields") or []))
+    nm = os.path.join(mk, "nmMH")
+    c, jMH, _ = run(wargs_pat("red", MH1, None, "^Error: WITNESS:f1: EXDEV: cross-device link", wd=wtMH),
+                    env={"FIXTURE_WITNESS_MARKER": nm})
+    row("T2 missing helper refused", c, jMH, 70, "harness_error", "witness_exec_missing_at_red:bin/missing.sh")
+    assertion("T2 missing helper no child", not os.path.exists(nm))
+    nm = os.path.join(mk, "nmUH")
+    c, jUH, _ = run(wargs_pat("red", UH1, None, "^Error: WITNESS:f1: EXDEV: cross-device link", wd=wtUH),
+                    env={"FIXTURE_WITNESS_MARKER": nm})
+    row("T3 undeclared helper refused", c, jUH, 70, "harness_error",
+        "adapter_invalid:witness_setup_undeclared:bin/extra.sh")
+    assertion("T3 undeclared helper no child", not os.path.exists(nm))
+
     # ---- B0R-03 chair preflight entry ----
     nm = os.path.join(mk, "nmP1")
     c, jP1, _ = run(["bash", G, "--mode", "preflight", "--target", "unit", "--dispatch-base", B,
@@ -2004,16 +2579,29 @@ esac
     assertion("P1 preflight no child", not os.path.exists(nm))
     assertion("P1 preflight blob is dispatch-base",
               jP1.get("harness_blob") == gitx(repo, "rev-parse", B + ":scripts/gates.sh"))
+    assertion("P1 receipt pins tuple",
+              jP1.get("tier") == "standard" and jP1.get("dispatch_base") == B
+              and jP1.get("base_harness_blob") == gitx(repo, "rev-parse", B + ":scripts/gates.sh")
+              and jP1.get("base_adapter_blob") == gitx(repo, "rev-parse", B + ":pipeline.adapter.json"))
     nm = os.path.join(mk, "nmP2")
+    nmc = os.path.join(mk, "nmP2cand")
     c, jP2, _ = run(["bash", G, "--mode", "preflight", "--target", "unit", "--dispatch-base", B,
                      "--expect", Df, "--tier", "standard", "--workdir", wtf, "--json"],
-                    env={"GATES_CHILD_MARKER": nm})
+                    env={"GATES_CHILD_MARKER": nm, "GATES_CANDIDATE_MARKER": nmc})
     row("P2 preflight forged refuses 86", c, jP2, 86, "refused", "tier_underclassified")
     assertion("P2 preflight no child", not os.path.exists(nm))
+    assertion("P2 chair path never enters candidate entry", not os.path.exists(nmc))
     nm = os.path.join(mk, "nmP3")
     c, jP3, _ = run(wargs("green", RDEL, RDEL2, wd=wtRm, tier="critical"), env={"GATES_CHILD_MARKER": nm})
     row("P3 missing red harness 70", c, jP3, 70, "harness_error", "missing_red_harness")
     assertion("P3 no child", not os.path.exists(nm))
+    nm = os.path.join(mk, "nmP4")
+    c, jP4, _ = run(["bash", G, "--mode", "preflight", "--target", "witness", "--dispatch-base", B,
+                     "--expect", C2, "--red", RB, "--tier", "critical", "--workdir", wt,
+                     "--file", "test/witness.spec.ts", "--expect-failure", "^Error: WITNESS:f1: EXDEV: cross-device link",
+                     "--witness-side", "green", "--json"], env={"GATES_CHILD_MARKER": nm})
+    row("P4 chair red harness non-blob 70", c, jP4, 70, "harness_error", "missing_red_harness")
+    assertion("P4 no child", not os.path.exists(nm))
 
     # ---- B0R-13 recipe split ----
     c, jS1, _ = gate(db=B, expect=G1, tier="critical", wd=wtG1, env={"FIXTURE_CHILD": "signal"})
@@ -2130,6 +2718,34 @@ esac
     os.chmod(roev, 0o755)
     row("EV6 structural io failure", c, j, 70, "harness_error", "evidence_io_failed")
 
+    shim = os.path.join(base, "shim")
+    os.makedirs(shim, exist_ok=True)
+    real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
+    with open(os.path.join(shim, "git"), "w") as fh:
+        fh.write("#!/usr/bin/env bash\nfor a in \"$@\"; do if [ \"$a\" = worktree ]; then "
+                 "echo 'fatal: worktree list unavailable' >&2; exit 128; fi; done\n"
+                 "exec " + real_git + " \"$@\"\n")
+    os.chmod(os.path.join(shim, "git"), 0o755)
+    nm = os.path.join(mk, "nmEV7")
+    c, j, _ = gate(env={"PATH": shim + os.pathsep + os.environ.get("PATH", ""), "GATES_CHILD_MARKER": nm})
+    row("EV7 worktree enumeration failure refused", c, j, 70, "harness_error", "worktree_list_failed")
+    assertion("EV7 no child", not os.path.exists(nm))
+
+    wtnl = os.path.join(base, 'wt"nl\npath')
+    gitx(repo, "worktree", "add", "-q", "--detach", wtnl, C2)
+    c, j, _ = gate(env={"GATES_EVIDENCE_DIR": os.path.join(wtnl, "evidence")})
+    row("EV8 newline sibling checkout refused", c, j, 70, "harness_error", "evidence_root_in_checkout")
+
+    ev9 = os.path.join(base, "ev9")
+    outside9 = os.path.join(base, "outside9")
+    os.makedirs(outside9, exist_ok=True)
+    os.makedirs(os.path.join(ev9, "repo"), exist_ok=True)
+    os.symlink(outside9, os.path.join(ev9, "repo", "adhoc"))
+    nm = os.path.join(mk, "nmEV9")
+    c, j, _ = gate(env={"GATES_EVIDENCE_DIR": ev9, "GATES_CHILD_MARKER": nm})
+    row("EV9 symlinked namespace component refused", c, j, 70, "harness_error", "evidence_path_symlink")
+    assertion("EV9 zero writes outside", os.listdir(outside9) == [] and not os.path.exists(nm))
+
     envout = os.path.join(mk, "envout")
     c, j, _ = gate(env={"FIXTURE_CHILD": "pass", "FIXTURE_ENV_OUT": envout,
                         "DATABASE_URL": "postgres://sentinel/db",
@@ -2193,10 +2809,19 @@ esac
 def main():
     argv = sys.argv[1:]
     if argv and argv[0] == "paircheck":
-        if len(argv) != 3:
+        rest = argv[1:]
+        receipt_path = None
+        if "--receipt" in rest:
+            i = rest.index("--receipt")
+            if i + 2 != len(rest):
+                print(json.dumps({"outcome": "refused", "refusal_reason": "missing_flag", "harness_rc": 84, "stage": "preflight"}))
+                return 84
+            receipt_path = rest[i + 1]
+            rest = rest[:i]
+        if len(rest) != 2:
             print(json.dumps({"outcome": "refused", "refusal_reason": "missing_flag", "harness_rc": 84, "stage": "preflight"}))
             return 84
-        return paircheck(argv[1], argv[2])
+        return paircheck(rest[0], rest[1], receipt_path)
     try:
         flags, json_out, rest = parse_args(argv)
         validate(flags)
@@ -2238,6 +2863,12 @@ def main():
                 "base_harness_sha256": ctx["base_harness_sha256"],
                 "base_adapter_blob": ctx["base_adapter_blob"],
                 "base_adapter_sha256": ctx["base_adapter_sha256"],
+                "adapter_sha256": sha256_bytes(ctx["adapter_bytes"]),
+                "red_harness_blob": ctx.get("red_harness_blob"),
+                "red_harness_sha256": ctx.get("red_harness_sha256"),
+                "witness_blob": ctx.get("witness_blob"),
+                "witness_path": flags.get("file"),
+                "witness_side": flags.get("witness-side"),
             }
             print(json.dumps(with_exec(doc)))
             return 0

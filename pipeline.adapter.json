@@ -247,5 +247,33 @@
     "bun.lock",
     "tsconfig.json",
     "test/jest-e2e.json"
-  ]
+  ],
+  "witness_toolchain": {
+    "bins": [
+      "bash",
+      "node"
+    ],
+    "runner": [
+      "node",
+      "node_modules/jest/bin/jest.js"
+    ],
+    "flags": [
+      "--config",
+      "--runInBand",
+      "--runTestsByPath",
+      "--json",
+      "--outputFile"
+    ],
+    "lockfiles": [
+      "package.json",
+      "bun.lock",
+      "tsconfig.json",
+      "test/jest-e2e.json",
+      "scripts/gates-e2e.sh"
+    ],
+    "config": "test/jest-e2e.json",
+    "helpers": [
+      "scripts/gates-e2e.sh"
+    ]
+  }
 }
