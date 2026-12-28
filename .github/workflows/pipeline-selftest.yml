@@ -15,15 +15,39 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Check out repository
+      - name: Check out reviewed head SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
           fetch-depth: 1
+
+      - name: Verify checkout SHA
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          echo "reviewed_sha=${{ github.event.pull_request.head.sha }} actual_sha=$actual"
+          test "$actual" = "${{ github.event.pull_request.head.sha }}"
 
       - name: Run gate harness selftest
         run: |
           set -euo pipefail
-          bash scripts/gates.sh --mode selftest --json | tee gates-selftest.json
+          bash scripts/gates.sh --mode selftest --json > gates-selftest.json
+          test "$(find . -maxdepth 1 -name 'gates-selftest*.json' | wc -l)" -eq 1
+          python3 - <<'PY'
+          import json
+          with open("gates-selftest.json", encoding="utf-8") as fh:
+              doc = json.load(fh)
+          print("selftest outcome:", doc.get("outcome"), doc.get("passed"), "/", doc.get("total"))
+          assert doc.get("outcome") == "passed", doc.get("outcome")
+          assert doc.get("failed") == 0, doc.get("failed")
+          assert doc.get("total") == 34, doc.get("total")
+          rows = doc.get("rows") or []
+          assert [r.get("id") for r in rows] == list(range(1, 35)), "unexpected selftest matrix"
+          assert all(r.get("ok") is True for r in rows), "failed selftest row"
+          inv = doc.get("exit_invariant") or {}
+          assert inv.get("ok") is True and inv.get("violations") == [], inv
+          PY
 
       - name: Upload selftest report
         if: always()

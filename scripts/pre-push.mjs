@@ -139,34 +139,45 @@ const isSourceOrTestPath = (relativePath) =>
 export const isKnownPath = (relativePath) =>
   isDocsPath(relativePath) || isRustPath(relativePath) || isCiClassPath(relativePath) || isBackendClassPath(relativePath);
 
-const globToRegExp = (glob) => {
-  let pattern = '';
-  for (let index = 0; index < glob.length; index += 1) {
-    const char = glob[index];
-    if (char === '*') {
-      if (glob[index + 1] === '*') {
-        index += 1;
-        if (glob[index + 1] === '/') {
-          index += 1;
-          pattern += '(?:.*/)?';
-        } else {
-          pattern += '.*';
-        }
-      } else {
-        pattern += '[^/]*';
-      }
-    } else if (char === '?') {
-      pattern += '[^/]';
-    } else {
-      pattern += char.replace(/[.+^${}()|[\]\\]/gu, '\\$&');
-    }
+// Adapter path rules have exactly two shapes, matching the historical hook predicate:
+// literal equality, or recursive prefix `dir/**` -> startsWith('dir/').
+const compilePathRule = (rule) => {
+  if (typeof rule !== 'string' || rule.length === 0 || rule.startsWith('/')) {
+    throw new PrePushError(`invalid adapter path rule: ${JSON.stringify(rule)}`);
   }
-  return new RegExp(`^${pattern}$`, 'u');
+  if (rule.endsWith('/**')) {
+    const prefix = rule.slice(0, -2);
+    if (prefix.length === 0 || /[*?]/u.test(prefix)) {
+      throw new PrePushError(`invalid adapter prefix rule: ${JSON.stringify(rule)}`);
+    }
+    return (relativePath) => relativePath.startsWith(prefix);
+  }
+  if (/[*?]/u.test(rule)) {
+    throw new PrePushError(`unsupported adapter path rule shape: ${JSON.stringify(rule)}`);
+  }
+  return (relativePath) => relativePath === rule;
 };
+
+export const matchesPathRule = (rule, relativePath) => compilePathRule(rule)(relativePath);
 
 const loadAdapterPaths = (key) => {
   const adapterPath = fileURLToPath(new URL('../pipeline.adapter.json', import.meta.url));
-  const adapter = JSON.parse(fs.readFileSync(adapterPath, 'utf8'));
+  let raw;
+  try {
+    raw = fs.readFileSync(adapterPath, 'utf8');
+  } catch (error) {
+    throw new PrePushError(
+      `${adapterPath}: unreadable adapter (checkout predates the pipeline adapter?): ${error.message}`,
+    );
+  }
+  let adapter;
+  try {
+    adapter = JSON.parse(raw);
+  } catch (error) {
+    throw new PrePushError(
+      `${adapterPath}: unreadable adapter (checkout predates the pipeline adapter?): ${error.message}`,
+    );
+  }
   const entries = adapter[key];
   if (!Array.isArray(entries) || entries.some((entry) => typeof entry !== 'string')) {
     throw new PrePushError(`${adapterPath}: ${key} must be an array of strings`);
@@ -174,10 +185,12 @@ const loadAdapterPaths = (key) => {
   return entries;
 };
 
-const PREPUSH_SECURITY_MATCHERS = loadAdapterPaths('prepush_security_paths').map(globToRegExp);
+let securityMatchers = null;
+const prepushSecurityMatchers = () =>
+  (securityMatchers ??= loadAdapterPaths('prepush_security_paths').map(compilePathRule));
 
 export const isSecurityPath = (relativePath) =>
-  PREPUSH_SECURITY_MATCHERS.some((matcher) => matcher.test(relativePath));
+  prepushSecurityMatchers().some((matcher) => matcher(relativePath));
 
 export const isDbPath = (relativePath) =>
   relativePath.startsWith('drizzle/') ||
