@@ -12,6 +12,7 @@ import {
   collectToolFingerprint,
   computeCacheKey,
   isDocsPath,
+  isSecurityPath,
   parsePrePushInput,
   redactText,
   resetExecutableCache,
@@ -165,6 +166,7 @@ test('stub anti-slop rule', () => {
 `,
   );
   write(dir, 'scripts/pre-push.mjs', fs.readFileSync(path.join(sourceRoot, 'scripts/pre-push.mjs'), 'utf8'));
+  write(dir, 'pipeline.adapter.json', fs.readFileSync(path.join(sourceRoot, 'pipeline.adapter.json'), 'utf8'));
   write(dir, 'scripts/install-git-hooks.mjs', fs.readFileSync(path.join(sourceRoot, 'scripts/install-git-hooks.mjs'), 'utf8'));
   if (includeHookInBase) {
     write(dir, '.githooks/pre-push', fs.readFileSync(path.join(sourceRoot, '.githooks/pre-push'), 'utf8'), 0o755);
@@ -269,6 +271,35 @@ test('docs path classifier matches the workflow documentation class', () => {
   for (const entry of docsExamples) assert.equal(isDocsPath(entry), true, `${entry} should be docs`);
   for (const entry of ['src/main.ts', 'package.json', 'Caddyfile.logging', '.githooks/pre-push', 'scripts/pre-push.mjs']) {
     assert.equal(isDocsPath(entry), false, `${entry} should not be docs`);
+  }
+});
+
+test('security classifier reads prepush_security_paths and ignores boundary-only paths', () => {
+  const adapter = JSON.parse(fs.readFileSync(path.join(sourceRoot, 'pipeline.adapter.json'), 'utf8'));
+  const prepush = adapter.prepush_security_paths;
+  assert.equal(prepush.length, 22);
+  for (const entry of prepush) {
+    const sample = entry.includes('**') ? entry.replace('**', 'sample.ts') : entry;
+    assert.equal(isSecurityPath(sample), true, `${entry} (${sample}) should be security`);
+  }
+  const boundaryOnly = [
+    'package.json',
+    'bun.lock',
+    'tsconfig.json',
+    'tsconfig.build.json',
+    'jest.config.json',
+    'fs-helper/Cargo.toml',
+    'src/extensions/demo.ts',
+    '.githooks/pre-push',
+    'scripts/gates.sh',
+    'pipeline.adapter.json',
+    'scripts/pre-push.mjs',
+    'docker-compose.override.yml',
+    'Caddyfile.dev',
+    'src/db/other.ts',
+  ];
+  for (const entry of boundaryOnly) {
+    assert.equal(isSecurityPath(entry), false, `${entry} should not be security per prepush list`);
   }
 });
 

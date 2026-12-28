@@ -264,7 +264,7 @@ conservative `all=true` full CI run.
 
 ### 6.5 Local pre-push gates, installer and cache
 
-Tracked `.githooks/pre-push` is the single entry point for local validation; `scripts/pre-push.mjs`
+Tracked `.githooks/pre-push` is the entry point for local pre-push validation; `scripts/pre-push.mjs`
 implements the checks and `scripts/install-git-hooks.mjs` installs a shared dispatcher.
 
 ```bash

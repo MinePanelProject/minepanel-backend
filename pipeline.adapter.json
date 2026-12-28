@@ -1,0 +1,225 @@
+{
+  "adapter_version": 1,
+  "repo": "minepanel-backend",
+  "mem_probe_image": "postgres:16-alpine",
+  "boundary_paths": [
+    "scripts/gates.sh",
+    "scripts/gates-e2e.sh",
+    "scripts/pre-push.mjs",
+    "pipeline.adapter.json",
+    "src/auth/**",
+    "src/common/guards/**",
+    "src/config/**",
+    "src/setup/**",
+    "src/users/**",
+    "src/db/**",
+    "src/extensions/**",
+    "src/docker/**",
+    "drizzle/**",
+    ".github/workflows/**",
+    ".githooks/**",
+    "src/main.ts",
+    "src/app.module.ts",
+    "src/common/cors-origin.ts",
+    "src/common/cors-options.ts",
+    "src/common/crypto.util.ts",
+    "Dockerfile",
+    ".env.example",
+    "docker-compose*.yml",
+    "docker-compose*.yaml",
+    "Caddyfile*",
+    "fs-helper/**",
+    "package.json",
+    "bun.lock",
+    "tsconfig*.json",
+    "jest*.json"
+  ],
+  "prepush_security_paths": [
+    "src/auth/**",
+    "src/common/guards/**",
+    "src/config/**",
+    "src/setup/**",
+    "src/users/**",
+    "drizzle/**",
+    ".github/workflows/**",
+    "src/main.ts",
+    "src/app.module.ts",
+    "src/db/schema.ts",
+    "src/db/roles.ts",
+    "src/db/migrate.ts",
+    "src/common/cors-origin.ts",
+    "src/common/cors-options.ts",
+    "src/common/crypto.util.ts",
+    "Dockerfile",
+    ".env.example",
+    "docker-compose.yml",
+    "docker-compose.backups.yml",
+    "docker-compose.restore.yml",
+    "Caddyfile",
+    "Caddyfile.logging"
+  ],
+  "witness_side_paths": [
+    "test/jest-e2e.json",
+    "test/environments",
+    "test/global-setup.cjs",
+    "test/global-teardown.cjs",
+    "test/fixtures",
+    "test/support",
+    "test/test-database.ts",
+    "tsconfig.json"
+  ],
+  "modes": {
+    "unit": {
+      "requires": [
+        "bun",
+        "node"
+      ],
+      "commands": [
+        [
+          "bun",
+          "run",
+          "lint:ci"
+        ],
+        [
+          "bun",
+          "run",
+          "build"
+        ],
+        [
+          "bun",
+          "run",
+          "check:scripts"
+        ],
+        [
+          "bun",
+          "run",
+          "check:deployment"
+        ],
+        [
+          "bun",
+          "run",
+          "test:ci",
+          "--",
+          "--json",
+          "--outputFile",
+          "{json}"
+        ]
+      ],
+      "json_report": true,
+      "spec_glob": null
+    },
+    "rust": {
+      "requires": [
+        "cargo"
+      ],
+      "commands": [
+        [
+          "bash",
+          "-c",
+          "cd fs-helper && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked"
+        ]
+      ],
+      "json_report": false,
+      "spec_glob": null
+    },
+    "e2e": {
+      "requires": [
+        "node",
+        "docker",
+        "mem_cgroup",
+        "docker_image:postgres:16-alpine"
+      ],
+      "setup": [
+        [
+          "bash",
+          "scripts/gates-e2e.sh",
+          "{db_port}",
+          "start"
+        ]
+      ],
+      "teardown": [
+        [
+          "bash",
+          "scripts/gates-e2e.sh",
+          "{db_port}",
+          "stop"
+        ]
+      ],
+      "env": {
+        "TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:{db_port}/postgres",
+        "DATABASE_URL": "",
+        "JWT_SECRET": "gates-e2e-throwaway-secret",
+        "JWT_EXPIRES_IN": "15m",
+        "JWT_REFRESH_EXPIRES_IN": "7d",
+        "ENCRYPTION_KEY": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "CORS_ORIGIN": "http://localhost:3000"
+      },
+      "commands": [
+        [
+          "bun",
+          "run",
+          "db:migrate"
+        ],
+        [
+          "node",
+          "node_modules/jest/bin/jest.js",
+          "--config",
+          "./test/jest-e2e.json",
+          "--runInBand",
+          "--json",
+          "--outputFile",
+          "{json}"
+        ]
+      ],
+      "json_report": true,
+      "spec_glob": [
+        "test/*.e2e-spec.ts"
+      ]
+    },
+    "witness": {
+      "requires": [
+        "node",
+        "docker",
+        "mem_cgroup",
+        "docker_image:postgres:16-alpine"
+      ],
+      "setup": [
+        [
+          "bash",
+          "scripts/gates-e2e.sh",
+          "{db_port}",
+          "start"
+        ]
+      ],
+      "teardown": [
+        [
+          "bash",
+          "scripts/gates-e2e.sh",
+          "{db_port}",
+          "stop"
+        ]
+      ],
+      "env": {
+        "TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:{db_port}/postgres",
+        "DATABASE_URL": "",
+        "JWT_SECRET": "gates-e2e-throwaway-secret",
+        "JWT_EXPIRES_IN": "15m",
+        "JWT_REFRESH_EXPIRES_IN": "7d",
+        "ENCRYPTION_KEY": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "CORS_ORIGIN": "http://localhost:3000"
+      },
+      "command": [
+        "node",
+        "node_modules/jest/bin/jest.js",
+        "--config",
+        "./test/jest-e2e.json",
+        "--runInBand",
+        "--json",
+        "--outputFile",
+        "{json}",
+        "{file}"
+      ],
+      "json_report": true
+    }
+  }
+}
