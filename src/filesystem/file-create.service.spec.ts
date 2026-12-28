@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { Readable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 import { HttpException } from '@nestjs/common';
 import type { PgTable } from 'drizzle-orm/pg-core';
 import { serverFileEnrollment, serverFileOperations, servers, users } from 'src/db/schema';
@@ -31,6 +31,8 @@ import { mapError } from './files.controller';
 const configFor = (values: Record<string, string>) =>
   // SAFETY: ConfigService is a narrow get(key) lookup for this guard test.
   ({ get: (key: string) => values[key] }) as never;
+
+type PayloadResponseHandler = (response: http.IncomingMessage) => void;
 
 describe('files create B2 guards', () => {
   it('accepts only canonical lower-case txt/json names', () => {
@@ -214,35 +216,57 @@ describe('files create B2 guards', () => {
   });
 
   it('stops pulling the source while the outbound socket is paused and resumes on drain', async () => {
+    // Deterministic backpressure: the outbound socket is a writable with a zero high-water mark
+    // whose first write is held until the test releases the drain gate. A real loopback socket
+    // cannot be used here because the kernel send/receive buffers absorb the whole 4 MiB
+    // payload (MAX_FILE_BYTES) on some hosts, so the helper legitimately never sees backpressure.
     let pulled = 0;
-    let requestSeen: (() => void) | null = null;
-    const server = http.createServer((req, _res) => {
-      req.pause();
-      if (requestSeen) requestSeen();
-      setTimeout(() => req.resume(), 150);
-      req.on('end', () => {
-        // response written by the request handler below
-      });
+    let stalled = false;
+    let signalStalled: (() => void) | null = null;
+    const outboundStalled = new Promise<void>((resolve) => {
+      signalStalled = resolve;
     });
-    const seen = new Promise<void>((resolve) => {
-      requestSeen = resolve;
+    let releaseWrite: (() => void) | null = null;
+    let respond: (() => void) | null = null;
+    const stagedBody = JSON.stringify({
+      state: 'STAGED',
+      sizeBytes: 64 * 65536,
+      etag: '"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
     });
-    server.on('request', (req, res) => {
-      req.on('end', () => {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            state: 'STAGED',
-            sizeBytes: 64 * 65536,
-            etag: '"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
-          }),
-        );
-      });
+    const outbound = new Writable({
+      highWaterMark: 0,
+      write(_chunk: Buffer, _encoding, callback: (error?: Error | null) => void) {
+        if (!stalled) {
+          stalled = true;
+          if (signalStalled !== null) signalStalled();
+          releaseWrite = () => callback();
+          return;
+        }
+        callback();
+      },
+      final(callback: (error?: Error | null) => void) {
+        callback();
+        if (respond !== null) respond();
+      },
     });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    // SAFETY: the server was just bound to a TCP loopback port, so address() is AddressInfo.
-    const port = (server.address() as AddressInfo).port;
-    const helper = new HelperApi(`http://127.0.0.1:${port}`, 'token');
+    const fakeRequestHandler = (
+      _options: http.RequestOptions,
+      onResponse: PayloadResponseHandler,
+    ) => {
+      respond = () => {
+        const response = Object.assign(Readable.from([Buffer.from(stagedBody)]), {
+          statusCode: 200,
+        });
+        // SAFETY: Readable.from produces the response stream; the helper reads statusCode, data/end/error and destroys it.
+        onResponse(response as never);
+      };
+      // SAFETY: the helper uses only the writable surface (write/end/on/once/off/destroy) of the request.
+      return outbound as never;
+    };
+    // SAFETY: the helper calls http.request(RequestOptions, responseHandler); the fake implements that call shape only.
+    const fakeRequest = fakeRequestHandler as never;
+    const requestSpy = jest.spyOn(http, 'request').mockImplementation(fakeRequest);
+    const helper = new HelperApi('http://127.0.0.1:9', 'token');
     async function* source(): AsyncGenerator<Buffer> {
       for (let i = 0; i < 64; i += 1) {
         pulled += 1;
@@ -257,16 +281,24 @@ describe('files create B2 guards', () => {
         Readable.from(source()) as never,
         64 * 65536,
       );
-      await seen;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await outboundStalled;
+      const pulledAtStall = pulled;
+      for (let turn = 0; turn < 5; turn += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(pulled).toBe(pulledAtStall);
       expect(pulled).toBeLessThan(64);
+      // SAFETY: the write callback assigned releaseWrite before resolving outboundStalled.
+      const openGate = releaseWrite as (() => void) | null;
+      releaseWrite = null;
+      if (openGate !== null) openGate();
       await expect(payloadPromise).resolves.toEqual({
         kind: 'staged',
         etag: '"v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
       });
       expect(pulled).toBe(64);
     } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      requestSpy.mockRestore();
     }
   });
 });
