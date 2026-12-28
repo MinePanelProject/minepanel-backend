@@ -1137,6 +1137,55 @@ describe('Gate B effect dispatch (unit)', () => {
     expect(projection.predecessorReceiptJson).toBeNull();
   });
 
+  it('allows rollback to an approved predecessor while the outgoing release is delisted', async () => {
+    const receiptSha = sha('d8-receipt');
+    const harness = buildEffect({
+      items: [
+        slot({
+          releaseId: RELEASE_ID,
+          state: 'enabled',
+          predecessorReleaseId: PREVIOUS_RELEASE_ID,
+          predecessorEnabled: false,
+          predecessorBackupId: '77777777-7777-4777-8777-777777777777',
+          predecessorReceiptSha256: receiptSha,
+          protectedUntilBoot: true,
+        }),
+      ],
+      releases: [release(PACKAGE_ID, PREVIOUS_RELEASE_ID, '0.9.0')],
+      operation: {
+        action: 'rollback',
+        packageId: PACKAGE_ID,
+        releaseId: PREVIOUS_RELEASE_ID,
+        backupId: '77777777-7777-4777-8777-777777777777',
+        d8ReceiptSha256: receiptSha,
+        d8ReceiptJson: '{"version":1}',
+      },
+      publish: [publishOk(false)],
+      custody: [okVerifyCustody(), okCustody('journal'), okCustody('journal')],
+    });
+    const result = await harness.service.executeOperation(OPERATION_ID);
+    expect(result).toMatchObject({ ok: true, state: 'SUCCEEDED' });
+    expect(harness.inspectSealedSlot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        expectation: expect.objectContaining({ version: '0.9.0' }),
+        target: expect.objectContaining({
+          slotSha256: sha(`release-${PREVIOUS_RELEASE_ID}`),
+        }),
+      }),
+    );
+    // SAFETY: the harness records every completeEffect projection from the
+    // effect service; this test asserts the restored predecessor projection.
+    const projection = harness.completeEffect.mock.calls[0]?.[1] as {
+      readonly slot: { readonly releaseId: string; readonly state: string };
+      readonly digest: string;
+    };
+    expect(projection.slot).toMatchObject({
+      releaseId: PREVIOUS_RELEASE_ID,
+      state: 'disabled',
+    });
+    expect(projection.digest).toBe(sha(`release-${PREVIOUS_RELEASE_ID}`));
+  });
+
   it('refuses a rejected artifact pre-publish with zero publish, live-tree or projection effect', async () => {
     for (const variant of [
       { refusal: 'ARTIFACT_REJECTED' as const, artifactReason: 'ZIP_ENTRY_CAP' as const },

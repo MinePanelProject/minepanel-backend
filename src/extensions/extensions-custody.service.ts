@@ -597,11 +597,8 @@ export class ExtensionsCustodyService {
           s.size_bytes::text AS "slotSizeBytes",
           COALESCE((
             SELECT jsonb_agg(
-              jsonb_build_object(
-                'packageId', x.package_id::text,
-                'digest', x.digest,
-                'bytes', x.size_bytes::text
-              ) ORDER BY x.package_id
+              x.package_id::text || ':' || x.digest || ':' || x.size_bytes::text
+              ORDER BY x.package_id
             )
             FROM server_extensions x
             WHERE x.server_id = st.server_id
@@ -1319,23 +1316,21 @@ const parseEnabledSiblings = (
   const seen = new Set<string>();
   const result: ExtensionCustodyExpectedLiveLeaf[] = [];
   for (const entry of value) {
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
-    // SAFETY: parseEnabledSiblings is the JSON boundary and every field below
-    // is read through the strict type/pattern guards in this function.
-    const record = entry as Record<string, unknown>;
-    const packageId = record.packageId;
-    const digest = record.digest;
-    const bytesRaw = record.bytes;
+    if (typeof entry !== 'string') return null;
+    const parts = entry.split(':');
+    if (parts.length !== 3) return null;
+    const [packageId, digest, bytesText] = parts;
     if (
-      typeof packageId !== 'string' ||
+      packageId === undefined ||
+      digest === undefined ||
+      bytesText === undefined ||
       !isCanonicalExtensionUuid(packageId) ||
       packageId === targetPackageId ||
-      typeof digest !== 'string' ||
-      !SHA256_PATTERN.test(digest)
+      !SHA256_PATTERN.test(digest) ||
+      !DIGITS_PATTERN.test(bytesText)
     ) {
       return null;
     }
-    const bytesText = typeof bytesRaw === 'string' ? bytesRaw : null;
     const parsed = parseRecordedSlot(digest, bytesText);
     if (parsed === null) return null;
     const leaf = `mp-${packageId}.jar`;

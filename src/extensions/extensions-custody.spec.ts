@@ -1503,6 +1503,40 @@ describe('extensions custody service boundary', () => {
     expect(spec.env.FS_CUSTODY_EXPECTED_LIVE).toBe('');
   });
 
+  it('orients exact-set sibling leaves from recorded rows into the publish env', async () => {
+    const otherPackage = '99999999-9999-4999-8999-999999999999';
+    const otherSha = 'b'.repeat(64);
+    const db: DbDouble = {
+      execute: jest
+        .fn()
+        .mockResolvedValueOnce([publishRow({ action: 'disable', releaseId: null })])
+        .mockResolvedValueOnce([
+          slotRow({
+            slotState: 'enabled',
+            enabledSiblings: [`${otherPackage}:${otherSha}:2048`],
+          }),
+        ])
+        .mockResolvedValueOnce([{ live: 1 }])
+        .mockResolvedValueOnce([{ live: 1 }]),
+      transaction: jest.fn(),
+    };
+    const fence: FenceDouble = { custody: jest.fn().mockResolvedValue(enrolledView()) };
+    const docker = makeDocker();
+    docker.readRestoreContainerLogs.mockResolvedValue(publishReceiptLine(false, 1));
+    const audit: AuditDouble = { record: jest.fn().mockResolvedValue(undefined) };
+    const service = serviceFor({ boot: bootOn, config: makeConfig(), docker, db, fence, audit });
+    const result = await service.runPublish(
+      publishInput({ inspection: null, inspectionReceipt: null }),
+    );
+    expect(result.ok).toBe(true);
+    // SAFETY: the runner's only createRestoreContainer call passes a spec whose
+    // Env map records the publish request env.
+    const spec = docker.createRestoreContainer.mock.calls[0]?.[0] as {
+      env: Readonly<Record<string, string>>;
+    };
+    expect(spec.env.FS_CUSTODY_EXPECTED_LIVE).toBe(`mp-${otherPackage}.jar:${otherSha}:2048`);
+  });
+
   it('refuses publish for every action when the stopped-target Docker proof fails', async () => {
     const attempt = async (action: string, evidence: Record<string, unknown> | null) => {
       const slotOverrides: Record<string, unknown> =
